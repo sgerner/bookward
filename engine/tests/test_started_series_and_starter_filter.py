@@ -702,3 +702,26 @@ def test_started_series_endpoint_returns_missing_volumes_roles_and_fail_closed_p
         assert [e["role"] for e in omni["entries"]] == ["novella", "omnibus", "core"]
         assert all(e["first_publication_year"] is None for e in omni["entries"])
 
+
+
+def test_omnibus_suggestion_and_excluded_reads_do_not_create_gaps():
+    initialize()
+    with connect() as con:
+        source_id = _insert_source(con)
+        for volume, excluded in ((1, 0), (2, 1), (3, 0)):
+            con.execute(
+                "INSERT INTO reads(title, author, source, exclude_from_recommendations) "
+                "VALUES (?, 'Cy Author', 'manual', ?)",
+                (f"Part {volume} (Tide Cycle, #{volume})", excluded),
+            )
+        for title in ("Tide Collected (Tide Cycle, #1-4)", "Fourth (Tide Cycle, #4)"):
+            _insert_candidate(con, source_id=source_id, title=title, author="Cy Author")
+        con.commit()
+
+    with TestClient(app) as client:
+        res = client.get(
+            "/api/reading-history/started-series", headers=authenticated_headers()
+        )
+    [series] = res.json()
+    assert series["missing_volumes"] == []
+    assert series["next_candidate_volume"] == "4"

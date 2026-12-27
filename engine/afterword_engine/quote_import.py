@@ -17,6 +17,7 @@ from .book_quotes import (
     MAX_BOOK_QUOTE_NOTE_LENGTH,
     MAX_BOOK_QUOTE_TAG_LENGTH,
     MAX_BOOK_QUOTE_TAGS,
+    MAX_BOOK_QUOTE_TEXT_LENGTH,
     normalize_quote_tag,
     normalize_quote_text,
     parse_stored_quote_tags,
@@ -39,7 +40,7 @@ MAX_PREVIEW_ITEMS = 25
 MAX_UNMATCHED_BOOKS = 50
 _SQLITE_MAGIC_HEADER = b"SQLite format 3\x00"
 
-_KINDLE_SEPARATOR_RE = re.compile(r"(?m)^\s*={5,}\s*$")
+_KINDLE_SEPARATOR_RE = re.compile(r"(?m)^[^\S\n]*={5,}\s*$")
 _KINDLE_AUTHOR_PAREN_RE = re.compile(r"^(?P<title>.+?)\s*\((?P<author>[^()]+)\)\s*$")
 _KINDLE_PAGE_RE = re.compile(
     r"\bpage\s+([1-9]\d*(?:\s*[-–]\s*[1-9]\d*)?)\b",
@@ -61,16 +62,16 @@ _ACTION_TAG_TOKEN_RE = re.compile(
 _ACTION_STITCH_RE = re.compile(r"^c([1-9]\d*)$", re.IGNORECASE)
 _ACTION_HEADING_RE = re.compile(r"^h([1-3])$", re.IGNORECASE)
 _ACTION_HEADING_LINE_RE = re.compile(
-    r"^\s*\.h([1-3])(?:\s+(?P<heading>.+?))?\s*$",
+    r"^\s*\.h([1-3])(?:\s+(?P<heading>.*))?$",
     re.IGNORECASE,
 )
-_KOBO_TEXT_SEPARATOR_RE = re.compile(r"(?m)^\s*-{3,}\s*$")
+_KOBO_TEXT_SEPARATOR_RE = re.compile(r"(?m)^[^\S\n]*-{3,}\s*$")
 _KOBO_TEXT_KV_RE = re.compile(
     r"^(?P<key>book|title|book title|author|book author|by|chapter|section|location|page|progress|percent|highlight|quote|text|note|annotation|tags?)\s*:\s*(?P<val>.*)$",
     re.IGNORECASE,
 )
 _KOBO_TEXT_HEADER_RE = re.compile(
-    r"(?im)^\s*(?:exported\s+from\s+kobo|kobo\s+(?:highlights|annotations|notes|export))\b"
+    r"(?im)^[^\S\n]*(?:exported\s+from\s+kobo|kobo\s+(?:highlights|annotations|notes|export))\b"
 )
 _KOBO_TEXT_BY_AUTHOR_RE = re.compile(r"^by\s+(?P<author>.+?)\s*$", re.IGNORECASE)
 
@@ -214,6 +215,28 @@ def _truncate_chapter_heading(raw: str) -> str:
     return cleaned
 
 
+def _edge_action_tags(line: str) -> list[re.Match[str]]:
+    """Return the dot tokens that start or end a line.
+
+    A dot word in the middle of a sentence (``the .env file``) is prose.
+    """
+    tokens = list(_ACTION_TAG_TOKEN_RE.finditer(line))
+    edges: set[int] = set()
+    cursor = 0
+    for match in tokens:
+        if line[cursor : match.start()].strip(" \t,;"):
+            break
+        edges.add(match.start())
+        cursor = match.end()
+    cursor = len(line)
+    for match in reversed(tokens):
+        if line[match.end() : cursor].strip(" \t,;"):
+            break
+        edges.add(match.start())
+        cursor = match.start()
+    return [match for match in tokens if match.start() in edges]
+
+
 def _parse_note_action_tags(
     note: str,
 ) -> tuple[str, list[str], int | None, list[tuple[int, str | None]]]:
@@ -246,7 +269,7 @@ def _parse_note_action_tags(
                 found_any = True
                 continue
 
-        line_tokens = list(_ACTION_TAG_TOKEN_RE.finditer(raw_line))
+        line_tokens = _edge_action_tags(raw_line)
         if not line_tokens:
             out_lines.append(raw_line)
             continue
@@ -380,10 +403,20 @@ def _apply_action_tags(
             active_stitch = stitch_by_book.get(book_key)
             if active_stitch is not None and active_stitch[1] == stitch_idx:
                 target = active_stitch[0]
-                target.quote_text = normalize_quote_text(
+                stitched_text = normalize_quote_text(
                     f"{target.quote_text} {normalized_candidate.quote_text}"
                 )
-                target.note = _merge_notes(target.note, normalized_candidate.note)
+                stitched_note = _merge_notes(target.note, normalized_candidate.note)
+                # An oversized stitch would be rejected later, losing every part.
+                if (
+                    len(stitched_text) > MAX_BOOK_QUOTE_TEXT_LENGTH
+                    or len(stitched_note) > MAX_BOOK_QUOTE_NOTE_LENGTH
+                ):
+                    del stitch_by_book[book_key]
+                    output.append(normalized_candidate)
+                    continue
+                target.quote_text = stitched_text
+                target.note = stitched_note
                 target.tags = _merge_quote_tags(target.tags, normalized_candidate.tags)
                 if target.location_type is None and normalized_candidate.location_type is not None:
                     target.location_type = normalized_candidate.location_type
@@ -736,7 +769,7 @@ def _format_progress_percent(raw_progress: Any) -> tuple[str | None, str | None]
         else:
             value = float(raw_progress)
             pct = value * 100.0 if 0.0 <= value <= 1.0 else value
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None, None
     if pct < 0.0 or pct > 100.0:
         return None, None
@@ -1030,7 +1063,7 @@ def _extract_kobo_json_item(
 def _parse_kobo_json(text: str) -> ParsedImportFile:
     try:
         payload = json.loads(text)
-    except json.JSONDecodeError as exc:
+    except (json.JSONDecodeError, RecursionError) as exc:
         raise ValueError("Kobo JSON export is malformed.") from exc
 
     records: list[tuple[dict[str, Any], str, str]] = []
@@ -1330,13 +1363,6 @@ def parse_quote_import_bytes(content: bytes) -> ParsedImportFile:
         return parsed
 
     text = _decode_upload_text(content)
-    stripped = text.lstrip()
-
-    if stripped.startswith(("{", "[")):
-        parsed = _parse_kobo_json(text)
-        parsed.candidates = _apply_action_tags(parsed.candidates)
-        return parsed
-
     readwise_cols = _detect_readwise_csv_headers(text)
     if readwise_cols is not None:
         parsed = _parse_readwise_csv(text, readwise_cols)
@@ -1345,6 +1371,12 @@ def parse_quote_import_bytes(content: bytes) -> ParsedImportFile:
 
     if _KINDLE_SEPARATOR_RE.search(text):
         parsed = _parse_kindle_clippings(text)
+        parsed.candidates = _apply_action_tags(parsed.candidates)
+        return parsed
+
+    # Checked after Kindle, whose book titles may also start with "[".
+    if text.lstrip().startswith(("{", "[")):
+        parsed = _parse_kobo_json(text)
         parsed.candidates = _apply_action_tags(parsed.candidates)
         return parsed
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import csv
+import time
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -930,3 +931,43 @@ def test_kobo_text_and_kobo_json_exports(database) -> None:
     assert json_commit["imported"] == 1
     assert json_commit["updated_read_ids"] == [piranesi_id]
 
+
+
+def test_kindle_title_starting_with_bracket_is_not_parsed_as_json() -> None:
+    parsed = parse_quote_import_bytes(
+        b"[Trilogy] Dune (Frank Herbert)\n"
+        b"- Your Highlight on page 3 | Added on Friday\n\nFear.\n==========\n"
+    )
+    assert parsed.source == "kindle_clippings"
+    assert [c.quote_text for c in parsed.candidates] == ["Fear."]
+
+
+@pytest.mark.parametrize(
+    "note", ["Check the .env file first", "We moved to .NET, then back"]
+)
+def test_mid_sentence_dot_words_stay_in_the_note(note: str) -> None:
+    payload = f'Highlight,Book Title,Note\nA line.,A Book,"{note}"\n'.encode()
+    [candidate] = parse_quote_import_bytes(payload).candidates
+    assert (candidate.note, candidate.tags) == (note, [])
+
+
+def test_oversized_stitch_keeps_the_parts_separate() -> None:
+    rows = "".join(f"{'w' * 3000},A Book,.c{index}\n" for index in (1, 2, 3))
+    parsed = parse_quote_import_bytes(f"Highlight,Book Title,Note\n{rows}".encode())
+    assert [len(c.quote_text) for c in parsed.candidates] == [3000, 3000, 3000]
+
+
+def test_hostile_json_is_rejected_without_crashing() -> None:
+    with pytest.raises(ValueError):
+        parse_quote_import_bytes(b"[" * 200_000)
+    huge = b'[{"text":"a","title":"b","progress":1' + b"0" * 400 + b"}]"
+    assert parse_quote_import_bytes(huge).candidates[0].location_type is None
+
+
+def test_long_whitespace_runs_parse_in_linear_time() -> None:
+    blank_lines = b"Kobo highlights\n" + b"\n" * 200_000 + b"x"
+    heading = b"Highlight,Book Title,Note\nA,B,.h1 a" + b" " * 100_000 + b"b\n"
+    started = time.monotonic()
+    parse_quote_import_bytes(blank_lines)
+    parse_quote_import_bytes(heading)
+    assert time.monotonic() - started < 5
