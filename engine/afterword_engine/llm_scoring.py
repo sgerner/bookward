@@ -4,7 +4,7 @@ A background job asks Claude how the reader would rate each unscored
 recommendation and whether they would save it, using their full rating history
 and past save/reject decisions. Predictions are saved, so ranking never waits
 on the API. Saved predictions are cached separately by model and prompt policy.
-The history is a cached prompt prefix shared by every batch, and spending
+The history is a cached prompt prefix while unchanged, and spending
 across all profiles stops at ``llm_scoring_monthly_budget_usd``.
 """
 
@@ -23,7 +23,10 @@ import anthropic
 import httpx2
 
 from .config import settings
-from .database import is_on_shortlist, rows, scheduler_fenced, transaction, upsert_settings
+from .database import (
+    connect, is_on_shortlist, rows, scheduler_fenced, transaction, upsert_settings,
+    verify_connection_restore_fence,
+)
 from .event_reversals import feedback_active_sql
 from .llm_taste import (
     ReaderTasteProfile,
@@ -39,6 +42,7 @@ from .jobs import (
     enqueue_job,
     fenced_write_transaction,
     run_fenced_write_stage,
+    verify_active_job_claim,
 )
 from .profiles import auth_connect
 
@@ -415,29 +419,40 @@ def adjust_spend(month: str, amount: float) -> None:
         )
 
 
-def load_history() -> list[dict[str, Any]]:
-    return rows(
+def load_history(connection: sqlite3.Connection | None = None) -> list[dict[str, Any]]:
+    query = (
         "SELECT id,title,author,rating,isbn,openlibrary_work_id FROM reads "
         "WHERE rating > 0 AND rating <= 5 "
         "AND COALESCE(exclude_from_recommendations, 0) = 0 "
         "ORDER BY COALESCE(read_at,''), id"
     )
+    return [dict(row) for row in connection.execute(query)] if connection else rows(query)
 
 
-def load_decisions() -> list[dict[str, Any]]:
+def load_decisions(
+    connection: sqlite3.Connection | None = None, *, planned_ids: tuple[int, ...] | None = None,
+) -> list[dict[str, Any]]:
     """Return standing saves and rejections, or nothing until both are common enough."""
-    decisions = rows(
-        "SELECT c.title,c.author,c.release_date,c.genres,c.description,f.action='save' AS saved "
+    if planned_ids == ():
+        return []
+    # Filter only the outer query. A new event can supersede a planned
+    # decision even though new examples wait for the next scoring job.
+    membership = "AND f.id IN (SELECT value FROM json_each(?)) " if planned_ids is not None else ""
+    query = (
+        "SELECT f.id AS feedback_id,c.title,c.author,c.release_date,c.genres,c.description,f.action='save' AS saved "
         "FROM feedback f JOIN candidates c ON c.id=f.candidate_id "
-        f"WHERE {feedback_active_sql('f')} "
+        f"WHERE {feedback_active_sql('f')} {membership}"
         "AND f.id=("
         "SELECT MAX(f2.id) FROM feedback f2 "
         f"WHERE f2.candidate_id=c.id AND f2.action!='pause' AND {feedback_active_sql('f2')}"
         ") "
         "AND ((f.action='save' AND (c.status IN ('saved','imported','read') "
         "OR (c.status='maybe_later' AND c.defer_return_status IN ('saved','imported')))) "
-        "OR (f.action='reject' AND c.status='rejected')) ORDER BY f.id"
-    )[-MAX_DECISIONS:]
+        "OR (f.action='reject' AND c.status='rejected')) ORDER BY f.id DESC LIMIT ?"
+    )
+    params = (MAX_DECISIONS,) if planned_ids is None else (json.dumps(planned_ids), MAX_DECISIONS)
+    decisions = [dict(row) for row in connection.execute(query, params)] if connection else rows(query, params)
+    decisions.reverse()
     saves = sum(int(item["saved"]) for item in decisions)
     if min(saves, len(decisions) - saves) < MIN_DECISIONS_PER_KIND:
         return []
@@ -487,17 +502,22 @@ def _activate_policy(model: str) -> None:
             _activate_candidate_policy(con, int(row[0]), model)
 
 
+# Scoring promotes eligible new books to 'recommended'. Plan and recheck
+# each batch against identical status, prediction policy and retry rules.
+_PENDING_SELECT = (
+    "SELECT c.id,c.title,c.author,c.release_date,c.genres,c.description FROM candidates c "
+    "LEFT JOIN predicted_ratings_archive s ON s.candidate_id=c.id AND s.model=? "
+    "WHERE (c.status IN ('recommended','saved') "
+    "OR (c.status='maybe_later' AND c.defer_return_status IS NOT 'imported')) "
+    "AND (s.candidate_id IS NULL OR ABS(s.history_size-?)>=? "
+    "OR (s.predicted_rating IS NULL AND s.scored_at <= datetime('now','-7 days'))) "
+)
+
+
 def _pending_books(history_size: int, model: str) -> list[dict[str, Any]]:
     _activate_policy(model)
-    # Scoring promotes every eligible new book to 'recommended', so 'new' rows
-    # are ineligible and not worth paying for.
     pending = rows(
-        "SELECT c.id,c.title,c.author,c.release_date,c.genres,c.description FROM candidates c "
-        "LEFT JOIN predicted_ratings_archive s ON s.candidate_id=c.id AND s.model=? "
-        "WHERE (c.status IN ('recommended','saved') "
-        "OR (c.status='maybe_later' AND c.defer_return_status IS NOT 'imported')) "
-        "AND (s.candidate_id IS NULL OR ABS(s.history_size-?)>=? "
-        "OR (s.predicted_rating IS NULL AND s.scored_at <= datetime('now','-7 days'))) "
+        _PENDING_SELECT +
         "ORDER BY s.candidate_id IS NOT NULL, c.score DESC, c.id LIMIT ?",
         (model, history_size, REFRESH_AFTER_RATINGS, BATCH_SIZE * MAX_BATCHES_PER_JOB),
     )
@@ -656,22 +676,65 @@ def _save_batch(
         return scored, job
 
 
-def _load_work(
-    model: str,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+def _load_work(model: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
     """Return the rating history, past decisions and books waiting for predictions."""
     history = load_history()
     if len(history) < MIN_RATED_READS:
         return history, [], []
-    if _taste_mode_enabled():
-        # Subject metadata stays local and is accepted only when the existing
-        # identity and provenance checks confirm it. It is distilled to labels
-        # and counts before anything is included in a provider request.
-        attach_verified_history_topics(history)
     decisions = load_decisions()
     return history, decisions, _pending_books(
         _history_size(history, decisions), _prediction_model(model)
     )
+
+
+def _load_batch_snapshot(
+    planned: list[dict[str, Any]], model: str, taste_enabled: bool,
+    read_ids: frozenset[int], decision_ids: tuple[int, ...],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Read prompt evidence and planned candidates in one fenced SQLite snapshot."""
+    with connect() as con:
+        con.execute("BEGIN")
+        verify_connection_restore_fence(con)
+        verify_active_job_claim(con)
+        history = [book for book in load_history(con) if book["id"] in read_ids]
+        if len(history) < MIN_RATED_READS:
+            return history, [], []
+        decisions = load_decisions(con, planned_ids=decision_ids)
+        ids = [int(book["id"]) for book in planned]
+        marks = ",".join("?" for _ in ids)
+        candidates = {
+            row["id"]: dict(row) for row in con.execute(
+                _PENDING_SELECT + f"AND c.id IN ({marks})",
+                (model, _history_size(history, decisions), REFRESH_AFTER_RATINGS, *ids),
+            )
+        }
+        books = [
+            current for book in planned
+            if (current := candidates.get(book["id"])) is not None
+            and current["title"] == book["title"] and current["author"] == book["author"]
+        ]
+        if books and taste_enabled:
+            attach_verified_history_topics(history, connection=con)
+        verify_connection_restore_fence(con)
+        verify_active_job_claim(con)
+    return history, decisions, books
+
+
+def _reserve_batch_spend(month: str, amount: float) -> bool:
+    if not reserve_spend(month, amount):
+        return False
+    # The profile could have been reset while the read snapshot was open,
+    # the prompt was built or the shared budget database was busy. Recheck
+    # ownership in a fresh transaction before disclosing any of the evidence.
+    try:
+        with connect() as con:
+            verify_connection_restore_fence(con)
+            verify_active_job_claim(con)
+    except Exception:
+        # We have not called the provider, so this hold is safe to release.
+        adjust_spend(month, -amount)
+        raise
+    return True
 
 
 PRE_TRANSMISSION_ERRORS = (
@@ -747,6 +810,14 @@ def _record_llm_scoring_failure(error_message: str, *, transient: bool) -> None:
         upsert_settings(updates, connection=con)
 
 
+def _finish_empty_retry() -> None:
+    """The scheduled attempt was claimed, but no eligible books remain."""
+    with fenced_write_transaction() as con:
+        state = _load_llm_scoring_settings(con)
+        if state.get(LAST_STATUS_SETTING_KEY) == "retry_scheduled" and not state.get(NEXT_RETRY_AT_SETTING_KEY):
+            upsert_settings({LAST_STATUS_SETTING_KEY: "failed"}, connection=con)
+
+
 async def refresh_llm_scores(client: Any = None) -> dict[str, Any]:
     """Score pending books, save them, and queue one re-rank when any were saved."""
     if not scoring_enabled():
@@ -754,14 +825,20 @@ async def refresh_llm_scores(client: Any = None) -> dict[str, Any]:
     model = settings.llm_scoring_model
     history, decisions, pending = await asyncio.to_thread(_load_work, model)
     if not pending:
+        await run_fenced_write_stage(_finish_empty_retry)
         return {"scored": 0, "skipped": "nothing_to_score"}
-    taste_profile = (
-        build_taste_profile(history, decisions) if _taste_mode_enabled() else None
-    )
-    prediction_model = _prediction_model(model, taste_profile is not None)
+    # New reads and decisions wait for the next run. Revalidate the original
+    # examples so edits and removals take effect without churning the prompt
+    # cache merely because the reader is using the app between batches.
+    read_ids = frozenset(item["id"] for item in history)
+    decision_ids = tuple(item["feedback_id"] for item in decisions)
+    taste_enabled = _taste_mode_enabled()
+    prediction_model = _prediction_model(model, taste_enabled)
 
     result: dict[str, Any] = {"scored": 0, "usd": 0.0}
     batches_succeeded = 0
+    profile_inputs: tuple[list[dict[str, Any]], list[dict[str, Any]]] | None = None
+    taste_profile: ReaderTasteProfile | None = None
     async with client or anthropic.AsyncAnthropic(
         api_key=settings.anthropic_api_key.strip(),
         timeout=300.0,
@@ -772,12 +849,30 @@ async def refresh_llm_scores(client: Any = None) -> dict[str, Any]:
             if current_job_stop_requested():
                 result["stopped"] = True
                 break
-            books = pending[start : start + BATCH_SIZE]
+            history, decisions, books = await asyncio.to_thread(
+                _load_batch_snapshot, pending[start : start + BATCH_SIZE], prediction_model,
+                taste_enabled, read_ids, decision_ids,
+            )
+            if len(history) < MIN_RATED_READS:
+                result["skipped"] = "insufficient_rated_reads"
+                break
+            if not books:
+                continue
+            if taste_enabled and profile_inputs != (history, decisions):
+                taste_profile = await asyncio.to_thread(build_taste_profile, history, decisions)
+                profile_inputs = (history, decisions)
             request = build_request(model, history, decisions, books, taste_profile)
+            if current_job_stop_requested():
+                result["stopped"] = True
+                break
             month, reserved = _month(), _maximum_cost(request)
-            if not await asyncio.to_thread(reserve_spend, month, reserved):
+            if not await asyncio.to_thread(_reserve_batch_spend, month, reserved):
                 LOGGER.warning("LLM scoring paused: monthly budget reached")
                 result["skipped"] = "monthly_budget_reached"
+                break
+            if current_job_stop_requested():
+                await asyncio.to_thread(adjust_spend, month, -reserved)
+                result["stopped"] = True
                 break
             try:
                 response = await api.messages.create(**request)
@@ -856,6 +951,9 @@ async def refresh_llm_scores(client: Any = None) -> dict[str, Any]:
         await run_fenced_write_stage(_record_llm_scoring_success)
     elif result.get("skipped") == "monthly_budget_reached":
         await run_fenced_write_stage(_record_llm_scoring_budget_pause)
+    elif not result.get("stopped"):
+        await run_fenced_write_stage(_finish_empty_retry)
+        result.setdefault("skipped", "nothing_to_score")
     return result
 
 
