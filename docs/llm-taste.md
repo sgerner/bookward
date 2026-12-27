@@ -42,6 +42,12 @@ policy's prediction is pending. Switching back reuses still-current predictions
 from the original policy. Removing a book or correcting its identity clears
 all of its predictions. Clearing reading history clears the cache.
 
+The engine also keeps a copy for versions that predate taste profiles.
+When both policies have predictions for the same model, the older version
+can still use its full-history prediction immediately after a rollback.
+Books with only a taste prediction can still incur a first full-history
+charge on that version.
+
 Run the normal scoring job after a configuration change if you want
 materialized scores refreshed immediately. A successful scheduled sync also
 detects the change. The engine does not call the scoring provider while serving

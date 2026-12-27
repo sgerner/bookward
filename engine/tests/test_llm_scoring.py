@@ -1429,11 +1429,39 @@ def test_legacy_upsert_after_downgrade_syncs_archive_on_reupgrade(library):
     initialize()
     assert rows("SELECT predicted_rating,save_chance,history_size FROM predicted_ratings_archive WHERE candidate_id=? AND model=?", (cid, MODEL)) == [{"predicted_rating": 3.0, "save_chance": 60.0, "history_size": 27}]
     llm_scoring._activate_policy(taste)
-    assert rows("SELECT model,predicted_rating FROM predicted_ratings WHERE candidate_id=?", (cid,)) == [{"model": taste, "predicted_rating": 2.0}]
+    assert rows("SELECT model,predicted_rating FROM predicted_ratings WHERE candidate_id=?", (cid,)) == [
+        {"model": MODEL, "predicted_rating": 3.0}
+    ]
     with transaction() as con:
         con.execute("DELETE FROM predicted_ratings WHERE candidate_id=?", (cid,))
     initialize()
     assert rows("SELECT * FROM predicted_ratings_archive WHERE candidate_id=?", (cid,)) == []
+
+
+def test_taste_scoring_keeps_legacy_rows_ready_for_immediate_rollback(library, monkeypatch):
+    requests = []
+    monkeypatch.setattr(settings, "llm_taste_enabled", False)
+    assert refresh(api(requests, [(1, 4.5), (2, 3.0), (3, 2.0)]))["scored"] == 3
+    base = rows("SELECT * FROM predicted_ratings ORDER BY candidate_id")
+    monkeypatch.setattr(settings, "llm_taste_enabled", True)
+    assert refresh(api(requests, [(1, 2.0), (2, 3.5), (3, 4.5)]))["scored"] == 3
+    assert rows("SELECT * FROM predicted_ratings ORDER BY candidate_id") == base
+    candidates = [{"id": library["Alpha"]}]
+    llm_scoring.attach_llm_scores(candidates)
+    assert candidates[0]["llm_predicted_rating"] == 2.0
+    assert candidates[0]["prediction_policy"] == llm_scoring._prediction_model(MODEL, True)
+    assert llm_scoring.queue_llm_scoring_if_needed() is None
+    # A legacy worker decides which books to pay for using only this table.
+    assert rows("SELECT * FROM predicted_ratings ORDER BY candidate_id") == base
+    assert len(requests) == 2
+
+
+def test_taste_only_predictions_also_clear_on_legacy_identity_change(library, monkeypatch):
+    monkeypatch.setattr(settings, "llm_taste_enabled", True)
+    assert refresh(api([], [(1, 2.0), (2, 3.5), (3, 4.5)]))["scored"] == 3
+    with transaction() as con:
+        con.execute("UPDATE candidates SET title='Different book' WHERE id=?", (library["Alpha"],))
+    assert not rows("SELECT 1 FROM predicted_ratings_archive WHERE candidate_id=?", (library["Alpha"],))
 
 
 def test_policy_cache_refreshes_only_stale_active_policy(library, monkeypatch):

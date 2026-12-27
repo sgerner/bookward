@@ -409,20 +409,26 @@ def _history_size(history: list[Any], decisions: list[Any]) -> int:
 
 
 def _activate_candidate_policy(con: Any, candidate_id: int, model: str) -> None:
-    # Restore the chosen archived row into the legacy table. Its triggers keep
-    # the archive coherent if an older binary subsequently writes or deletes it.
+    # Older binaries only understand full-history predictions. Preserve that
+    # row across taste refreshes so a rollback can use it without rebilling.
+    # Even a taste-only book needs a legacy row for identity/reset triggers.
+    base_model = model.partition(":")[0]
     con.execute(
         "INSERT INTO predicted_ratings "
         "SELECT candidate_id,predicted_rating,save_chance,model,history_size,scored_at "
-        "FROM predicted_ratings_archive WHERE candidate_id=? AND model=? "
+        "FROM predicted_ratings_archive WHERE candidate_id=? AND model IN (?,?) "
+        "ORDER BY model=? DESC LIMIT 1 "
         "ON CONFLICT(candidate_id) DO UPDATE SET "
         "predicted_rating=excluded.predicted_rating,save_chance=excluded.save_chance,"
         "model=excluded.model,history_size=excluded.history_size,scored_at=excluded.scored_at",
-        (candidate_id, model),
+        (candidate_id, model, base_model, base_model),
     )
 
 
 def _activate_policy(model: str) -> None:
+    # Live scoring reads the requested policy directly from the archive.
+    # The legacy mirror should point to the underlying model when available.
+    model = model.partition(":")[0]
     # Avoid taking a write lock for the common case where the active rows match.
     needs_activation = rows(
         "SELECT a.candidate_id FROM predicted_ratings_archive a "
