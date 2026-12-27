@@ -19006,10 +19006,10 @@
                   </div>
                 {/if}
                 {#if detailsBookId === book.id && BookDetailsModalComponent}
-                  {@const BookDetailsModal = BookDetailsModalComponent}
-                  {@const detailsOpenLibraryBadge = getOpenLibraryAvailabilityBadge(
+                  {const BookDetailsModal = $derived(BookDetailsModalComponent)}
+                  {const detailsOpenLibraryBadge = $derived(getOpenLibraryAvailabilityBadge(
                     openLibraryAvailabilityByIsbn[resolveBookCanonicalIsbn(book)],
-                  )}
+                  ))}
                   <BookDetailsModal
                     bookId={book.id}
                     title={book.title}

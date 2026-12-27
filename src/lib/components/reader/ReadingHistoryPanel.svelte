@@ -7796,17 +7796,17 @@
               class="mt-4 divide-y divide-surface-300-700/40 border-t border-surface-300-700/40"
             >
               {#each visibleStartedSeries as series (series.series_key)}
-                {@const active = readingHistorySeriesFilter === series.series_key}
-                {@const mutePendingKey = `mute-series-${series.series_key}`}
-                {@const mutePending = isPending ? isPending(mutePendingKey) : false}
-                {@const holdPendingKey = `hold-series-${series.series_key}`}
-                {@const holdPending = isPending ? isPending(holdPendingKey) : false}
-                {@const isEditingSeriesNote = editingSeriesNoteKey === series.series_key}
-                {@const isSavingSeriesNote = seriesNoteSavingKey === series.series_key}
-                {@const missingVolumes = series.missing_volumes ?? []}
-                {@const rawEntries = series.entries ?? []}
-                {@const seriesSortMode = startedSeriesSortByKey[series.series_key] ?? "volume"}
-                {@const orderedEntries = sortStartedSeriesEntries(rawEntries, seriesSortMode)}
+                {const active = $derived(readingHistorySeriesFilter === series.series_key)}
+                {const mutePendingKey = $derived(`mute-series-${series.series_key}`)}
+                {const mutePending = $derived(isPending ? isPending(mutePendingKey) : false)}
+                {const holdPendingKey = $derived(`hold-series-${series.series_key}`)}
+                {const holdPending = $derived(isPending ? isPending(holdPendingKey) : false)}
+                {const isEditingSeriesNote = $derived(editingSeriesNoteKey === series.series_key)}
+                {const isSavingSeriesNote = $derived(seriesNoteSavingKey === series.series_key)}
+                {const missingVolumes = $derived(series.missing_volumes ?? [])}
+                {const rawEntries = $derived(series.entries ?? [])}
+                {const seriesSortMode = $derived(startedSeriesSortByKey[series.series_key] ?? "volume")}
+                {const orderedEntries = $derived(sortStartedSeriesEntries(rawEntries, seriesSortMode))}
                 <div
                   data-started-series-row={series.series_key}
                   class={`flex flex-col gap-2.5 py-3 ${active ? "-mx-2 rounded-lg bg-primary-500/10 px-2" : ""}`}
@@ -8044,7 +8044,7 @@
                         class="space-y-1.5"
                       >
                         {#each orderedEntries as entry, entryIndex (`${series.series_key}-${entry.status}-${entry.volume ?? "unnumbered"}-${entry.title}-${entryIndex}`)}
-                          {@const roleText = seriesRoleLabel(entry.role)}
+                          {const roleText = $derived(seriesRoleLabel(entry.role))}
                           <li
                             data-started-series-entry={series.series_key}
                             data-entry-role={entry.role ?? ""}
