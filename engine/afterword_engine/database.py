@@ -305,6 +305,13 @@ def normalize_defer_return_status(value: object) -> str | None:
     return None
 
 
+def candidate_defer_return_sql(con: sqlite3.Connection) -> str:
+    """Read the shortlist return status in queries also used before migration 93."""
+    if con.execute("SELECT 1 FROM pragma_table_info('candidates') WHERE name='defer_return_status'").fetchone():
+        return "c.defer_return_status"
+    return "NULL"
+
+
 def is_on_shortlist(status: object, defer_return_status: object) -> bool:
     """Return True for saved books, including those snoozed off the shortlist."""
     if status == "maybe_later":
@@ -3490,7 +3497,7 @@ MIGRATIONS = [
     (
         PREDICTION_POLICY_CACHE_MIGRATION_VERSION,
         """
-        CREATE TABLE predicted_ratings_archive (
+        CREATE TABLE IF NOT EXISTS predicted_ratings_archive (
             candidate_id INTEGER NOT NULL REFERENCES candidates(id) ON DELETE CASCADE,
             predicted_rating REAL,
             save_chance REAL,
@@ -3501,12 +3508,13 @@ MIGRATIONS = [
         );
         INSERT INTO predicted_ratings_archive
             SELECT candidate_id, predicted_rating, save_chance, model, history_size, scored_at
-            FROM predicted_ratings;
-        CREATE INDEX idx_predicted_ratings_archive_model_scored_at
+            FROM predicted_ratings WHERE true
+            ON CONFLICT(candidate_id,model) DO NOTHING;
+        CREATE INDEX IF NOT EXISTS idx_predicted_ratings_archive_model_scored_at
             ON predicted_ratings_archive(model, scored_at);
         -- Old versions continue writing the original candidate-keyed table. Keep
         -- its changes in the archive even while the application is downgraded.
-        CREATE TRIGGER predicted_ratings_archive_insert AFTER INSERT ON predicted_ratings
+        CREATE TRIGGER IF NOT EXISTS predicted_ratings_archive_insert AFTER INSERT ON predicted_ratings
         BEGIN
             INSERT INTO predicted_ratings_archive VALUES
                 (NEW.candidate_id, NEW.predicted_rating, NEW.save_chance,
@@ -3515,7 +3523,7 @@ MIGRATIONS = [
                 predicted_rating=excluded.predicted_rating, save_chance=excluded.save_chance,
                 history_size=excluded.history_size, scored_at=excluded.scored_at;
         END;
-        CREATE TRIGGER predicted_ratings_archive_update AFTER UPDATE ON predicted_ratings
+        CREATE TRIGGER IF NOT EXISTS predicted_ratings_archive_update AFTER UPDATE ON predicted_ratings
         BEGIN
             INSERT INTO predicted_ratings_archive VALUES
                 (NEW.candidate_id, NEW.predicted_rating, NEW.save_chance,
@@ -3527,7 +3535,7 @@ MIGRATIONS = [
                     THEN predicted_ratings_archive.save_chance ELSE excluded.save_chance END,
                 history_size=excluded.history_size, scored_at=excluded.scored_at;
         END;
-        CREATE TRIGGER predicted_ratings_archive_delete AFTER DELETE ON predicted_ratings
+        CREATE TRIGGER IF NOT EXISTS predicted_ratings_archive_delete AFTER DELETE ON predicted_ratings
         BEGIN
             DELETE FROM predicted_ratings_archive WHERE candidate_id=OLD.candidate_id;
         END;
@@ -10271,6 +10279,7 @@ _LEGACY_PERSONAL_TABLES = (
     "book_components",
     "predicted_ratings",
     "predicted_ratings_archive",
+    "llm_pairwise_cache",
     "read_completions",
     "reads",
     "candidate_sources",
@@ -10467,6 +10476,8 @@ def reset_profile_history(
                     con.execute("DELETE FROM predicted_ratings")
                 if _table_exists(con, "predicted_ratings_archive"):
                     con.execute("DELETE FROM predicted_ratings_archive")
+                if _table_exists(con, "llm_pairwise_cache"):
+                    con.execute("DELETE FROM llm_pairwise_cache")
                 con.execute("DELETE FROM association_evidence")
                 con.execute("DELETE FROM association_runs")
                 con.execute("DELETE FROM association_requests")

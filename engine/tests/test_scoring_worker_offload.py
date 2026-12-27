@@ -768,7 +768,11 @@ def test_ten_profile_baseline_parity_for_scores_explanations_and_evidence_snapsh
                 baseline_ranked = {
                     int(item["id"]): item
                     for item in ranking.rank_candidates(
-                        rated_reads, rv, cand_inputs, cv
+                        rated_reads, rv, cand_inputs, cv,
+                        book_reference=scoring.configured_book_reference(),
+                        reader_model=scoring.configured_reader_model(),
+                        open_catalog=scoring.configured_open_catalog(),
+                        reader_interests=True,
                     )
                 }
                 to_read_id = stored[0]["id"]

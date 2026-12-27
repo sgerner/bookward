@@ -16,6 +16,7 @@ from .database import (
     JobClaimError,
     RestoreEpochError,
     SupersededEmbeddingTargetError,
+    candidate_defer_return_sql,
     candidate_without_user_links_sql,
     connect,
     fenced_async,
@@ -582,9 +583,10 @@ def _scoring_quality_columns(con) -> str:
 
 _SCORE_BOOK_FIELDS = (
     "title", "author", "description", "genres", "isbn13", "isbn10", "normalized_key",
-    "release_date", "date_kind", "status", "defer_return_status", "source_id", "source_url",
+    "release_date", "date_kind", "status", "source_id", "source_url",
 )
 _SCORE_INPUT_FIELDS = _SCORE_BOOK_FIELDS + (
+    "defer_return_status",
     "source_name", "source_weight", "source_enabled", "quality_openlibrary_work_id",
     "quality_work_id", "quality_provider", "quality_provider_id", "_catalog_rating",
     "quality_isbn13", "quality_isbn10", "quality_isbn_verified", "quality_status",
@@ -613,6 +615,7 @@ def _changed_score_inputs(con, originals, vectors, backend, model) -> set[int]:
     ids = list(originals)
     changed: set[int] = set()
     columns = "c.id," + ",".join(f"c.{field}" for field in _SCORE_BOOK_FIELDS)
+    columns += f",{candidate_defer_return_sql(con)} AS defer_return_status"
     query = _scoring_candidate_query(columns, _scoring_quality_columns(con))
     hashes = getattr(vectors, "document_hashes", None) or {}
     for start in range(0, len(ids), SCORING_BATCH_SIZE):
@@ -654,6 +657,7 @@ def _load_scoring_inputs_stage(*, expected_fence: EmbeddingTargetFence | None = 
         else:
             verify_embedding_target_fence(con, fence)
         quality_columns = _scoring_quality_columns(con)
+        defer_return = candidate_defer_return_sql(con)
     read_history = rows("SELECT * FROM reads ORDER BY id")
     reads = _filter_rated_reads(read_history)
     read_metadata_rows = rows(
@@ -708,9 +712,9 @@ def _load_scoring_inputs_stage(*, expected_fence: EmbeddingTargetFence | None = 
         else ""
     )
     candidates = rows(
-        _scoring_candidate_query("c.*", quality_columns)
+        _scoring_candidate_query("c.*,NULL AS defer_return_status" if defer_return == "NULL" else "c.*", quality_columns)
         + "WHERE c.status IN ('saved','imported') "
-        "OR (c.status='maybe_later' AND c.defer_return_status IN ('saved','imported')) "
+        f"OR (c.status='maybe_later' AND {defer_return} IN ('saved','imported')) "
         "OR (c.status IN ('new','recommended','maybe_later') "
         "    AND q.quality_status='accepted' "
         f"    AND (COALESCE(s.enabled, 0)=1 {cs_enabled_clause})) "

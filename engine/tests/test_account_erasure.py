@@ -3116,6 +3116,12 @@ def test_reset_profile_history_deletes_predicted_ratings_and_cancels_llm_scores_
                 (seeded["candidate_id"], 4.8, 92.0, "claude-sonnet-5-6", 30),
             )
             con.execute(
+                "INSERT INTO llm_pairwise_cache(cache_key,restore_epoch,created_at,expires_at,payload_json) "
+                "VALUES(?,0,100,200,'{}')",
+                ("a" * 64,),
+            )
+            assert con.execute("SELECT COUNT(*) FROM predicted_ratings_archive").fetchone()[0] == 1
+            con.execute(
                 "INSERT INTO jobs(id,kind,status,attempts,started_at) VALUES(?,?,?,?,?)",
                 ("reset-llm-queued", "llm_scores", "queued", 0, None),
             )
@@ -3137,6 +3143,8 @@ def test_reset_profile_history_deletes_predicted_ratings_and_cancels_llm_scores_
         result = database.reset_profile_history(profile_id)
         assert result["reset"] is True
         assert row("SELECT COUNT(*) AS count FROM predicted_ratings")["count"] == 0
+        assert row("SELECT COUNT(*) AS count FROM predicted_ratings_archive")["count"] == 0
+        assert row("SELECT COUNT(*) AS count FROM llm_pairwise_cache")["count"] == 0
         assert row("SELECT id FROM jobs WHERE id='reset-llm-queued'") is None
         assert row("SELECT id FROM jobs WHERE id='reset-llm-running'") is None
         assert row("SELECT id FROM jobs WHERE id='reset-llm-complete'") is not None

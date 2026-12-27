@@ -1378,6 +1378,21 @@ def test_policy_cache_migration_preserves_rows_identity_trigger_and_cascade(libr
     initialize()  # Migration remains idempotent.
 
 
+def test_repeated_cache_migration_preserves_both_paid_policies(library):
+    from afterword_engine.database import PREDICTION_POLICY_CACHE_MIGRATION_VERSION
+
+    book = {"id": library["Alpha"], "title": "Alpha", "author": "Alpha Author"}
+    taste = llm_scoring._prediction_model(MODEL, taste_enabled=True)
+    for policy, rating in ((MODEL, 4.5), (taste, 3.25)):
+        llm_scoring._save_batch([book], {book["id"]: (rating, None)}, policy, 25)
+    before = rows("SELECT * FROM predicted_ratings_archive ORDER BY model")
+    assert len(before) == 2
+    with transaction() as con:
+        con.execute("DELETE FROM schema_migrations WHERE version=?", (PREDICTION_POLICY_CACHE_MIGRATION_VERSION,))
+    initialize()
+    assert rows("SELECT * FROM predicted_ratings_archive ORDER BY model") == before
+
+
 def test_legacy_upsert_after_downgrade_syncs_archive_on_reupgrade(library):
     cid = library["Alpha"]
     taste = MODEL + ":taste-v1"
