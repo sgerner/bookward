@@ -46,6 +46,7 @@ from .author_releases import (
     collect_author_releases,
     has_rated_reads,
 )
+from .catalog_ratings import attach_catalog_rating
 from .book_awards import (
     _book_awards_table_exists,
     award_dedupe_key,
@@ -12838,9 +12839,16 @@ async def enrich_book_metadata(items, *, feed_url: str | Iterable[str] = ""):
             google_books_access.effective_api_key, read_setting=private_setting
         )
     resolve_params = inspect.signature(resolve_book_metadata).parameters
+    accepts_extra = any(
+        param.kind == inspect.Parameter.VAR_KEYWORD for param in resolve_params.values()
+    )
     accepts_feed_url = "feed_url" in resolve_params or any(
         param.kind == inspect.Parameter.VAR_KEYWORD for param in resolve_params.values()
     )
+    # All requests sharing this batch cache must ask for the same fields.
+    include_catalog_ratings = bool(settings.community_ratings_enabled and any(
+        item.get("_rating_provider") and item.get("_rating_provider_id") for item in items
+    ))
 
     async with metadata_client() as client:
         async def enrich(item):
@@ -12854,6 +12862,11 @@ async def enrich_book_metadata(items, *, feed_url: str | Iterable[str] = ""):
                 resolve_kwargs = {}
                 if accepts_feed_url and item_feed_url:
                     resolve_kwargs["feed_url"] = item_feed_url
+                if include_catalog_ratings and ("include_catalog_ratings" in resolve_params or accepts_extra):
+                    resolve_kwargs["include_catalog_ratings"] = True
+                if item.get("_rating_provider") and ("rating_provider" in resolve_params or accepts_extra):
+                    resolve_kwargs["rating_provider"] = item["_rating_provider"]
+                    resolve_kwargs["rating_provider_id"] = item.get("_rating_provider_id", "")
                 metadata = await resolve_book_metadata(
                     item["title"],
                     item.get("author", "Unknown author"),
@@ -12874,6 +12887,8 @@ async def enrich_book_metadata(items, *, feed_url: str | Iterable[str] = ""):
                     **resolve_kwargs,
                 )
                 enriched = {**item, "cover_url": metadata["cover_url"]}
+                if item.get("_rating_provider"):
+                    enriched["_catalog_rating"] = metadata.get("_catalog_rating")
                 resolved_title = _clean_text(
                     metadata.get("resolved_title") or metadata.get("catalog_title") or "",
                     500,
@@ -13866,6 +13881,10 @@ def _prepare_missing_candidate_metadata_inputs(
         "COALESCE(NULLIF(c.isbn13,''),NULLIF(q.isbn13,''),'') AS isbn13,"
         "COALESCE(NULLIF(c.isbn10,''),NULLIF(q.isbn10,''),'') AS isbn10,"
         "q.provider AS _expected_provider,q.provider_id AS _expected_provider_id,"
+        "q.provider AS _rating_provider,q.provider_id AS _rating_provider_id,"
+        "q.work_id AS _rating_work_id,q.openlibrary_work_id AS _rating_openlibrary_work_id,"
+        "q.catalog_rating AS _existing_catalog_rating,q.audited_at AS _rating_audited_at,"
+        "q.metadata_checked_at AS _rating_checked_at,q.flags_json AS _rating_flags,"
         "q.metadata_provider AS _legacy_metadata_provider,"
         "q.metadata_provider_id AS _legacy_metadata_provider_id,"
         "q.metadata_version AS _metadata_version,"
@@ -13937,6 +13956,39 @@ def _persist_missing_candidate_metadata(
     changed_ids: set[int] = set()
     with transaction() as con:
         for previous, item in zip(candidates, enriched):
+            snapshot = item.get("_catalog_rating")
+            projection = {"title": previous["title"], "author": previous["author"]}
+            attach_catalog_rating(projection, {
+                "_catalog_rating": snapshot,
+                "quality_status": "accepted",
+                "catalog_confidence": 1,
+                "quality_provider": previous.get("_rating_provider"),
+                "quality_provider_id": previous.get("_rating_provider_id"),
+                "quality_work_id": previous.get("_rating_work_id"),
+                "quality_openlibrary_work_id": previous.get("_rating_openlibrary_work_id"),
+            })
+            if projection.get("catalog_rating"):
+                updated = con.execute(
+                    """UPDATE candidate_quality SET catalog_rating=?,updated_at=CURRENT_TIMESTAMP
+                    WHERE candidate_id=? AND quality_status='accepted' AND quality_score=1
+                      AND provider=? AND provider_id=? AND work_id=? AND openlibrary_work_id=?
+                      AND audited_at IS ? AND metadata_checked_at IS ?
+                      AND flags_json IS ? AND json_valid(flags_json)
+                      AND NOT EXISTS (SELECT 1 FROM json_each(
+                          CASE WHEN json_valid(flags_json) THEN flags_json ELSE '[]' END
+                      ) WHERE value='identifier_mismatch')
+                      AND catalog_rating IS ? AND catalog_rating IS NOT ?
+                      AND EXISTS (SELECT 1 FROM candidates c WHERE c.id=candidate_quality.candidate_id
+                        AND c.status!='rejected' AND c.title=? AND c.author=?)""",
+                    (snapshot, previous["id"], previous.get("_rating_provider"),
+                     previous.get("_rating_provider_id"), previous.get("_rating_work_id"),
+                     previous.get("_rating_openlibrary_work_id"), previous.get("_rating_audited_at"),
+                     previous.get("_rating_checked_at"), previous.get("_rating_flags"),
+                     previous.get("_existing_catalog_rating"),
+                     snapshot, previous["title"], previous["author"]),
+                )
+                if updated.rowcount:
+                    changed_ids.add(int(previous["id"]))
             description = item.get("description", "")
             description_upgrade = False
             candidate_description = item.get("_description_candidate")
