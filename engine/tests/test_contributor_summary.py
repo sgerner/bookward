@@ -65,15 +65,15 @@ def _insert_candidate(
     return candidate_id
 
 
-def test_migration_96_rebuilds_entity_notes_preserving_existing_rows(monkeypatch):
-    """Upgrading from v95 to v96 keeps existing author/series notes and allows narrator/translator."""
+def test_migration_100_rebuilds_entity_notes_preserving_existing_rows(monkeypatch):
+    """Upgrading to v100 keeps existing author/series notes and allows narrator/translator."""
     full_migrations = list(MIGRATIONS)
-    pre_96 = [
+    pre_100 = [
         item
         for item in full_migrations
         if item[0] < CONTRIBUTOR_ENTITY_NOTES_MIGRATION_VERSION
     ]
-    monkeypatch.setattr(db_module, "MIGRATIONS", pre_96)
+    monkeypatch.setattr(db_module, "MIGRATIONS", pre_100)
     initialize(seed_demo=False)
 
     with connect() as con:
@@ -123,20 +123,11 @@ def test_contributor_summary_validation_errors():
     with TestClient(app) as client:
         headers = authenticated_headers()
 
-        # Missing or invalid role
-        assert client.get("/api/contributors/summary", headers=headers).status_code == 400
+        # Invalid role
         assert (
             client.get(
-                "/api/contributors/summary",
-                params={"role": "author", "name": "Moira Quirk"},
-                headers=headers,
-            ).status_code
-            == 400
-        )
-        assert (
-            client.get(
-                "/api/contributors/summary",
-                params={"role": "editor", "name": "Moira Quirk"},
+                "/api/authors/summary",
+                params={"role": "editor", "author": "Moira Quirk"},
                 headers=headers,
             ).status_code
             == 400
@@ -145,7 +136,7 @@ def test_contributor_summary_validation_errors():
         # Missing or blank name/key
         assert (
             client.get(
-                "/api/contributors/summary",
+                "/api/authors/summary",
                 params={"role": "narrator"},
                 headers=headers,
             ).status_code
@@ -153,8 +144,8 @@ def test_contributor_summary_validation_errors():
         )
         assert (
             client.get(
-                "/api/contributors/summary",
-                params={"role": "translator", "name": "   "},
+                "/api/authors/summary",
+                params={"role": "translator", "author": "   "},
                 headers=headers,
             ).status_code
             == 400
@@ -163,15 +154,15 @@ def test_contributor_summary_validation_errors():
         # Over-length (> 256 chars)
         assert (
             client.get(
-                "/api/contributors/summary",
-                params={"role": "narrator", "name": "A" * 257},
+                "/api/authors/summary",
+                params={"role": "narrator", "author": "A" * 257},
                 headers=headers,
             ).status_code
             == 400
         )
         assert (
             client.get(
-                "/api/contributors/summary",
+                "/api/authors/summary",
                 params={"role": "translator", "key": "k" * 257},
                 headers=headers,
             ).status_code
@@ -298,10 +289,10 @@ def test_contributor_summary_aggregates_cross_bucket_with_folding_and_notes():
         listed_types = {item["entity_type"] for item in listed.json()["notes"]}
         assert {"narrator", "translator"}.issubset(listed_types)
 
-        # GET /api/contributors/summary for narrator
+        # GET /api/authors/summary for narrator
         narrator_res = client.get(
-            "/api/contributors/summary",
-            params={"role": "narrator", "name": "moira quirk"},
+            "/api/authors/summary",
+            params={"role": "narrator", "author": "moira quirk"},
             headers=headers,
         )
         assert narrator_res.status_code == 200
@@ -323,10 +314,10 @@ def test_contributor_summary_aggregates_cross_bucket_with_folding_and_notes():
         assert [item["title"] for item in narrator_body["discover"]] == ["Alecto the Ninth"]
         assert [item["title"] for item in narrator_body["past_decisions"]] == ["Passed Audio"]
 
-        # GET /api/contributors/summary for translator with diacritic-folded query
+        # GET /api/authors/summary for translator with diacritic-folded query
         translator_res = client.get(
-            "/api/contributors/summary",
-            params={"role": "translator", "name": "Eleonore Dupont"},
+            "/api/authors/summary",
+            params={"role": "translator", "author": "Eleonore Dupont"},
             headers=headers,
         )
         assert translator_res.status_code == 200
@@ -353,9 +344,35 @@ def test_contributor_summary_aggregates_cross_bucket_with_folding_and_notes():
         assert delete_res.json()["deleted"] is True
 
         narrator_after = client.get(
-            "/api/contributors/summary",
-            params={"role": "narrator", "name": "Moira Quirk"},
+            "/api/authors/summary",
+            params={"role": "narrator", "author": "Moira Quirk"},
             headers=headers,
         ).json()
         assert narrator_after["note"] == ""
         assert narrator_after["note_updated_at"] is None
+
+
+def test_every_name_in_a_shared_credit_has_a_profile():
+    initialize(seed_demo=False)
+    with connect() as con:
+        for title, credit in (
+            ("Joint", "Kate Reading & Michael Kramer"),
+            ("Tagged", "Kate Reading (narrator), Michael Kramer"),
+        ):
+            con.execute(
+                "INSERT INTO reads(title, author, source, narrator) "
+                "VALUES (?, 'Robert Jordan', 'manual', ?)",
+                (title, credit),
+            )
+        con.commit()
+    with TestClient(app) as client:
+        headers = authenticated_headers()
+        for person in ("Kate Reading", "Michael Kramer"):
+            body = client.get(
+                "/api/authors/summary",
+                params={"role": "narrator", "author": person},
+                headers=headers,
+            ).json()
+            assert body["display_name"] == person
+            assert body["read_count"] == 2
+            assert body["followed"] is False

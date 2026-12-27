@@ -1,6 +1,8 @@
 import type { RequestHandler } from "./$types";
 import { engine, engineStatus } from "#lib/server/engine.js";
 
+export type ProfileRole = "author" | "narrator" | "translator";
+
 export type AuthorSummaryReadItem = {
   id: number;
   title: string;
@@ -71,6 +73,8 @@ export const GET: RequestHandler = async ({ url }) => {
   const params = new URLSearchParams();
   if (author) params.set("author", author);
   if (key) params.set("key", key);
+  const role = url.searchParams.get("role");
+  if (role) params.set("role", role);
   try {
     const summary = await engine<AuthorSummaryResponse>(
       `/api/authors/summary?${params.toString()}`,

@@ -299,6 +299,7 @@
   import { formatReadingSourceLabel } from "#lib/reading-sources.js";
   import type { ExternalLinkTemplate } from "#lib/external-links.js";
   import {
+    splitContributorCredit,
     buildFollowedAuthorKeySet,
     isAuthorFollowed,
     type FollowedAuthor,
@@ -538,7 +539,6 @@
       role: "narrator" | "translator",
       name: string,
       opener: HTMLElement | null,
-      key?: string | null,
     ) => void;
     mutedSeries?: readonly MutedSeries[];
     readingGoals?: ReadingGoalsMap;
@@ -10231,47 +10231,22 @@
             />
               {#if item.narrator || item.translator}
                 <div class="mt-1 flex flex-wrap items-center gap-1.5 text-xs text-surface-700-300" data-read-contributor-credits={item.id}>
-                  {#if item.narrator}
-                    {#if onOpenContributorModal}
-                      <button
-                        type="button"
-                        data-read-narrator-trigger={item.id}
-                        data-narrator-profile
-                        class="focus-ring inline-flex min-h-8 cursor-pointer items-center gap-1 rounded-full border border-surface-300-700/60 bg-surface-500/10 px-2.5 py-0.5 text-left text-xs text-surface-800-200 transition-colors hover:border-primary-500/50 hover:text-primary-700-300"
-                        aria-label={`View narrator profile for ${item.narrator}`}
-                        title={`View narrator profile for ${item.narrator}`}
-                        onclick={(event) =>
-                          onOpenContributorModal?.(
-                            "narrator",
-                            item.narrator ?? "",
-                            event.currentTarget,
-                          )}
-                      >Narrated by {item.narrator}</button>
-                    {:else}
-                      <span>Narrated by {item.narrator}</span>
-                    {/if}
-                  {/if}
-                  {#if item.translator}
-                    {#if onOpenContributorModal}
-                      <button
-                        type="button"
-                        data-read-translator-trigger={item.id}
-                        data-translator-profile
-                        class="focus-ring inline-flex min-h-8 cursor-pointer items-center gap-1 rounded-full border border-surface-300-700/60 bg-surface-500/10 px-2.5 py-0.5 text-left text-xs text-surface-800-200 transition-colors hover:border-primary-500/50 hover:text-primary-700-300"
-                        aria-label={`View translator profile for ${item.translator}`}
-                        title={`View translator profile for ${item.translator}`}
-                        onclick={(event) =>
-                          onOpenContributorModal?.(
-                            "translator",
-                            item.translator ?? "",
-                            event.currentTarget,
-                          )}
-                      >Translated by {item.translator}</button>
-                    {:else}
-                      {#if item.narrator}<span aria-hidden="true"> · </span>{/if}
-                      <span>Translated by {item.translator}</span>
-                    {/if}
-                  {/if}
+                  {#each [["narrator", "Narrated by", item.narrator], ["translator", "Translated by", item.translator]] as const as [role, label, credit] (role)}
+                    {#each credit ? splitContributorCredit(credit) : [] as name (name)}
+                      {#if onOpenContributorModal}
+                        <button
+                          type="button"
+                          data-contributor-chip={role}
+                          class="focus-ring inline-flex min-h-8 max-w-full cursor-pointer items-center gap-1 rounded-full border border-surface-300-700/60 bg-surface-500/10 px-2.5 py-0.5 text-left text-xs text-surface-800-200 transition-colors hover:border-primary-500/50 hover:text-primary-700-300"
+                          aria-label={`View ${role} profile for ${name}`}
+                          title={`View ${role} profile for ${name}`}
+                          onclick={(event) => onOpenContributorModal?.(role, name, event.currentTarget)}
+                        ><span class="text-reflow">{label} {name}</span></button>
+                      {:else}
+                        <span class="text-reflow">{label} {name}</span>
+                      {/if}
+                    {/each}
+                  {/each}
                 </div>
               {/if}
               {#if item.original_language || item.country}

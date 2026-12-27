@@ -11703,14 +11703,24 @@ def _author_candidate_sort_key(
 def author_summary(
     author: str | None = None,
     key: str | None = None,
+    role: str = "author",
 ):
-    """Return a read-only cross-bucket summary for a single canonical author."""
+    """Return a read-only cross-bucket summary for one author, narrator, or translator.
+
+    ``author`` is the person's name in every role. Follow and mute state apply to
+    authors only.
+    """
+    role = role.strip().lower()
+    if role not in ("author", "narrator", "translator"):
+        raise HTTPException(400, "Role must be 'author', 'narrator', or 'translator'.")
+    is_author = role == "author"
+    noun = role.capitalize()
     raw_author = (author or "").strip()
     raw_key = (key or "").strip()
     if not raw_author and not raw_key:
-        raise HTTPException(400, "Author name or key is required.")
+        raise HTTPException(400, f"{noun} name or key is required.")
     if len(raw_author) > 256 or len(raw_key) > 256:
-        raise HTTPException(400, "Author query is too long.")
+        raise HTTPException(400, f"{noun} query is too long.")
 
     normalized_entry = normalize_muted_author_entry(raw_author, key=raw_key)
     canonical_key = normalized_entry["key"] if normalized_entry else ""
@@ -11741,11 +11751,11 @@ def author_summary(
                     canonical_key = folded_raw_key
 
     if not canonical_key or not match_keys:
-        raise HTTPException(400, "Valid author name or key is required.")
+        raise HTTPException(400, f"Valid {role} name or key is required.")
 
     with connect() as connection:
-        followed_entries = followed_authors_list(connection=connection)
-        muted_entries = muted_authors_list(connection=connection)
+        followed_entries = followed_authors_list(connection=connection) if is_author else []
+        muted_entries = muted_authors_list(connection=connection) if is_author else []
         matched_followed = next(
             (item for item in followed_entries if item["key"] in match_keys),
             None,
@@ -11760,7 +11770,7 @@ def author_summary(
             for item in connection.execute(
                 "SELECT id,title,author,rating,read_at,isbn,source,created_at,"
                 "openlibrary_work_id,additional_authors,review,"
-                "exclude_from_recommendations,tags FROM reads "
+                "exclude_from_recommendations,tags,narrator,translator FROM reads "
                 f"ORDER BY {READS_RECENT_ORDER_SQL}"
             ).fetchall()
         ]
@@ -11778,24 +11788,40 @@ def author_summary(
 
         display_name_counts: dict[str, int] = {}
 
-        def _record_display_candidates(author_text: object, additional_text: object = None) -> None:
-            for source_text in (author_text, additional_text):
-                raw_text = str(source_text or "").strip()
+        def _match_and_record(row: Mapping[str, Any]) -> bool:
+            """Count the row's matching display names when it credits this person."""
+            if is_author:
+                if not ReadIdentityIndex.matches_author_keys(row, match_keys):
+                    return False
+                credits = [row.get("author"), row.get("additional_authors")]
+            else:
+                credits = [row.get(role)]
+            matched = False
+            for credit in credits:
+                raw_text = str(credit or "").strip()
                 if not raw_text:
                     continue
-                for k, label in book_author_display_map(raw_text).items():
+                # Everyone named counts, including role-tagged co-credits. A credit
+                # that names no person ("Various") still matches as a whole.
+                names = book_author_display_map(raw_text, include_secondary=True) or {
+                    raw_text: raw_text
+                }
+                for k, label in names.items():
                     folded = _folded_author_match_key(k) or k
-                    if (folded in match_keys or k in match_keys) and label:
-                        display_name_counts[label] = display_name_counts.get(label, 0) + 1
+                    if folded in match_keys or k in match_keys:
+                        matched = True
+                        if label:
+                            display_name_counts[label] = (
+                                display_name_counts.get(label, 0) + 1
+                            )
+            # Author matching is decided above; names are only counted for display.
+            return is_author or matched
 
         read_items: list[dict[str, Any]] = []
         ratings: list[float] = []
         for raw_read in all_reads:
-            if not ReadIdentityIndex.matches_author_keys(raw_read, match_keys):
+            if not _match_and_record(raw_read):
                 continue
-            _record_display_candidates(
-                raw_read.get("author"), raw_read.get("additional_authors")
-            )
             meta = derive_series_metadata(raw_read.get("title"))
             raw_rating = raw_read.get("rating")
             rating = (
@@ -11856,10 +11882,9 @@ def author_summary(
                 cand_id = int(candidate["id"])
                 if cand_id in seen_candidate_ids:
                     continue
-                if not ReadIdentityIndex.matches_author_keys(candidate, match_keys):
+                if not _match_and_record(candidate):
                     continue
                 seen_candidate_ids.add(cand_id)
-                _record_display_candidates(candidate.get("author"))
                 matched_by_bucket[bucket_name].append(candidate)
 
         all_matched_candidates = [
@@ -11922,12 +11947,13 @@ def author_summary(
         )
         author_note_entry = fetch_entity_note(
             connection,
-            "author",
+            role,
             match_keys,
             preferred_key=canonical_key,
         )
 
         return {
+            "role": role,
             "display_name": resolved_display_name,
             "canonical_key": canonical_key,
             "followed": matched_followed is not None,
@@ -11939,273 +11965,6 @@ def author_summary(
             "read_count": len(read_items),
             "average_rating": average_rating,
             "upcoming_count": upcoming_count,
-            "counts": {
-                "read": len(read_items),
-                "shortlist": len(serialized_buckets["shortlist"]),
-                "discover": len(serialized_buckets["discover"]),
-                "past_decisions": len(serialized_buckets["past_decisions"]),
-            },
-            "read": read_items,
-            "shortlist": serialized_buckets["shortlist"],
-            "discover": serialized_buckets["discover"],
-            "past_decisions": serialized_buckets["past_decisions"],
-        }
-
-
-ALLOWED_CONTRIBUTOR_ROLES: tuple[str, ...] = ("narrator", "translator")
-
-
-def _matches_contributor_credit(raw_value: object, match_keys: set[str]) -> bool:
-    """Return True when a flat narrator/translator credit matches any folded key."""
-    raw_text = str(raw_value or "").strip()
-    if not raw_text:
-        return False
-    folded_full = _folded_author_match_key(raw_text)
-    if folded_full and folded_full in match_keys:
-        return True
-    canon_full = book_canonical_author_key(raw_text)
-    if canon_full:
-        folded_canon = _folded_author_match_key(canon_full) or canon_full
-        if canon_full in match_keys or folded_canon in match_keys:
-            return True
-    for candidate_key in book_author_identity_keys(raw_text):
-        folded = _folded_author_match_key(candidate_key) or candidate_key
-        if candidate_key in match_keys or folded in match_keys:
-            return True
-    return False
-
-
-@app.get("/api/contributors/summary")
-def contributor_summary(
-    role: str | None = None,
-    name: str | None = None,
-    key: str | None = None,
-):
-    """Return a read-only cross-bucket summary for a narrator or translator."""
-    resolved_role = (role or "").strip().lower()
-    if resolved_role not in ALLOWED_CONTRIBUTOR_ROLES:
-        raise HTTPException(
-            400, "Contributor role must be 'narrator' or 'translator'."
-        )
-    raw_name = (name or "").strip()
-    raw_key = (key or "").strip()
-    if not raw_name and not raw_key:
-        raise HTTPException(400, "Contributor name or key is required.")
-    if len(raw_name) > 256 or len(raw_key) > 256:
-        raise HTTPException(400, "Contributor query is too long.")
-
-    normalized_entry = normalize_muted_author_entry(raw_name, key=raw_key)
-    canonical_key = normalized_entry["key"] if normalized_entry else ""
-    fallback_display_name = (
-        normalized_entry["name"] if normalized_entry else (raw_name or raw_key)
-    )
-
-    match_keys: set[str] = set()
-    if canonical_key:
-        match_keys.add(canonical_key)
-        folded_canon = _folded_author_match_key(canonical_key)
-        if folded_canon:
-            match_keys.add(folded_canon)
-        canon_from_key = book_canonical_author_key(canonical_key)
-        if canon_from_key:
-            match_keys.add(canon_from_key)
-    if raw_key:
-        for candidate_key in book_author_identity_keys(raw_key):
-            folded = _folded_author_match_key(candidate_key) or candidate_key
-            if folded:
-                match_keys.add(folded)
-        canon_raw_key = book_canonical_author_key(raw_key)
-        if canon_raw_key:
-            folded_raw_key = _folded_author_match_key(canon_raw_key) or canon_raw_key
-            if folded_raw_key:
-                match_keys.add(folded_raw_key)
-                if not canonical_key:
-                    canonical_key = folded_raw_key
-
-    if not canonical_key or not match_keys:
-        raise HTTPException(400, "Valid contributor name or key is required.")
-
-    with connect() as connection:
-        all_reads = [
-            dict(item)
-            for item in connection.execute(
-                "SELECT id,title,author,rating,read_at,isbn,source,created_at,"
-                "openlibrary_work_id,additional_authors,review,"
-                "exclude_from_recommendations,tags,narrator,translator FROM reads "
-                f"ORDER BY {READS_RECENT_ORDER_SQL}"
-            ).fetchall()
-        ]
-        included_reads = [
-            item
-            for item in all_reads
-            if not bool(item.get("exclude_from_recommendations"))
-        ]
-        muted_series = muted_series_list(connection=connection)
-        started_series = (
-            StartedSeriesIndex.from_reads(included_reads, muted_series=muted_series)
-            if included_reads
-            else None
-        )
-
-        display_name_counts: dict[str, int] = {}
-
-        def _record_contributor_display(contributor_text: object) -> None:
-            raw_text = str(contributor_text or "").strip()
-            if not raw_text:
-                return
-            recorded = False
-            for k, label in book_author_display_map(raw_text).items():
-                folded = _folded_author_match_key(k) or k
-                if (folded in match_keys or k in match_keys) and label:
-                    display_name_counts[label] = display_name_counts.get(label, 0) + 1
-                    recorded = True
-            if not recorded:
-                display_name_counts[raw_text] = display_name_counts.get(raw_text, 0) + 1
-
-        read_items: list[dict[str, Any]] = []
-        ratings: list[float] = []
-        for raw_read in all_reads:
-            credit_value = raw_read.get(resolved_role)
-            if not _matches_contributor_credit(credit_value, match_keys):
-                continue
-            _record_contributor_display(credit_value)
-            meta = derive_series_metadata(raw_read.get("title"))
-            raw_rating = raw_read.get("rating")
-            rating = (
-                float(raw_rating)
-                if isinstance(raw_rating, (int, float)) and float(raw_rating) > 0
-                else None
-            )
-            if rating is not None:
-                ratings.append(rating)
-            read_items.append(
-                {
-                    "id": int(raw_read["id"]),
-                    "title": str(raw_read.get("title") or "").strip(),
-                    "author": str(raw_read.get("author") or "").strip(),
-                    "additional_authors": str(raw_read.get("additional_authors") or "").strip()
-                    or None,
-                    "rating": rating,
-                    "read_at": raw_read.get("read_at"),
-                    "series_label": meta.series_label,
-                    "series_name": meta.series_name,
-                    "series_volume": meta.series_volume,
-                    "exclude_from_recommendations": bool(
-                        raw_read.get("exclude_from_recommendations")
-                    ),
-                    "tags": parse_stored_personal_tags(raw_read.get("tags")),
-                }
-            )
-
-        shortlist_rows = _recommendation_rows(
-            connection,
-            statuses=("saved", "imported"),
-            limit=None,
-            include_imported=True,
-        )
-        discover_rows = _recommendation_rows(
-            connection,
-            statuses=("recommended",),
-            limit=None,
-        )
-        past_decision_rows = _recommendation_rows(
-            connection,
-            statuses=("rejected", "maybe_later", "dnf"),
-            limit=None,
-        )
-
-        matched_by_bucket: dict[str, list[dict[str, Any]]] = {
-            "shortlist": [],
-            "discover": [],
-            "past_decisions": [],
-        }
-        seen_candidate_ids: set[int] = set()
-        for bucket_name, rows_list in (
-            ("shortlist", shortlist_rows),
-            ("discover", discover_rows),
-            ("past_decisions", past_decision_rows),
-        ):
-            for candidate in rows_list:
-                cand_id = int(candidate["id"])
-                if cand_id in seen_candidate_ids:
-                    continue
-                credit_value = candidate.get(resolved_role)
-                if not _matches_contributor_credit(credit_value, match_keys):
-                    continue
-                seen_candidate_ids.add(cand_id)
-                _record_contributor_display(credit_value)
-                matched_by_bucket[bucket_name].append(candidate)
-
-        all_matched_candidates = [
-            *matched_by_bucket["shortlist"],
-            *matched_by_bucket["discover"],
-            *matched_by_bucket["past_decisions"],
-        ]
-        if all_matched_candidates:
-            _hydrate_recommendation_series_labels(
-                all_matched_candidates,
-                connection=connection,
-                started_series=started_series,
-            )
-
-        serialized_buckets: dict[str, list[dict[str, Any]]] = {
-            "shortlist": [],
-            "discover": [],
-            "past_decisions": [],
-        }
-        for bucket_name in ("shortlist", "discover", "past_decisions"):
-            bucket_items: list[dict[str, Any]] = []
-            for candidate in matched_by_bucket[bucket_name]:
-                release_status = _classify_release_status(
-                    candidate.get("release_date"),
-                    candidate.get("date_kind"),
-                    first_publication_year=candidate.get("first_publication_year"),
-                )
-                bucket_items.append(
-                    _author_summary_candidate_payload(
-                        candidate, release_status=release_status
-                    )
-                )
-            if bucket_name in ("shortlist", "discover"):
-                bucket_items = [
-                    item
-                    for _, item in sorted(
-                        enumerate(bucket_items),
-                        key=_author_candidate_sort_key,
-                    )
-                ]
-            serialized_buckets[bucket_name] = bucket_items
-
-        if display_name_counts:
-            resolved_display_name = max(
-                display_name_counts.items(),
-                key=lambda pair: (pair[1], len(pair[0])),
-            )[0]
-        else:
-            resolved_display_name = fallback_display_name
-
-        average_rating = (
-            round(sum(ratings) / len(ratings), 2) if ratings else None
-        )
-        contributor_note_entry = fetch_entity_note(
-            connection,
-            resolved_role,
-            match_keys,
-            preferred_key=canonical_key,
-        )
-
-        return {
-            "role": resolved_role,
-            "display_name": resolved_display_name,
-            "canonical_key": canonical_key,
-            "note": contributor_note_entry["note"] if contributor_note_entry else "",
-            "note_updated_at": (
-                contributor_note_entry["updated_at"]
-                if contributor_note_entry
-                else None
-            ),
-            "read_count": len(read_items),
-            "average_rating": average_rating,
             "counts": {
                 "read": len(read_items),
                 "shortlist": len(serialized_buckets["shortlist"]),

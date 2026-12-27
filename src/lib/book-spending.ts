@@ -118,11 +118,8 @@ export type LibrarySavingsSummary = {
   borrowedCount: number;
   activeLoanCount: number;
   librarySourceCount: number;
-  explicitValueCount: number;
   estimatedValueCount: number;
-  byFormat: Record<BookFormat, number>;
   totalsByCurrency: CurrencyTotal[];
-  defaultValues: LibrarySavingsFormatValues;
   defaultCurrencyKey: string;
 };
 
@@ -131,36 +128,26 @@ export type ShelfUtilizationSummary = {
   unreadOwnedCount: number;
   totalActiveOwnedCount: number;
   utilizationPercentage: number | null;
-  shortlistLoaded: boolean;
   unloadedShortlist: boolean;
 };
 
 export type UnreadShelfAgeSummary = {
-  referenceDate: string;
   datedUnreadCount: number;
   undatedUnreadCount: number;
   medianAgeDays: number | null;
   oldestAgeDays: number | null;
   oldestTitle: string | null;
-  oldestAcquiredAt: string | null;
-  shortlistLoaded: boolean;
-  unloadedShortlist: boolean;
 };
 
 export type CurrencyAverage = {
   currencyKey: string;
-  totalAmount: number;
   averageAmount: number;
-  formattedTotal: string;
   formattedAverage: string;
-  pricedCount: number;
 };
 
 export type CostPerFinishedOwnedSummary = {
-  finishedOwnedCount: number;
   pricedCount: number;
   freeCount: number;
-  unparsedCount: number;
   averagesByCurrency: CurrencyAverage[];
 };
 
@@ -918,7 +905,6 @@ export function computeBookSpendingAnalytics(
     shortlistCount?: number;
     shortlistLoaded?: boolean;
     topSourceLimit?: number;
-    borrowedLoans?: readonly BookLoan[];
     referenceDate?: string;
     defaultRetailValues?: Partial<LibrarySavingsFormatValues>;
   },
@@ -1079,7 +1065,6 @@ export function computeBookSpendingAnalytics(
   const costPerFinishedCurrencyMap = new Map<string, MutableCurrencyBucket>();
   let costPerFinishedPricedCount = 0;
   let costPerFinishedFreeCount = 0;
-  let costPerFinishedUnparsedCount = 0;
 
   for (const item of readItems) {
     const { isActiveOwned, primaryActiveCopy } = getActiveOwnedState(item);
@@ -1096,8 +1081,6 @@ export function computeBookSpendingAnalytics(
       );
     } else if (parsed.status === "free") {
       costPerFinishedFreeCount += 1;
-    } else if (parsed.status === "unparsed") {
-      costPerFinishedUnparsedCount += 1;
     }
   }
 
@@ -1110,7 +1093,6 @@ export function computeBookSpendingAnalytics(
   let medianAgeDays: number | null = null;
   let oldestAgeDays: number | null = null;
   let oldestTitle: string | null = null;
-  let oldestAcquiredAt: string | null = null;
   if (unreadAgeEntries.length > 0) {
     const sortedAges = unreadAgeEntries
       .map((entry) => entry.ageDays)
@@ -1129,7 +1111,6 @@ export function computeBookSpendingAnalytics(
     });
     oldestAgeDays = sortedByOldest[0].ageDays;
     oldestTitle = sortedByOldest[0].title;
-    oldestAcquiredAt = sortedByOldest[0].acquiredAt;
   }
 
   const costPerFinishedTotals = finalizeCurrencyTotals(
@@ -1142,14 +1123,11 @@ export function computeBookSpendingAnalytics(
       );
       return {
         currencyKey: entry.currencyKey,
-        totalAmount: entry.amount,
         averageAmount,
-        formattedTotal: entry.formatted,
         formattedAverage: formatCurrencyAmount(
           averageAmount,
           entry.currencyKey,
         ),
-        pricedCount: entry.pricedCount,
       };
     },
   );
@@ -1159,33 +1137,12 @@ export function computeBookSpendingAnalytics(
   let libraryBorrowedCount = 0;
   let libraryActiveLoanCount = 0;
   let librarySourceOnlyCount = 0;
-  let libraryExplicitValueCount = 0;
   let libraryEstimatedValueCount = 0;
-  const libraryByFormat: Record<BookFormat, number> = {
-    print: 0,
-    ebook: 0,
-    audiobook: 0,
-  };
 
   const countedLoanIds = new Set<number>();
-  const countedReadIds = new Set<number>();
-  const countedCandidateIds = new Set<number>();
-  const readById = new Map<number, SpendingSourceItem>();
-  const shortlistById = new Map<number, SpendingSourceItem>();
-
-  for (const item of readItems) {
-    if (typeof item.id === "number" && Number.isFinite(item.id)) {
-      readById.set(item.id, item);
-    }
-  }
-  for (const item of shortlistItems) {
-    if (typeof item.id === "number" && Number.isFinite(item.id)) {
-      shortlistById.set(item.id, item);
-    }
-  }
 
   const recordLibraryBorrow = (
-    item: SpendingSourceItem | null,
+    item: SpendingSourceItem,
     viaLoan: boolean,
   ): void => {
     libraryBorrowedCount += 1;
@@ -1194,12 +1151,10 @@ export function computeBookSpendingAnalytics(
     } else {
       librarySourceOnlyCount += 1;
     }
-    const format: BookFormat = normalizeBookFormat(item?.book_format) ?? "print";
-    libraryByFormat[format] += 1;
+    const format: BookFormat = normalizeBookFormat(item.book_format) ?? "print";
 
-    const parsedReplacement = parsePurchasePrice(item?.replacement_value);
+    const parsedReplacement = parsePurchasePrice(item.replacement_value);
     if (parsedReplacement.status === "parsed") {
-      libraryExplicitValueCount += 1;
       addCurrencyAmount(
         librarySavingsCurrencyMap,
         parsedReplacement.currencyKey,
@@ -1219,79 +1174,24 @@ export function computeBookSpendingAnalytics(
     }
   };
 
-  const evaluateLibraryItem = (
-    item: SpendingSourceItem,
-    isReadItem: boolean,
-  ): void => {
-    const loan = item.active_loan;
-    const hasBorrowedLoan = Boolean(loan && loan.direction === "borrowed");
+  for (const item of allItems) {
+    const loan = item.active_loan?.direction === "borrowed" ? item.active_loan : null;
     const hasCopies = Array.isArray(item.copies) && item.copies.length > 0;
-    const isNonOwned = item.owned !== true && !hasCopies;
+    // A recorded price or disposal means the book was bought or once owned
+    // (a library book sale), not borrowed.
     const hasLibrarySource =
-      isNonOwned && isLibraryAcquisitionSource(item.acquisition_source);
+      item.owned !== true &&
+      !hasCopies &&
+      parsePurchasePrice(item.purchase_price).status !== "parsed" &&
+      normalizeDispositionStatus(item.disposition_status) === null &&
+      isLibraryAcquisitionSource(item.acquisition_source);
 
-    if (!hasBorrowedLoan && !hasLibrarySource) return;
-
-    if (hasBorrowedLoan && loan) {
-      if (typeof loan.id === "number" && loan.id > 0) {
-        if (countedLoanIds.has(loan.id)) return;
-        countedLoanIds.add(loan.id);
-      }
-      if (typeof loan.read_id === "number") {
-        countedReadIds.add(loan.read_id);
-      }
-      if (typeof loan.candidate_id === "number") {
-        countedCandidateIds.add(loan.candidate_id);
-      }
-    }
-    if (typeof item.id === "number" && Number.isFinite(item.id)) {
-      if (isReadItem) {
-        countedReadIds.add(item.id);
-      } else {
-        countedCandidateIds.add(item.id);
-      }
-    }
-
-    recordLibraryBorrow(item, hasBorrowedLoan);
-  };
-
-  for (const item of readItems) {
-    evaluateLibraryItem(item, true);
-  }
-  for (const item of shortlistItems) {
-    evaluateLibraryItem(item, false);
-  }
-
-  for (const loan of options?.borrowedLoans ?? []) {
-    if (!loan || loan.direction !== "borrowed") continue;
-    if (typeof loan.id === "number" && loan.id > 0 && countedLoanIds.has(loan.id)) {
-      continue;
-    }
-    if (typeof loan.read_id === "number" && countedReadIds.has(loan.read_id)) {
-      continue;
-    }
-    if (
-      typeof loan.candidate_id === "number" &&
-      countedCandidateIds.has(loan.candidate_id)
-    ) {
-      continue;
-    }
-    if (typeof loan.id === "number" && loan.id > 0) {
+    if (!loan && !hasLibrarySource) continue;
+    if (typeof loan?.id === "number" && loan.id > 0) {
+      if (countedLoanIds.has(loan.id)) continue;
       countedLoanIds.add(loan.id);
     }
-    if (typeof loan.read_id === "number") {
-      countedReadIds.add(loan.read_id);
-    }
-    if (typeof loan.candidate_id === "number") {
-      countedCandidateIds.add(loan.candidate_id);
-    }
-    const matchedItem =
-      (typeof loan.read_id === "number" ? readById.get(loan.read_id) : undefined) ??
-      (typeof loan.candidate_id === "number"
-        ? shortlistById.get(loan.candidate_id)
-        : undefined) ??
-      null;
-    recordLibraryBorrow(matchedItem, true);
+    recordLibraryBorrow(item, loan !== null);
   }
 
   const librarySavingsTotalsByCurrency = finalizeCurrencyTotals(
@@ -1460,11 +1360,8 @@ export function computeBookSpendingAnalytics(
       borrowedCount: libraryBorrowedCount,
       activeLoanCount: libraryActiveLoanCount,
       librarySourceCount: librarySourceOnlyCount,
-      explicitValueCount: libraryExplicitValueCount,
       estimatedValueCount: libraryEstimatedValueCount,
-      byFormat: libraryByFormat,
       totalsByCurrency: librarySavingsTotalsByCurrency,
-      defaultValues,
       defaultCurrencyKey: DEFAULT_LIBRARY_SAVINGS_CURRENCY,
     },
     shelfUtilization: {
@@ -1472,25 +1369,18 @@ export function computeBookSpendingAnalytics(
       unreadOwnedCount: ownedUnreadCount,
       totalActiveOwnedCount,
       utilizationPercentage,
-      shortlistLoaded,
       unloadedShortlist,
     },
     unreadShelfAge: {
-      referenceDate: resolvedReferenceDate,
       datedUnreadCount: unreadAgeEntries.length,
       undatedUnreadCount,
       medianAgeDays,
       oldestAgeDays,
       oldestTitle,
-      oldestAcquiredAt,
-      shortlistLoaded,
-      unloadedShortlist,
     },
     costPerFinishedOwned: {
-      finishedOwnedCount,
       pricedCount: costPerFinishedPricedCount,
       freeCount: costPerFinishedFreeCount,
-      unparsedCount: costPerFinishedUnparsedCount,
       averagesByCurrency,
     },
     hasData,

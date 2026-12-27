@@ -1,7 +1,6 @@
 <script lang="ts">
   import { ChevronDown, Receipt, RotateCcw, SlidersHorizontal } from "@lucide/svelte";
   import { BOOK_FORMAT_OPTIONS, type BookFormat } from "#lib/book-format.js";
-  import type { BookLoan } from "#lib/book-loans.js";
   import {
     computeBookSpendingAnalytics,
     DEFAULT_LIBRARY_SAVINGS_VALUES,
@@ -22,7 +21,6 @@
     shortlistLoaded = true,
     todayIsoDate = "",
     profileId = undefined,
-    borrowedLoans = [],
   }: {
     readItems: readonly SpendingSourceItem[];
     shortlistBooks?: readonly SpendingSourceItem[];
@@ -30,7 +28,6 @@
     shortlistLoaded?: boolean;
     todayIsoDate?: string;
     profileId?: string | null;
-    borrowedLoans?: readonly BookLoan[];
   } = $props();
 
   let sectionOpen = $state(false);
@@ -68,7 +65,6 @@
       shortlistItems: shortlistBooks,
       shortlistCount,
       shortlistLoaded,
-      borrowedLoans,
       referenceDate: todayIsoDate || undefined,
       defaultRetailValues,
     }),
@@ -451,6 +447,10 @@
                   {analytics.librarySavings.activeLoanCount === 1 ? "loan" : "loans"})
                 {:else}
                   (library-tagged)
+                {/if}
+                {#if analytics.librarySavings.estimatedValueCount > 0}
+                  · {analytics.librarySavings.estimatedValueCount.toLocaleString("en-US")}
+                  valued at default prices
                 {/if}
               </p>
             {:else}

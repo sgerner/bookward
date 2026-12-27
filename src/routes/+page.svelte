@@ -233,6 +233,7 @@
     type ShelfAcquisitionMetadata,
   } from "#lib/shelf-acquisition.js";
   import {
+    splitContributorCredit,
     buildFollowedAuthorKeySet,
     buildMutedAuthorKeySet,
     extractPrimaryFollowedAuthor,
@@ -507,8 +508,7 @@
     RemoveReadBookItem,
   } from "#lib/components/reader/types.js";
   import type AuthorBacklistModalType from "#lib/components/reader/AuthorBacklistModal.svelte";
-  import type ContributorProfileModalType from "#lib/components/reader/ContributorProfileModal.svelte";
-  import type { ContributorRole } from "./api/contributors/summary/+server.js";
+  import type { ProfileRole } from "./api/authors/summary/+server.js";
   import type LibrarrModalType from "#lib/components/reader/LibrarrModal.svelte";
   import type MarkReadModalType from "#lib/components/reader/MarkReadModal.svelte";
   import type ReadingHistoryPanelType from "#lib/components/reader/ReadingHistoryPanel.svelte";
@@ -731,23 +731,15 @@
   >(null);
   let MarkReadModalComponent = $state<typeof MarkReadModalType | null>(null);
   let AuthorBacklistModalComponent = $state<typeof AuthorBacklistModalType | null>(null);
-  let ContributorProfileModalComponent = $state<typeof ContributorProfileModalType | null>(null);
   let LibrarrModalComponent = $state<typeof LibrarrModalType | null>(null);
   let RemoveReadModalComponent = $state<typeof RemoveReadModalType | null>(null);
-  type AuthorModalTarget = { author: string; key?: string | null };
-  type ContributorModalTarget = { role: ContributorRole; name: string; key?: string | null };
+  type AuthorModalTarget = { author: string; key?: string | null; role: ProfileRole };
   let authorModalTarget = $state<AuthorModalTarget | null>(null);
   let authorModalOpener = $state<Element | null>(null);
   let authorModalChunkError = $state("");
   let authorModalChunkErrorTarget = $state<AuthorModalTarget | null>(null);
   let authorModalChunkErrorOpener = $state<Element | null>(null);
   let authorModalOpenRequestId = 0;
-  let contributorModalTarget = $state<ContributorModalTarget | null>(null);
-  let contributorModalOpener = $state<Element | null>(null);
-  let contributorModalChunkError = $state("");
-  let contributorModalChunkErrorTarget = $state<ContributorModalTarget | null>(null);
-  let contributorModalChunkErrorOpener = $state<Element | null>(null);
-  let contributorModalOpenRequestId = 0;
 
   let sourcesViewPromise: Promise<typeof SourcesViewType> | null = null;
   let settingsViewPromise: Promise<typeof SettingsViewType> | null = null;
@@ -755,7 +747,6 @@
     null;
   let markReadModalPromise: Promise<typeof MarkReadModalType> | null = null;
   let authorBacklistModalPromise: Promise<typeof AuthorBacklistModalType> | null = null;
-  let contributorProfileModalPromise: Promise<typeof ContributorProfileModalType> | null = null;
   let librarrModalPromise: Promise<typeof LibrarrModalType> | null = null;
 
   function loadSourcesView() {
@@ -867,6 +858,7 @@
     authorName: string,
     opener?: Element | null,
     key?: string | null,
+    role: ProfileRole = "author",
   ) {
     const cleanedAuthor = authorName.trim();
     const cleanedKey = key?.trim() ?? "";
@@ -874,6 +866,7 @@
     const target: AuthorModalTarget = {
       author: cleanedAuthor,
       key: cleanedKey || null,
+      role,
     };
     const resolvedOpener =
       opener ?? (typeof document !== "undefined" ? document.activeElement : null);
@@ -903,7 +896,10 @@
         authorModalOpener = null;
         authorModalChunkErrorTarget = target;
         authorModalChunkErrorOpener = resolvedOpener;
-        authorModalChunkError = "Author backlist could not be loaded.";
+        authorModalChunkError =
+          target.role === "author"
+            ? "Author backlist could not be loaded."
+            : "Contributor profile could not be loaded.";
         announceActionError(authorModalChunkError);
         await tick();
         if (requestId !== authorModalOpenRequestId) return;
@@ -917,7 +913,7 @@
     const savedOpener = isFocusableTarget(authorModalChunkErrorOpener)
       ? authorModalChunkErrorOpener
       : null;
-    openAuthorBacklistModal(target.author, savedOpener, target.key);
+    openAuthorBacklistModal(target.author, savedOpener, target.key, target.role);
   }
 
   function closeAuthorBacklistModal() {
@@ -926,97 +922,19 @@
     authorModalOpener = null;
   }
 
-  function loadContributorProfileModal() {
-    if (ContributorProfileModalComponent) {
-      return Promise.resolve(ContributorProfileModalComponent);
-    }
-    contributorProfileModalPromise ??= import(
-      "#lib/components/reader/ContributorProfileModal.svelte"
-    )
-      .then((mod) => {
-        ContributorProfileModalComponent = mod.default;
-        return mod.default;
-      })
-      .catch((error) => {
-        contributorProfileModalPromise = null;
-        throw error;
-      });
-    return contributorProfileModalPromise;
-  }
-
-  function openContributorProfileModal(
-    role: ContributorRole,
-    contributorName: string,
+  function openContributorProfile(
+    role: ProfileRole,
+    name: string,
     opener?: Element | null,
-    key?: string | null,
   ) {
-    const cleanedName = contributorName.trim();
-    const cleanedKey = key?.trim() ?? "";
-    if (!cleanedName && !cleanedKey) return;
-    const target: ContributorModalTarget = {
-      role,
-      name: cleanedName,
-      key: cleanedKey || null,
-    };
-    const resolvedOpener =
-      opener ?? (typeof document !== "undefined" ? document.activeElement : null);
-    contributorModalChunkError = "";
-    contributorModalChunkErrorTarget = null;
-    contributorModalChunkErrorOpener = null;
-    const requestId = ++contributorModalOpenRequestId;
-    if (ContributorProfileModalComponent) {
-      contributorModalOpener = resolvedOpener;
-      contributorModalTarget = target;
-      return;
-    }
-    contributorModalTarget = null;
-    contributorModalOpener = null;
-    void loadContributorProfileModal()
-      .then(() => {
-        if (requestId !== contributorModalOpenRequestId) return;
-        contributorModalChunkError = "";
-        contributorModalChunkErrorTarget = null;
-        contributorModalChunkErrorOpener = null;
-        contributorModalOpener = resolvedOpener;
-        contributorModalTarget = target;
-      })
-      .catch(async () => {
-        if (requestId !== contributorModalOpenRequestId) return;
-        contributorModalTarget = null;
-        contributorModalOpener = null;
-        contributorModalChunkErrorTarget = target;
-        contributorModalChunkErrorOpener = resolvedOpener;
-        contributorModalChunkError = "Contributor profile could not be loaded.";
-        announceActionError(contributorModalChunkError);
-        await tick();
-        if (requestId !== contributorModalOpenRequestId) return;
-        restoreAuthorModalTriggerFocus(resolvedOpener);
-      });
+    openAuthorBacklistModal(name, opener, null, role);
   }
 
-  function retryContributorProfileModal() {
-    if (!contributorModalChunkErrorTarget) return;
-    const target = contributorModalChunkErrorTarget;
-    const savedOpener = isFocusableTarget(contributorModalChunkErrorOpener)
-      ? contributorModalChunkErrorOpener
-      : null;
-    openContributorProfileModal(target.role, target.name, savedOpener, target.key);
-  }
-
-  function closeContributorProfileModal() {
-    contributorModalOpenRequestId += 1;
-    contributorModalTarget = null;
-    contributorModalOpener = null;
-  }
-
-  function filterContributorInView(
-    target: "discover" | "saved" | "decisions" | "history",
-    contributorName: string,
-  ) {
-    if (detailsBookId !== null) {
-      closeBookDetails();
-    }
-    filterAuthorInView(target, contributorName);
+  // Close the profile before Book Details, so focus steps back through both
+  // openers instead of being lost with the chip that opened the profile.
+  function leaveProfile(next: () => void) {
+    flushSync(closeAuthorBacklistModal);
+    leaveBookDetails(next);
   }
 
   function filterAuthorInView(
@@ -15603,7 +15521,6 @@
           inert={Boolean(
             (markReadBook && MarkReadModalComponent) ||
               (authorModalTarget && AuthorBacklistModalComponent) ||
-              (contributorModalTarget && ContributorProfileModalComponent) ||
               (detailsBookId !== null && BookDetailsModalComponent) ||
               (librarrSearchOpen && LibrarrModalComponent) ||
               (removeReadItem && RemoveReadModalComponent),
@@ -17778,18 +17695,6 @@
             </button>
           </div>
         {/if}
-        {#if contributorModalChunkError && contributorModalChunkErrorTarget}
-          <div class="mb-4 flex flex-wrap items-center justify-between gap-2" data-contributor-modal-chunk-error>
-            <InlineAlert message={contributorModalChunkError} />
-            <button
-              type="button"
-              class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500"
-              onclick={retryContributorProfileModal}
-            >
-              <RefreshCw size={14} aria-hidden="true" /> Try again
-            </button>
-          </div>
-        {/if}
         {#if view === "saved" && spotlightBook}
           {const spotlightRelease = $derived(formatRelease(spotlightBook.published_on, spotlightBook.published_kind))}
           {const spotlightIsUpcoming = $derived(isBookUpcomingRelease(spotlightBook.published_on, spotlightBook.published_kind, undefined, spotlightBook.first_publication_year))}
@@ -18114,26 +18019,18 @@
               {#snippet bookFacts()}
                   {#if book.narrator || book.translator}
                     <div class="mt-1 flex flex-wrap items-center gap-1.5 text-xs text-surface-700-300" data-book-contributor-credits={book.id}>
-                      {#if book.narrator}
-                        <button
-                          type="button"
-                          data-narrator-profile
-                          class="focus-ring inline-flex min-h-7 cursor-pointer items-center gap-1 rounded-full border border-surface-300-700/60 bg-surface-500/10 px-2.5 py-0.5 text-left text-xs text-surface-800-200 transition-colors hover:border-primary-500/50 hover:text-primary-700-300"
-                          aria-label={`View narrator profile for ${book.narrator}`}
-                          title={`View narrator profile for ${book.narrator}`}
-                          onclick={(event) => openContributorProfileModal("narrator", book.narrator ?? "", event.currentTarget)}
-                        >Narrated by {book.narrator}</button>
-                      {/if}
-                      {#if book.translator}
-                        <button
-                          type="button"
-                          data-translator-profile
-                          class="focus-ring inline-flex min-h-7 cursor-pointer items-center gap-1 rounded-full border border-surface-300-700/60 bg-surface-500/10 px-2.5 py-0.5 text-left text-xs text-surface-800-200 transition-colors hover:border-primary-500/50 hover:text-primary-700-300"
-                          aria-label={`View translator profile for ${book.translator}`}
-                          title={`View translator profile for ${book.translator}`}
-                          onclick={(event) => openContributorProfileModal("translator", book.translator ?? "", event.currentTarget)}
-                        >Translated by {book.translator}</button>
-                      {/if}
+                      {#each [["narrator", "Narrated by", book.narrator], ["translator", "Translated by", book.translator]] as const as [role, label, credit] (role)}
+                        {#each credit ? splitContributorCredit(credit) : [] as name (name)}
+                          <button
+                            type="button"
+                            data-contributor-chip={role}
+                            class="focus-ring inline-flex min-h-7 max-w-full cursor-pointer items-center gap-1 rounded-full border border-surface-300-700/60 bg-surface-500/10 px-2.5 py-0.5 text-left text-xs text-surface-800-200 transition-colors hover:border-primary-500/50 hover:text-primary-700-300"
+                            aria-label={`View ${role} profile for ${name}`}
+                            title={`View ${role} profile for ${name}`}
+                            onclick={(event) => openContributorProfile(role, name, event.currentTarget)}
+                          ><span class="text-reflow">{label} {name}</span></button>
+                        {/each}
+                      {/each}
                     </div>
                   {/if}
                   {#if book.original_language || book.country}
@@ -20130,7 +20027,7 @@
               })}
             onOpenSeriesInView={openStartedSeriesInView}
             onOpenAuthorModal={openAuthorBacklistModal}
-            onOpenContributorModal={openContributorProfileModal}
+            onOpenContributorModal={openContributorProfile}
             mutedSeries={workspaceProfile.muted_series ?? []}
             readingGoals={workspaceProfile.reading_goals ?? {}}
             readingChallenges={workspaceReadingChallenges}
@@ -20467,6 +20364,7 @@
     {const AuthorBacklistModal = $derived(AuthorBacklistModalComponent)}
     <AuthorBacklistModal
       open={Boolean(authorModalTarget)}
+      role={authorModalTarget.role}
       author={authorModalTarget.author}
       authorKey={authorModalTarget.key ?? null}
       opener={authorModalOpener}
@@ -20485,49 +20383,20 @@
       {optimisticDecision}
       onFilterCurrentTab={
         activeView === "discover" || activeView === "saved" || activeView === "decisions"
-          ? (authorName) => {
-              if (
-                activeView === "discover" ||
-                activeView === "saved" ||
-                activeView === "decisions"
-              ) {
-                setSearchForView(activeView, authorName);
-              }
-            }
+          ? (authorName) =>
+              leaveProfile(() => {
+                if (
+                  activeView === "discover" ||
+                  activeView === "saved" ||
+                  activeView === "decisions"
+                ) {
+                  setSearchForView(activeView, authorName);
+                }
+              })
           : undefined
       }
-      onFilterInView={filterAuthorInView}
+      onFilterInView={(target, name) => leaveProfile(() => filterAuthorInView(target, name))}
       onClose={closeAuthorBacklistModal}
-    />
-  {/if}
-  {#if contributorModalTarget && ContributorProfileModalComponent}
-    {@const ContributorProfileModal = ContributorProfileModalComponent}
-    <ContributorProfileModal
-      open={Boolean(contributorModalTarget)}
-      role={contributorModalTarget.role}
-      name={contributorModalTarget.name}
-      contributorKey={contributorModalTarget.key ?? null}
-      opener={contributorModalOpener}
-      {profileHeaders}
-      {announceActionError}
-      onFilterCurrentTab={
-        activeView === "discover" || activeView === "saved" || activeView === "decisions"
-          ? (contributorName) => {
-              if (detailsBookId !== null) {
-                closeBookDetails();
-              }
-              if (
-                activeView === "discover" ||
-                activeView === "saved" ||
-                activeView === "decisions"
-              ) {
-                setSearchForView(activeView, contributorName);
-              }
-            }
-          : undefined
-      }
-      onFilterInView={filterContributorInView}
-      onClose={closeContributorProfileModal}
     />
   {/if}
   {#if markReadBook && MarkReadModalComponent}
