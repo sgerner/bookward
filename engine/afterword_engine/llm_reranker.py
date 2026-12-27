@@ -3829,6 +3829,39 @@ def _pairwise_config_error(
     return ""
 
 
+def _pairwise_cache_generation(
+    db_path: Path, *, mode: str, api_url: str, api_key: str, model: str
+) -> tuple[int | None, bool]:
+    """Fence durable writes against settings changes and stale request settings."""
+    matches: list[bool] = []
+
+    def matches_settings(con) -> bool:
+        try:
+            # Use the same profile-level overrides and credential rules as the
+            # serving path; the caller may have captured settings before a reset.
+            from .main import effective_llm_rerank_settings
+
+            current = effective_llm_rerank_settings(connection=con)
+            current_mode = effective_llm_rerank_mode(current.get("mode", ""))
+            valid = (
+                bool(current["enabled"])
+                and current_mode == effective_llm_rerank_mode(mode)
+                and canonical_llm_url(current["api_url"], current_mode)
+                == canonical_llm_url(api_url, mode)
+                and str(current["api_key"] or "") == api_key
+                and str(current["model"] or "").strip() == model
+            )
+        except Exception:
+            valid = False
+        matches.append(valid)
+        return valid
+
+    generation = pairwise_cache.capture_generation(db_path, matches_settings=matches_settings)
+    # A missing or busy cache is an optional miss. A settings mismatch is not:
+    # the request may have captured its configuration before the user disabled it.
+    return generation, not matches or matches[0]
+
+
 def _prepare_rerank_cache_lookup(
     reads: Sequence[dict[str, Any]],
     safe_candidates: list[dict[str, Any]],
@@ -3952,6 +3985,17 @@ def _prepare_rerank_cache_lookup(
         return None, None
 
     scope = _profile_cache_scope(profile_id, db_path)
+    generation, settings_current = (
+        _pairwise_cache_generation(
+            db_path, mode=norm_mode, api_url=resolved_url, api_key=key, model=chosen_model
+        )
+        if pairwise_mode else (None, True)
+    )
+    if not settings_current:
+        return (
+            safe_candidates,
+            {"applied": False, "reason": "stale_settings", "mode": "pairwise"},
+        ), None
     cache_key = _build_cache_key(
         profile_scope=scope,
         url=url,
@@ -3969,6 +4013,8 @@ def _prepare_rerank_cache_lookup(
         scores_in_slate=not pairwise_mode,
         candidate_content_in_slate=not pairwise_mode,
     )
+    if generation is not None:
+        cache_key = hashlib.sha256(f"{cache_key}:{generation}".encode()).hexdigest()
     if epoch_current:
         cached_hit = _cache_get(scope, cache_key)
         if cached_hit is not None and _recorded_db_restore_epoch(db_path) <= restore_epoch:
@@ -4033,7 +4079,7 @@ def _prepare_rerank_cache_lookup(
     return None, (
         norm_mode, resolved_url, key, chosen_model, k, delta,
         messages, db_path, restore_epoch, epoch_current, scope, cache_key,
-        pairwise_pairs,
+        pairwise_pairs, generation,
     )
 
 
@@ -4204,7 +4250,7 @@ def rerank_with_llm_sync(
         (
             norm_mode, resolved_url, key, chosen_model, k, delta,
             messages, db_path, expected_restore_epoch, epoch_current, scope, cache_key,
-            pairwise_pairs,
+            pairwise_pairs, generation,
         ) = prepared
         timeout = _bounded_timeout(timeout_seconds)
 
@@ -4313,6 +4359,7 @@ def rerank_with_llm_sync(
                                     cache_key,
                                     durable_outcomes,
                                     restore_epoch=expected_restore_epoch,
+                                    expected_generation=generation,
                                     cancelled=cancelled,
                                 )
                     if (

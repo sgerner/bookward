@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 import json
 from pathlib import Path
 import re
@@ -184,12 +184,44 @@ def load(
         return None
 
 
+def capture_generation(
+    database_path: str | Path,
+    *,
+    matches_settings: Callable[[sqlite3.Connection], bool] | None = None,
+) -> int | None:
+    """Capture a settings generation and validate its settings in one read snapshot."""
+    path = Path(database_path)
+    if path.is_symlink() or not path.is_file():
+        return None
+    from .database import ProfileDeletedError, database_lock
+
+    try:
+        with database_lock(path).try_shared() as acquired:
+            if not acquired:
+                return None
+            con = sqlite3.connect(path, timeout=0.05)
+            try:
+                con.row_factory = sqlite3.Row
+                con.execute("BEGIN")
+                record = con.execute(
+                    "SELECT generation FROM llm_pairwise_cache_generation WHERE id=1"
+                ).fetchone()
+                if record is None or (matches_settings is not None and not matches_settings(con)):
+                    return None
+                return int(record[0])
+            finally:
+                con.close()
+    except (OSError, sqlite3.Error, ProfileDeletedError, ValueError, TypeError):
+        return None
+
+
 def store(
     database_path: str | Path,
     cache_key: str,
     payload: Mapping[str, Any],
     *,
     restore_epoch: int,
+    expected_generation: int | None = None,
     now: float | None = None,
     cancelled: threading.Event | None = None,
 ) -> bool:
@@ -201,6 +233,9 @@ def store(
         or not _CACHE_KEY_RE.fullmatch(str(cache_key or ""))
         or isinstance(restore_epoch, bool)
         or int(restore_epoch) < 0
+        or expected_generation is None
+        or isinstance(expected_generation, bool)
+        or int(expected_generation) < 0
         or path.is_symlink()
         or not path.is_file()
     ):
@@ -222,7 +257,14 @@ def store(
             try:
                 con.execute("PRAGMA busy_timeout=100")
                 con.execute("BEGIN IMMEDIATE")
-                if read_restore_epoch(con) != int(restore_epoch):
+                generation = con.execute(
+                    "SELECT generation FROM llm_pairwise_cache_generation WHERE id=1"
+                ).fetchone()
+                if (
+                    read_restore_epoch(con) != int(restore_epoch)
+                    or generation is None
+                    or int(generation[0]) != int(expected_generation)
+                ):
                     con.rollback()
                     return False
                 if cancelled is not None and cancelled.is_set():

@@ -301,6 +301,10 @@ def test_pairwise_cache_ignores_score_jitter_and_uses_one_local_call(monkeypatch
     monkeypatch.setattr(settings, "llm_pairwise_enabled", True)
     monkeypatch.setattr(settings, "llm_rerank_enabled", True)
     monkeypatch.setattr(settings, "llm_rerank_allowed_hosts", "localhost")
+    monkeypatch.setattr(settings, "llm_rerank_mode", "ollama")
+    monkeypatch.setattr(settings, "llm_rerank_api_url", "http://localhost:11434")
+    monkeypatch.setattr(settings, "llm_rerank_api_key", "")
+    monkeypatch.setattr(settings, "llm_rerank_model", "qwen2.5:7b")
     candidates = _candidates()
     reads = [{"title": "Enjoyed Novel", "author": "Reader Favorite", "rating": 5.0}]
     calls: list[list[dict[str, str]]] = []
@@ -357,6 +361,64 @@ def test_pairwise_cache_ignores_score_jitter_and_uses_one_local_call(monkeypatch
     llm_reranker.clear_llm_rerank_cache()
 
 
+def test_pairwise_disable_fences_late_background_result(monkeypatch, tmp_path) -> None:
+    llm_reranker.clear_llm_rerank_cache()
+    db_path = tmp_path / "disabled-pairwise.sqlite3"
+    monkeypatch.setattr(settings, "db", str(db_path))
+    monkeypatch.setattr(settings, "llm_pairwise_enabled", True)
+    monkeypatch.setattr(settings, "llm_rerank_enabled", True)
+    monkeypatch.setattr(settings, "llm_rerank_allowed_hosts", "localhost")
+    monkeypatch.setattr(settings, "llm_rerank_mode", "ollama")
+    monkeypatch.setattr(settings, "llm_rerank_api_url", "http://localhost:11434")
+    monkeypatch.setattr(settings, "llm_rerank_api_key", "")
+    monkeypatch.setattr(settings, "llm_rerank_model", "qwen2.5:7b")
+    initialize(seed_demo=False)
+    args = dict(
+        mode="ollama", api_url="http://localhost:11434", api_key="", model="qwen2.5:7b"
+    )
+    generation, current = llm_reranker._pairwise_cache_generation(db_path, **args)
+    assert current
+    assert generation is not None
+
+    def disable_during_request(_url, _key, _model, _timeout, messages, *_args, **_kwargs):
+        with sqlite3.connect(db_path) as con:
+            con.execute("INSERT INTO settings(key,value,secret) VALUES('llm_rerank_enabled','0',0)")
+        comparisons = json.loads(messages[1]["content"])["comparisons"]
+        return "pairwise", [
+            {"comparison_id": item["comparison_id"], "choice": "uncertain"}
+            for item in comparisons
+        ]
+
+    class ImmediateExecutor:
+        @staticmethod
+        def submit(callback):
+            callback()
+
+    monkeypatch.setattr(llm_reranker, "_request_rerank_payload", disable_during_request)
+    monkeypatch.setattr(llm_reranker, "_BACKGROUND_RERANK_EXECUTOR", ImmediateExecutor())
+    _, diag = llm_reranker.rerank_with_llm_sync(
+        [{"title": "Enjoyed Novel", "author": "Reader Favorite", "rating": 5.0}],
+        _candidates(), database_path=db_path, rerank_enabled=True,
+        allowed_hosts={"localhost"}, background_on_miss=True, **args,
+    )
+    assert diag["queued"] is True
+    with sqlite3.connect(db_path) as con:
+        assert con.execute("SELECT count(*) FROM llm_pairwise_cache").fetchone()[0] == 0
+    assert llm_reranker._pairwise_cache_generation(db_path, **args) == (None, False)
+    _, stale = llm_reranker.rerank_with_llm_sync(
+        [{"title": "Enjoyed Novel", "author": "Reader Favorite", "rating": 5.0}],
+        _candidates(), database_path=db_path, rerank_enabled=True,
+        allowed_hosts={"localhost"}, background_on_miss=True, **args,
+    )
+    assert stale["reason"] == "stale_settings"
+    with sqlite3.connect(db_path) as con:
+        con.execute("UPDATE settings SET value='1' WHERE key='llm_rerank_enabled'")
+        con.execute("INSERT INTO settings(key,value,secret) VALUES('llm_rerank_mode','ollama',0)")
+    new_generation, current = llm_reranker._pairwise_cache_generation(db_path, **args)
+    assert current and new_generation is not None and new_generation > generation
+    llm_reranker.clear_llm_rerank_cache()
+
+
 def test_pairwise_durable_cache_writes_only_in_background_and_replays_after_restart(
     monkeypatch, tmp_path
 ) -> None:
@@ -366,6 +428,10 @@ def test_pairwise_durable_cache_writes_only_in_background_and_replays_after_rest
     monkeypatch.setattr(settings, "llm_pairwise_enabled", True)
     monkeypatch.setattr(settings, "llm_rerank_enabled", True)
     monkeypatch.setattr(settings, "llm_rerank_allowed_hosts", "localhost")
+    monkeypatch.setattr(settings, "llm_rerank_mode", "ollama")
+    monkeypatch.setattr(settings, "llm_rerank_api_url", "http://localhost:11434")
+    monkeypatch.setattr(settings, "llm_rerank_api_key", "")
+    monkeypatch.setattr(settings, "llm_rerank_model", "qwen2.5:7b")
     candidates = _candidates()
     reads = [{"title": "Enjoyed Novel", "author": "Reader Favorite", "rating": 5.0}]
     calls: list[list[dict[str, str]]] = []

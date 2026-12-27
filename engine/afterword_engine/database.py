@@ -3492,6 +3492,40 @@ MIGRATIONS = [
         );
         CREATE INDEX IF NOT EXISTS idx_llm_pairwise_cache_expiry
             ON llm_pairwise_cache(expires_at, created_at);
+        -- Older binaries still reset history by changing restore_epoch and
+        -- erase legacy profiles by deleting settings. Keep this cache subject
+        -- to those operations even while running a downgraded binary.
+        CREATE TABLE IF NOT EXISTS llm_pairwise_cache_generation (
+            id INTEGER PRIMARY KEY CHECK(id=1),
+            generation INTEGER NOT NULL CHECK(generation>=0)
+        );
+        INSERT OR IGNORE INTO llm_pairwise_cache_generation VALUES(1, 0);
+        CREATE TRIGGER IF NOT EXISTS llm_pairwise_settings_insert
+        AFTER INSERT ON settings
+        WHEN NEW.key IN ('restore_epoch', 'llm_rerank_enabled', 'llm_rerank_mode',
+            'llm_rerank_provider', 'llm_rerank_api_url', 'llm_rerank_api_key', 'llm_rerank_model')
+        BEGIN
+            DELETE FROM llm_pairwise_cache;
+            UPDATE llm_pairwise_cache_generation SET generation=generation+1 WHERE id=1;
+        END;
+        CREATE TRIGGER IF NOT EXISTS llm_pairwise_settings_update
+        AFTER UPDATE ON settings
+        WHEN OLD.key IN ('restore_epoch', 'llm_rerank_enabled', 'llm_rerank_mode',
+            'llm_rerank_provider', 'llm_rerank_api_url', 'llm_rerank_api_key', 'llm_rerank_model')
+          AND (OLD.value IS NOT NEW.value OR OLD.secret IS NOT NEW.secret
+               OR (NEW.key='llm_rerank_enabled' AND NEW.value='0'))
+        BEGIN
+            DELETE FROM llm_pairwise_cache;
+            UPDATE llm_pairwise_cache_generation SET generation=generation+1 WHERE id=1;
+        END;
+        CREATE TRIGGER IF NOT EXISTS llm_pairwise_settings_delete
+        AFTER DELETE ON settings
+        WHEN OLD.key IN ('restore_epoch', 'llm_rerank_enabled', 'llm_rerank_mode',
+            'llm_rerank_provider', 'llm_rerank_api_url', 'llm_rerank_api_key', 'llm_rerank_model')
+        BEGIN
+            DELETE FROM llm_pairwise_cache;
+            UPDATE llm_pairwise_cache_generation SET generation=generation+1 WHERE id=1;
+        END;
         """,
     ),
     (

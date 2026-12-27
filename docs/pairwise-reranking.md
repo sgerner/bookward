@@ -77,9 +77,14 @@ Persistent writes happen only in the background refresh worker. A recommendation
 request can make a bounded read-only lookup; a missing, busy, corrupt, or
 pre-migration cache table acts like a miss. Explicit profile deletion, reading
 history reset, and LLM settings reset purge that profile's rows. Other slate
-changes leave old digest-keyed rows unreachable; expiry and the entry cap remove
-them later. Exact decision evidence can replay recorded adjacent swaps without
-a provider call.
+changes leave old digest-keyed rows unreachable; subsequent cache writes remove
+expired rows and enforce the entry cap. Relevant LLM settings changes and
+history-reset epoch changes purge the cache in the same database transaction,
+including when an older binary
+performs a reset or deletes a legacy profile. A generation check prevents a
+background result started under previous settings from repopulating it. Status
+updates alone do not invalidate the cache. Exact decision evidence can replay
+recorded adjacent swaps without a provider call.
 
 ## Offline evaluation interface
 
