@@ -9,7 +9,7 @@ import pytest
 
 from afterword_engine import jobs, llm_scoring, profiles
 from afterword_engine.config import settings
-from afterword_engine.database import connect, initialize, rows, transaction
+from afterword_engine.database import connect, initialize, rows, transaction, upsert_settings
 from afterword_engine.main import handle_job
 from afterword_engine.profiles import auth_connect, initialize_auth
 from afterword_engine.ranking import is_caveat_explanation, rank_candidates
@@ -1454,3 +1454,92 @@ def test_safe_settings_and_api_expose_llm_scoring_status_without_leaking_key(
     assert payload["llm_scoring"] == llm_state
     assert secret_key not in response.text
 
+
+
+def queued_llm_job():
+    with transaction() as con:
+        con.execute("DELETE FROM jobs")
+    return llm_scoring.queue_llm_scoring_if_needed()
+
+
+def test_ordinary_triggers_wait_out_backoff_and_exhausted_retries(library, monkeypatch):
+    from datetime import UTC, datetime, timedelta
+
+    clock = [datetime(2026, 12, 26, 12, 0, 0, tzinfo=UTC)]
+    monkeypatch.setattr(llm_scoring, "_utc_now", lambda: clock[0])
+
+    def fail():
+        with pytest.raises(RuntimeError, match="timeout"):
+            refresh(api([], [], status=httpx2.ReadTimeout))
+
+    for delay in llm_scoring.RETRY_BACKOFF_SECONDS:
+        fail()
+        clock[0] += timedelta(seconds=delay - 1)
+        assert queued_llm_job() is None
+        clock[0] += timedelta(seconds=1)
+        assert llm_scoring.queue_due_llm_scoring_retry()
+
+    # Retries are used up: one attempt per longest backoff, and no new chain.
+    for _ in range(2):
+        fail()
+        state = llm_scoring.safe_llm_scoring_settings()
+        assert (state["last_status"], state["next_retry_at"]) == ("failed", "")
+        clock[0] += timedelta(seconds=llm_scoring.RETRY_BACKOFF_SECONDS[-1] - 1)
+        assert queued_llm_job() is None
+        clock[0] += timedelta(seconds=1)
+        assert queued_llm_job()
+
+
+@pytest.mark.parametrize(
+    "key",
+    [llm_scoring.NEXT_RETRY_AT_SETTING_KEY, llm_scoring.LAST_ATTEMPT_AT_SETTING_KEY],
+)
+def test_unreadable_retry_timestamps_do_not_block_scoring(library, key):
+    with transaction() as con:
+        upsert_settings(
+            {llm_scoring.RETRY_COUNT_SETTING_KEY: "3", key: "not a time"}, connection=con
+        )
+    assert queued_llm_job()
+
+
+def test_partial_batch_failure_does_not_requeue_from_its_own_score_job(library, monkeypatch):
+    monkeypatch.setattr(llm_scoring, "BATCH_SIZE", 2)
+    monkeypatch.setattr(llm_scoring, "MIN_PENDING_BOOKS", 1)
+    with pytest.raises(RuntimeError, match="HTTP 429"):
+        refresh(api([], [(1, 4.0), (2, 3.0)], status=[200, 429]))
+    assert rows("SELECT 1 FROM jobs WHERE kind='score' AND status='queued'")
+
+    asyncio.run(handle_job("score"))
+
+    assert rows("SELECT 1 FROM jobs WHERE kind='llm_scores'") == []
+
+
+def test_budget_pause_keeps_the_retry_state(library, monkeypatch):
+    with pytest.raises(RuntimeError, match="HTTP 429"):
+        refresh(api([], [], status=429))
+    before = llm_scoring.safe_llm_scoring_settings()
+    monkeypatch.setattr(settings, "llm_scoring_monthly_budget_usd", 0.01)
+
+    assert refresh(api([], []))["skipped"] == "monthly_budget_reached"
+
+    after = llm_scoring.safe_llm_scoring_settings()
+    assert after["last_status"] == "monthly_budget_reached"
+    for key in ("last_error", "last_attempt_at", "retry_count", "next_retry_at"):
+        assert after[key] == before[key]
+
+
+def test_due_retry_with_nothing_to_score_ends_as_failed(library, monkeypatch):
+    from datetime import UTC, datetime, timedelta
+
+    with pytest.raises(RuntimeError, match="HTTP 429"):
+        refresh(api([], [], status=429))
+    with transaction() as con:
+        con.execute("DELETE FROM candidates")
+    monkeypatch.setattr(
+        llm_scoring, "_utc_now", lambda: datetime.now(UTC) + timedelta(hours=1)
+    )
+
+    assert llm_scoring.queue_due_llm_scoring_retry() is None
+
+    state = llm_scoring.safe_llm_scoring_settings()
+    assert (state["last_status"], state["next_retry_at"]) == ("failed", "")

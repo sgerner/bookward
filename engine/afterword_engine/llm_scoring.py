@@ -411,8 +411,27 @@ def safe_llm_scoring_settings(
     }
 
 
+def _held_after_failure() -> bool:
+    """Keep ordinary triggers from making a possibly billed attempt too soon.
+
+    A scheduled retry waits for its time. Once the retries are used up, attempts
+    are spaced by the longest backoff. An unreadable timestamp does not hold.
+    """
+    stored = _load_llm_scoring_settings()
+    until = _parse_iso_datetime(stored.get(NEXT_RETRY_AT_SETTING_KEY))
+    if until is None and _parse_retry_count(stored.get(RETRY_COUNT_SETTING_KEY)) >= MAX_AUTO_RETRIES:
+        last = _parse_iso_datetime(stored.get(LAST_ATTEMPT_AT_SETTING_KEY))
+        if last is not None:
+            until = last + timedelta(seconds=RETRY_BACKOFF_SECONDS[-1])
+    return until is not None and _utc_now() < until
+
+
 def queue_llm_scoring_if_needed() -> str | None:
-    if not scoring_enabled() or not _load_work(settings.llm_scoring_model)[2]:
+    if (
+        not scoring_enabled()
+        or _held_after_failure()
+        or not _load_work(settings.llm_scoring_model)[2]
+    ):
         return None
     return enqueue_job(JOB_KIND, dedupe=True)
 
@@ -431,17 +450,14 @@ def queue_due_llm_scoring_retry() -> str | None:
         (JOB_KIND,),
     ):
         return None
-    retry_count = _parse_retry_count(stored.get(RETRY_COUNT_SETTING_KEY))
-    if retry_count > MAX_AUTO_RETRIES or not _load_work(settings.llm_scoring_model)[2]:
+    if not _load_work(settings.llm_scoring_model)[2]:
         with transaction() as con:
-            upsert_settings({NEXT_RETRY_AT_SETTING_KEY: ""}, connection=con)
+            upsert_settings(
+                {NEXT_RETRY_AT_SETTING_KEY: "", LAST_STATUS_SETTING_KEY: "failed"},
+                connection=con,
+            )
         return None
     with transaction() as con:
-        if con.execute(
-            "SELECT 1 FROM jobs WHERE kind=? AND status IN ('queued','running') LIMIT 1",
-            (JOB_KIND,),
-        ).fetchone():
-            return None
         upsert_settings({NEXT_RETRY_AT_SETTING_KEY: ""}, connection=con)
         return enqueue_job(JOB_KIND, dedupe=True, connection=con)
 
@@ -517,23 +533,24 @@ def _is_transient_error(error: Exception) -> bool:
     return False
 
 
-def _record_llm_scoring_success(
-    status: str = "succeeded",
-    *,
-    record_success_at: bool = True,
-) -> None:
+def _record_llm_scoring_success() -> None:
     now_iso = _utc_now().isoformat(timespec="seconds")
-    updates: dict[str, str] = {
-        LAST_STATUS_SETTING_KEY: status,
+    updates = {
+        LAST_STATUS_SETTING_KEY: "succeeded",
         LAST_ERROR_SETTING_KEY: "",
         LAST_ATTEMPT_AT_SETTING_KEY: now_iso,
+        LAST_SUCCESS_AT_SETTING_KEY: now_iso,
         RETRY_COUNT_SETTING_KEY: "0",
         NEXT_RETRY_AT_SETTING_KEY: "",
     }
-    if record_success_at:
-        updates[LAST_SUCCESS_AT_SETTING_KEY] = now_iso
     with fenced_write_transaction() as con:
         upsert_settings(updates, connection=con)
+
+
+def _record_llm_scoring_budget_pause() -> None:
+    # Nothing was sent, so the last error and the retry count stand.
+    with fenced_write_transaction() as con:
+        upsert_settings({LAST_STATUS_SETTING_KEY: "monthly_budget_reached"}, connection=con)
 
 
 def _record_llm_scoring_failure(error_message: str, *, transient: bool) -> None:
@@ -670,11 +687,7 @@ async def refresh_llm_scores(client: Any = None) -> dict[str, Any]:
     if batches_succeeded > 0:
         await run_fenced_write_stage(_record_llm_scoring_success)
     elif result.get("skipped") == "monthly_budget_reached":
-        await run_fenced_write_stage(
-            _record_llm_scoring_success,
-            "monthly_budget_reached",
-            record_success_at=False,
-        )
+        await run_fenced_write_stage(_record_llm_scoring_budget_pause)
     return result
 
 
