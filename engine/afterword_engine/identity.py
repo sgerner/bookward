@@ -316,6 +316,10 @@ _PLURAL_COLLECTION_SUBTITLE = re.compile(
     r"^(?:\d+|two|three|four|five|six|seven|eight|nine|ten)\s+",
     re.IGNORECASE,
 )
+_COLLECTION_OR_OMNIBUS_SUBTITLE = re.compile(
+    r"\b(?:omnibus|box(?:ed)?\s+set|trilogy|duology|quartet|quintet|complete\s+series)\b",
+    re.IGNORECASE,
+)
 _EXPLICIT_GENRE_SUBTITLE = re.compile(
     r"^(?:"
     r"(?!the\b)(?:(?:a|an)\s+)?(?:[a-z0-9]+\s+){0,3}"
@@ -338,6 +342,11 @@ _EXPLICIT_EDITION_SUBTITLE = re.compile(
     r"|illustrated|annotated|revised|expanded|revised\s+and\s+expanded"
     r"|(?:the\s+)?complete\s+and\s+uncut|author\s+s\s+preferred\s+text"
     r"|\d+(?:st|nd|rd|th)\s+anniversary"
+    r"|(?:(?:a|an|the)\s+)?(?:[a-z0-9]+\s+){0,8}book\s+club\s+(?:pick|selection)"
+    r"|(?:(?:a|an|the)\s+)?(?:gma|good\s+morning\s+america|reese\s+s|read\s+with\s+jenna|jenna\s+bush\s+hager|oprah\s+s|today\s+show)\s+(?:pick|selection)"
+    r"|(?:(?:a|an|the)\s+)?(?:(?:instant|1|no\s+1|number\s+(?:1|one)|new\s+york\s+times|nyt|national|international|usa\s+today|sunday\s+times|wall\s+street\s+journal|wsj|indie|amazon|global|worldwide|million\s+copy)\s+)*best\s*seller"
+    r"|winner\s+of\s+the\s+(?:[a-z0-9]+\s+){1,5}(?:prize|award)"
+    r"|(?:[a-z0-9]+\s+){1,5}(?:prize|award)\s+winner"
     r")$",
     re.IGNORECASE,
 )
@@ -1877,6 +1886,8 @@ def _is_explicit_genre_or_edition_subtitle(subtitle: str) -> bool:
     sub = canonical_part(raw)
     if not sub:
         return False
+    if _COLLECTION_OR_OMNIBUS_SUBTITLE.search(sub):
+        return False
     if _EXPLICIT_EDITION_SUBTITLE.match(sub):
         return True
     if _PLURAL_COLLECTION_SUBTITLE.match(sub):
@@ -1965,11 +1976,26 @@ def _split_title_match_keys_uncached(value: object) -> tuple[set[str], set[str]]
             distinctive_two_word_title = (
                 len(words) == 2 and any(len(word) >= 9 for word in words)
             )
-            subtitle_shaped = (
+            subtitle_words = canonical_part(subtitle).split()
+            is_series_or_collection_subtitle = (
+                bool(_NUMBERED_SERIES_SUBTITLE.match(subtitle))
+                or bool(_PLURAL_COLLECTION_SUBTITLE.match(subtitle))
+                or bool(_COLLECTION_OR_OMNIBUS_SUBTITLE.search(subtitle))
+            )
+            article_led_subtitle = (
                 bool(_ARTICLE_LED_SUBTITLE.match(subtitle))
                 and not bool(_NUMBERED_SERIES_SUBTITLE.match(subtitle))
             )
-            if subtitle_shaped and (len(words) >= 3 or distinctive_two_word_title):
+            long_descriptive_subtitle = (
+                not is_series_or_collection_subtitle
+                and (
+                    ((len(words) >= 3 or distinctive_two_word_title) and len(subtitle_words) >= 5)
+                    or (len(words) == 2 and len(subtitle_words) >= 6)
+                )
+            )
+            if (
+                article_led_subtitle and (len(words) >= 3 or distinctive_two_word_title)
+            ) or long_descriptive_subtitle:
                 prefix_raw.add(prefix)
 
     exact_keys = _expand_title_aliases(exact_raw)

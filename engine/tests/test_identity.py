@@ -4459,3 +4459,188 @@ def test_volume_ranges_do_not_change_book_identity():
     assert derive_series_metadata(omnibus).series_volume == "1-2"
     assert book_identity(omnibus, "Raymond E. Feist") != book_identity("Magician", "Raymond E. Feist")
     assert extract_series_info(omnibus).volume is None
+
+
+def test_promotional_and_long_descriptive_subtitles_match_without_sequel_collisions():
+    from afterword_engine.identity import book_rows_match_asymmetrically
+
+    # Promotional / book-club / bestseller / award subtitles normalize as explicit edition variants
+    promo_pairs = [
+        (
+            {"title": "Yesteryear", "author": "Caro Claire Burke"},
+            {"title": "Yesteryear: A GMA Book Club Pick", "author": "Caro Claire Burke"},
+        ),
+        (
+            {"title": "Yesteryear", "author": "Caro Claire Burke"},
+            {"title": "Yesteryear: A GMA Book Club Pick: A Novel (Unabridged)", "author": "Caro Claire Burke"},
+        ),
+        (
+            {"title": "Yesteryear", "author": "Caro Claire Burke"},
+            {"title": "Yesteryear (A GMA Book Club Pick)", "author": "Caro Claire Burke"},
+        ),
+        (
+            {"title": "Yesteryear: A Novel", "author": "Caro Claire Burke"},
+            {"title": "Yesteryear: A GMA Book Club Pick", "author": "Caro Claire Burke"},
+        ),
+        (
+            {"title": "Tomorrow", "author": "Gabrielle Zevin"},
+            {"title": "Tomorrow: A Reese's Book Club Pick", "author": "Gabrielle Zevin"},
+        ),
+        (
+            {"title": "Tomorrow", "author": "Gabrielle Zevin"},
+            {"title": "Tomorrow: A Read with Jenna Pick", "author": "Gabrielle Zevin"},
+        ),
+        (
+            {"title": "Tomorrow", "author": "Gabrielle Zevin"},
+            {"title": "Tomorrow: An Instant New York Times Bestseller", "author": "Gabrielle Zevin"},
+        ),
+        (
+            {"title": "Tomorrow", "author": "Gabrielle Zevin"},
+            {"title": "Tomorrow: Winner of the Pulitzer Prize", "author": "Gabrielle Zevin"},
+        ),
+        (
+            {"title": "Tomorrow", "author": "Gabrielle Zevin"},
+            {"title": "Tomorrow: National Book Award Winner", "author": "Gabrielle Zevin"},
+        ),
+    ]
+    for left, right in promo_pairs:
+        assert ReadIdentityIndex.from_reads([left]).matches(right), f"Expected match: {left} vs {right}"
+        assert ReadIdentityIndex.from_reads([right]).matches(left), f"Expected reverse match: {right} vs {left}"
+        assert book_identity_matches(left["title"], left["author"], right["title"], right["author"])
+
+    # Long descriptive non-article-led subtitles match bare titles in either direction
+    descriptive_pairs = [
+        (
+            {"title": "The Devil in the White City", "author": "Erik Larson"},
+            {
+                "title": "The Devil in the White City: Murder, Magic, and Madness at the Fair That Changed America",
+                "author": "Erik Larson",
+            },
+        ),
+        (
+            {"title": "Bad Blood", "author": "John Carreyrou"},
+            {
+                "title": "Bad Blood: Secrets and Lies in a Silicon Valley Startup",
+                "author": "John Carreyrou",
+            },
+        ),
+        (
+            {"title": "The Mountain Is You", "author": "Brianna Wiest"},
+            {
+                "title": "The Mountain is You: Transforming Self-Sabotage Into Self-Mastery",
+                "author": "Brianna Wiest",
+            },
+        ),
+        (
+            {"title": "Songs of the Sun Eater", "author": "Christopher Ruocchio"},
+            {
+                "title": "Songs of the Sun Eater: Tales From The Sun Eater Universe",
+                "author": "Christopher Ruocchio",
+            },
+        ),
+    ]
+    for left, right in descriptive_pairs:
+        assert ReadIdentityIndex.from_reads([left]).matches(right), f"Expected match: {left} vs {right}"
+        assert ReadIdentityIndex.from_reads([right]).matches(left), f"Expected reverse match: {right} vs {left}"
+        assert book_identity_matches(left["title"], left["author"], right["title"], right["author"])
+        assert book_rows_match_asymmetrically(left, right)
+        assert book_rows_match_asymmetrically(right, left)
+
+    # Guardrails: short sequels, distinct subtitled series volumes, and omnibuses stay separate
+    non_matches = [
+        (
+            {"title": "Dune", "author": "Frank Herbert"},
+            {"title": "Dune: Messiah", "author": "Frank Herbert"},
+        ),
+        (
+            {"title": "The Hunger Games", "author": "Suzanne Collins"},
+            {"title": "The Hunger Games: Catching Fire", "author": "Suzanne Collins"},
+        ),
+        (
+            {"title": "Harry Potter", "author": "J. K. Rowling"},
+            {"title": "Harry Potter: Chamber of Secrets", "author": "J. K. Rowling"},
+        ),
+        (
+            {"title": "Star Wars", "author": "Timothy Zahn"},
+            {"title": "Star Wars: Heir to the Empire", "author": "Timothy Zahn"},
+        ),
+        (
+            {"title": "Exodus: The Archimedes Engine (Archimedes Engine, #1)", "author": "Peter F. Hamilton"},
+            {"title": "Exodus: The Helium Sea", "author": "Peter F. Hamilton"},
+        ),
+        (
+            {"title": "Renegades: The Magic Awakens", "author": "Erin Hunter"},
+            {"title": "Renegades: The Broken City", "author": "Erin Hunter"},
+        ),
+        (
+            {"title": "Bad Blood", "author": "John Carreyrou"},
+            {"title": "Bad Blood: The Complete Series Box Set Edition", "author": "John Carreyrou"},
+        ),
+        (
+            {"title": "The Devil in the White City", "author": "Erik Larson"},
+            {"title": "The Devil in the White City: Complete Omnibus Collection of All Works", "author": "Erik Larson"},
+        ),
+        (
+            {"title": "The Broken Earth", "author": "N. K. Jemisin"},
+            {"title": "The Broken Earth: Part Two of the Great Shattering Cycle", "author": "N. K. Jemisin"},
+        ),
+    ]
+    for left, right in non_matches:
+        assert not ReadIdentityIndex.from_reads([left]).matches(right), f"Unexpected match: {left} vs {right}"
+        assert not ReadIdentityIndex.from_reads([right]).matches(left), f"Unexpected reverse match: {right} vs {left}"
+        assert not book_identity_matches(left["title"], left["author"], right["title"], right["author"])
+        assert not book_rows_match_asymmetrically(left, right)
+
+
+def test_discover_and_dedupe_hide_promotional_and_descriptive_subtitle_reads(database):
+    from afterword_engine.quality import _dedupe_and_hide
+
+    with transaction() as con:
+        con.execute("UPDATE candidates SET status='rejected'")
+        con.execute(
+            "INSERT INTO reads(title,author,additional_authors,rating,source) VALUES(?,?,?,5,'goodreads_rss')",
+            ("Yesteryear", "Caro Claire Burke", ""),
+        )
+        con.execute(
+            "INSERT INTO reads(title,author,additional_authors,rating,source) VALUES(?,?,?,5,'goodreads_csv')",
+            ("The Devil in the White City", "Erik Larson", ""),
+        )
+        con.execute(
+            "INSERT INTO reads(title,author,additional_authors,rating,source) VALUES(?,?,?,5,'goodreads_csv')",
+            ("Bad Blood: Secrets and Lies in a Silicon Valley Startup", "John Carreyrou", ""),
+        )
+
+    yesteryear_cid = add_candidate("Yesteryear: A GMA Book Club Pick", "Caro Claire Burke", score=98)
+    devil_cid = add_candidate(
+        "The Devil in the White City: Murder, Magic, and Madness at the Fair That Changed America",
+        "Erik Larson",
+        score=97,
+    )
+    bad_blood_cid = add_candidate("BAD BLOOD", "John Carreyrou", score=96)
+    unseen_cid = add_candidate("In the Garden of Beasts", "Erik Larson", score=95)
+
+    with transaction() as con:
+        con.executemany(
+            "UPDATE candidate_quality SET quality_status='accepted' WHERE candidate_id=?",
+            [(yesteryear_cid,), (devil_cid,), (bad_blood_cid,), (unseen_cid,)],
+        )
+
+    visible_ids = {item["id"] for item in recommendation_list(status="recommended", limit=None)}
+    assert visible_ids == {unseen_cid}
+
+    with transaction() as con:
+        _dedupe_and_hide(con)
+        statuses = {
+            row["id"]: row["status"]
+            for row in con.execute(
+                "SELECT id, status FROM candidates WHERE id IN (?,?,?,?)",
+                (yesteryear_cid, devil_cid, bad_blood_cid, unseen_cid),
+            ).fetchall()
+        }
+
+    assert statuses == {
+        yesteryear_cid: "hidden",
+        devil_cid: "hidden",
+        bad_blood_cid: "hidden",
+        unseen_cid: "recommended",
+    }
