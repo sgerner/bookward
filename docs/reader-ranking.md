@@ -109,6 +109,11 @@ reference, reader model, Open Library catalog and Seattle supplement.
 It skips direct community work matches. Seven to nine ratings keep
 the earlier weights because the extension missed two checks in Kindle.
 
+With [one to three ratings](first-history-results.md), reducing the
+weight of weak word matches and strengthening direct and community
+evidence recovered more later choices. It missed the rating accuracy
+criteria, so those weights remain unchanged.
+
 We also tested [a preference for page counts](length-results.md) with
 10–40 ratings. It recovered more highly rated choices but missed the
 accuracy criteria. Page counts remain useful for filters. The scorer
