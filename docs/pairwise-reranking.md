@@ -26,6 +26,10 @@ later slate reorder. Exact decision evidence records and replays the pairwise
 stage result; it also stores the pre-rerank head and reason for failed or
 ineligible pairwise calls so an unchanged order can replay exactly.
 
+The [pair-order study](pair-order-study.md) compared this single request
+with separate calls for each orientation. Separating the calls took longer
+and showed no accuracy advantage on 324 unequal-rating pairs.
+
 ## Local deployment
 
 The feature stays off unless `LLM_PAIRWISE_ENABLED=true`. The normal LLM
