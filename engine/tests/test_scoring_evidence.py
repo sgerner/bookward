@@ -217,6 +217,7 @@ def test_book_edits_during_embedding_cannot_inherit_scores_vectors_or_hidden_sta
 
 
 def test_history_edit_during_embedding_defers_publication_to_queued_rescore(database):
+    from afterword_engine.main import ReadingHistoryRatingIn, update_reading_history_rating
     from afterword_engine.rebuild_scheduling import enqueue_followup_job
 
     rated_id, _, _, eligible_id = _create_production_shape(database)
@@ -224,12 +225,14 @@ def test_history_edit_during_embedding_defers_publication_to_queued_rescore(data
     with transaction() as con:
         prior = con.execute("SELECT score_batch_id FROM candidates WHERE id=?", (eligible_id,)).fetchone()[0]
         added_id = _candidate(con, "Unscored Book", "S. Author")
+        queued_job_id = enqueue_followup_job("score", connection=con)
 
     class EditingEmbedder(_CachedEmbedder):
         async def embed(self, texts):
-            with transaction() as con:
-                con.execute("UPDATE reads SET exclude_from_recommendations=1 WHERE id=?", (rated_id,))
-                enqueue_followup_job("score", connection=con)
+            updated = update_reading_history_rating(
+                rated_id, ReadingHistoryRatingIn(rating=2)
+            )
+            assert updated["job_id"] == queued_job_id
             return [[0.55, 0.45, 0.35] for _ in texts]
 
     assert asyncio.run(score_all(embedder=EditingEmbedder())) == 0
@@ -237,14 +240,38 @@ def test_history_edit_during_embedding_defers_publication_to_queued_rescore(data
         assert con.execute("SELECT score_batch_id FROM candidates WHERE id=?", (eligible_id,)).fetchone()[0] == prior
         assert con.execute("SELECT status FROM candidates WHERE id=?", (added_id,)).fetchone()[0] == "new"
         assert con.execute("SELECT COUNT(*) FROM scoring_batches").fetchone()[0] == 1
+        queued = con.execute(
+            "SELECT id,status FROM jobs WHERE kind='score' AND status='queued'"
+        ).fetchone()
+        assert tuple(queued) == (queued_job_id, "queued")
     # A job already queued at input capture is not a new invalidation.
     assert asyncio.run(score_all(embedder=_CachedEmbedder())) == 2
     with connect() as con:
         current = con.execute("SELECT score_batch_id FROM candidates WHERE id=?", (eligible_id,)).fetchone()[0]
         assert current and current != prior
         batch = load_scoring_batch(con, current)
-        assert batch["decision"]["input_selection"]["rated_read_ids"] == []
+        assert batch["decision"]["input_selection"]["rated_read_ids"] == [rated_id]
+        assert batch["decision"]["rated_read_inputs"][0]["rating"] == 2
         assert verify_scoring_batch_replay(batch)["matches_archived"]
+
+
+def test_deduplicated_rescore_schedulers_advance_input_revision(database):
+    from afterword_engine.rebuild_scheduling import (
+        enqueue_followup_job,
+        schedule_eager_rescore_if_needed,
+        score_input_revision,
+    )
+
+    with transaction() as con:
+        first_id = enqueue_followup_job("score", connection=con)
+        first_revision = score_input_revision(con)
+        second_id = enqueue_followup_job("score", connection=con)
+        second_revision = score_input_revision(con)
+        eager_id = schedule_eager_rescore_if_needed(connection=con)
+        eager_revision = score_input_revision(con)
+
+    assert second_id == eager_id == first_id
+    assert first_revision < second_revision < eager_revision
 
 
 def test_scoring_job_archives_and_replays_actual_scored_inputs(database):
