@@ -108,6 +108,33 @@ class RatingPreferences:
                 signed += weight * _interest(float(ratings[i]))
         return signed / (0.2 + total)
 
+    def semantic_confirmation(
+        self, title: object, ratings: np.ndarray, author_indices: Sequence[int],
+        excluded: Sequence[int], *, stronger_dislike: bool,
+    ) -> float:
+        """Use the best liked and disliked title matches, independent of synopsis length."""
+        signs = {_interest(float(ratings[i])) for i in author_indices if i not in excluded}
+        author = int(1 in signs) - int(-1 in signs)
+        terms = title_terms(title)
+        shared: dict[int, int] = {}
+        for term in terms:
+            for i in self.title_rows.get(term, ()):
+                if i not in excluded:
+                    shared[i] = shared.get(i, 0) + 1
+        liked = disliked = 0.0
+        for i, count in shared.items():
+            overlap = count / math.sqrt(len(terms) * len(self.titles[i]))
+            sign = _interest(float(ratings[i]))
+            if sign > 0:
+                liked = max(liked, overlap)
+            elif sign < 0:
+                disliked = max(disliked, overlap)
+        title_match = liked - disliked
+        if stronger_dislike:
+            author = min(0, author)
+            title_match = min(0.0, title_match)
+        return author + 3 * title_match
+
     def subset(self, indices: list[int], ratings: np.ndarray) -> RatingPreferences:
         return self._build(
             tuple(self.series[i] for i in indices),
