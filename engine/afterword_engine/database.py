@@ -216,6 +216,7 @@ BOOK_QUOTES_SPACED_REPETITION_MIGRATION_VERSION = 92
 DEFERRAL_DATES_MIGRATION_VERSION = 93
 CALIBRE_DB_EPUB_SHELF_SOURCES_MIGRATION_VERSION = 94
 DATED_SNOOZE_MIGRATION_VERSION = 95
+CONTRIBUTOR_ENTITY_NOTES_MIGRATION_VERSION = 96
 CALIBRE_DB_EPUB_SHELF_SOURCES_MIGRATION_MARKER = (
     "-- DYNAMIC_CALIBRE_DB_EPUB_SHELF_SOURCES_V94"
 )
@@ -3465,6 +3466,31 @@ MIGRATIONS = [
         SET previous_defer_until=date('now', '+3 months'), previous_defer_reason='date',
             previous_defer_return_status='recommended'
         WHERE previous_status='maybe_later' AND previous_defer_until IS NULL;
+        """,
+    ),
+    (
+        CONTRIBUTOR_ENTITY_NOTES_MIGRATION_VERSION,
+        """
+        CREATE TABLE entity_notes_v96 (
+            id INTEGER PRIMARY KEY,
+            entity_type TEXT NOT NULL CHECK (entity_type IN ('author', 'series', 'narrator', 'translator')),
+            entity_key TEXT NOT NULL,
+            display_name TEXT NOT NULL DEFAULT '',
+            note TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE(entity_type, entity_key)
+        );
+        INSERT INTO entity_notes_v96 (
+            id, entity_type, entity_key, display_name, note, created_at, updated_at
+        )
+        SELECT
+            id, entity_type, entity_key, display_name, note, created_at, updated_at
+        FROM entity_notes;
+        DROP TABLE entity_notes;
+        ALTER TABLE entity_notes_v96 RENAME TO entity_notes;
+        CREATE INDEX IF NOT EXISTS idx_entity_notes_type_key
+            ON entity_notes(entity_type, entity_key);
         """,
     ),
 ]

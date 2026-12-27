@@ -118,4 +118,66 @@ describe("/api/entity-notes proxy route", () => {
       { method: "DELETE" },
     );
   });
+
+  it("supports narrator and translator entity_type on GET, PUT, and DELETE", async () => {
+    mockedEngine.mockResolvedValueOnce({
+      entity_type: "narrator",
+      entity_key: "moira quirk",
+      display_name: "Moira Quirk",
+      note: "Brilliant comedic timing",
+      updated_at: "2026-12-26 12:00:00",
+    });
+
+    const putRes = await PUT({
+      request: new Request("http://bookward.test/api/entity-notes", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          entity_type: "narrator",
+          entity_key: "Moira Quirk",
+          display_name: "Moira Quirk",
+          note: "Brilliant comedic timing",
+        }),
+      }),
+    } as Parameters<typeof PUT>[0]);
+    expect(putRes.status).toBe(200);
+
+    mockedEngine.mockResolvedValueOnce({
+      note: {
+        entity_type: "translator",
+        entity_key: "emily wilson",
+        display_name: "Emily Wilson",
+        note: "Crisp verse",
+        updated_at: "2026-12-26 12:00:00",
+      },
+    });
+    const getRes = await GET({
+      url: new URL(
+        "http://bookward.test/api/entity-notes?entity_type=translator&entity_key=Emily%20Wilson",
+      ),
+    } as Parameters<typeof GET>[0]);
+    expect(getRes.status).toBe(200);
+    expect(mockedEngine).toHaveBeenLastCalledWith(
+      "/api/entity-notes?entity_type=translator&entity_key=Emily+Wilson",
+    );
+
+    mockedEngine.mockResolvedValueOnce({
+      entity_type: "narrator",
+      entity_key: "moira quirk",
+      display_name: "",
+      note: "",
+      updated_at: null,
+      deleted: true,
+    });
+    const delRes = await DELETE({
+      url: new URL(
+        "http://bookward.test/api/entity-notes?entity_type=narrator&entity_key=moira%20quirk",
+      ),
+    } as Parameters<typeof DELETE>[0]);
+    expect(delRes.status).toBe(200);
+    expect(mockedEngine).toHaveBeenLastCalledWith(
+      "/api/entity-notes?entity_type=narrator&entity_key=moira+quirk",
+      { method: "DELETE" },
+    );
+  });
 });

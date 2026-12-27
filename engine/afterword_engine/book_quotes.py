@@ -13,7 +13,12 @@ MAX_BOOK_QUOTE_LOCATION_LENGTH = 64
 MAX_BOOK_QUOTE_TAGS = 12
 MAX_BOOK_QUOTE_TAG_LENGTH = 40
 MAX_ENTITY_NOTE_LENGTH = 4_000
-ALLOWED_ENTITY_NOTE_TYPES: tuple[str, ...] = ("author", "series")
+ALLOWED_ENTITY_NOTE_TYPES: tuple[str, ...] = (
+    "author",
+    "series",
+    "narrator",
+    "translator",
+)
 _ALLOWED_ENTITY_NOTE_TYPE_SET = frozenset(ALLOWED_ENTITY_NOTE_TYPES)
 
 ALLOWED_BOOK_QUOTE_LOCATION_TYPES: tuple[str, ...] = (
@@ -97,7 +102,9 @@ QUOTE_TAGS_COUNT_MESSAGE = (
 QUOTE_TAG_LENGTH_MESSAGE = (
     f"Each theme tag must be {MAX_BOOK_QUOTE_TAG_LENGTH} characters or fewer."
 )
-ENTITY_NOTE_TYPE_MESSAGE = "Entity type must be 'author' or 'series'."
+ENTITY_NOTE_TYPE_MESSAGE = (
+    "Entity type must be 'author', 'series', 'narrator', or 'translator'."
+)
 ENTITY_NOTE_TEXT_TYPE_MESSAGE = "Note must be a string or null."
 ENTITY_NOTE_LENGTH_MESSAGE = (
     f"Note must be {MAX_ENTITY_NOTE_LENGTH:,} characters or fewer."
