@@ -193,5 +193,8 @@ def isbn_parts_from_source(values: object = (), source_url: object = "") -> tupl
     ):
         url_isbn13, url_isbn10 = extractor(source_url)
         if url_isbn13 or url_isbn10:
+            if isbn13 and isbn13 != url_isbn13:
+                # A link can point to a different edition of this work.
+                return isbn13, isbn10
             return isbn_parts(isbn13, isbn10, url_isbn13, url_isbn10)
     return isbn13, isbn10

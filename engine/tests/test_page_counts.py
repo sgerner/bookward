@@ -566,7 +566,10 @@ def test_mark_read_uses_verified_catalog_only_isbn_without_overriding_listing(li
 
 @pytest.mark.parametrize(("incoming", "expected"), [
     ({"isbn13": "9780061120084"}, None),
+    ({"isbn10": "0061120081"}, None),
     ({"source_url": "https://www.amazon.com/dp/0061120081"}, None),
+    ({"isbn13": "9780307474278", "isbn10": "0061120081"}, None),
+    ({}, None),
     ({"isbn10": "0307474275"}, 420),
 ])
 def test_scan_drops_another_edition_count_before_restoring_stored_isbn(monkeypatch, incoming, expected):
@@ -590,8 +593,12 @@ def test_scan_drops_another_edition_count_before_restoring_stored_isbn(monkeypat
     monkeypatch.setattr(ingestion, "enrich_book_metadata", no_enrichment)
     assert asyncio.run(ingestion.scan_source(source)) == 1
     with connect() as con:
-        saved = con.execute("SELECT isbn13,page_count FROM candidates WHERE title='Synthetic Book'").fetchone()
-        assert tuple(saved) == ("9780307474278", expected)
+        saved = con.execute(
+            "SELECT c.isbn13,c.page_count,c.isbn10,q.isbn10 FROM candidates c "
+            "JOIN candidate_quality q ON c.id=q.candidate_id WHERE c.title='Synthetic Book'"
+        ).fetchone()
+        isbn10 = "0307474275" if expected else ""
+        assert tuple(saved) == ("9780307474278", expected, isbn10, isbn10)
 
 
 @pytest.mark.parametrize("changed", [False, True])
@@ -643,7 +650,7 @@ def test_quality_rechecks_page_count_after_lookup(edit, expected):
         assert con.execute("SELECT page_count FROM candidates WHERE id=?", (cid,)).fetchone()[0] == expected
 
 
-def test_first_isbn_uses_specific_length_when_available():
+def test_first_isbn_on_read_prefers_edition_length_but_preserves_imported_count():
     assert ingestion._merge_edition_page_count(
         310, 290, "", "9780307474278", "9780307474278", prefer_incoming=False,
     ) == 290
@@ -654,6 +661,15 @@ def test_first_isbn_uses_specific_length_when_available():
         310, 290, "9780307474278", "", "9780307474278", prefer_incoming=True,
     ) == 310
 
+
+@pytest.mark.parametrize(("verified", "new_pages", "expected"), [
+    ("", 290, 290),
+    ("", None, None),
+    ("9780307474278", None, 310),
+    ("9780061120084", None, None),
+    ("9780061120084", 290, 290),
+])
+def test_first_listing_isbn_replaces_unidentified_candidate_estimate(verified, new_pages, expected):
     initialize(seed_demo=False)
     with transaction() as con:
         sid = con.execute(
@@ -663,8 +679,12 @@ def test_first_isbn_uses_specific_length_when_available():
         source = dict(con.execute("SELECT * FROM sources WHERE id=?", (sid,)).fetchone())
         work = {"title": "Synthetic Book", "author": "Synthetic Author", "page_count": 310}
         ingestion._persist_scanned_candidate_items(con, source, [work])
+        if verified:
+            con.execute("UPDATE candidate_quality SET isbn13=?,isbn_verified=1", (verified,))
         ingestion._persist_scanned_candidate_items(
-            con, source, [{**work, "page_count": 290, "isbn13": "9780307474278"}]
+            con, source, [{**work, "page_count": new_pages, "isbn10": "0307474275"}]
         )
         saved = con.execute("SELECT isbn13,page_count FROM candidates WHERE title='Synthetic Book'").fetchone()
-        assert tuple(saved) == ("9780307474278", 290)
+        assert tuple(saved) == ("9780307474278", expected)
+        if verified == "9780061120084":
+            assert tuple(con.execute("SELECT isbn13,isbn10 FROM candidate_quality").fetchone()) == (verified, "")
