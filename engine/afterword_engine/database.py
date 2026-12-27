@@ -315,6 +315,18 @@ def candidate_defer_return_sql(con: sqlite3.Connection) -> str:
     return "NULL"
 
 
+def candidate_on_shortlist_sql(con: sqlite3.Connection, alias: str = "c") -> str:
+    """Return SQL predicate matching active and snoozed shortlist candidates."""
+    prefix = f"{alias}." if alias else ""
+    status_col = f"{prefix}status"
+    if candidate_defer_return_sql(con) == "NULL":
+        return f"{status_col} IN ('saved','imported')"
+    return (
+        f"({status_col} IN ('saved','imported') "
+        f"OR ({status_col}='maybe_later' AND {prefix}defer_return_status IN ('saved','imported')))"
+    )
+
+
 def is_on_shortlist(status: object, defer_return_status: object) -> bool:
     """Return True for saved books, including those snoozed off the shortlist."""
     if status == "maybe_later":
