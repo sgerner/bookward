@@ -7133,6 +7133,8 @@
           {shortlistBooks}
           {shortlistCount}
           {shortlistLoaded}
+          {todayIsoDate}
+          profileId={profileId ?? undefined}
         />
           <div
             id="reading-history-taste-summary-body"
