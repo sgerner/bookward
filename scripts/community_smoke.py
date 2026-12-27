@@ -161,12 +161,17 @@ def _dump_service_log(service: _ServiceRun) -> None:
     print(f"{header}\n{body}\n{footer}", file=sys.stderr, flush=True)
 
 
+# A cold CI runner compiles every engine dependency on first import, which can
+# take over 10 seconds. A service that exits still fails at once.
+READY_ATTEMPTS = 600
+
+
 def run_smoke_checks(
     base_url: str,
     origin: str,
     *,
     services: tuple[_ServiceRun, ...] | list[_ServiceRun] = (),
-    ready_attempts: int = 100,
+    ready_attempts: int = READY_ATTEMPTS,
     ready_interval: float = 0.1,
     full_stack: bool = False,
     engine_port: int | None = None,
@@ -557,7 +562,7 @@ def main(
     *,
     engine_cmd=None,
     web_cmd=None,
-    ready_attempts: int = 100,
+    ready_attempts: int = READY_ATTEMPTS,
     ready_interval: float = 0.1,
 ):
     if argv is not None:
