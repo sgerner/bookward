@@ -8,6 +8,7 @@ outcome on the matching ``librarr_imports`` row.
 
 from __future__ import annotations
 
+import base64
 import re
 import sqlite3
 from collections.abc import Collection, Mapping, Sequence
@@ -19,6 +20,12 @@ ARRIVED = "arrived"
 FAILED = "failed"
 MISSING = "missing"
 UNRESOLVED = (FAILED, MISSING)
+
+# The status of a handoff whose latest attempt did not go through. A rejected
+# re-send keeps the earlier handoff, so its problem can still clear.
+FAILED_ATTEMPT_STATUS_SQL = (
+    "CASE WHEN delivery_status IN ('failed','missing') THEN 'complete' ELSE 'failed' END"
+)
 
 MISSING_AFTER = timedelta(hours=24)
 # A slow download can still arrive after it was reported, so keep looking a while.
@@ -47,7 +54,13 @@ def tracking_id(response: Mapping[str, Any], result: Mapping[str, Any]) -> str:
     for key in ("magnet_url", "guid", "download_url"):
         match = _BTIH_RE.search(str(result.get(key) or ""))
         if match:
-            return match.group(1).lower()
+            value = match.group(1)
+            if len(value) == 32:  # Base32 in the magnet, hex in the torrent client.
+                try:
+                    value = base64.b32decode(value, casefold=True).hex()
+                except ValueError:
+                    pass
+            return value.lower()
     return ""
 
 
@@ -107,6 +120,13 @@ def resolve_delivery(
             return ARRIVED, None
         if state in _FAILURE_REASONS:
             return FAILED, str(entry.get("error") or "").strip() or _FAILURE_REASONS[state]
+    if entry is None and not handoff.get("tracking_id"):
+        # Librarr may import under a name we cannot match, so silence proves
+        # nothing. Keep any problem that was already reported.
+        reported = handoff.get("delivery_status")
+        if reported in UNRESOLVED:
+            return str(reported), handoff.get("delivery_error")
+        return WAITING, None
     if now - sent_at < MISSING_AFTER:
         return WAITING, None
     if entry is not None and str(entry.get("status") or "").lower() != "completed":
@@ -114,10 +134,15 @@ def resolve_delivery(
     return MISSING, "Librarr has not added it to the library after 24 hours."
 
 
+def _cutoff(now: datetime | None) -> str:
+    """Return the oldest ``sent_at`` that is still followed."""
+
+    return ((now or datetime.now(UTC)) - STOP_CHECKING_AFTER).strftime("%Y-%m-%d %H:%M:%S")
+
+
 def open_handoffs(con: sqlite3.Connection, *, now: datetime | None = None) -> list[dict[str, Any]]:
     """Return handoffs whose outcome can still change."""
 
-    cutoff = (now or datetime.now(UTC)) - STOP_CHECKING_AFTER
     return [
         dict(item)
         for item in con.execute(
@@ -125,7 +150,7 @@ def open_handoffs(con: sqlite3.Connection, *, now: datetime | None = None) -> li
             "FROM librarr_imports "
             "WHERE delivery_status IN ('waiting','failed','missing') AND sent_at>=? "
             "ORDER BY id",
-            (cutoff.strftime("%Y-%m-%d %H:%M:%S"),),
+            (_cutoff(now),),
         ).fetchall()
     ]
 
@@ -146,11 +171,15 @@ def save_delivery(
 
 
 def fetch_undelivered_by_candidate_ids(
-    con: sqlite3.Connection, candidate_ids: Collection[int]
+    con: sqlite3.Connection,
+    candidate_ids: Collection[int],
+    *,
+    now: datetime | None = None,
 ) -> dict[int, dict[str, Any]]:
     """Return the newest failed or missing handoff for each candidate.
 
-    A later handoff of the same format replaces an earlier problem.
+    A later handoff of the same format replaces an earlier problem, and a problem
+    is dropped once its handoff is no longer checked.
     """
 
     wanted = {int(value) for value in candidate_ids}
@@ -160,12 +189,13 @@ def fetch_undelivered_by_candidate_ids(
     for item in con.execute(
         "SELECT candidate_id,delivery_status,delivery_error,media_type "
         "FROM librarr_imports AS problem "
-        "WHERE delivery_status IN ('failed','missing') AND NOT EXISTS ("
+        "WHERE delivery_status IN ('failed','missing') AND sent_at>=? AND NOT EXISTS ("
         "SELECT 1 FROM librarr_imports AS later "
         "WHERE later.candidate_id=problem.candidate_id AND later.media_type=problem.media_type "
         "AND later.status='complete' AND later.id!=problem.id "
         "AND COALESCE(later.sent_at,later.updated_at)>problem.sent_at"
-        ") ORDER BY sent_at, id"
+        ") ORDER BY sent_at, id",
+        (_cutoff(now),),
     ).fetchall():
         if int(item["candidate_id"]) in wanted:
             found[int(item["candidate_id"])] = {

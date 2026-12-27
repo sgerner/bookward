@@ -22624,9 +22624,10 @@ def _recover_orphaned_librarr_imports() -> int:
     with transaction() as con:
         cursor = con.execute(
             "UPDATE librarr_imports "
-            "SET status=?, error=?, updated_at=CURRENT_TIMESTAMP "
+            f"SET status={librarr_deliveries.FAILED_ATTEMPT_STATUS_SQL}, error=?, "
+            "updated_at=CURRENT_TIMESTAMP "
             f"WHERE {expired_pending}",
-            ("failed", "Librarr wishlist import expired before engine startup", *pending_args),
+            ("Librarr wishlist import expired before engine startup", *pending_args),
         )
         return int(cursor.rowcount or 0)
 
@@ -23289,7 +23290,8 @@ async def download_librarr(payload: LibrarrDownloadIn):
         message = safe_error_message(exc, limit=1000)
         with transaction() as con:
             con.execute(
-                "UPDATE librarr_imports SET status='failed',error=?,updated_at=CURRENT_TIMESTAMP "
+                f"UPDATE librarr_imports SET status={librarr_deliveries.FAILED_ATTEMPT_STATUS_SQL},"
+                "error=?,updated_at=CURRENT_TIMESTAMP "
                 "WHERE idempotency_key=? AND status='pending'",
                 (message, key),
             )
@@ -23298,7 +23300,8 @@ async def download_librarr(payload: LibrarrDownloadIn):
         message = safe_error_message(exc, limit=1000)
         with transaction() as con:
             con.execute(
-                "UPDATE librarr_imports SET status='failed',error=?,updated_at=CURRENT_TIMESTAMP "
+                f"UPDATE librarr_imports SET status={librarr_deliveries.FAILED_ATTEMPT_STATUS_SQL},"
+                "error=?,updated_at=CURRENT_TIMESTAMP "
                 "WHERE idempotency_key=? AND status='pending'",
                 (message, key),
             )
@@ -23312,7 +23315,8 @@ async def download_librarr(payload: LibrarrDownloadIn):
         try:
             with transaction() as con:
                 con.execute(
-                    "UPDATE librarr_imports SET status='failed',error=?,updated_at=CURRENT_TIMESTAMP "
+                    f"UPDATE librarr_imports SET status={librarr_deliveries.FAILED_ATTEMPT_STATUS_SQL},"
+                    "error=?,updated_at=CURRENT_TIMESTAMP "
                     "WHERE idempotency_key=? AND status='pending'",
                     (message, key),
                 )

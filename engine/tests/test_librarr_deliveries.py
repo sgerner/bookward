@@ -13,6 +13,7 @@ from afterword_engine.config import settings
 from afterword_engine.database import connect, initialize, row, rows, transaction
 from afterword_engine.main import (
     _queue_librarr_delivery_check,
+    _recover_orphaned_librarr_imports,
     app,
     check_librarr_deliveries,
     private_settings,
@@ -95,6 +96,11 @@ def _problem():
         ({"success": True}, {"info_hash": "ABCD"}, "abcd"),
         ({}, {"magnet_url": "magnet:?xt=urn:btih:ABCD12&dn=x"}, "abcd12"),
         ({}, {"title": "Only a title"}, ""),
+        (
+            {},
+            {"magnet_url": "magnet:?xt=urn:btih:MFRGGZDFMZTWQ2LKNNWG23TPOBYXE43U"},
+            "6162636465666768696a6b6c6d6e6f7071727374",
+        ),
     ],
 )
 def test_tracking_id_prefers_the_id_librarr_reports(response, result, expected):
@@ -130,6 +136,22 @@ def test_tracking_id_prefers_the_id_librarr_reports(response, result, expected):
             [],
             [_event(title="Dune Messiah - Frank Herbert")],
             "waiting",
+        ),
+        # Without a hash, a day of silence says nothing about the book.
+        (
+            _handoff(tracking_id="", sent_at="2026-12-25 11:00:00"),
+            [],
+            [_event(title="A Book (Unabridged)")],
+            "waiting",
+        ),
+        # A reported failure stays when Librarr stops listing it.
+        (_handoff(tracking_id="", delivery_status="failed"), [], [], "failed"),
+        # A title match that never imports is still reported.
+        (
+            _handoff(tracking_id="", sent_at="2026-12-25 11:00:00"),
+            [{"hash": "ff", "title": "A Book", "status": "downloading"}],
+            [],
+            "missing",
         ),
     ],
 )
@@ -268,3 +290,71 @@ def test_checks_are_queued_only_while_a_download_is_open(database):
     _age_handoff(24 * 15)
     with connect() as con:
         assert deliveries.open_handoffs(con) == []
+
+
+@pytest.mark.parametrize(
+    ("second_attempt", "status_code"),
+    [
+        (httpx.Response(200, json={"success": False, "error": "Torrent exists"}), 502),
+        (ValueError("Torrent exists"), 400),
+        (RuntimeError("Torrent exists"), None),
+    ],
+)
+@respx.mock
+def test_a_failed_resend_keeps_the_earlier_handoff(database, second_attempt, status_code):
+    accepted = httpx.Response(200, json={"success": True})
+    route = respx.post(f"{BASE}/api/download").mock(
+        side_effect=[accepted, second_attempt, second_attempt]
+    )
+    result = {**RESULT, "info_hash": "abc123"}
+    _mock_state([{"hash": "abc123", "status": "error"}])
+    with TestClient(app, headers=authenticated_headers()) as client:
+        _send(client, result)
+        _check()
+        # Twice: the first failed re-send must not block another try.
+        for _ in range(2):
+            if status_code is None:
+                with pytest.raises(RuntimeError):
+                    _send(client, result)
+            else:
+                response = _send(client, result)
+                assert response.status_code == status_code
+                assert "Torrent exists" in response.json()["detail"]
+        history = client.get("/api/librarr/handoffs", params={"candidate_id": 1}).json()
+    assert route.call_count == 3
+    assert [item["delivery_status"] for item in history["handoffs"]] == ["failed"]
+    assert _problem()["status"] == "failed"
+
+    stamp = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    _mock_state(events=[_event(timestamp=stamp)])
+    assert _check()["updated"] == 1
+    assert _problem() is None
+
+
+@pytest.mark.parametrize(
+    ("delivery_status", "expected"), [("", "failed"), ("missing", "complete")]
+)
+def test_startup_recovery_keeps_an_earlier_handoff(database, delivery_status, expected):
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO librarr_imports(candidate_id,idempotency_key,status,delivery_status,updated_at) "
+            "VALUES(1,'key','pending',?,datetime('now','-1 day'))",
+            (delivery_status,),
+        )
+    assert _recover_orphaned_librarr_imports() == 1
+    assert row("SELECT status FROM librarr_imports")["status"] == expected
+
+
+@respx.mock
+def test_a_problem_expires_when_checking_stops(database):
+    respx.post(f"{BASE}/api/download").mock(
+        return_value=httpx.Response(200, json={"success": True, "job_id": "job-1"})
+    )
+    _mock_state([{"job_id": "job-1", "status": "error"}])
+    with TestClient(app, headers=authenticated_headers()) as client:
+        _send(client)
+    _check()
+    _age_handoff(24 * 13)
+    assert _problem()["status"] == "failed"
+    _age_handoff(24 * 15)
+    assert _problem() is None

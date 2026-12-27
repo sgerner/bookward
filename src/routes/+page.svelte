@@ -5280,8 +5280,11 @@
       ),
     );
   });
+  // Custom order is the reader's own; its position controls need it unchanged.
   const orderedShortlistBooks = $derived(
-    librarrProblemsFirst(matchingShortlistBooks),
+    shortlistSort === "custom"
+      ? matchingShortlistBooks
+      : librarrProblemsFirst(matchingShortlistBooks),
   );
   // An edit can stop a book matching the filters. Keep it in place until its
   // details close, so the dialog does not vanish mid-edit.

@@ -406,6 +406,25 @@ describe("Shortlist time filters and saved views panel in Chromium", () => {
     });
   });
 
+  it("leaves a custom order as the reader arranged it", async () => {
+    await mountFresh();
+    await session.evaluate(`(() => {
+      const label = [...document.querySelectorAll("label")].find((el) =>
+        el.textContent.includes("Sort by for shortlist"));
+      const select = label.control ?? label.querySelector("select");
+      select.value = "custom";
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    })()`);
+    await waitForCondition(
+      'document.querySelector("[data-shortlist-reorder-bar]") !== null',
+      "custom order controls",
+    );
+    const positions = await session.evaluate<string[]>(
+      `[...document.querySelectorAll("[data-shortlist-position-input]")].map((el) => el.value)`,
+    );
+    expect(positions).toEqual(savedBooks.map((_, index) => `#${index + 1}`));
+  });
+
   it("filters by time on the shortlist and clears when the filter is hidden", async () => {
     await mountFresh();
     await addFilter("waiting");
