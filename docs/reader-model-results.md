@@ -13,6 +13,14 @@ It did not change the embedding model or use LLM predictions. Results
 apply to ordering a given pool. A live installation still needs good
 sources, accurate metadata and feedback from its readers.
 
+There is a tradeoff. In a [separate test of books people actually
+chose](judged-transfer.md#results), 3,696 Kindle readers had both a high
+and a lower rating. With subjects available, v6 put the high-rated book
+first in 57.79% of those comparisons on average, down from 58.20% for v5.
+The difference was smaller when the earlier books had no subjects.
+Finding more high-rated books in a large mixed pool and distinguishing
+favorites among likely choices are different tasks.
+
 ## Reading the results
 
 * **High** counts four- and five-star books and **low** counts one- and
