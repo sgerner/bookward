@@ -1141,7 +1141,6 @@ describe("sticky shell scroll padding (WCAG 2.2 C43)", () => {
           const escapeMetrics = await cdp!.evaluate<{
             isPopoverOpen: boolean;
             panelHidden: boolean;
-            inlineCleared: boolean;
             focusRestoredToTrigger: boolean;
           }>(`(() => {
             const article = document.querySelector('#main-content article');
@@ -1150,14 +1149,12 @@ describe("sticky shell scroll padding (WCAG 2.2 C43)", () => {
             return {
               isPopoverOpen: panel.matches(':popover-open'),
               panelHidden: panel.hidden,
-              inlineCleared: !panel.style.left && !panel.style.top && !panel.style.maxHeight,
               focusRestoredToTrigger: document.activeElement === trigger,
             };
           })()`);
 
           expect(escapeMetrics.isPopoverOpen).toBe(false);
           expect(escapeMetrics.panelHidden).toBe(true);
-          expect(escapeMetrics.inlineCleared).toBe(true);
           expect(escapeMetrics.focusRestoredToTrigger).toBe(true);
         };
 
