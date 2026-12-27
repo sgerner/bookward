@@ -10,6 +10,7 @@ from itertools import groupby, islice
 import json
 from pathlib import Path
 import random
+import re
 from typing import Any
 
 from evaluate_reader_ranking import (
@@ -162,7 +163,27 @@ def _eligible_reviews(path: Path, excluded: set[bytes]):
     return inventory, histories
 
 
-def _catalog(path: Path, wanted: set[str]) -> Catalog:
+_PAGE_FIELDS = frozenset({
+    "Print length", "Paperback", "Hardcover", "Mass Market Paperback", "Board book",
+    "Library Binding", "Spiral bound", "Perfect Paperback", "Flexibound",
+    "School & Library Binding", "Kindle Edition", "Trade Paperback",
+})
+_PAGE_COUNT = re.compile(r"([1-9][0-9]{0,4}) pages?")
+
+
+def _listed_pages(details: dict[str, Any]) -> int | None:
+    """Opt-in offline field. Multiple edition counts must agree exactly."""
+    sizes = {
+        int(match[1]) for key, value in details.items()
+        if key in _PAGE_FIELDS and isinstance(value, str) and (match := _PAGE_COUNT.fullmatch(value.strip()))
+    }
+    if len(sizes) != 1:
+        return None
+    pages = sizes.pop()
+    return pages if pages <= 10000 else None
+
+
+def _catalog(path: Path, wanted: set[str], *, with_page_counts: bool = False) -> Catalog:
     catalog = {}
     with gzip.open(path, "rb") as source:
         for line in source:
@@ -183,6 +204,8 @@ def _catalog(path: Path, wanted: set[str]) -> Catalog:
                 "description": " ".join(str(s) for s in item.get("description") or [])[:600],
                 "isbn13": isbn,
             }
+            if with_page_counts:
+                catalog[key]["page_count"] = _listed_pages(details)
     return catalog
 
 

@@ -109,6 +109,11 @@ reference, reader model, Open Library catalog and Seattle supplement.
 It skips direct community work matches. Seven to nine ratings keep
 the earlier weights because the extension missed two checks in Kindle.
 
+We also tested [a preference for page counts](length-results.md) with
+10–40 ratings. It recovered more highly rated choices but missed the
+accuracy criteria. Page counts remain useful for filters. The scorer
+keeps the existing length buckets in the library subject index.
+
 Catalog verification and later checks for missing book details can both
 supply an average from the verified provider. An older record may lack
 one until a matching check returns enough votes. Bookward makes no
