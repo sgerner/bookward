@@ -15,6 +15,14 @@ from .embeddings import (
 from .jobs import fenced_write_transaction
 
 
+def queued_score_job_id(con) -> str | None:
+    """Identify the pending continuation while a prior job may be running."""
+    pending = con.execute(
+        "SELECT id FROM jobs WHERE kind='score' AND status='queued' ORDER BY rowid DESC LIMIT 1"
+    ).fetchone()
+    return str(pending[0]) if pending else None
+
+
 def enqueue_followup_job(kind: str, connection=None) -> str:
     """Keep at most one queued continuation while a prior job may be running."""
 

@@ -411,6 +411,7 @@ from .scoring_batch_lineage import candidates_need_scoring_lineage_refresh
 from .rebuild_scheduling import (
     enqueue_followup_job,
     ensure_superseded_job_followup,
+    queued_score_job_id,
     schedule_eager_rescore_if_needed,
     schedule_embedding_rebuild_for_target_change,
     should_schedule_embedding_rebuild,
@@ -2219,8 +2220,8 @@ async def _score_all_for_current_settings() -> tuple[int, bool]:
             )
     except EmbeddingTargetSupersededError:
         return 0, True
-    await run_fenced_write_stage(_finish_current_scores)
-    return scored, False
+    followup = await run_fenced_write_stage(_finish_current_scores, scored)
+    return scored, bool(followup)
 
 
 def _quality_statuses() -> list[tuple[int, str]]:
@@ -2240,11 +2241,16 @@ def _set_scores_fresh(fresh: bool) -> None:
             source_fetch_state.mark_scores_stale(con)
 
 
-def _finish_current_scores() -> None:
+def _finish_current_scores(scored: int) -> str | None:
     # Source sync and explicit score jobs must both schedule any missing,
     # opted-in predictions. Leave the freshness marker unset on failure.
+    if not scored:
+        with connect() as con:
+            if followup := queued_score_job_id(con):
+                return followup
     queue_llm_scoring_if_needed()
     _set_scores_fresh(True)
+    return None
 
 
 def _queue_score_policy_upgrade() -> None:
@@ -2405,8 +2411,10 @@ async def handle_job(kind: str):
                 "skipped": "superseded_embedding_target",
                 "followup_job_id": followup_job_id,
             }
+        followup = await run_fenced_write_stage(_finish_current_scores, scored)
+        if followup:
+            return {"scored": 0, "digest_job_id": None, "followup_job_id": followup}
         digest_job_id = await run_fenced_write_stage(queue_digest_if_due)
-        await run_fenced_write_stage(_finish_current_scores)
         return {"scored": scored, "digest_job_id": digest_job_id}
     if kind == LLM_SCORING_JOB_KIND:
         return await refresh_llm_scores()

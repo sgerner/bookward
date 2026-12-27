@@ -60,6 +60,7 @@ from .ranking import (
     rank_candidates_with_profile,
 )
 from .read_profile import ReadProfile, prepare_read_profile
+from .rebuild_scheduling import queued_score_job_id
 from .read_dates import normalized_date_sql
 from .lexical import document, vectors_use_local_words, vectors_use_semantic_model
 from .tenancy import ProfileDeletedError
@@ -659,6 +660,7 @@ def _load_scoring_inputs_stage(*, expected_fence: EmbeddingTargetFence | None = 
             verify_embedding_target_fence(con, fence)
         quality_columns = _scoring_quality_columns(con)
         defer_return = candidate_defer_return_sql(con)
+        pending_score = queued_score_job_id(con)
     read_history = rows("SELECT * FROM reads ORDER BY id")
     reads = _filter_rated_reads(read_history)
     read_metadata_rows = rows(
@@ -927,6 +929,7 @@ def _load_scoring_inputs_stage(*, expected_fence: EmbeddingTargetFence | None = 
         to_read_lookup,
         currently_reading_lookup,
         original_inputs,
+        pending_score,
     )
 
 
@@ -1199,6 +1202,7 @@ def _persist_scores_stage(
     planned_written_ids: set[int],
     evidence_failed: bool,
     reference_availability=None,
+    pending_score=None,
     read_identity_history,
     reads,
     candidate_inputs_by_id,
@@ -1218,6 +1222,13 @@ def _persist_scores_stage(
         check_embedding_target=True,
     ) as con:
         changed = _changed_score_inputs(con, original_inputs, all_candidate_vectors, backend_name, model_name)
+        followup = queued_score_job_id(con)
+        if followup and followup != pending_score:
+            # History, shelf and source edits can invalidate the entire profile
+            # without touching a candidate. Keep the last published batch until
+            # the new job runs, but still discard obsolete vectors above.
+            LOGGER.info("Deferring score publication to a newer queued scoring job")
+            return 0
         if changed:
             LOGGER.info("Skipped %d candidates changed during scoring", len(changed))
         processed = len(original_inputs) - len(changed)
@@ -1401,6 +1412,7 @@ async def score_all(
         to_read_lookup,
         currently_reading_lookup,
         original_inputs,
+        pending_score,
     ) = loaded
     loaded = None
     await _checkpoint_stage()
@@ -1526,6 +1538,7 @@ async def score_all(
             reads=reads,
             candidate_inputs_by_id=candidate_inputs_by_id,
             original_inputs=original_inputs,
+            pending_score=pending_score,
             vectors_by_id=vectors_by_id,
             read_vectors=read_vectors,
             all_candidate_vectors=all_candidate_vectors,

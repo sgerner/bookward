@@ -216,6 +216,37 @@ def test_book_edits_during_embedding_cannot_inherit_scores_vectors_or_hidden_sta
         assert verify_scoring_batch_replay(batch)["matches_archived"]
 
 
+def test_history_edit_during_embedding_defers_publication_to_queued_rescore(database):
+    from afterword_engine.rebuild_scheduling import enqueue_followup_job
+
+    rated_id, _, _, eligible_id = _create_production_shape(database)
+    assert asyncio.run(score_all(embedder=_CachedEmbedder())) == 1
+    with transaction() as con:
+        prior = con.execute("SELECT score_batch_id FROM candidates WHERE id=?", (eligible_id,)).fetchone()[0]
+        added_id = _candidate(con, "Unscored Book", "S. Author")
+
+    class EditingEmbedder(_CachedEmbedder):
+        async def embed(self, texts):
+            with transaction() as con:
+                con.execute("UPDATE reads SET exclude_from_recommendations=1 WHERE id=?", (rated_id,))
+                enqueue_followup_job("score", connection=con)
+            return [[0.55, 0.45, 0.35] for _ in texts]
+
+    assert asyncio.run(score_all(embedder=EditingEmbedder())) == 0
+    with connect() as con:
+        assert con.execute("SELECT score_batch_id FROM candidates WHERE id=?", (eligible_id,)).fetchone()[0] == prior
+        assert con.execute("SELECT status FROM candidates WHERE id=?", (added_id,)).fetchone()[0] == "new"
+        assert con.execute("SELECT COUNT(*) FROM scoring_batches").fetchone()[0] == 1
+    # A job already queued at input capture is not a new invalidation.
+    assert asyncio.run(score_all(embedder=_CachedEmbedder())) == 2
+    with connect() as con:
+        current = con.execute("SELECT score_batch_id FROM candidates WHERE id=?", (eligible_id,)).fetchone()[0]
+        assert current and current != prior
+        batch = load_scoring_batch(con, current)
+        assert batch["decision"]["input_selection"]["rated_read_ids"] == []
+        assert verify_scoring_batch_replay(batch)["matches_archived"]
+
+
 def test_scoring_job_archives_and_replays_actual_scored_inputs(database):
     rated_id, unrated_id, excluded_id, eligible_id = _create_production_shape(database)
     assert asyncio.run(score_all(embedder=_CachedEmbedder())) == 1
