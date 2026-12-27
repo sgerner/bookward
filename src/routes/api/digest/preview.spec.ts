@@ -56,7 +56,7 @@ describe("GET /api/digest/preview", () => {
       filter_preset_missing: false,
       include_quote_resurface: false,
       resurfaced_quote: null,
-      include_deadlines: true,
+      include_deadlines: false,
       deadline_lookahead_days: 14,
       upcoming_deadlines: [],
       items: [

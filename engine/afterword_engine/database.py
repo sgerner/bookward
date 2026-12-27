@@ -3648,7 +3648,7 @@ DIGEST_SETTING_DEFAULTS = {
     "digest_maximum_books": "5",
     "digest_only_new": "1",
     "digest_include_quote_resurface": "0",
-    "digest_include_deadlines": "1",
+    "digest_include_deadlines": "0",
     "digest_deadline_lookahead_days": "14",
     "digest_app_url": "http://localhost:5173",
     "digest_discord_webhook_url": "",

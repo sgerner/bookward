@@ -2235,7 +2235,7 @@
   );
   const digestIncludeDeadlines = $derived(
     digestIncludeDeadlinesOverride ??
-      (digestSettings.include_deadlines ?? true),
+      Boolean(digestSettings.include_deadlines),
   );
   const digestDeadlineLookaheadDays = $derived(
     digestDeadlineLookaheadDaysOverride ??
@@ -2425,10 +2425,7 @@
                 note: String(body.resurfaced_quote.note ?? ""),
               }
             : null,
-        include_deadlines:
-          body?.include_deadlines === undefined
-            ? true
-            : Boolean(body.include_deadlines),
+        include_deadlines: Boolean(body?.include_deadlines),
         deadline_lookahead_days:
           typeof body?.deadline_lookahead_days === "number"
             ? body.deadline_lookahead_days
@@ -5799,7 +5796,7 @@
               <div class="relative flex min-w-0 items-center justify-between gap-4 text-sm font-medium text-surface-800-200">
                 <div class="min-w-0 flex-1">
                   <label id="digest-include-deadlines-label" for="digest-include-deadlines" class="block cursor-pointer text-surface-950-50 after:absolute after:inset-0 after:z-10 after:content-['']">Include upcoming deadlines</label>
-                  <p id="digest-include-deadlines-description" class="mt-1 text-xs font-normal text-surface-700-300">Include active loan due dates, ready library hold expirations, and snoozed books waking soon (plus any overdue items).</p>
+                  <p id="digest-include-deadlines-description" class="mt-1 text-xs font-normal text-surface-700-300">Include active loan due dates, ready library hold expirations, and snoozed books waking soon (plus any overdue items). Turning this on sends the names of people and libraries books are loaned to or from in every enabled digest channel.</p>
                 </div>
                 <SwitchControl
                   id="digest-include-deadlines"
@@ -6087,7 +6084,7 @@
                       {/if}
                       <strong class="font-medium text-surface-950-50">{deadline.title}</strong>{#if deadline.author}{" — "}{deadline.author}{/if}
                     </span>
-                    <span class="shrink-0 text-xs text-surface-700-300 tabular-nums">
+                    <span class="min-w-0 break-words text-xs text-surface-700-300 tabular-nums">
                       {digestDeadlineKindLabel(deadline)} · {deadline.date}{#if deadline.counterparty}{` · ${deadline.counterparty}`}{/if}
                     </span>
                   </li>

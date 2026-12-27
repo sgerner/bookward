@@ -95,21 +95,21 @@ describe("digest settings dirty guard and action controls", () => {
     const saved = baseSaved();
     const draft = {
       ...draftFromSaved(saved),
-      includeDeadlines: true,
+      includeDeadlines: false,
       deadlineLookaheadDays: "14",
     };
     expect(hasUnsavedDigestChanges(saved, draft)).toBe(false);
 
-    draft.includeDeadlines = false;
+    draft.includeDeadlines = true;
     expect(hasUnsavedDigestChanges(saved, draft)).toBe(true);
 
-    const savedDisabled = { ...saved, include_deadlines: false };
-    expect(hasUnsavedDigestChanges(savedDisabled, draft)).toBe(false);
+    const savedEnabled = { ...saved, include_deadlines: true };
+    expect(hasUnsavedDigestChanges(savedEnabled, draft)).toBe(false);
 
     draft.deadlineLookaheadDays = "21";
-    expect(hasUnsavedDigestChanges(savedDisabled, draft)).toBe(true);
+    expect(hasUnsavedDigestChanges(savedEnabled, draft)).toBe(true);
 
-    const savedWith21 = { ...savedDisabled, deadline_lookahead_days: 21 };
+    const savedWith21 = { ...savedEnabled, deadline_lookahead_days: 21 };
     expect(hasUnsavedDigestChanges(savedWith21, draft)).toBe(false);
   });
 
