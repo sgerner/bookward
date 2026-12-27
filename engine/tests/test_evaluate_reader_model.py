@@ -178,3 +178,28 @@ def test_extended_rejects_unsupported_combinations(monkeypatch, arguments):
     with pytest.raises(SystemExit) as exc:
         evaluation.main()
     assert exc.value.code == 2
+
+def test_matched_histories_separate_common_appeal_from_personalization():
+    trial, catalog, vectors = _data()
+    pool = trial.pool[:10]
+    trials = [Trial(trial.history, [(None, key, 4 if i < 8 else 1)], pool) for i, key in enumerate(pool)]
+    common = [pool[:8]] * 10
+    # Same eight universally popular books. All eight observed positives
+    # would be recovered, even if nobody saw their own recommendations.
+    summary = evaluation.matched_summary(trials, {"v5": common, "v6": common}, 50, 10)
+    assert summary["v6"]["hits"]["v6_own"] == pytest.approx(0.8)
+    assert summary["v6"]["hits"]["vs_v6_other"]["delta"] == 0
+    assert summary["difference"]["hits"]["vs_v5_gain"]["ci95"] == [0, 0]
+    rotating = [(pool[i:] + pool[:i])[:8] for i in range(10)]
+    changed = evaluation.matched_summary(trials, {"v5": common, "v6": rotating}, 50, 10)
+    assert changed["v6"]["judged"]["v6_own"] == 1
+    assert changed["v6"]["judged"]["v6_other"] == pytest.approx(7 / 9)
+    assert changed["difference"]["hits"]["vs_v5_gain"]["delta"] == pytest.approx(0.8 * 2 / 9)
+    assert changed["difference"]["low"]["vs_v5_gain"]["delta"] == pytest.approx(0.2 * 2 / 9)
+    result = evaluation.compare(trials, catalog, vectors, vectors, local=True, matched=True, block_size=10, bootstrap=20)
+    for policy in ("v5", "v6"):
+        assert result["matched"][policy]["hits"][policy + "_own"] == result["metrics"]["hits"][policy]
+    with pytest.raises(ValueError, match="shared pool"):
+        evaluation.matched_summary(trials[:-1] + trials[:1], {"v5": common, "v6": common}, 50, 10)
+    with pytest.raises(ValueError, match="distinct pool"):
+        evaluation.matched_summary(trials, {"v5": common, "v6": [[pool[0]] * 8] * 10}, 50, 10)

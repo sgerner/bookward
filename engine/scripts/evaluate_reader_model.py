@@ -30,6 +30,7 @@ from evaluate_historical_ratings import _auc
 from evaluate_reader_ranking import _mixed_pool, _shuffle_ratings, _vectors, summarize
 from goodbooks_data import TOPICS
 from reader_model_data import LIGHT_BLOCK, PHASES, Trial, bookcrossing_trials, goodbooks_trials, light_trials, review_trials
+from recent_reader_data import BLOCK as RECENT_BLOCK, recent_trials
 
 
 def alternate_inventory(trials, catalog, inventory):
@@ -194,9 +195,54 @@ def _extended_summary(records, bootstrap, arms, block_size):
     return result
 
 
+def matched_summary(trials, heads, bootstrap, block_size):
+    """Contrast each reviewer's slate with every other history for the same books."""
+    if block_size < 2 or not trials or len(trials) % block_size:
+        raise ValueError("Expected complete matched groups")
+    policies = ("v5", "v6")
+    if any(len(heads[name]) != len(trials) for name in policies):
+        raise ValueError("Missing matched slates")
+    rows = []
+    for offset in range(0, len(trials), block_size):
+        group = trials[offset:offset + block_size]
+        pool = group[0].pool
+        if (
+            len(pool) != block_size or len(set(pool)) != block_size
+            or any(t.pool != pool or len(t.target) != 1 for t in group)
+            or {t.target[0][1] for t in group} != set(pool)
+        ):
+            raise ValueError("Each candidate must be the single target of one reader in the shared pool")
+        totals = {}
+        for name in policies:
+            slates = heads[name][offset:offset + block_size]
+            if any(len(s) != 8 or len(set(s)) != 8 or not set(s) <= set(pool) for s in slates):
+                raise ValueError("Matched slates must contain eight distinct pool items")
+            totals[name] = Counter(k for slate in slates for k in slate)
+        for index, trial in enumerate(group, offset):
+            _, key, stars = trial.target[0]
+            record = {}
+            for name in policies:
+                own = int(key in heads[name][index])
+                other = (totals[name][key] - own) / (block_size - 1)
+                for kind, weight in (("own", own), ("other", other), ("gain", own - other)):
+                    record[f"{name}_{kind}"] = {
+                        "judged": weight,
+                        "hits": weight * (stars >= 4),
+                        "low": weight * (stars <= 2),
+                        "net_hits": weight * ((stars >= 4) - (stars <= 2)),
+                    }
+            rows.append(record)
+    return {
+        **{name: summarize(rows, bootstrap, (f"{name}_other", f"{name}_own"), block_size=block_size)
+           for name in policies},
+        "difference": summarize(rows, bootstrap, ("v5_gain", "v6_gain"), block_size=block_size),
+    }
+
+
 def compare(
     trials, catalog, reads, queries, *, local, bootstrap=2000, subjects=True,
     controls=False, cold=False, reference_percent=100, block_size=1, extended_judgments=False,
+    matched=False,
 ):
     reference, model, metadata = load_book_reference(), load_reader_model(), load_open_catalog()
     if not trials or reference is None or model is None or metadata is None or metadata.library is None:
@@ -210,6 +256,7 @@ def compare(
     no_library = replace(metadata, library=None)
     no_inference = replace(metadata, library=replace(metadata.library, cue_keys=metadata.library.cue_keys[:0]))
     records, slices = [], defaultdict(list)
+    heads = {"v5": [], "v6": []}
     extended_records = []
     additions = {"ratings": 0, "readers": 0, "high": 0, "low": 0}
     rng = random.Random(8181)
@@ -294,6 +341,8 @@ def compare(
         for name, scored in arms.items():
             ordered = sorted(scored, key=lambda r: -r["score"])
             slate, _ = diversify_discovery_slate(ordered, vectors)
+            if matched and name in heads:
+                heads[name].append([trial.pool[r["id"] - 1] for r in slate[:8]])
             record[name] = _measures(slate, scored, ratings, new, outside)
             if extended_judgments:
                 extended_record[name] = _measures(slate, scored, extended_ratings, new, outside)
@@ -334,6 +383,8 @@ def compare(
         "among_judged": judged_rates(records, bootstrap, names, block_size=block_size),
         "slices": {key: summarize(group, 0, ("v5", "v6")) for key, group in slices.items()},
     }
+    if matched:
+        report["matched"] = matched_summary(trials, heads, bootstrap, block_size)
     if controls:
         report["interest_slate"] = summarize(records, bootstrap, ("v6", "coverage"), block_size=block_size)
         report["vector_interest_slate"] = summarize(records, bootstrap, ("v6", "vector_coverage"), block_size=block_size)
@@ -371,7 +422,7 @@ def main():
         "--reference-percent", type=int, choices=(25, 50, 75, 100), default=100,
         help="Diagnostic fraction of exact work lookups retained, keeping author averages",
     )
-    parser.add_argument("--inventory", choices=("mixed", "topics", "large", "contemporary"), default="mixed")
+    parser.add_argument("--inventory", choices=("mixed", "topics", "large", "contemporary", "recent"), default="mixed")
     parser.add_argument("--no-read-subjects", action="store_true")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--qwen", action="store_true", help="Use the pinned local Ollama embedding model")
@@ -380,11 +431,20 @@ def main():
     if args.readers < 0 or args.bootstrap < 0:
         parser.error("Reader and bootstrap counts must be nonnegative")
     if args.extended_judgments and (
-        args.dataset == "bookcrossing" or args.inventory in ("topics", "large")
+        args.dataset == "bookcrossing" or args.inventory in ("topics", "large", "recent")
         or (args.dataset == "goodbooks" and args.history not in (None, 25))
     ):
         parser.error("Extended judgments require Goodbooks mixed or Amazon mixed/contemporary pools")
-    if args.dataset == "goodbooks":
+    sampling = {}
+    block_size = 1
+    if args.inventory == "recent":
+        if args.dataset not in ("books", "kindle") or args.history not in (None, 5) or args.readers % RECENT_BLOCK:
+            parser.error("Recent Books and Kindle pools use five reviews and complete groups of 40")
+        block_size = RECENT_BLOCK
+        trials, catalog, sampling = recent_trials(
+            args.directory, args.phase, kindle=args.dataset == "kindle", limit=args.readers,
+        )
+    elif args.dataset == "goodbooks":
         if args.inventory == "contemporary":
             parser.error("Contemporary pools require Amazon Books or Kindle")
         trials, catalog = goodbooks_trials(
@@ -398,6 +458,7 @@ def main():
             parser.error("Book-Crossing repeats the v5 test with 25 prior ratings and mixed pools")
         trials, catalog = bookcrossing_trials(args.directory, limit=args.readers)
     elif args.inventory == "contemporary":
+        block_size = LIGHT_BLOCK
         if args.history not in (None, 5) or args.readers % LIGHT_BLOCK:
             parser.error("Contemporary pools use five reviews and complete blocks of 80 readers")
         trials, catalog = light_trials(args.directory, args.phase, kindle=args.dataset == "kindle", limit=args.readers,
@@ -426,7 +487,7 @@ def main():
             trials, catalog, reads, queries, local=isinstance(model, LocalHashingEmbedder),
             bootstrap=args.bootstrap, subjects=not args.no_read_subjects, controls=args.controls, cold=args.cold,
             reference_percent=args.reference_percent,
-            block_size=LIGHT_BLOCK if args.inventory == "contemporary" else 1,
+            block_size=block_size, matched=args.inventory == "recent",
             extended_judgments=args.extended_judgments,
         )
     print(json.dumps({
@@ -438,7 +499,7 @@ def main():
         "inventory": args.inventory, "cold": args.cold, "reference_percent": 0 if args.cold else args.reference_percent,
         "reference": REFERENCE_SHA256, "reader_model": MODEL_SHA256, "catalog": CATALOG_SHA256,
         "library_subjects": SUBJECTS_SHA256,
-        **result,
+        **({"sampling": sampling} if sampling else {}), **result,
     }, indent=2, allow_nan=False))
 
 
