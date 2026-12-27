@@ -1614,7 +1614,7 @@ def test_ten_book_batch_rate_limit_circuit_breaker_sends_single_probe_per_provid
     assert len(captured_traces) == 10
     for item in stored_rows:
         assert item["quality_status"] == "quarantine"
-        assert item["metadata_retry_status"] == "google_books_paused"
+        assert item["metadata_retry_status"] == "google_books_rate_limited"
         flags = set(json.loads(item["flags_json"]))
         assert {"catalog_provider_unavailable", "catalog_provider_rate_limited"} <= flags
         assert secret_key not in item["flags_json"]
@@ -1625,7 +1625,7 @@ def test_ten_book_batch_rate_limit_circuit_breaker_sends_single_probe_per_provid
         assert secret_key not in json.dumps(trace)
         statuses = {entry["provider"]: entry["status"] for entry in trace}
         assert statuses["openlibrary"] in {"rate_limited", "rate_limited_cached"}
-        assert statuses["google_books"] == "quota_paused"
+        assert statuses["google_books"] == "rate_limit_paused"
         if statuses["openlibrary"] == "rate_limited":
             saw_initial_ol_probe = True
     assert saw_initial_ol_probe is True
