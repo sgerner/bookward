@@ -37,6 +37,28 @@ def test_fresh_readers_cannot_be_members_of_previous_raw_groups():
         study.collect(Path("never-read"), ("unknown",))
 
 
+def test_books_uses_disjoint_review_counts_and_keeps_calendar_days_intact():
+    assert study.books_events(_events(24, 0, 0, 0, 24)) is None
+    assert study.books_events(_events(25, 0, 0, 0, 24)) is None
+    first = _events(26, 0, 0, 0, 23)
+    eligible = study.books_events(first)
+    assert eligible is not None and eligible == study.books_events(first[::-1])
+    rows, catalog = [], {}
+    for reader in range(study.BLOCK):
+        events = []
+        for i in range(49):
+            key = f"book{reader}_{i}"
+            catalog[key] = {"title": f"Journey {key}", "author": f"Author {key}"}
+            day = 24 if i == 25 else i
+            events.append((study.EARLY + day * study.DAY_MS + i, key, 4))
+        rows.append((study.reader_key(str(reader)), events))
+    trials, counts = study.prepare(rows, catalog, "books")
+    assert counts["trials"] == study.BLOCK
+    for trial in trials:
+        assert len(trial.history) == 26 and len(trial.target) == 23
+        assert trial.history[-1][0] // study.DAY_MS < min(e[0] for e in trial.target) // study.DAY_MS
+
+
 def test_group_sampling_and_metrics_do_not_depend_on_missing_ratings():
     group, catalog = [], {}
     for reader in range(study.BLOCK + 1):

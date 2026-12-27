@@ -1,4 +1,4 @@
-"""Compare discovery and preference calibration on reader-disjoint Kindle histories."""
+"""Compare discovery and preference calibration on reader-disjoint Kindle and Books histories."""
 from __future__ import annotations
 
 import argparse
@@ -25,27 +25,34 @@ from afterword_engine.read_profile import prepare_read_profile
 from afterword_engine.reader_model import MODEL_SHA256, load_reader_model
 from evaluate_long_discovery import V5_CUTOFF
 from evaluate_reader_model import _check_rows, _extended_summary, _measures, judged_rates
-from evaluate_reader_ranking import _distinct_works, _mixed_pool, _vectors, amazon_phase
+from evaluate_reader_ranking import AMAZON_DIGESTS, DAY_MS, _distinct_works, _mixed_pool, _vectors, amazon_phase
 from goodbooks_data import reader_key
 from reader_model_data import (
-    AMAZON_UNFILTERED, CUTOFF, KINDLE, PHASES, REVIEW_DIGESTS, Trial, _catalog, _groups, _review_metadata,
+    AMAZON_UNFILTERED, CUTOFF, KINDLE, KINDLE_METADATA, PHASES, REVIEW_DIGESTS, Trial, _catalog, _groups,
+    _review_metadata,
 )
 
 START = int(datetime(2021, 1, 1, tzinfo=UTC).timestamp() * 1000)
 EARLY = int(datetime(2017, 1, 1, tzinfo=UTC).timestamp() * 1000)
+BOOKS_CUTOFF = int(datetime(2018, 1, 1, tzinfo=UTC).timestamp() * 1000)
 CUTS = {"earlier": EARLY, "recent": START, "active": V5_CUTOFF}
 BLOCK = 16
 SEED = 2612
+
+
+def _events(records):
+    events = []
+    for record in records:
+        _, key, rating, time = record.split(b",")
+        events.append((int(time), key.decode("ascii"), int(float(rating))))
+    return events
 
 
 def cohort(records, inventory):
     """Use raw event counts to exclude every previously eligible evaluation account."""
     if len(records) < 49:
         return None
-    events = []
-    for record in records:
-        _, key, rating, time = record.split(b",")
-        events.append((int(time), key.decode("ascii"), int(float(rating))))
+    events = _events(records)
     # The old Kindle test required 24 post-2021 titles reviewed in 2021.
     # Even BEFORE deduplication these readers do not reach that count.
     n22 = sum(t >= V5_CUTOFF for t, _, _ in events)
@@ -67,10 +74,32 @@ def cohort(records, inventory):
     return population, sorted(events, key=lambda e: (e[0], reader_key(e[1])))
 
 
-def collect(directory, phases):
+def books_events(records):
+    """Previous unfiltered Books tests required at least 24 events from 2018 onward."""
+    if len(records) < 49:
+        return None
+    events = _events(records)
+    if sum(t >= BOOKS_CUTOFF for t, _, _ in events) >= 24:
+        return None
+    return sorted(events, key=lambda e: (e[0], reader_key(e[1])))
+
+
+def collect(directory, phases, *, books=False):
     if not phases or not set(phases) <= set(PHASES):
         raise ValueError("Invalid partition")
-    metadata = _review_metadata(directory, True)
+    metadata = _review_metadata(directory, not books)
+    if books:
+        previous = {reader for reader, rows in _groups(directory / "Books.csv.gz") if len(rows) >= 49}
+        histories = {(phase, "books"): [] for phase in phases}
+        for reader, records in _groups(directory / AMAZON_UNFILTERED):
+            if reader in previous or len(records) < 49:
+                continue
+            identifier = reader.decode("ascii")
+            phase = amazon_phase(identifier)
+            if phase in phases and (events := books_events(records)):
+                histories[phase, "books"].append((reader_key(identifier), events))
+        wanted = {k for group in histories.values() for _, events in group for _, k, _ in events}
+        return histories, _catalog(metadata, wanted)
     previous = set()
     for name in ("Books.csv.gz", AMAZON_UNFILTERED):
         previous.update(reader for reader, rows in _groups(directory / name) if len(rows) >= 49)
@@ -95,12 +124,20 @@ def collect(directory, phases):
 
 def prepare(group, catalog, name):
     """Match the candidate inventory to nearby review dates in disjoint reader blocks."""
-    date = CUTS[name]
     eligible = []
     for identifier, events in group:
         distinct = _distinct_works(events, catalog)
-        history = [e for e in distinct if e[0] < date]
-        future = [e for e in distinct if e[0] >= date]
+        if name == "books":
+            # Keep all earlier reviews, with up to 24 later choices. If a
+            # day spans the split, move the whole day into the history.
+            split = max(25, len(distinct) - 24)
+            while split < len(distinct) and distinct[split][0] // DAY_MS == distinct[split - 1][0] // DAY_MS:
+                split += 1
+            history, future = distinct[:split], distinct[split:]
+        else:
+            date = CUTS[name]
+            history = [e for e in distinct if e[0] < date]
+            future = [e for e in distinct if e[0] >= date]
         if len(history) < 25 or len(future) < 8:
             continue
         eligible.append((future[0][0], identifier, history, future))
@@ -216,6 +253,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
     parser.add_argument("--phase", choices=PHASES, required=True)
+    parser.add_argument("--books", action="store_true", help="Use a separate unfiltered Books transfer sample")
     parser.add_argument("--no-read-subjects", action="store_true")
     parser.add_argument("--bootstrap", type=int, default=2000)
     parser.add_argument("--max-blocks", type=int, default=0, help="Sample up to this many blocks per cohort")
@@ -233,18 +271,22 @@ def main():
         from fastembed import TextEmbedding
         name = "BAAI/bge-small-en-v1.5"
         embedder = TextEmbedding(model_name=name, cache_dir=str(args.bge_cache), local_files_only=True, threads=2)
-    inputs, catalog = collect(args.directory, (args.phase,))
+    inputs, catalog = collect(args.directory, (args.phase,), books=args.books)
     groups, combined, totals = {}, [], Counter()
-    for key in CUTS:
+    for key in (("books",) if args.books else CUTS):
         trials, counts = prepare(inputs[args.phase, key], catalog, key)
         trials = sample_blocks(trials, args.max_blocks)
         records, coverage = evaluate(trials, catalog, subjects=not args.no_read_subjects, embedder=embedder)
         groups[key] = {"sampling": counts, **summarize_groups(records, coverage, args.bootstrap)}
         combined.extend(records)
         totals.update(coverage)
+    digests = dict(REVIEW_DIGESTS)
+    if args.books:
+        del digests[KINDLE_METADATA]
+        digests["meta_Books.jsonl.gz"] = AMAZON_DIGESTS["meta_Books.jsonl.gz"]
     print(json.dumps({
         "phase": args.phase, "embedding": name, "history_subjects": not args.no_read_subjects,
-        "seed": SEED, "max_blocks": args.max_blocks, "source_sha256": REVIEW_DIGESTS,
+        "seed": SEED, "max_blocks": args.max_blocks, "source_sha256": digests,
         "reference": REFERENCE_SHA256,
         "reader_model": MODEL_SHA256, "catalog": CATALOG_SHA256, "library_subjects": SUBJECTS_SHA256,
         "groups": groups, "pooled": summarize_groups(combined, totals, args.bootstrap),

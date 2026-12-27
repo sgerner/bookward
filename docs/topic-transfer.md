@@ -15,9 +15,10 @@ variety policy, and use no LLM or publication-era adjustment.
 
 For books outside the exact community matches and histories over ten,
 partly replace broad positive support with evidence from **the same earlier
-book**. Require both a distinctive title word and a shared topic drawn
-directly from the two sets of catalog labels. Exclude the candidate's own
-history entries. Each earlier match contributes one or two shared words
+book**. Require both a shared title term and a shared topic drawn
+directly from the two sets of catalog labels. A title or subtitle can
+repeat a genre name such as “cozy mystery”, so these signals can overlap.
+Exclude the candidate's own history entries. Each earlier match contributes one or two shared words
 times its rating direction. Normalize by total word support plus 0.2, scale
 by four, and discount positive matches for known authors to 40%. Keep the
 stronger warning if both signals are negative. Also add twelve times the
@@ -89,7 +90,9 @@ the first three results after restricting the pool to observed targets.
   high or below −0.01 for AUC, or its low lower limit exceeds +0.02.
 * Repeat with history subjects hidden. Veto an overall clear loss of
   favorites or an increase in lows above +0.01 supported by the entire
-  interval. Keep the same rule across readers. Never use the controls
+  interval. Without direct history subjects only the extra author
+  adjustment can fire. This is a check for incomplete metadata.
+  Keep the same rule across readers. Never use the controls
   to retune the weights or select accounts.
 * Use 2,000 paired bootstrap draws of whole blocks, seed 2612. Omit a
   reader only for metrics undefined on that reader. Intervals condition
@@ -103,7 +106,10 @@ the semantic default.
 
 ## Reproduce
 
-Use the Amazon data directory described in the [reader study](reader-model-study.md).
+Use revision `085691e0` and the Amazon data directory described in the
+[reader study](reader-model-study.md). Check validation before opening test
+results. The script reports paired effects and leaves the decision to the
+reader.
 Run each phase separately. Add `--no-read-subjects` to hide history tags.
 For semantic checks add `--max-blocks 16` and either
 `--bge-cache "$BGE_CACHE"` or `--local-qwen`.
@@ -112,3 +118,29 @@ For semantic checks add `--max-blocks 16` and either
 uv run --project engine --locked python engine/scripts/evaluate_topic_transfer.py \
   "$AMAZON_DIR" --phase validation
 ```
+
+## Additional check outside Kindle
+
+While the locked Kindle test was running, we specified a separate transfer
+check on **Books**, with the same weights, metrics, 32 alternatives and
+block bootstrap. It cannot overturn a failed adoption criterion. A clear
+loss of high hits or gain of more than 0.01 low hits across Books, supported
+by the full respective interval, is a reason to hold a change even if
+Kindle passes. Report both complete and hidden history subjects. Measure
+the new and original reader models against v5 as well.
+
+Use `--books` in the command above on a revision with the additional data
+loader. Take all eligible readers in the test partition once. The
+development and validation partitions are checks on the same procedure.
+Require at least 49 unfiltered Books reviews, fewer than 49 filtered Books
+reviews and fewer than 24 unfiltered reviews from 2018 on. Previous
+unfiltered Books comparisons required 24 targets from 2018 on. The Kindle
+and shorter-history evaluations excluded readers with 49 Books reviews.
+
+Use a reader-specific date boundary for this group because their active
+years vary widely. Keep up to the last 24 distinct works for outcomes,
+retaining at least 25 earlier works for history. Move a UTC day crossing
+the boundary entirely into history. Require eight remaining targets and
+match blocks by first target date, as in the Kindle design. This sample
+deliberately includes older reviews. The retrospective references and
+metadata are especially important limitations here.
