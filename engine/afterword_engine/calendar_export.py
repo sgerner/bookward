@@ -10,6 +10,9 @@ from datetime import UTC, date, datetime, timedelta
 from typing import Any
 from urllib.parse import urlsplit
 
+from .identity import ReadIdentityIndex, book_row_exact_and_prefix_match_keys
+from .ingestion import read_identity_rows_with_current_verified_work_ids
+from .quality import _projected_verified_identity_row, with_read_candidate_isbns
 from .recommendation_filters import _parse_release_date_sort_parts
 
 UPCOMING_CALENDAR_PRODID = "-//Bookward//Upcoming Releases//EN"
@@ -432,8 +435,25 @@ def fetch_active_hold_pickup_rows(con: sqlite3.Connection) -> list[dict[str, Any
     return [dict(row) for row in rows]
 
 
+def _read_index(con: sqlite3.Connection) -> ReadIdentityIndex:
+    reads = [dict(row) for row in con.execute("SELECT * FROM reads")]
+    metadata = [
+        dict(row)
+        for row in con.execute(
+            "SELECT read_id,verified_work_id,identity_provider,identity_provider_id,"
+            "identity_hash FROM read_metadata WHERE verified_work_id!=''"
+        )
+    ]
+    return with_read_candidate_isbns(
+        ReadIdentityIndex.from_reads(
+            read_identity_rows_with_current_verified_work_ids(reads, metadata)
+        ),
+        con,
+    )
+
+
 def fetch_pending_deferral_rows(con: sqlite3.Connection) -> list[dict[str, Any]]:
-    """Query snoozed candidates (status='maybe_later' and defer_until IS NOT NULL)."""
+    """Query snoozed candidates, leaving out books read since (as Waiting does)."""
     if not _table_exists(con, "candidates"):
         return []
     rows = con.execute(
@@ -446,15 +466,37 @@ def fetch_pending_deferral_rows(con: sqlite3.Connection) -> list[dict[str, Any]]
             c.defer_reason,
             c.defer_return_status,
             COALESCE(NULLIF(TRIM(c.source_url), ''), '') AS source_url,
-            COALESCE(c.description, '') AS description
+            COALESCE(c.description, '') AS description,
+            c.isbn13,
+            c.isbn10,
+            q.openlibrary_work_id AS quality_openlibrary_work_id,
+            q.work_id AS quality_work_id,
+            q.provider AS quality_provider,
+            q.provider_id AS quality_provider_id,
+            q.isbn13 AS quality_isbn13,
+            q.isbn10 AS quality_isbn10,
+            COALESCE(q.isbn_verified, 0) AS quality_isbn_verified,
+            COALESCE(q.flags_json, '[]') AS flags_json,
+            q.quality_status AS quality_status
         FROM candidates c
+        LEFT JOIN candidate_quality q ON q.candidate_id = c.id
         WHERE c.status = 'maybe_later'
           AND c.defer_until IS NOT NULL
           AND TRIM(c.defer_until) != ''
         ORDER BY c.defer_until ASC, c.id ASC
         """
     ).fetchall()
-    return [dict(row) for row in rows]
+    if not rows:
+        return []
+    read_index = _read_index(con)
+    return [
+        item
+        for item in map(dict, rows)
+        if not read_index.matches(
+            projected := _projected_verified_identity_row(item),
+            candidate_keys=book_row_exact_and_prefix_match_keys(projected),
+        )
+    ]
 
 
 def _build_loan_description(item: Mapping[str, Any], due_day: date) -> str:

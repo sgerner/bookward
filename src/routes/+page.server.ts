@@ -946,7 +946,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
         maximum_books: 5,
         only_new: true,
         include_quote_resurface: false,
-        include_deadlines: true,
+        include_deadlines: false,
         deadline_lookahead_days: 14,
         app_url: url.origin,
         discord_webhook_set: false,

@@ -188,7 +188,7 @@ def digest_config(values: dict | None = None) -> dict:
             values.get("digest_include_quote_resurface"), False
         ),
         "include_deadlines": _bool(
-            values.get("digest_include_deadlines"), True
+            values.get("digest_include_deadlines"), False
         ),
         "deadline_lookahead_days": _int(
             values.get("digest_deadline_lookahead_days"), 14, 1, 90
@@ -1109,7 +1109,7 @@ def _upcoming_deadlines(
     *,
     today: date | None = None,
 ) -> list[dict]:
-    if not config.get("include_deadlines", True):
+    if not config.get("include_deadlines"):
         return []
     reference_day = today or _digest_today(config)
     lookahead_days = _int(config.get("deadline_lookahead_days"), 14, 1, 90)

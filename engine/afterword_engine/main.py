@@ -4760,7 +4760,7 @@ class DigestSettingsIn(BaseModel):
     maximum_books: int = Field(default=5, ge=1, le=20)
     only_new: bool = True
     include_quote_resurface: bool = False
-    include_deadlines: bool = True
+    include_deadlines: bool = False
     deadline_lookahead_days: int = Field(default=14, ge=1, le=90)
     filter_preset_id: str | None = Field(default=None, max_length=MAX_FILTER_PRESET_ID_LENGTH)
     app_url: str | None = None
@@ -26900,7 +26900,7 @@ def _save_digest_settings(updates: dict):
             "1" if merged.get("include_quote_resurface") else "0"
         ),
         "digest_include_deadlines": (
-            "1" if merged.get("include_deadlines", True) else "0"
+            "1" if merged.get("include_deadlines") else "0"
         ),
         "digest_deadline_lookahead_days": str(
             merged.get("deadline_lookahead_days", 14)

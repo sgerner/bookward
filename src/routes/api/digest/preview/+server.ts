@@ -145,10 +145,7 @@ export const GET: RequestHandler = async () => {
     const resurfacedQuote = includeQuoteResurface
       ? projectResurfacedQuote(preview.resurfaced_quote)
       : null;
-    const includeDeadlines =
-      preview.include_deadlines === undefined
-        ? true
-        : Boolean(preview.include_deadlines);
+    const includeDeadlines = Boolean(preview.include_deadlines);
     const deadlineLookaheadDays =
       typeof preview.deadline_lookahead_days === "number" &&
       Number.isFinite(preview.deadline_lookahead_days)

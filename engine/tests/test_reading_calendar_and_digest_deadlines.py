@@ -352,7 +352,8 @@ def test_digest_preview_deadlines_sorting_lookahead_and_opt_out(calendar_db) -> 
             ("Waking Soon", "Author Three", "waking-soon::author-three", _day(7)),
         )
 
-    preview = digest.digest_preview({})
+    on = {"digest_include_deadlines": "1"}
+    preview = digest.digest_preview(on)
     assert preview["include_deadlines"] is True
     assert preview["deadline_lookahead_days"] == 14
     deadlines = preview["upcoming_deadlines"]
@@ -368,12 +369,12 @@ def test_digest_preview_deadlines_sorting_lookahead_and_opt_out(calendar_db) -> 
     assert deadlines[2]["kind"] == "deferral_wakeup"
 
     # Larger lookahead includes the +30 day loan
-    wider = digest.digest_preview({"digest_deadline_lookahead_days": "45"})
+    wider = digest.digest_preview({**on, "digest_deadline_lookahead_days": "45"})
     assert len(wider["upcoming_deadlines"]) == 4
     assert wider["upcoming_deadlines"][-1]["title"] == "Far Future Loan"
 
-    # Opt-out hides deadlines
-    disabled = digest.digest_preview({"digest_include_deadlines": "0"})
+    # Off by default
+    disabled = digest.digest_preview({})
     assert disabled["include_deadlines"] is False
     assert disabled["upcoming_deadlines"] == []
 
@@ -477,6 +478,7 @@ def test_send_digest_delivers_deadline_only_and_skips_when_both_empty(
     monkeypatch.setattr(digest, "_send_webhook", fake_webhook)
 
     values = {
+        "digest_include_deadlines": "1",
         "digest_channels": "email,discord,webhook",
         "digest_minimum_score": "99",
         "digest_email_to": "reader@example.com",
@@ -564,6 +566,7 @@ def test_retry_of_deadline_only_digest_does_not_pick_up_new_books(
             (read_id, _day(-1), _day(3)),
         )
     values = {
+        "digest_include_deadlines": "1",
         "digest_channels": "email,discord",
         "digest_email_to": "reader@example.com",
         "digest_discord_webhook_url": "https://discord.com/api/webhooks/1/tok",
@@ -582,3 +585,58 @@ def test_retry_of_deadline_only_digest_does_not_pick_up_new_books(
     assert retried["status"] == "sent"
     assert retried["items"] == 0
     assert "Late Arrival" not in discord[1]
+
+
+@pytest.mark.parametrize("automatic", [False, True])
+def test_default_digest_with_overdue_loan_and_no_new_books_sends_nothing(
+    calendar_db, monkeypatch: pytest.MonkeyPatch, automatic: bool
+) -> None:
+    async def unexpected(*_args):
+        raise AssertionError("nothing should be sent")
+
+    for name in ("_send_email", "_send_discord", "_send_webhook"):
+        monkeypatch.setattr(digest, name, unexpected)
+    with transaction() as con:
+        read_id = con.execute(
+            "INSERT INTO reads (title, author, source) VALUES ('Late', 'A', 'manual')"
+        ).lastrowid
+        con.execute(
+            "INSERT INTO book_loans (read_id, direction, counterparty, loaned_at, due_at) "
+            "VALUES (?, 'borrowed', 'Library', ?, ?)",
+            (read_id, _day(-30), _day(-9)),
+        )
+    values = {
+        "digest_channels": "email,discord,webhook",
+        "digest_email_to": "reader@example.com",
+        "digest_discord_webhook_url": "https://discord.com/api/webhooks/1/tok",
+        "digest_webhook_url": "https://hooks.example.com/bookward",
+    }
+
+    result = asyncio.run(digest.send_digest(values, automatic=automatic))
+
+    assert result["status"] == "skipped"
+    assert result["reason"] == "no_new_recommendations"
+    assert row("SELECT 1 FROM notification_deliveries") is None
+
+
+def test_snoozed_book_read_since_is_left_out_of_calendar_and_digest(calendar_db) -> None:
+    with transaction() as con:
+        for title in ("Read Since", "Still Waiting"):
+            con.execute(
+                "INSERT INTO candidates (title, author, normalized_key, status, defer_until, "
+                "defer_reason, defer_return_status) "
+                "VALUES (?, 'Author', ?, 'maybe_later', ?, 'date', 'recommended')",
+                (title, f"{title.lower()}::author", _day(5)),
+            )
+        con.execute(
+            "INSERT INTO reads (title, author, source) VALUES ('Read Since', 'Author', 'manual')"
+        )
+
+    preview = digest.digest_preview({"digest_include_deadlines": "1"})
+    assert [d["title"] for d in preview["upcoming_deadlines"]] == ["Still Waiting"]
+    with TestClient(app) as client:
+        calendar = client.get(
+            "/api/export/reading-calendar.ics", headers=authenticated_headers()
+        ).text
+    assert "Still Waiting" in calendar
+    assert "Read Since" not in calendar

@@ -153,7 +153,7 @@ export function hasUnsavedDigestChanges(
   }
   if (
     draft.includeDeadlines !== undefined &&
-    Boolean(draft.includeDeadlines) !== (saved.include_deadlines ?? true)
+    Boolean(draft.includeDeadlines) !== Boolean(saved.include_deadlines)
   ) {
     return true;
   }
