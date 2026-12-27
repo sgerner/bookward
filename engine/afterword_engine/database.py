@@ -216,6 +216,7 @@ BOOK_QUOTES_SPACED_REPETITION_MIGRATION_VERSION = 92
 DEFERRAL_DATES_MIGRATION_VERSION = 93
 CALIBRE_DB_EPUB_SHELF_SOURCES_MIGRATION_VERSION = 94
 DATED_SNOOZE_MIGRATION_VERSION = 95
+LIBRARR_DELIVERY_MIGRATION_VERSION = 96
 CALIBRE_DB_EPUB_SHELF_SOURCES_MIGRATION_MARKER = (
     "-- DYNAMIC_CALIBRE_DB_EPUB_SHELF_SOURCES_V94"
 )
@@ -3465,6 +3466,18 @@ MIGRATIONS = [
         SET previous_defer_until=date('now', '+3 months'), previous_defer_reason='date',
             previous_defer_return_status='recommended'
         WHERE previous_status='maybe_later' AND previous_defer_until IS NULL;
+        """,
+    ),
+    (
+        LIBRARR_DELIVERY_MIGRATION_VERSION,
+        """
+        ALTER TABLE librarr_imports ADD COLUMN tracking_id TEXT NOT NULL DEFAULT '';
+        ALTER TABLE librarr_imports ADD COLUMN sent_at TEXT;
+        ALTER TABLE librarr_imports ADD COLUMN delivery_status TEXT NOT NULL DEFAULT '';
+        ALTER TABLE librarr_imports ADD COLUMN delivery_error TEXT;
+        CREATE INDEX IF NOT EXISTS idx_librarr_imports_unresolved_delivery
+            ON librarr_imports(sent_at)
+            WHERE delivery_status IN ('waiting','failed','missing');
         """,
     ),
 ]

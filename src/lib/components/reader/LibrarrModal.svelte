@@ -357,7 +357,13 @@
         }
       }
       for (const item of nextHandoffs) {
-        if (typeof item.result_identity === "string" && item.result_identity.trim()) {
+        const undelivered =
+          item.delivery_status === "failed" || item.delivery_status === "missing";
+        if (
+          !undelivered &&
+          typeof item.result_identity === "string" &&
+          item.result_identity.trim()
+        ) {
           nextIdentities.add(item.result_identity.trim().toLocaleLowerCase());
         }
       }

@@ -1,0 +1,270 @@
+import asyncio
+from datetime import UTC, datetime, timedelta
+
+import httpx
+import pytest
+import respx
+from fastapi.testclient import TestClient
+
+from auth_helpers import authenticated_headers
+
+from afterword_engine import librarr_deliveries as deliveries
+from afterword_engine.config import settings
+from afterword_engine.database import connect, initialize, row, rows, transaction
+from afterword_engine.main import (
+    _queue_librarr_delivery_check,
+    app,
+    check_librarr_deliveries,
+    private_settings,
+    _recommendation_rows,
+)
+from afterword_engine.secrets import seal
+
+BASE = "http://librarr:5050"
+NOW = datetime(2026, 12, 26, 12, 0, tzinfo=UTC)
+RESULT = {"title": "A Book", "author": "A Writer", "guid": "https://indexer.test/1"}
+
+
+@pytest.fixture()
+def database(tmp_path):
+    settings.db = str(tmp_path / "deliveries.db")
+    initialize()
+    with transaction() as con:
+        con.execute("INSERT INTO settings(key,value,secret) VALUES('librarr_url',?,0)", (BASE,))
+        con.execute(
+            "INSERT INTO settings(key,value,secret) VALUES('librarr_api_key',?,1)",
+            (seal("test-key"),),
+        )
+        con.execute("UPDATE candidates SET status='saved' WHERE id=1")
+
+
+def _handoff(**overrides):
+    return {
+        "tracking_id": "abc123",
+        "result_title": "A Book",
+        "sent_at": (NOW - timedelta(hours=1)).strftime("%Y-%m-%d %H:%M:%S"),
+        **overrides,
+    }
+
+
+def _event(**overrides):
+    return {
+        "event_type": "torrent_import",
+        "title": "A Book",
+        "job_id": "abc123",
+        "timestamp": "2026-12-26T11:30:00Z",
+        **overrides,
+    }
+
+
+def _send(client, result=RESULT, media_type="ebook"):
+    return client.post(
+        "/api/librarr/download",
+        json={"media_type": media_type, "candidate_id": 1, "result": result},
+    )
+
+
+def _mock_state(downloads=(), events=()):
+    respx.get(f"{BASE}/api/downloads").mock(
+        return_value=httpx.Response(200, json={"downloads": list(downloads)})
+    )
+    respx.get(f"{BASE}/api/activity").mock(
+        return_value=httpx.Response(200, json={"events": list(events)})
+    )
+
+
+def _check():
+    return asyncio.run(check_librarr_deliveries(private_settings()))
+
+
+def _age_handoff(hours):
+    with transaction() as con:
+        con.execute("UPDATE librarr_imports SET sent_at=datetime('now', ?)", (f"-{hours} hours",))
+
+
+def _problem():
+    with connect() as con:
+        return deliveries.fetch_undelivered_by_candidate_ids(con, [1]).get(1)
+
+
+@pytest.mark.parametrize(
+    ("response", "result", "expected"),
+    [
+        ({"job_id": "JOB1"}, {"info_hash": "ff"}, "job1"),
+        ({"nzo_id": "nzo-1"}, {}, "nzo-1"),
+        ({"success": True}, {"info_hash": "ABCD"}, "abcd"),
+        ({}, {"magnet_url": "magnet:?xt=urn:btih:ABCD12&dn=x"}, "abcd12"),
+        ({}, {"title": "Only a title"}, ""),
+    ],
+)
+def test_tracking_id_prefers_the_id_librarr_reports(response, result, expected):
+    assert deliveries.tracking_id(response, result) == expected
+
+
+@pytest.mark.parametrize(
+    ("handoff", "downloads", "events", "expected"),
+    [
+        (_handoff(), [], [_event()], "arrived"),
+        (_handoff(), [], [_event(job_id="other")], "waiting"),
+        # An import from before this request belongs to an earlier one.
+        (_handoff(), [], [_event(timestamp="2026-12-25T00:00:00Z")], "waiting"),
+        (_handoff(), [], [_event(event_type="search")], "waiting"),
+        (_handoff(), [{"job_id": "abc123", "status": "completed"}], [], "arrived"),
+        # A finished torrent still has to be imported.
+        (_handoff(), [{"hash": "ABC123", "status": "completed"}], [], "waiting"),
+        (_handoff(), [{"hash": "abc123", "status": "missingFiles"}], [], "failed"),
+        (_handoff(), [{"job_id": "abc123", "status": "retry_wait"}], [], "waiting"),
+        (_handoff(), [{"job_id": "abc123", "status": "dead_letter"}], [], "failed"),
+        (_handoff(), [{"hash": "abc123", "status": "error"}], [_event()], "arrived"),
+        (_handoff(sent_at="2026-12-25 11:00:00"), [], [], "missing"),
+        (_handoff(sent_at="2026-12-25 13:00:00"), [], [], "waiting"),
+        # AudioBookBay results have no hash, so the title decides.
+        (
+            _handoff(tracking_id="", result_title="Dune - Frank Herbert [ABB]"),
+            [],
+            [_event(title="Frank Herbert - Dune")],
+            "arrived",
+        ),
+        (
+            _handoff(tracking_id="", result_title="Dune - Frank Herbert [ABB]"),
+            [],
+            [_event(title="Dune Messiah - Frank Herbert")],
+            "waiting",
+        ),
+    ],
+)
+def test_resolve_delivery(handoff, downloads, events, expected):
+    assert deliveries.resolve_delivery(handoff, downloads, events, now=NOW)[0] == expected
+
+
+def test_missing_reason_says_when_a_download_is_still_running():
+    old = _handoff(sent_at="2026-12-25 11:00:00")
+    running = [{"hash": "abc123", "status": "downloading"}]
+    assert "Still downloading" in deliveries.resolve_delivery(old, running, [], now=NOW)[1]
+    assert "Still downloading" not in deliveries.resolve_delivery(old, [], [], now=NOW)[1]
+
+
+@respx.mock
+def test_rejected_download_is_an_error_and_leaves_the_book_alone(database):
+    respx.post(f"{BASE}/api/download").mock(
+        return_value=httpx.Response(200, json={"success": False, "error": "HTTP 409 test-key"})
+    )
+    with TestClient(app, headers=authenticated_headers()) as client:
+        response = _send(client)
+    assert response.status_code == 502
+    assert "HTTP 409" in response.json()["detail"]
+    assert "test-key" not in response.text
+    assert row("SELECT status FROM candidates WHERE id=1")["status"] == "saved"
+    stored = row("SELECT status,delivery_status FROM librarr_imports")
+    assert stored == {"status": "failed", "delivery_status": ""}
+
+
+@respx.mock
+def test_failed_download_resurfaces_and_the_same_result_can_be_sent_again(database):
+    route = respx.post(f"{BASE}/api/download").mock(
+        side_effect=[
+            httpx.Response(200, json={"success": True, "job_id": "job-1"}),
+            httpx.Response(200, json={"success": True, "job_id": "job-2"}),
+        ]
+    )
+    _mock_state([{"job_id": "job-1", "status": "error", "error": "No mirror worked"}])
+    with TestClient(app, headers=authenticated_headers()) as client:
+        first = _send(client).json()
+        assert first["handoff"]["remote_id"] == "job-1"
+        assert first["handoff"]["delivery_status"] == "waiting"
+        assert _send(client).json()["duplicate"] is True
+
+        assert _check() == {"checked": 1, "updated": 1}
+        book = next(
+            item
+            for item in _recommendation_rows(statuses=("saved", "imported"), include_imported=True)
+            if item["id"] == 1
+        )
+        assert book["status"] == "imported"
+        assert book["librarr_problem"] == {
+            "status": "failed",
+            "reason": "No mirror worked",
+            "media_type": "ebook",
+        }
+        history = client.get("/api/librarr/handoffs", params={"candidate_id": 1}).json()
+        assert history["result_identities"] == []
+        assert history["handoffs"][0]["delivery_status"] == "failed"
+
+        again = _send(client).json()
+        assert "duplicate" not in again
+        assert again["handoff"]["remote_id"] == "job-2"
+    assert route.call_count == 2
+    assert _problem() is None
+    events = rows("SELECT id FROM recommendation_events WHERE event_type='librarr_import'")
+    outcomes = rows("SELECT id FROM recommendation_outcomes WHERE label_kind='librarr_import'")
+    assert events and len(outcomes) <= 1
+
+
+@respx.mock
+def test_quiet_download_goes_missing_then_clears_when_it_arrives(database):
+    respx.post(f"{BASE}/api/download/audiobook").mock(
+        return_value=httpx.Response(200, json={"success": True, "nzo_id": "nzo-1"})
+    )
+    _mock_state()
+    with TestClient(app, headers=authenticated_headers()) as client:
+        assert _send(client, media_type="audiobook").status_code == 200
+    assert _check()["updated"] == 0
+    _age_handoff(25)
+    assert _check()["updated"] == 1
+    assert _problem()["status"] == "missing"
+
+    stamp = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    _mock_state(events=[_event(event_type="nzb_import", job_id="nzo-1", timestamp=stamp)])
+    assert _check()["updated"] == 1
+    assert _problem() is None
+    assert _check() == {"checked": 0, "updated": 0}
+
+
+@respx.mock
+def test_unreachable_librarr_never_marks_a_book_missing(database):
+    respx.post(f"{BASE}/api/download").mock(
+        return_value=httpx.Response(200, json={"success": True, "job_id": "job-1"})
+    )
+    respx.get(f"{BASE}/api/downloads").mock(side_effect=httpx.ConnectError("down"))
+    with TestClient(app, headers=authenticated_headers()) as client:
+        _send(client)
+    _age_handoff(48)
+    assert _check() == {"skipped": "unavailable"}
+    assert _problem() is None
+
+
+@respx.mock
+def test_a_later_result_for_the_same_format_replaces_the_problem(database):
+    respx.post(f"{BASE}/api/download").mock(
+        return_value=httpx.Response(200, json={"success": True, "job_id": "job-1"})
+    )
+    respx.post(f"{BASE}/api/download/audiobook").mock(
+        return_value=httpx.Response(200, json={"success": True, "info": "queued"})
+    )
+    with TestClient(app, headers=authenticated_headers()) as client:
+        _send(client)
+        with transaction() as con:
+            con.execute(
+                "UPDATE librarr_imports SET delivery_status='failed',sent_at=datetime('now','-1 hour')"
+            )
+        _send(client, media_type="audiobook")
+        assert _problem()["media_type"] == "ebook"
+        _send(client, {**RESULT, "guid": "https://indexer.test/2"})
+        assert _problem() is None
+
+
+@respx.mock
+def test_checks_are_queued_only_while_a_download_is_open(database):
+    _queue_librarr_delivery_check()
+    assert rows("SELECT id FROM jobs WHERE kind='librarr_deliveries'") == []
+    respx.post(f"{BASE}/api/download").mock(
+        return_value=httpx.Response(200, json={"success": True, "job_id": "job-1"})
+    )
+    with TestClient(app, headers=authenticated_headers()) as client:
+        _send(client)
+    _queue_librarr_delivery_check()
+    _queue_librarr_delivery_check()
+    assert len(rows("SELECT id FROM jobs WHERE kind='librarr_deliveries'")) == 1
+    _age_handoff(24 * 15)
+    with connect() as con:
+        assert deliveries.open_handoffs(con) == []

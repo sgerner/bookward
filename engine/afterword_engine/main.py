@@ -543,11 +543,14 @@ from .secrets import (
     migrate_auth_registry_key,
     validate_startup_secret_key,
 )
+from . import librarr_deliveries
 from .librarr import (
+    LibrarrRejectedError,
     StreamingUnsupportedError,
     canonical_librarr_url,
     download as librarr_download,
     download_idempotency_key,
+    fetch_delivery_state,
     librarr_result_identity,
     librarr_result_title,
     normalize_media_type,
@@ -1587,8 +1590,59 @@ def _poll_source_schedule_for_profile(
             enqueue_job("sync_due", dedupe=True)
         if check_enrichment_retries:
             _queue_due_enrichment_retries()
+            _queue_librarr_delivery_check()
 
     _run_with_profile_scheduler_fence(profile_id, _poll)
+
+
+def _queue_librarr_delivery_check() -> None:
+    with connect() as con:
+        waiting = bool(librarr_deliveries.open_handoffs(con))
+    if waiting:
+        enqueue_job("librarr_deliveries", dedupe=True)
+
+
+async def check_librarr_deliveries(config: Mapping[str, Any]) -> dict[str, Any]:
+    """Update sent books from Librarr. An unreachable Librarr changes nothing."""
+
+    def _load() -> list[dict[str, Any]]:
+        with connect() as con:
+            return librarr_deliveries.open_handoffs(con)
+
+    handoffs = await asyncio.to_thread(_load)
+    if not handoffs:
+        return {"checked": 0, "updated": 0}
+    try:
+        downloads, events = await fetch_delivery_state(
+            {**config, "librarr_allowed_hosts": settings.librarr_allowed_hosts}
+        )
+    except (httpx.HTTPError, ValueError) as exc:
+        api_key = str(config.get("librarr_api_key") or "")
+        LOGGER.warning(
+            "Could not check Librarr downloads: %s",
+            sanitize_librarr_error(exc, api_key=api_key),
+        )
+        return {"skipped": "unavailable"}
+    now = datetime.now(UTC)
+
+    def _save() -> int:
+        updated = 0
+        with transaction() as con:
+            for handoff in handoffs:
+                status, reason = librarr_deliveries.resolve_delivery(
+                    handoff, downloads, events, now=now
+                )
+                if reason:
+                    reason = sanitize_librarr_error(
+                        reason, api_key=str(config.get("librarr_api_key") or ""), limit=300
+                    )
+                if (status, reason) == (handoff["delivery_status"], handoff["delivery_error"]):
+                    continue
+                updated += librarr_deliveries.save_delivery(con, handoff, status, reason)
+        return updated
+
+    updated = await run_fenced_write_stage(_save)
+    return {"checked": len(handoffs), "updated": updated}
 
 
 async def source_scheduler_loop(stop):
@@ -2257,6 +2311,8 @@ async def handle_job(kind: str):
             bool(result["remaining"]),
         )
         return {**result, "score_job_id": score_job_id}
+    if kind == "librarr_deliveries":
+        return await check_librarr_deliveries(config)
     if kind == "digest":
         return await send_digest(config, automatic=True)
     if kind == "goodreads_rss":
@@ -17393,6 +17449,16 @@ def _candidate_quality_setting_projection(con=None) -> str:
     )
 
 
+def _undelivered_librarr_handoffs(
+    con, items: Sequence[Mapping[str, Any]]
+) -> dict[int, dict[str, Any]]:
+    """Return Librarr delivery problems for the shortlisted books in ``items``."""
+    return librarr_deliveries.fetch_undelivered_by_candidate_ids(
+        con,
+        [int(item["id"]) for item in items if item.get("status") in {"saved", "imported"}],
+    )
+
+
 def _saved_at_projection_sql(
     candidate_alias: str = "c",
     *,
@@ -17806,6 +17872,7 @@ def _eligible_recommendation_rows(
                 components_by_cid = fetch_components_by_candidate_ids(
                     connection, visible_ids
                 )
+                undelivered_by_cid = _undelivered_librarr_handoffs(connection, visible)
             else:
                 with connect() as pub_con:
                     attach_publication_years(pub_con, [], visible)
@@ -17821,10 +17888,14 @@ def _eligible_recommendation_rows(
                     components_by_cid = fetch_components_by_candidate_ids(
                         pub_con, visible_ids
                     )
+                    undelivered_by_cid = _undelivered_librarr_handoffs(pub_con, visible)
             for item in visible:
                 cid = int(item["id"]) if item.get("id") is not None else None
                 item["active_loan"] = (
                     active_loans_by_cid.get(cid) if cid is not None else None
+                )
+                item["librarr_problem"] = (
+                    undelivered_by_cid.get(cid) if cid is not None else None
                 )
                 item["awards"] = awards_by_cid.get(cid, []) if cid is not None else []
                 item_copies = copies_by_cid.get(cid, []) if cid is not None else []
@@ -23015,7 +23086,7 @@ async def download_librarr(payload: LibrarrDownloadIn):
     if candidate is None:
         try:
             result = await librarr_download(config, payload.result, media, key)
-        except (httpx.HTTPError, ResponseBoundsError) as exc:
+        except (httpx.HTTPError, ResponseBoundsError, LibrarrRejectedError) as exc:
             raise HTTPException(502, f"Librarr download failed: {safe_error_message(exc)}") from exc
         except ValueError as exc:
             raise HTTPException(400, safe_error_message(exc)) from exc
@@ -23041,12 +23112,17 @@ async def download_librarr(payload: LibrarrDownloadIn):
         }:
             raise HTTPException(409, "Shortlist this book before downloading it")
         attempt = con.execute(
-            "SELECT id,candidate_id,media_type,handoff_kind,result_identity,result_title,remote_id,created_at,updated_at,status,"
+            "SELECT id,candidate_id,media_type,handoff_kind,result_identity,result_title,remote_id,created_at,updated_at,status,delivery_status,delivery_error,"
             "CASE WHEN status='pending' AND datetime(updated_at) > datetime('now', ?) THEN 1 ELSE 0 END AS pending_active "
             "FROM librarr_imports WHERE idempotency_key=?",
             (_librarr_pending_window_modifier(), key),
         ).fetchone()
-        if attempt and attempt["status"] == "complete":
+        # A download that never arrived may be sent again.
+        if (
+            attempt
+            and attempt["status"] == "complete"
+            and attempt["delivery_status"] not in librarr_deliveries.UNRESOLVED
+        ):
             current_status = claimed_status
             if current_status in {DORMANT_CHECK_STATUS, "recommended", "saved", "imported"}:
                 if current_status != "imported":
@@ -23078,6 +23154,8 @@ async def download_librarr(payload: LibrarrDownloadIn):
                 "remote_id": attempt["remote_id"],
                 "created_at": attempt["created_at"],
                 "updated_at": attempt["updated_at"],
+                "delivery_status": attempt["delivery_status"],
+                "delivery_error": attempt["delivery_error"],
             }
             return {
                 "ok": True,
@@ -23105,7 +23183,10 @@ async def download_librarr(payload: LibrarrDownloadIn):
 
     try:
         result = await librarr_download(config, payload.result, media, key)
-        remote_id = str(result.get("id", "downloaded")) if isinstance(result, dict) else "downloaded"
+        remote_id = str(
+            result.get("id") or result.get("job_id") or result.get("nzo_id") or "downloaded"
+        )
+        tracking_id = librarr_deliveries.tracking_id(result, payload.result)
         if claimed_status == DORMANT_CHECK_STATUS:
             eligible_completion_statuses: tuple[str, ...] = (
                 DORMANT_CHECK_STATUS,
@@ -23120,17 +23201,21 @@ async def download_librarr(payload: LibrarrDownloadIn):
             eligible_completion_statuses = ()
         with transaction() as con:
             con.execute(
-                "INSERT INTO librarr_imports(candidate_id,idempotency_key,status,remote_id,media_type,handoff_kind,result_identity,result_title,error) "
-                "VALUES(?,?,'complete',?,?,'download',?,?,NULL) "
+                "INSERT INTO librarr_imports(candidate_id,idempotency_key,status,remote_id,media_type,handoff_kind,result_identity,result_title,error,"
+                "tracking_id,sent_at,delivery_status) "
+                "VALUES(?,?,'complete',?,?,'download',?,?,NULL,?,CURRENT_TIMESTAMP,'waiting') "
                 "ON CONFLICT(idempotency_key) DO UPDATE SET "
                 "candidate_id=excluded.candidate_id,status='complete',remote_id=excluded.remote_id,"
                 "media_type=excluded.media_type,handoff_kind='download',"
                 "result_identity=excluded.result_identity,result_title=excluded.result_title,"
+                "tracking_id=excluded.tracking_id,sent_at=excluded.sent_at,"
+                "delivery_status='waiting',delivery_error=NULL,"
                 "error=NULL,updated_at=CASE WHEN librarr_imports.status='complete' THEN librarr_imports.updated_at ELSE CURRENT_TIMESTAMP END",
-                (candidate_id, key, remote_id, media, result_identity, result_title),
+                (candidate_id, key, remote_id, media, result_identity, result_title, tracking_id),
             )
             handoff_row = con.execute(
-                "SELECT id,candidate_id,media_type,handoff_kind,result_identity,result_title,remote_id,created_at,updated_at "
+                "SELECT id,candidate_id,media_type,handoff_kind,result_identity,result_title,remote_id,created_at,updated_at,"
+                "delivery_status,delivery_error "
                 "FROM librarr_imports WHERE idempotency_key=?",
                 (key,),
             ).fetchone()
@@ -23168,7 +23253,7 @@ async def download_librarr(payload: LibrarrDownloadIn):
         if handoff_row:
             response["handoff"] = dict(handoff_row)
         return response
-    except (httpx.HTTPError, ResponseBoundsError) as exc:
+    except (httpx.HTTPError, ResponseBoundsError, LibrarrRejectedError) as exc:
         message = safe_error_message(exc, limit=1000)
         with transaction() as con:
             con.execute(
@@ -23214,7 +23299,8 @@ def list_librarr_handoffs(candidate_id: Annotated[int | None, Query(gt=0)] = Non
         handoffs: list[dict[str, Any]] = []
         if candidate_id is not None:
             candidate_rows = con.execute(
-                "SELECT id,candidate_id,media_type,handoff_kind,result_identity,result_title,remote_id,created_at,updated_at "
+                "SELECT id,candidate_id,media_type,handoff_kind,result_identity,result_title,remote_id,created_at,updated_at,"
+                "delivery_status,delivery_error "
                 "FROM librarr_imports "
                 "WHERE candidate_id=? AND status='complete' "
                 "ORDER BY updated_at DESC, id DESC "
@@ -23226,6 +23312,7 @@ def list_librarr_handoffs(candidate_id: Annotated[int | None, Query(gt=0)] = Non
             "SELECT DISTINCT result_identity "
             "FROM librarr_imports "
             "WHERE status='complete' AND result_identity != '' "
+            "AND delivery_status NOT IN ('failed','missing') "
             "ORDER BY updated_at DESC, id DESC "
             "LIMIT 500"
         ).fetchall()
