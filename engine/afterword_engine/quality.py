@@ -58,6 +58,7 @@ from .covers import (
     _CATALOG_PROVIDER_FAILURE_STATUSES,
     _bounded_source_payload,
     _catalog_genres,
+    _catalog_page_count,
     _classify_catalog_http_error,
     _clean_metadata_text,
     _field_provenance,
@@ -65,8 +66,10 @@ from .covers import (
     _isbn_provenance_values,
     _openlibrary_publication_date,
     _openlibrary_request,
+    _page_candidates,
     _publication_date,
     _query_isbn_matches,
+    _record_page_source,
     _utc_now,
     is_weak_cover_url,
     metadata_client,
@@ -1015,6 +1018,7 @@ async def _open_library_match(
             identifier_evidence=doc_evidence,
             identifier_verified=doc_verified,
         )
+        match["_page_identifiers"] = projected_identifiers
         match["openlibrary_work_id"] = canonical_work_id
         candidates.append(match)
     return _select_best_provider_match(
@@ -1201,13 +1205,19 @@ async def _google_books_match(
             identifier_verified=doc_verified,
         )
         match["openlibrary_work_id"] = ""
+        match["_page_identifiers"] = identifiers
         candidates.append(match)
-    return _select_best_provider_match(
+    best = _select_best_provider_match(
         candidates,
         fetch_trace,
         isbn=isbn,
         mismatched_identifiers=mismatched_identifiers,
     )
+    if best is not None:
+        best["_page_candidates"] = _page_candidates(
+            candidate for candidate in candidates if _is_accepted_match(candidate)
+        )
+    return best
 
 
 async def _apple_books_match(
@@ -1697,6 +1707,12 @@ async def resolve_catalog_match(
             else:
                 chosen = dict(prior)
                 other = match
+            if other and accepted(other) and other.get("_page_candidates"):
+                # The same provider record can turn up in both the ISBN
+                # and title searches. Check agreement across both calls.
+                chosen["_page_candidates"] = [
+                    *chosen.get("_page_candidates", []), *other["_page_candidates"],
+                ]
             if other and not parse_catalog_rating(chosen.get("rating_average"), chosen.get("rating_count")):
                 # Both copies must independently satisfy the strict binding.
                 with_rating = {
@@ -1726,6 +1742,8 @@ async def resolve_catalog_match(
         metadata_records = verified_records or []
         if not metadata_records:
             identity_record = dict(max(records, key=lambda record: record["quality_score"]))
+            identity_record.pop("_page_candidates", None)
+            identity_record.pop("_page_identifiers", None)
             identity_record["work_id"] = ""
             identity_record["openlibrary_work_id"] = ""
             identity_record["isbn_verified"] = False
@@ -1949,20 +1967,7 @@ async def resolve_catalog_match(
             default=None,
         )
 
-        page_count_record = next(
-            (
-                record
-                for record in metadata_records
-                if parse_page_count(record.get("page_count")) is not None
-                and not (has_isbn_verified and record.get("identifier_evidence") == "mismatch")
-            ),
-            None,
-        )
-        resolved_page_count = (
-            parse_page_count(page_count_record.get("page_count"))
-            if page_count_record
-            else None
-        )
+        resolved_page_count, page_info = _catalog_page_count(metadata_records, source_isbn13)
         ddc_record = next(
             (
                 record
@@ -1983,6 +1988,8 @@ async def resolve_catalog_match(
         resolved_lcc = normalize_lcc(lcc_record.get("lcc")) if lcc_record else None
 
         result = dict(identity_record)
+        result.pop("_page_candidates", None)
+        result.pop("_page_identifiers", None)
         if primary_unavailable and result.get("provider") == "apple_books":
             result["primary_provider_unavailable"] = True
         result.update({
@@ -2086,6 +2093,7 @@ async def resolve_catalog_match(
                 for source in record.get("metadata_provenance", {}).get("source_payloads", [])
             ],
         }
+        _record_page_source(result["metadata_provenance"], resolved_page_count, page_info)
         return result
 
     task = asyncio.create_task(lookup())
@@ -3602,6 +3610,18 @@ def _plan_store_result(con, candidate: dict[str, Any], result: dict[str, Any]) -
     store_page_count = bool(
         incoming_page_count is not None and existing_page_count is None
     )
+    if store_page_count:
+        # The lookup may have waited on the network. Plan and store under
+        # one write transaction, using the identity and count as fetched.
+        store_page_count = con.execute(
+            "SELECT 1 FROM candidates WHERE id=? AND page_count IS ? AND title IS ? "
+            "AND author IS ? AND isbn13 IS ? AND isbn10 IS ? AND source_url IS ?",
+            (
+                candidate_id, candidate.get("page_count"), candidate.get("title"),
+                candidate.get("author"), candidate.get("isbn13", ""), candidate.get("isbn10", ""),
+                candidate.get("source_url", ""),
+            ),
+        ).fetchone() is not None
     next_page_count = (
         incoming_page_count if store_page_count else existing_page_count
     )
