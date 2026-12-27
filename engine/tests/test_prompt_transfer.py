@@ -194,6 +194,7 @@ def test_locked_prompt_eval_accepts_explicit_context_without_changing_default(mo
 
     class Model:
         context_size = 32768
+        timeout_seconds = 180.0
 
         @staticmethod
         def verify_model():
@@ -317,6 +318,7 @@ def test_selected_input_digest_is_deterministic_and_covers_metadata():
 
 class _MockOllama:
     context_size = transfer.LARGE_CONTEXT_SIZE
+    timeout_seconds = 180.0
 
     def __init__(self):
         self.messages = []
@@ -538,7 +540,24 @@ def test_checkpoint_rejects_config_mismatch_and_contains_no_candidate_ids(tmp_pa
             open_catalog=SimpleNamespace(library=object()),
         )
 
+    extra = {**saved_record, "profile_number": 2}
+    checkpoint.write_text(text + json.dumps(extra) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="unexpected profile"):
+        transfer.run_experiment(
+            fake, [trial], catalog, dataset="books", phase="development", skip=0, seed=7,
+            bootstrap=8, arms=("taste_v2",), checkpoint=checkpoint, reference=object(),
+            reader_model=object(), open_catalog=SimpleNamespace(library=object()),
+        )
+
     checkpoint.write_text(text, encoding="utf-8")
+    fake.timeout_seconds = 240.0
+    with pytest.raises(ValueError, match="fingerprint"):
+        transfer.run_experiment(
+            fake, [trial], catalog, dataset="books", phase="development", skip=0, seed=7,
+            bootstrap=8, arms=("taste_v2",), checkpoint=checkpoint, reference=object(),
+            reader_model=object(), open_catalog=SimpleNamespace(library=object()),
+        )
+    fake.timeout_seconds = 180.0
     with pytest.raises(ValueError, match="fingerprint"):
         transfer.run_experiment(
             fake,
@@ -575,6 +594,7 @@ def test_fingerprint_covers_dataset_selection_model_and_prompt_policy():
     assert baseline != transfer._fingerprint(**{**base, "arms": ("taste_v2",)})
     assert baseline != transfer._fingerprint(**{**base, "model_digest": "digest-b"})
     assert baseline != transfer._fingerprint(**{**base, "selected_inputs_digest": "inputs-b"})
+    assert baseline != transfer._fingerprint(**{**base, "timeout_seconds": 240.0})
 
 
 def test_aggregate_counts_complete_partial_and_invalid_prediction_batches():

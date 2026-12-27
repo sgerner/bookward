@@ -29,6 +29,13 @@ Only the centered star adjustment affects scores. Missing predictions
 receive zero adjustment. Keep the same archived public indexes, local
 text matcher and diversification policy for every comparison.
 
+The production prompt builder uses the same shared-table layout at 100
+books, but this benchmark orders pool items by a stable hashed work key.
+Serving selects pending books by prediction status and base score, and
+centers predictions over active Discover candidates, which may differ from
+the study pool. Example IDs and some shared-table choices depend on candidate
+order. This comparison therefore does not establish full serving parity.
+
 * **Goodbooks** uses 25 earlier ratings and 100 candidates. Keep the
   24 observed targets and sample 76 alternatives from the 96 in the
   original pool. Skip the first 192 validation readers who took part in
@@ -101,6 +108,8 @@ readers, multiple comparisons or selection in previous studies.
 Use a private working directory, the revision above and the
 [pinned releases](reader-model-study.md#reader-partitions-and-evidence).
 The checkpoint contains per-reader aggregates. Keep the files local.
+Profile numbers and input digests are pseudonymous: someone with the pinned
+public files can link them to benchmark readers. Do not share checkpoints.
 For Goodbooks, set `DATA` to the Goodbooks directory and run the
 following command. For the other comparisons use the Amazon directory
 and substitute `kindle25` and 288, `books` and 96 or `kindle` and 96.
@@ -113,4 +122,14 @@ PYTHONHASHSEED=0 uv run --project engine --locked python \
 ```
 
 Choose a different checkpoint path for each dataset. An interrupted
-run can resume with the same inputs and its original checkpoint.
+run can resume with the same inputs and its original checkpoint. Use one
+writer per checkpoint; concurrent runs can overwrite each other's progress.
+The frozen revision above appends JSONL and can leave a partial last line if
+interrupted during a write. Preserve the file and inspect it before repairing
+an incomplete final line; malformed records are rejected rather than skipped.
+Newer evaluator revisions atomically replace and sync each complete checkpoint,
+but have different fingerprints and cannot resume the frozen revision's file.
+Keep the same timeout and local Ollama runtime when resuming. The frozen
+revision does not bind the timeout or runtime version; newer fingerprints bind
+the timeout but still do not record the runtime version. Context-bound refusals
+count as zero-latency calls, so check their counts before comparing latency.

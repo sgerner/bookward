@@ -106,9 +106,11 @@ def test_local_client_refuses_non_loopback_endpoint_and_checks_exact_digest():
 
 def test_chat_is_local_schema_constrained_think_off_and_temperature_stable():
     captured = {}
+    timeouts = []
 
     def respond(request):
         captured.update(json.loads(request.content))
+        timeouts.append(request.extensions["timeout"])
         return httpx.Response(
             200,
             json={
@@ -120,7 +122,7 @@ def test_chat_is_local_schema_constrained_think_off_and_temperature_stable():
             },
         )
 
-    ollama = evaluation.LocalOllama(_mock_client(respond), context_size=16384)
+    ollama = evaluation.LocalOllama(_mock_client(respond), context_size=16384, timeout_seconds=240)
     result = ollama.chat(
         [{"role": "user", "content": "public test"}],
         schema={"type": "object"},
@@ -141,6 +143,7 @@ def test_chat_is_local_schema_constrained_think_off_and_temperature_stable():
         "num_ctx": 16384,
     }
     assert captured["format"] == {"type": "object"}
+    assert timeouts[0]["read"] == 240
 
 
 def test_truncated_response_counts_usage_and_never_supplies_predictions():
@@ -424,7 +427,7 @@ def test_metric_uses_judged_only_auc_and_does_not_count_unjudged_as_low():
     assert metrics["auc_4plus_judged_only"] == 0.5
 
 
-def test_checkpoint_is_private_and_contains_no_prompt_or_identity_fields(tmp_path):
+def test_checkpoint_is_private_and_contains_no_prompt_or_raw_identity_fields(tmp_path):
     private = tmp_path / "private"
     private.mkdir(mode=0o700)
     private.chmod(0o700)
@@ -447,6 +450,63 @@ def test_checkpoint_is_private_and_contains_no_prompt_or_identity_fields(tmp_pat
     assert "reader_id" not in content.casefold()
 
 
+def test_checkpoint_replacement_is_durable_and_failed_replace_preserves_previous(tmp_path, monkeypatch):
+    checkpoint = tmp_path / "metrics.jsonl"
+    first = {"fingerprint": "f", "phase": "development", "profile_number": 1}
+    second = {**first, "profile_number": 2}
+    evaluation.append_checkpoint(checkpoint, first)
+    before = checkpoint.read_bytes()
+    calls = []
+    original_fsync = evaluation.os.fsync
+    original_replace = evaluation.os.replace
+
+    def fsync(fd):
+        calls.append("fsync")
+        original_fsync(fd)
+
+    def fail_replace(source, destination):
+        assert calls == ["fsync"]
+        raise OSError("interrupted replacement")
+
+    monkeypatch.setattr(evaluation.os, "fsync", fsync)
+    monkeypatch.setattr(evaluation.os, "replace", fail_replace)
+    with pytest.raises(OSError, match="interrupted"):
+        evaluation.append_checkpoint(checkpoint, second)
+    assert checkpoint.read_bytes() == before
+    assert evaluation.read_checkpoint(checkpoint, "f")[("f", "development", 1)] == first
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["metrics.jsonl"]
+
+    calls.clear()
+    monkeypatch.setattr(evaluation.os, "replace", original_replace)
+    evaluation.append_checkpoint(checkpoint, second)
+    assert calls == ["fsync", "fsync"]  # replacement file, then parent directory
+    assert len(evaluation.read_checkpoint(checkpoint, "f")) == 2
+    assert os.stat(checkpoint).st_mode & 0o077 == 0
+    with pytest.raises(ValueError, match="Duplicate"):
+        evaluation.append_checkpoint(checkpoint, second)
+    intact = checkpoint.read_bytes()
+    with pytest.raises(ValueError, match="JSON"):
+        evaluation.append_checkpoint(checkpoint, {**first, "profile_number": 3, "metric": float("nan")})
+    assert checkpoint.read_bytes() == intact
+
+
+@pytest.mark.parametrize("suffix", [b'{"broken":', b'{"fingerprint":"f"}',
+                                    b'{"value":NaN}\n', b'{"value":1e999}\n',
+                                    b'{"value":1,"value":2}\n'])
+def test_checkpoint_rejects_malformed_or_incomplete_existing_records(tmp_path, suffix):
+    checkpoint = tmp_path / "metrics.jsonl"
+    first = {"fingerprint": "f", "phase": "development", "profile_number": 1}
+    evaluation.append_checkpoint(checkpoint, first)
+    with checkpoint.open("ab") as handle:
+        handle.write(suffix)
+    before = checkpoint.read_bytes()
+    with pytest.raises(ValueError, match="Malformed"):
+        evaluation.read_checkpoint(checkpoint, "f")
+    with pytest.raises(ValueError, match="Malformed"):
+        evaluation.append_checkpoint(checkpoint, {**first, "profile_number": 2})
+    assert checkpoint.read_bytes() == before
+
+
 def test_checkpoint_rejects_public_directory_and_symlink_at_start(tmp_path):
     private = tmp_path / "checks"
     private.mkdir()
@@ -461,6 +521,27 @@ def test_checkpoint_rejects_public_directory_and_symlink_at_start(tmp_path):
     assert not checkpoint.exists()
 
 
+def test_real_evaluation_record_passes_checkpoint_validation_without_model_calls(monkeypatch):
+    from reader_model_data import Trial
+
+    history = [(None, f"history-{i}", float(i % 5 + 1)) for i in range(25)]
+    pool = [f"candidate-{i}" for i in range(120)]
+    target = [(None, key, float(i % 5 + 1)) for i, key in enumerate(pool[:24])]
+    catalog = {key: {"title": key, "author": f"author-{key}", "genres": [], "description": ""}
+               for key in [*(item[1] for item in history), *pool]}
+    monkeypatch.setattr(evaluation, "v5_local_ranking", lambda _reads, books: [
+        {**book, "score": 50.0} for book in books
+    ])
+    monkeypatch.setattr(evaluation, "run_prediction_arm", lambda *_args, **_kwargs: (
+        {}, evaluation._call_stats([]), {},
+    ))
+    monkeypatch.setattr(evaluation.llm_reranker, "select_pairwise_comparisons", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(evaluation, "select_random_pairs", lambda *_args, **_kwargs: [])
+    record = evaluation.evaluate_trial(object(), Trial(history, target, pool), catalog,
+                                       phase="development", profile_number=1, seed=1, batch_size=20)
+    evaluation._validate_reader_checkpoint(record, "development", 1)
+
+
 def test_prediction_policy_and_serving_code_bind_checkpoint(monkeypatch):
     def fingerprint():
         return evaluation._fingerprint("validation", 2612, 20, 16384, "model")
@@ -468,6 +549,7 @@ def test_prediction_policy_and_serving_code_bind_checkpoint(monkeypatch):
     assert evaluation.TASTE_ARM == llm_scoring.TASTE_POLICY_VERSION.replace("-", "_")
     saved = fingerprint()
     assert saved == fingerprint()
+    assert saved != evaluation._fingerprint("validation", 2612, 20, 16384, "model", 240)
     with monkeypatch.context() as patch:
         patch.setattr(llm_scoring, "TASTE_POLICY_VERSION", "new-policy")
         assert saved != fingerprint()
@@ -505,6 +587,7 @@ def test_checkpoint_resumes_incrementally_beyond_five_profiles(tmp_path, monkeyp
 
     class StubOllama:
         context_size = 8192
+        timeout_seconds = 180.0
 
         def verify_model(self):
             return {"name": evaluation.OLLAMA_MODEL, "digest": evaluation.OLLAMA_DIGEST}
@@ -521,18 +604,25 @@ def test_checkpoint_resumes_incrementally_beyond_five_profiles(tmp_path, monkeyp
         _ollama, _trial, _catalog, *, phase, profile_number, seed, batch_size
     ):
         evaluated.append(profile_number)
+        prediction_arms = ("full_history", evaluation.TASTE_ARM, "shuffled_ratings")
+        arms = {"v5_local", "selective_adjacent_pairwise", *prediction_arms}
+        for arm in prediction_arms:
+            arms.update((f"{arm}_plus_v5", f"{arm}_rating_plus_v5"))
+        call_arms = {*prediction_arms, "selective_adjacent_pairwise", "random_pair_diagnostic"}
+        metrics = evaluation.ranking_metrics([{"id": i} for i in range(1, 121)], {})
+        metrics["heldout_4plus_in_first8"] = profile_number
         return {
             "phase": phase,
             "profile_number": profile_number,
             "pool_size": 120,
             "judged_pool_size": 24,
-            "arms": {"v5_local": {"heldout_4plus_in_first8": profile_number}},
+            "arms": {name: dict(metrics) for name in arms},
             "historical_relevance": {
                 "candidate_history_evidence_coverage": profile_number / 10
             },
             "pair_diagnostics": {},
-            "call_stats": {},
-            "failure_diagnostics": {},
+            "call_stats": {name: evaluation._call_stats([]) for name in call_arms},
+            "failure_diagnostics": {name: {} for name in call_arms},
         }
 
     monkeypatch.setattr(evaluation, "evaluate_trial", fake_evaluate)
@@ -552,3 +642,13 @@ def test_checkpoint_resumes_incrementally_beyond_five_profiles(tmp_path, monkeyp
     assert second["profiles_completed"] == 6
     assert second["historical_relevance"]["candidate_history_evidence_coverage"] == 0.35
     assert evaluated == [1, 2, 3, 4, 5, 6]
+    intact = checkpoint.read_text(encoding="utf-8")
+    records = [json.loads(line) for line in intact.splitlines()]
+    del records[0]["arms"][evaluation.TASTE_ARM]
+    checkpoint.write_text("".join(json.dumps(record) + "\n" for record in records), encoding="utf-8")
+    with pytest.raises(ValueError, match="Incomplete checkpoint"):
+        evaluation.run_evaluation(profiles=6, **shared)
+    checkpoint.write_text(intact, encoding="utf-8")
+    shared["ollama"].timeout_seconds = 240.0
+    with pytest.raises(ValueError, match="fingerprint"):
+        evaluation.run_evaluation(profiles=6, **shared)

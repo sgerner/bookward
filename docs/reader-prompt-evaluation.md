@@ -159,15 +159,28 @@ UV_PYTHON=3.12 TMPDIR="$scratch" uv run --project engine --locked \
 Larger runs can raise `--profiles`; profile count is intentionally not part of
 the checkpoint fingerprint, so a checkpoint can be extended incrementally.
 Keep phase, seed, batch size, context size, pinned data files and model digest
-unchanged to resume. The current fingerprint also covers the engine source
-and evaluation scripts. The evaluator rejects mismatched checkpoints.
+and timeout unchanged to resume. The current fingerprint also covers the engine
+source and evaluation scripts, but not the local Ollama runtime version; keep
+the runtime unchanged. The evaluator rejects mismatched checkpoints.
 Validation uses its own phase fingerprint and
 never reads the test partition.
 
 The optional JSONL checkpoint contains only profile-numbered metrics, token
-counts and failure diagnostics. It does not contain reader identifiers, book
-identifiers, titles, ratings, prompts or model responses. Keep it in a private
-scratch directory and remove that directory after the run.
+counts and failure diagnostics. It does not contain raw reader or book
+identifiers, titles, ratings, prompts or model responses. Profile numbers are
+pseudonymous and can be linked to readers using the pinned public files. Keep
+the checkpoint in a private scratch directory, do not share it, and remove it
+after the run.
+
+Use only one writer for a checkpoint; concurrent writers can overwrite progress.
+The current evaluator writes each complete update to a private temporary file,
+syncs it and atomically replaces the checkpoint. It rejects malformed records;
+it does not silently discard them. A process killed during an update can leave
+a private temporary file, which can be removed after verifying the writer has
+stopped. The frozen original revision uses append-only writes and does not have
+these interruption safeguards. Preserve its checkpoint before inspecting or
+repairing a partial final line. Checkpoints from different evaluator revisions
+have different fingerprints and cannot be mixed.
 
 The public-data prompt and metric tests do not contact Ollama:
 

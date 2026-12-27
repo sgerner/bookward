@@ -53,6 +53,7 @@ from afterword_engine.read_profile import prepare_read_profile
 from afterword_engine.reader_model import MODEL_SHA256, load_reader_model
 from evaluate_reader_model import _measures
 from evaluate_reader_prompts import (
+    DEFAULT_TIMEOUT_SECONDS,
     LARGE_CONTEXT_SIZE,
     MAX_ITEM_OUTPUT_TOKENS,
     OLLAMA_MODEL,
@@ -496,6 +497,7 @@ def _fingerprint(
     arms: Sequence[str],
     model_digest: str,
     selected_inputs_digest: str,
+    timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
 ) -> str:
     files = FILE_DIGESTS if dataset == "goodbooks" else REVIEW_DIGESTS
     spec = POOLS[dataset]
@@ -521,6 +523,7 @@ def _fingerprint(
         "pool_size": spec.size,
         "batch_count_per_arm": 1,
         "context_size": LARGE_CONTEXT_SIZE,
+        "timeout_seconds": timeout_seconds,
         "output_schema": prediction_output_schema(spec.size),
         "output_max_per_item": MAX_ITEM_OUTPUT_TOKENS,
         "output_margin": OUTPUT_TOKEN_MARGIN,
@@ -858,8 +861,12 @@ def run_experiment(
         arms=arms,
         model_digest=model["digest"],
         selected_inputs_digest=selected_inputs_digest,
+        timeout_seconds=ollama.timeout_seconds,
     )
     existing = read_checkpoint(checkpoint, fingerprint) if checkpoint else {}
+    if any(record_phase != phase or not skip < number <= skip + len(trials)
+           for _fingerprint_value, record_phase, number in existing):
+        raise ValueError("Checkpoint contains an unexpected profile")
     records = []
     for index, trial in enumerate(trials, 1):
         profile_number = skip + index
@@ -948,7 +955,7 @@ def main() -> int:
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
     parser.add_argument("--bootstrap", type=int, default=DEFAULT_BOOTSTRAP)
     parser.add_argument("--arms", nargs="+", choices=PREDICTION_ARMS, default=list(PREDICTION_ARMS))
-    parser.add_argument("--timeout-seconds", type=float, default=180.0)
+    parser.add_argument("--timeout-seconds", type=float, default=DEFAULT_TIMEOUT_SECONDS)
     parser.add_argument("--checkpoint", type=Path, help="Optional private aggregate JSONL checkpoint")
     args = parser.parse_args()
     try:

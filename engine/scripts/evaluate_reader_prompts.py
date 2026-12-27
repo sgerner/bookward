@@ -19,6 +19,7 @@ from pathlib import Path
 import random
 import statistics
 import sys
+import tempfile
 import time
 from typing import Any, Mapping, Sequence
 
@@ -50,6 +51,7 @@ MAX_CONTEXT_SIZE = 16384
 LARGE_CONTEXT_SIZE = 32768
 SUPPORTED_CONTEXT_SIZES = (MIN_CONTEXT_SIZE, MAX_CONTEXT_SIZE, LARGE_CONTEXT_SIZE)
 DEFAULT_BATCH_SIZE = 20
+DEFAULT_TIMEOUT_SECONDS = 180.0
 MAX_ITEM_OUTPUT_TOKENS = 96
 OUTPUT_TOKEN_MARGIN = 256
 DEFAULT_SEED = 2612
@@ -81,7 +83,7 @@ class LocalOllama:
         *,
         url: str = OLLAMA_URL,
         context_size: int = MIN_CONTEXT_SIZE,
-        timeout_seconds: float = 180.0,
+        timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
     ) -> None:
         if url != OLLAMA_URL:
             raise ValueError("Only the pinned 127.0.0.1 Ollama endpoint is allowed")
@@ -91,6 +93,7 @@ class LocalOllama:
             raise ValueError("timeout_seconds must be finite and positive")
         self.url = OLLAMA_URL
         self.context_size = context_size
+        self.timeout_seconds = float(timeout_seconds)
         self._owns_client = client is None
         self.client = client or httpx.Client(
             timeout=timeout_seconds,
@@ -104,7 +107,7 @@ class LocalOllama:
 
     def verify_model(self) -> dict[str, str]:
         try:
-            response = self.client.get(f"{self.url}/api/tags")
+            response = self.client.get(f"{self.url}/api/tags", timeout=self.timeout_seconds)
         except httpx.HTTPError:
             raise RuntimeError("Loopback Ollama is unavailable") from None
         if response.status_code != 200:
@@ -164,7 +167,7 @@ class LocalOllama:
         }
         started = time.perf_counter()
         try:
-            response = self.client.post(f"{self.url}/api/chat", json=payload)
+            response = self.client.post(f"{self.url}/api/chat", json=payload, timeout=self.timeout_seconds)
         except httpx.HTTPError as exc:
             return ChatResult(
                 "",
@@ -988,6 +991,65 @@ def _checkpoint_record_key(
     return fingerprint, phase, profile_number
 
 
+def _validate_reader_checkpoint(record: Mapping[str, Any], phase: str, profile_number: int) -> None:
+    """Reject incomplete reader records before using them in aggregate results."""
+    prediction_arms = ("full_history", TASTE_ARM, "shuffled_ratings")
+    metric_arms = {"v5_local", "selective_adjacent_pairwise", *prediction_arms}
+    for arm in prediction_arms:
+        metric_arms.update((f"{arm}_plus_v5", f"{arm}_rating_plus_v5"))
+    call_arms = {*prediction_arms, "selective_adjacent_pairwise", "random_pair_diagnostic"}
+    metrics = record.get("arms")
+    stats = record.get("call_stats")
+    diagnostics = record.get("failure_diagnostics")
+    if (
+        record.get("phase") != phase or record.get("profile_number") != profile_number
+        or record.get("pool_size") != 120 or record.get("judged_pool_size") != 24
+        or not isinstance(metrics, Mapping) or not metric_arms <= set(metrics)
+        or any(not isinstance(metrics[name], Mapping) or not {
+            "heldout_4plus_in_first8", "heldout_1_2_in_first8", "judged_in_first8",
+            "unjudged_in_first8", "4plus_share_among_judged_first8", "1_2_share_among_judged_first8",
+            "ndcg8_observed_only", "auc_4plus_judged_only", "auc_4plus_prediction_only",
+            "prediction_mae_judged", "prediction_coverage_pool", "prediction_coverage_judged",
+        } <= set(metrics[name]) for name in metric_arms if name in metrics)
+        or not isinstance(stats, Mapping) or not call_arms <= set(stats)
+        or any(not isinstance(stats[name], Mapping) or not {
+            "calls", "failure_counts", "latencies_ms", "input_bytes", "output_limit_count", "near_limit_count",
+            "prompt_tokens", "completion_tokens", "token_usage_known_calls",
+        } <= set(stats[name]) for name in call_arms if name in stats)
+        or not isinstance(diagnostics, Mapping) or not call_arms <= set(diagnostics)
+        or any(not isinstance(diagnostics[name], Mapping) for name in call_arms if name in diagnostics)
+        or not isinstance(record.get("historical_relevance"), Mapping)
+        or not isinstance(record.get("pair_diagnostics"), Mapping)
+    ):
+        raise ValueError(f"Incomplete checkpoint record for profile {profile_number}")
+    for name in metric_arms:
+        values = metrics[name]
+        counts = (values["heldout_4plus_in_first8"], values["heldout_1_2_in_first8"],
+                  values["judged_in_first8"], values["unjudged_in_first8"])
+        proportions = (values[key] for key in (
+            "4plus_share_among_judged_first8", "1_2_share_among_judged_first8", "ndcg8_observed_only",
+            "auc_4plus_judged_only", "auc_4plus_prediction_only", "prediction_coverage_pool",
+            "prediction_coverage_judged"))
+        error = values["prediction_mae_judged"]
+        if (any(type(value) is not int or not 0 <= value <= 8 for value in counts)
+                or any(value is not None and (type(value) not in (int, float) or not 0 <= value <= 1)
+                       for value in proportions)
+                or (error is not None and (type(error) not in (int, float) or not 0 <= error <= 4))):
+            raise ValueError(f"Invalid checkpoint metrics for profile {profile_number}")
+    for name in call_arms:
+        values = stats[name]
+        calls, latencies = values["calls"], values["latencies_ms"]
+        if (type(calls) is not int or calls < 0 or not isinstance(latencies, list) or len(latencies) != calls
+                or any(type(ms) not in (int, float) or not 0 <= ms < math.inf for ms in latencies)
+                or not isinstance(values["failure_counts"], Mapping)
+                or any(type(n) is not int or n < 0 for n in values["failure_counts"].values())
+                or any(type(values[key]) is not int or values[key] < 0 for key in (
+                    "input_bytes", "output_limit_count", "near_limit_count", "token_usage_known_calls"))
+                or any(values[key] is not None and (type(values[key]) is not int or values[key] < 0)
+                       for key in ("prompt_tokens", "completion_tokens"))):
+            raise ValueError(f"Invalid checkpoint call stats for profile {profile_number}")
+
+
 def _ensure_private(path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     if path.parent.stat().st_mode & 0o077:
@@ -1005,8 +1067,11 @@ def read_checkpoint(
         return records
     with path.open(encoding="utf-8") as handle:
         for line_number, line in enumerate(handle, 1):
+            if not line.endswith("\n"):
+                raise ValueError(f"Malformed checkpoint line {line_number}")
             try:
-                item = json.loads(line)
+                item = json.loads(line, parse_constant=_reject_json_constant,
+                                  parse_float=_finite_json_float, object_pairs_hook=_unique_json_object)
             except ValueError:
                 raise ValueError(f"Malformed checkpoint line {line_number}") from None
             if not isinstance(item, dict):
@@ -1015,7 +1080,7 @@ def read_checkpoint(
                 raise ValueError(
                     "Checkpoint fingerprint does not match this evaluation"
                 )
-            if item.get("phase") not in {"development", "validation"}:
+            if not isinstance(item.get("phase"), str) or item["phase"] not in {"development", "validation"}:
                 raise ValueError(f"Invalid checkpoint phase at line {line_number}")
             if (
                 type(item.get("profile_number")) is not int
@@ -1035,17 +1100,64 @@ def read_checkpoint(
     return records
 
 
+def _reject_json_constant(_value: str) -> None:
+    raise ValueError("Non-finite JSON value")
+
+
+def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Duplicate JSON key")
+        result[key] = value
+    return result
+
+
+def _finite_json_float(value: str) -> float:
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError("Non-finite JSON value")
+    return number
+
+
 def append_checkpoint(path: Path, record: Mapping[str, Any]) -> None:
+    """Atomically replace a private checkpoint; callers must use one writer."""
     _ensure_private(path)
-    flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
-    descriptor = os.open(path, flags, 0o600)
+    fingerprint = record.get("fingerprint")
+    phase, number = record.get("phase"), record.get("profile_number")
+    if (
+        not isinstance(fingerprint, str) or not fingerprint
+        or not isinstance(phase, str) or phase not in {"development", "validation"}
+        or type(number) is not int or number < 1
+    ):
+        raise ValueError("Invalid checkpoint record identity")
+    existing = read_checkpoint(path, fingerprint)
+    if _checkpoint_record_key(phase, number, fingerprint) in existing:
+        raise ValueError("Duplicate checkpoint record")
+    payload = (json.dumps(record, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n").encode()
+    previous = b""
+    if path.exists():
+        descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        with os.fdopen(descriptor, "rb") as source:
+            previous = source.read()
+    descriptor, temporary = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
     try:
-        os.fchmod(descriptor, 0o600)
-        payload = json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n"
-        with os.fdopen(descriptor, "a", encoding="utf-8", closefd=False) as handle:
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(previous)
             handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+        directory = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
     finally:
-        os.close(descriptor)
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
 
 
 def implementation_digest(*additional_scripts: str) -> str:
@@ -1065,7 +1177,8 @@ def implementation_digest(*additional_scripts: str) -> str:
 
 
 def _fingerprint(
-    phase: str, seed: int, batch_size: int, context_size: int, digest: str
+    phase: str, seed: int, batch_size: int, context_size: int, digest: str,
+    timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
 ) -> str:
     payload = {
         "dataset": "Goodbooks-10k-v1",
@@ -1076,6 +1189,7 @@ def _fingerprint(
         "seed": seed,
         "batch_size": batch_size,
         "context_size": context_size,
+        "timeout_seconds": timeout_seconds,
         "max_item_output_tokens": MAX_ITEM_OUTPUT_TOKENS,
         "output_token_margin": OUTPUT_TOKEN_MARGIN,
         "prediction_schema_policy": 1,
@@ -1267,8 +1381,10 @@ def run_evaluation(
     if ollama.context_size != context_size:
         raise ValueError("Ollama client context size does not match evaluation")
     model = ollama.verify_model()
-    fingerprint = _fingerprint(phase, seed, batch_size, context_size, model["digest"])
+    fingerprint = _fingerprint(phase, seed, batch_size, context_size, model["digest"], ollama.timeout_seconds)
     existing = read_checkpoint(checkpoint, fingerprint) if checkpoint else {}
+    for (_fingerprint_value, _record_phase, number), record in existing.items():
+        _validate_reader_checkpoint(record, phase, number)
     trials, catalog = goodbooks_trials(data_dir, phase, history=25, limit=profiles)
     if len(trials) != profiles:
         raise ValueError(
@@ -1291,9 +1407,10 @@ def run_evaluation(
             batch_size=batch_size,
         )
         record = {"fingerprint": fingerprint, **result}
-        records.append(record)
         if checkpoint:
+            _validate_reader_checkpoint(record, phase, profile_number)
             append_checkpoint(checkpoint, record)
+        records.append(record)
         _progress(f"phase={phase} profile={profile_number}/{profiles} checkpointed")
     report = _aggregate(records, phase)
     report.update(
@@ -1345,7 +1462,7 @@ def main() -> int:
         default=MAX_CONTEXT_SIZE,
     )
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
-    parser.add_argument("--timeout-seconds", type=float, default=180.0)
+    parser.add_argument("--timeout-seconds", type=float, default=DEFAULT_TIMEOUT_SECONDS)
     parser.add_argument(
         "--checkpoint", type=Path, help="Optional private JSONL aggregate checkpoint"
     )
