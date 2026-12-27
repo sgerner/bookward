@@ -49,6 +49,9 @@ the same verified books. The v7 comparison retains the archived community
 signals and replays v6 with its earlier topic and author scoring rule.
 The v6 comparison removes its archived reader-interest
 adjustment and restores archived v5 reference points before replaying v5.
+The v7 report is a v6-versus-v7 comparison, not a direct v5-versus-v7
+comparison. Its prediction ablations replay the archived v7 policy; the
+v6 and v5 reports likewise ablate their own selected policies.
 It evaluates ordering among shown, subsequently labeled books, not the outcome
 of deploying a different ranker or the books that ranker would have shown.
 For optional paid predictions, the script replays copies of the same

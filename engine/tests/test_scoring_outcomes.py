@@ -216,6 +216,19 @@ def test_prediction_comparisons_use_paired_coverage_and_guard_small_samples(monk
     assert "brier" not in summary["prediction_diagnostics"]
 
 
+def test_v7_summary_uses_v6_predecessor_and_v7_for_prediction_ablations(monkeypatch):
+    monkeypatch.setattr(audit.evaluation, "DEFAULT_BOOTSTRAP_ITERATIONS", 20)
+    rows = [{"run_id": i // 10, "label": i % 2, "confidence": 1, "propensity": 1,
+             "v6": i % 2, "v7": 1 - i % 2, "neither": .5,
+             "rating_only": i % 2, "save_only": .5,
+             "rating_available": True, "save_available": True,
+             "predicted_rating": 4, "save_chance": 50} for i in range(200)]
+    summary = audit._facet_summary(rows, {}, "rating_4plus", "v7")
+    assert summary["ips_auc"] == {"v6": 1, "v7": 0, "delta": -1}
+    assert summary["prediction_ablation"]["joint"]["ips_auc"]["delta"] == -.5
+    assert summary["prediction_ablation"]["save_given_rating"]["ips_auc"]["delta"] == -1
+
+
 def test_scoring_capture_must_precede_the_exposure(monkeypatch):
     row = _row(1)
     monkeypatch.setattr(audit, "load_decision_evidence", lambda *_args, **_kw: _run(1))
@@ -268,10 +281,112 @@ def test_actual_scoring_archive_can_be_replayed_for_ablations(tmp_path):
     assert asyncio.run(score_all(embedder=_CachedEmbedder())) == 1
     with connect() as con:
         batch = con.execute("SELECT score_batch_id FROM candidates WHERE id=?", (candidate,)).fetchone()[0]
+        archive = audit.load_scoring_batch(con, batch)
+        assert archive["decision"]["policy"]["version"] == audit.V7_SCORING_POLICY_VERSION
         scores, _ = audit._batch_scores(con, batch)
     result = next(iter(scores.values()))
-    assert result["neither"] == result["v5"]
+    assert result["neither"] == result["v7"]
+    assert "v6" in result and "v5" not in result
     assert not result["rating_available"] and not result["save_available"]
+
+
+def test_served_v7_and_legacy_archives_have_the_right_counterfactuals(tmp_path, monkeypatch):
+    import asyncio
+    import copy
+
+    import numpy as np
+
+    from afterword_engine import ingestion, llm_scoring
+    from afterword_engine.config import settings
+    from afterword_engine.database import connect, initialize, transaction
+    from afterword_engine.embeddings import LocalHashingEmbedder
+    from afterword_engine.ranking import rank_candidates
+    from afterword_engine.scoring import score_all
+
+    monkeypatch.setattr(settings, "db", str(tmp_path / "scoring.sqlite"))
+    monkeypatch.setattr(settings, "community_ratings_enabled", False)
+
+    def subjects(_con, reads):
+        for read in reads:
+            read["catalog_subjects"] = ["Mystery"]
+
+    def attach(candidates):
+        for candidate in candidates:
+            candidate.update(llm_predicted_rating=4.2, llm_save_chance=75,
+                             llm_rating_adjustment=3.0, llm_save_adjustment=2.0,
+                             llm_adjustment=5.0)
+
+    monkeypatch.setattr(ingestion, "attach_verified_read_subjects", subjects)
+    monkeypatch.setattr(llm_scoring, "attach_llm_scores", attach)
+    initialize(seed_demo=False)
+    with transaction() as con:
+        con.execute("DELETE FROM candidates")
+        con.execute("DELETE FROM reads")
+        con.executemany(
+            "INSERT INTO reads(title,author,rating,source) VALUES(?,?,4,'test')",
+            [("Silent Harbor" if i == 0 else f"Riverside Orchard {i}", f"Author {i}") for i in range(40)],
+        )
+        source = con.execute("SELECT id FROM sources WHERE url='builtin://upcoming'").fetchone()[0]
+        candidate = con.execute(
+            "INSERT INTO candidates(title,author,genres,description,status,normalized_key,source_id) "
+            "VALUES('Silent Marsh','New Writer',?,'A boat goes missing.','new','marsh',?)",
+            (json.dumps(["Mystery"]), source),
+        ).lastrowid
+        con.execute("UPDATE candidate_quality SET quality_status='accepted',quality_score=1")
+    assert asyncio.run(score_all(embedder=LocalHashingEmbedder())) == 1
+    with connect() as con:
+        batch_id = con.execute("SELECT score_batch_id FROM candidates WHERE id=?", (candidate,)).fetchone()[0]
+        archive = audit.load_scoring_batch(con, batch_id)
+        scores, _ = audit._batch_scores(con, batch_id)
+
+    decision = archive["decision"]
+    assert decision["policy"]["version"] == audit.V7_SCORING_POLICY_VERSION
+    current = next(iter(scores.values()))
+    assert current["v7"] == decision["candidate_outputs"][0]["base_score"]
+    assert current["rating_available"] and current["save_available"]
+    assert current["neither"] < current["rating_only"] < current["v7"]
+    assert current["neither"] < current["save_only"] < current["v7"]
+    vectors = {(v["entity_type"], v["entity_id"]): np.frombuffer(v["vector_bytes"], dtype="<f4")
+               for v in decision["vectors"]}
+    previous = rank_candidates(
+        decision["rated_read_inputs"], [vectors["read", item["id"]] for item in decision["rated_read_inputs"]],
+        decision["candidate_inputs"], [vectors["candidate", candidate]], exact_words=True, reader_interests=True,
+    )[0]
+    assert current["v6"] == previous["score"]
+    assert current["v6"] != current["v7"]
+
+    # Synthetic older archives use independently ranked outputs from the same
+    # frozen inputs; replay must verify before comparing their predecessors.
+    v5_actual = rank_candidates(
+        decision["rated_read_inputs"], [vectors["read", item["id"]] for item in decision["rated_read_inputs"]],
+        decision["candidate_inputs"], [vectors["candidate", candidate]], exact_words=True,
+    )[0]
+    v4_actual = rank_candidates(
+        decision["rated_read_inputs"], [vectors["read", item["id"]] for item in decision["rated_read_inputs"]],
+        decision["candidate_inputs"], [vectors["candidate", candidate]], exact_words=True, rating_preferences=False,
+    )[0]
+    for version, name, predecessor, flag in (
+        (audit.V6_SCORING_POLICY_VERSION, "v6", "v5", "compare_v5"),
+        (audit.V5_SCORING_POLICY_VERSION, "v5", "v4", "compare_v4"),
+    ):
+        legacy = copy.deepcopy(archive)
+        legacy["decision"]["policy"]["version"] = version
+        independent = previous if name == "v6" else v5_actual
+        output = legacy["decision"]["candidate_outputs"][0]
+        output.update(base_score=independent["score"], score=independent["score"],
+                      explanation=independent["explanation"], metadata_confidence=independent["metadata_confidence"])
+        verified = audit.replay_scoring_batch(legacy, **{flag: True})
+        assert verified["verification"]["matches_archived"]
+        monkeypatch.setattr(audit, "load_scoring_batch", lambda *_: legacy)
+        legacy_scores, _ = audit._batch_scores(None, "synthetic")
+        row = next(iter(legacy_scores.values()))
+        assert row[name] == verified["candidate_outputs"][0]["base_score"]
+        assert row[predecessor] == verified[f"{predecessor}_base_scores"][candidate]
+        assert row[predecessor] == (v5_actual if name == "v6" else v4_actual)["score"]
+        assert {key for key in row if key.startswith("v") and key[1:].isdigit()} == {name, predecessor}
+        assert row["rating_available"] and row["save_available"]
+        legacy["decision"]["candidate_outputs"][0]["base_score"] += 1
+        assert audit._batch_scores(None, "synthetic") == ({}, "replay_mismatch")
 
 
 def test_unlabeled_coverage_and_nonempty_wal_are_not_silently_ignored(tmp_path, monkeypatch):
