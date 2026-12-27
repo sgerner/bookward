@@ -56,11 +56,11 @@ def _parse_timestamp(value: object) -> datetime | None:
 
 
 def validate_openlibrary_item_url(value: object) -> str:
-    """Validate and canonicalize an Open Library / Internet Archive item URL.
+    """Validate an Open Library / Internet Archive item URL and return it as HTTPS.
 
-    Only ``https://openlibrary.org/...`` and ``https://archive.org/...`` URLs
-    without embedded credentials, non-default ports, or control characters are
-    accepted.
+    The Read API returns ``http://`` and ``www.`` links, so those are upgraded.
+    Other hosts, embedded credentials, non-default ports, and control characters
+    are rejected.
     """
 
     if not isinstance(value, str):
@@ -74,7 +74,8 @@ def validate_openlibrary_item_url(value: object) -> str:
         parsed = urlsplit(raw)
     except ValueError:
         return ""
-    if parsed.scheme.casefold() != "https":
+    default_port = {"http": 80, "https": 443}.get(parsed.scheme.casefold())
+    if default_port is None:
         return ""
     if parsed.username is not None or parsed.password is not None:
         return ""
@@ -82,9 +83,9 @@ def validate_openlibrary_item_url(value: object) -> str:
         port = parsed.port
     except ValueError:
         return ""
-    if port is not None and port != 443:
+    if port is not None and port != default_port:
         return ""
-    host = (parsed.hostname or "").casefold().rstrip(".")
+    host = (parsed.hostname or "").casefold().rstrip(".").removeprefix("www.")
     if host not in ALLOWED_ITEM_URL_HOSTS:
         return ""
     path = parsed.path or "/"

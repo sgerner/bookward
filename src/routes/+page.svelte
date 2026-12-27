@@ -62,7 +62,6 @@
   import PopoverDialog from "#lib/components/PopoverDialog.svelte";
   import ExternalLookupControl from "#lib/components/reader/ExternalLookupControl.svelte";
   import {
-    MAX_OPENLIBRARY_AVAILABILITY_BATCH,
     getOpenLibraryAvailabilityBadge,
     resolveBookCanonicalIsbn,
     type OpenLibraryAvailabilityItem,
@@ -8847,17 +8846,6 @@
     expandedRecommendationDetails = new Set(expandedRecommendationDetails).add(id);
     detailsOpener = document.activeElement;
     detailsBookIndex = Math.max(0, detailsBooks.findIndex((book) => book.id === id));
-    const targetBook = detailsBooks[detailsBookIndex];
-    if (targetBook) {
-      const targetIsbn = resolveBookCanonicalIsbn(targetBook);
-      if (
-        targetIsbn &&
-        openLibraryAvailabilityByIsbn[targetIsbn] === undefined &&
-        !inFlightOpenLibraryIsbns.has(targetIsbn)
-      ) {
-        attemptedOpenLibraryIsbns.delete(targetIsbn);
-      }
-    }
     detailsBookId = id;
     try {
       await loadBookDetailsModal();
@@ -8870,115 +8858,39 @@
   $effect(() => {
     if (detailsBooks.length > 0) void loadBookDetailsModal().catch(() => {});
   });
+  // Open Library is asked only about the book whose details are open. Results
+  // are kept by ISBN, so a late answer never shows on a different book.
   let openLibraryAvailabilityByIsbn = $state<
     Record<string, OpenLibraryAvailabilityItem>
   >({});
-  const attemptedOpenLibraryIsbns = new Set<string>();
-  const inFlightOpenLibraryIsbns = new Set<string>();
-
-  const openLibraryVisibleIsbns = $derived.by(() => {
-    const hydrated =
-      activeView === "discover"
-        ? hydratedSlices.discover
-        : activeView === "saved"
-          ? hydratedSlices.saved
-          : false;
-    if (!hydrated) return [] as string[];
-    const sourceBooks =
-      activeView === "discover"
-        ? discoverViewVisibleBooks
-        : activeView === "saved"
-          ? shortlistBooks
-          : [];
-    const ordered: string[] = [];
-    const seen = new Set<string>();
-    if (detailsBookId !== null) {
-      const openBook = detailsBooks.find((item) => item.id === detailsBookId);
-      if (openBook) {
-        const openIsbn = resolveBookCanonicalIsbn(openBook);
-        if (openIsbn && !seen.has(openIsbn)) {
-          seen.add(openIsbn);
-          ordered.push(openIsbn);
-        }
-      }
-    }
-    for (const item of sourceBooks) {
-      const isbn = resolveBookCanonicalIsbn(item);
-      if (!isbn || seen.has(isbn)) continue;
-      seen.add(isbn);
-      ordered.push(isbn);
-      if (ordered.length >= MAX_OPENLIBRARY_AVAILABILITY_BATCH) break;
-    }
-    return ordered;
+  const requestedOpenLibraryIsbns = new Set<string>();
+  const detailsIsbn = $derived.by(() => {
+    const book = detailsBooks.find((item) => item.id === detailsBookId);
+    return book ? resolveBookCanonicalIsbn(book) : "";
   });
-  const openLibraryVisibleIsbnKey = $derived(openLibraryVisibleIsbns.join(","));
 
   $effect(() => {
-    if (typeof window === "undefined") return;
-    const visibleIsbns = openLibraryVisibleIsbnKey
-      ? openLibraryVisibleIsbnKey.split(",")
-      : [];
-    const pending = visibleIsbns.filter(
-      (isbn) =>
-        !attemptedOpenLibraryIsbns.has(isbn) &&
-        !inFlightOpenLibraryIsbns.has(isbn),
-    );
-    if (pending.length === 0) return;
-
-    const controller = new AbortController();
+    const isbn = detailsIsbn;
+    if (!isbn || requestedOpenLibraryIsbns.has(isbn)) return;
+    requestedOpenLibraryIsbns.add(isbn);
     const headers = profileHeaders;
-    const params = new URLSearchParams();
-    if (pending.length === 1) {
-      params.set("isbn", pending[0]);
-    } else {
-      params.set("isbns", pending.join(","));
-    }
-    for (const isbn of pending) {
-      inFlightOpenLibraryIsbns.add(isbn);
-    }
-
     void (async () => {
       try {
         const response = await fetch(
-          `/api/books/openlibrary-availability?${params.toString()}`,
-          {
-            headers,
-            signal: controller.signal,
-          },
+          `/api/books/openlibrary-availability?isbn=${isbn}`,
+          { headers },
         );
-        if (controller.signal.aborted) return;
-        for (const isbn of pending) {
-          attemptedOpenLibraryIsbns.add(isbn);
-        }
-        if (!response.ok) return;
-        const payload = (await response.json().catch(() => null)) as
-          | OpenLibraryAvailabilityResponse
-          | null;
-        if (controller.signal.aborted || !payload || !payload.items) return;
-        if (Object.keys(payload.items).length === 0) return;
+        if (!response.ok) throw new Error();
+        const payload = (await response.json()) as OpenLibraryAvailabilityResponse;
         openLibraryAvailabilityByIsbn = {
           ...openLibraryAvailabilityByIsbn,
           ...payload.items,
         };
       } catch {
-        if (!controller.signal.aborted) {
-          for (const isbn of pending) {
-            attemptedOpenLibraryIsbns.add(isbn);
-          }
-        }
-      } finally {
-        for (const isbn of pending) {
-          inFlightOpenLibraryIsbns.delete(isbn);
-        }
+        // The link is optional; reopening the details tries again.
+        requestedOpenLibraryIsbns.delete(isbn);
       }
     })();
-
-    return () => {
-      controller.abort();
-      for (const isbn of pending) {
-        inFlightOpenLibraryIsbns.delete(isbn);
-      }
-    };
   });
   // The opener leaves with its card, so move on to the card that took its place.
   function focusAfterBookLeft() {
@@ -18765,25 +18677,6 @@
                 {@render bookSelect()}
                   <span class="badge preset-filled-tertiary-500 text-sm font-semibold tabular-nums sm:hidden" title="Relative ranking score, not a probability or star rating">Match {matchScore}</span>
                 {@render bookStatus()}
-                  {#if view === "discover" || view === "saved"}
-                    {@const openLibraryBadge = getOpenLibraryAvailabilityBadge(
-                      openLibraryAvailabilityByIsbn[resolveBookCanonicalIsbn(book)],
-                    )}
-                    {#if openLibraryBadge}
-                      <a
-                        href={openLibraryBadge.href}
-                        target="_blank"
-                        rel="noreferrer"
-                        data-openlibrary-availability-badge={openLibraryBadge.status}
-                        class={`badge badge-sm min-h-8 inline-flex max-w-full items-center gap-1 focus-ring no-underline transition-colors ${
-                          openLibraryBadge.status === "free_to_read"
-                            ? "preset-tonal-success hover:preset-filled-success-500"
-                            : "preset-tonal-secondary hover:preset-filled-secondary-500"
-                        }`}
-                        aria-label={`${openLibraryBadge.label}: ${book.title}`}
-                      ><BookOpen size={13} aria-hidden="true" class="shrink-0" /><span>{openLibraryBadge.label}</span><ExternalLink size={11} aria-hidden="true" class="shrink-0" /></a>
-                    {/if}
-                  {/if}
                   {#if savedWaitLabel && shortlistSort !== "custom"}<span data-saved-age title={book.saved_at ?? undefined}>{savedWaitLabel}</span>{/if}
                 </div>
                   <div class="flex shrink-0 items-center gap-1.5">
@@ -19308,7 +19201,7 @@
                             ? "preset-tonal-success"
                             : "preset-tonal-secondary"
                         }`}
-                        aria-label={`${detailsOpenLibraryBadge.label} for ${book.title} on Open Library`}
+                        aria-label={`${detailsOpenLibraryBadge.label}: ${book.title}`}
                       ><BookOpen size={15} aria-hidden="true" /> {detailsOpenLibraryBadge.label} <ExternalLink size={13} aria-hidden="true" /></a>
                     {/if}
                     <ExternalLookupControl
