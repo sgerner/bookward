@@ -117,7 +117,13 @@ from .custom_lists import (
     validate_positive_int,
 )
 from .calendar_export import (
+    build_reading_calendar_ics,
     build_upcoming_releases_ics,
+    fetch_active_hold_pickup_rows,
+    fetch_active_loan_due_rows,
+    fetch_pending_deferral_rows,
+    parse_reading_calendar_categories,
+    reading_calendar_filename,
     upcoming_calendar_filename,
 )
 from .library_export import (
@@ -4754,6 +4760,8 @@ class DigestSettingsIn(BaseModel):
     maximum_books: int = Field(default=5, ge=1, le=20)
     only_new: bool = True
     include_quote_resurface: bool = False
+    include_deadlines: bool = True
+    deadline_lookahead_days: int = Field(default=14, ge=1, le=90)
     filter_preset_id: str | None = Field(default=None, max_length=MAX_FILTER_PRESET_ID_LENGTH)
     app_url: str | None = None
     # Optional secrets preserve the existing value when omitted and clear it
@@ -24015,6 +24023,122 @@ def export_upcoming_releases_ics(
     )
 
 
+@app.get("/api/export/reading-calendar.ics")
+def export_reading_calendar_ics(
+    include: Annotated[str | None, Query()] = None,
+    scope: Annotated[str, Query()] = "all",
+    author_familiarity: Annotated[str | None, Query()] = None,
+) -> Response:
+    try:
+        categories = parse_reading_calendar_categories(include)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+    normalized_scope = (scope or "all").strip().lower()
+    if normalized_scope not in {"all", "shortlist", "discover"}:
+        raise HTTPException(
+            400,
+            "Unsupported export scope. Use 'all', 'shortlist', or 'discover'.",
+        )
+
+    raw_familiarity = (author_familiarity or "").strip().lower()
+    if not raw_familiarity or raw_familiarity == "all":
+        clean_author_familiarity: str | None = None
+    elif raw_familiarity in {"followed_authors", "read_authors", "new_authors"}:
+        clean_author_familiarity = raw_familiarity
+    else:
+        raise HTTPException(
+            400,
+            "Unsupported author_familiarity filter. Use 'all', 'followed_authors', 'read_authors', or 'new_authors'.",
+        )
+
+    releases: list[dict[str, Any]] = []
+    if "releases" in categories:
+        if normalized_scope == "shortlist":
+            releases, _, _ = tracked_recommendations_page(
+                status="saved",
+                limit=None,
+                release_status="upcoming",
+                sort="release_asc",
+                author_familiarity=clean_author_familiarity,
+                include_imported=True,
+                track=False,
+                track_impressions=False,
+            )
+        elif normalized_scope == "discover":
+            releases, _, _ = tracked_recommendations_page(
+                status="recommended",
+                limit=None,
+                release_status="upcoming",
+                sort="release_asc",
+                author_familiarity=clean_author_familiarity,
+                track=False,
+                track_impressions=False,
+            )
+        else:
+            shortlist_items, _, _ = tracked_recommendations_page(
+                status="saved",
+                limit=None,
+                release_status="upcoming",
+                sort="release_asc",
+                author_familiarity=clean_author_familiarity,
+                include_imported=True,
+                track=False,
+                track_impressions=False,
+            )
+            discover_items, _, _ = tracked_recommendations_page(
+                status="recommended",
+                limit=None,
+                release_status="upcoming",
+                sort="release_asc",
+                author_familiarity=clean_author_familiarity,
+                track=False,
+                track_impressions=False,
+            )
+            seen_ids: set[int] = set()
+            for entry in (*shortlist_items, *discover_items):
+                raw_id = entry.get("id")
+                if raw_id is not None:
+                    try:
+                        cid = int(raw_id)
+                    except (TypeError, ValueError):
+                        cid = None
+                    if cid is not None:
+                        if cid in seen_ids:
+                            continue
+                        seen_ids.add(cid)
+                releases.append(entry)
+            releases.sort(key=release_date_sort_key)
+
+    loans: list[dict[str, Any]] = []
+    holds: list[dict[str, Any]] = []
+    deferrals: list[dict[str, Any]] = []
+    if any(cat in categories for cat in ("loans", "holds", "deferrals")):
+        with connect() as con:
+            if "loans" in categories:
+                loans = fetch_active_loan_due_rows(con)
+            if "holds" in categories:
+                holds = fetch_active_hold_pickup_rows(con)
+            if "deferrals" in categories:
+                deferrals = fetch_pending_deferral_rows(con)
+
+    payload = build_reading_calendar_ics(
+        releases=releases,
+        loans=loans,
+        holds=holds,
+        deferrals=deferrals,
+    )
+    filename = reading_calendar_filename()
+    return Response(
+        content=payload,
+        media_type="text/calendar; charset=utf-8",
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Cache-Control": "private, no-store",
+        },
+    )
+
+
 @fenced_async
 async def _preview_quotes_upload(file: UploadFile, request: Request | None = None):
     payload = await _read_csv_upload_bytes(file, request)
@@ -26826,6 +26950,12 @@ def _save_digest_settings(updates: dict):
         "digest_only_new": "1" if merged["only_new"] else "0",
         "digest_include_quote_resurface": (
             "1" if merged.get("include_quote_resurface") else "0"
+        ),
+        "digest_include_deadlines": (
+            "1" if merged.get("include_deadlines", True) else "0"
+        ),
+        "digest_deadline_lookahead_days": str(
+            merged.get("deadline_lookahead_days", 14)
         ),
         "digest_filter_preset_id": str(merged.get("filter_preset_id") or "").strip(),
         "digest_app_url": next_app_url,

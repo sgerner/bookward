@@ -407,23 +407,31 @@
     return `${parts[0]}, ${parts[1]}, and ${parts[2]}`;
   }
 
-  let libraryExportFormat = $state<"csv" | "json" | "markdown_zip" | "ics" | null>(null);
+  let libraryExportFormat = $state<
+    "csv" | "json" | "markdown_zip" | "ics" | "reading_calendar" | null
+  >(null);
   let libraryExportError = $state("");
 
-  async function downloadLibraryExport(format: "csv" | "json" | "markdown_zip" | "ics") {
+  async function downloadLibraryExport(
+    format: "csv" | "json" | "markdown_zip" | "ics" | "reading_calendar",
+  ) {
     if (typeof window === "undefined" || libraryExportFormat !== null) return;
     libraryExportFormat = format;
     libraryExportError = "";
     const endpoint =
-      format === "ics"
-        ? "/api/export/upcoming-releases?scope=all"
-        : `/api/export/library?format=${format}`;
+      format === "reading_calendar"
+        ? "/api/export/reading-calendar"
+        : format === "ics"
+          ? "/api/export/upcoming-releases?scope=all"
+          : `/api/export/library?format=${format}`;
     const fallbackErrorMessage =
-      format === "ics"
-        ? "Could not export upcoming releases as an iCalendar (.ics) file. Please try again in a moment."
-        : format === "markdown_zip"
-          ? "Could not export your library as a Markdown vault (.zip). Please try again in a moment."
-          : `Could not export your library as ${format.toUpperCase()}. Please try again in a moment.`;
+      format === "reading_calendar"
+        ? "Could not export your reading calendar as an iCalendar (.ics) file. Please try again in a moment."
+        : format === "ics"
+          ? "Could not export upcoming releases as an iCalendar (.ics) file. Please try again in a moment."
+          : format === "markdown_zip"
+            ? "Could not export your library as a Markdown vault (.zip). Please try again in a moment."
+            : `Could not export your library as ${format.toUpperCase()}. Please try again in a moment.`;
     try {
       const response = await fetch(endpoint, {
         headers: { ...profileHeaders },
@@ -440,11 +448,13 @@
       const filenameMatch = /filename="?([^";]+)"?/i.exec(disposition);
       const fallbackDate = new Date().toISOString().slice(0, 10);
       const fallbackFilename =
-        format === "ics"
-          ? `bookward-upcoming-releases-${fallbackDate}.ics`
-          : format === "markdown_zip"
-            ? `bookward-library-${fallbackDate}.zip`
-            : `bookward-library-${fallbackDate}.${format}`;
+        format === "reading_calendar"
+          ? `bookward-reading-calendar-${fallbackDate}.ics`
+          : format === "ics"
+            ? `bookward-upcoming-releases-${fallbackDate}.ics`
+            : format === "markdown_zip"
+              ? `bookward-library-${fallbackDate}.zip`
+              : `bookward-library-${fallbackDate}.${format}`;
       const filename = filenameMatch?.[1]?.trim() || fallbackFilename;
       if (typeof URL !== "undefined" && typeof URL.createObjectURL === "function") {
         const objectUrl = URL.createObjectURL(blob);
@@ -1982,6 +1992,8 @@
   let digestEnabledOverride = $state<boolean | null>(null);
   let digestOnlyNewOverride = $state<boolean | null>(null);
   let digestIncludeQuoteResurfaceOverride = $state<boolean | null>(null);
+  let digestIncludeDeadlinesOverride = $state<boolean | null>(null);
+  let digestDeadlineLookaheadDaysOverride = $state<string | null>(null);
   let digestDiscordOverride = $state<boolean | null>(null);
   let digestEmailOverride = $state<boolean | null>(null);
   let digestDayOverride = $state<number | null>(null);
@@ -2028,6 +2040,18 @@
     location_value: string | null;
     note: string;
   };
+  type DigestPreviewDeadline = {
+    kind: "loan_due" | "hold_pickup" | "deferral_wakeup";
+    id: number;
+    title: string;
+    author: string;
+    date: string;
+    days_until: number;
+    overdue: boolean;
+    counterparty: string | null;
+    direction: "lent" | "borrowed" | "hold" | null;
+    hold_status: "waiting" | "ready" | "suspended" | null;
+  };
   type DigestPreviewData = {
     period: string;
     items: DigestPreviewBook[];
@@ -2039,7 +2063,20 @@
     filter_preset_missing: boolean;
     include_quote_resurface: boolean;
     resurfaced_quote: DigestPreviewResurfacedQuote | null;
+    include_deadlines: boolean;
+    deadline_lookahead_days: number;
+    upcoming_deadlines: DigestPreviewDeadline[];
   };
+
+  function digestDeadlineKindLabel(deadline: DigestPreviewDeadline): string {
+    if (deadline.kind === "loan_due") {
+      return deadline.direction === "lent" ? "Lent book due" : "Loan due";
+    }
+    if (deadline.kind === "hold_pickup") {
+      return "Hold pickup expires";
+    }
+    return "Snoozed book wakes";
+  }
   let digestDiscordExpanded = $state(false);
   let digestEmailExpanded = $state(false);
   let digestWebhookExpanded = $state(false);
@@ -2196,6 +2233,14 @@
     digestIncludeQuoteResurfaceOverride ??
       Boolean(digestSettings.include_quote_resurface),
   );
+  const digestIncludeDeadlines = $derived(
+    digestIncludeDeadlinesOverride ??
+      (digestSettings.include_deadlines ?? true),
+  );
+  const digestDeadlineLookaheadDays = $derived(
+    digestDeadlineLookaheadDaysOverride ??
+      String(digestSettings.deadline_lookahead_days ?? 14),
+  );
   const digestDiscord = $derived(
     digestDiscordOverride ?? digestSettings.channels.includes("discord"),
   );
@@ -2247,6 +2292,8 @@
     maximumBooks: digestMaximumBooks,
     onlyNew: digestOnlyNew,
     includeQuoteResurface: digestIncludeQuoteResurface,
+    includeDeadlines: digestIncludeDeadlines,
+    deadlineLookaheadDays: digestDeadlineLookaheadDays,
     filterPresetId: digestFilterPresetId,
     appUrl: digestAppUrl,
     discordWebhook: digestDiscordWebhook,
@@ -2378,6 +2425,52 @@
                 note: String(body.resurfaced_quote.note ?? ""),
               }
             : null,
+        include_deadlines:
+          body?.include_deadlines === undefined
+            ? true
+            : Boolean(body.include_deadlines),
+        deadline_lookahead_days:
+          typeof body?.deadline_lookahead_days === "number"
+            ? body.deadline_lookahead_days
+            : (digestSettings.deadline_lookahead_days ?? 14),
+        upcoming_deadlines: Array.isArray(body?.upcoming_deadlines)
+          ? (body.upcoming_deadlines as unknown[])
+              .filter(
+                (entry): entry is Record<string, unknown> =>
+                  Boolean(entry) && typeof entry === "object",
+              )
+              .map((entry) => ({
+                kind:
+                  entry.kind === "loan_due" ||
+                  entry.kind === "hold_pickup" ||
+                  entry.kind === "deferral_wakeup"
+                    ? entry.kind
+                    : ("loan_due" as const),
+                id: Number(entry.id ?? 0),
+                title: String(entry.title ?? ""),
+                author: String(entry.author ?? ""),
+                date: String(entry.date ?? ""),
+                days_until: Number(entry.days_until ?? 0),
+                overdue: Boolean(entry.overdue),
+                counterparty:
+                  typeof entry.counterparty === "string" &&
+                  entry.counterparty.trim()
+                    ? entry.counterparty.trim()
+                    : null,
+                direction:
+                  entry.direction === "lent" ||
+                  entry.direction === "borrowed" ||
+                  entry.direction === "hold"
+                    ? entry.direction
+                    : null,
+                hold_status:
+                  entry.hold_status === "waiting" ||
+                  entry.hold_status === "ready" ||
+                  entry.hold_status === "suspended"
+                    ? entry.hold_status
+                    : null,
+              }))
+          : [],
       };
     } catch (error) {
       if (controller.signal.aborted) return;
@@ -2487,6 +2580,8 @@
       enabled: digestEnabledOverride,
       onlyNew: digestOnlyNewOverride,
       includeQuoteResurface: digestIncludeQuoteResurfaceOverride,
+      includeDeadlines: digestIncludeDeadlinesOverride,
+      deadlineLookaheadDays: digestDeadlineLookaheadDaysOverride,
       discord: digestDiscordOverride,
       email: digestEmailOverride,
       webhook: digestWebhookOverride,
@@ -2508,6 +2603,12 @@
     const nextOnlyNew = formData.get("onlyNew") === "on";
     const nextIncludeQuoteResurface =
       formData.get("includeQuoteResurface") === "on";
+    const nextIncludeDeadlines = formData.get("includeDeadlines") === "on";
+    const rawDeadlineLookahead = formData.get("deadlineLookaheadDays");
+    const nextDeadlineLookaheadDays =
+      rawDeadlineLookahead !== null && String(rawDeadlineLookahead).trim() !== ""
+        ? String(rawDeadlineLookahead).trim()
+        : digestDeadlineLookaheadDays;
     const nextFilterPresetId = String(formData.get("filterPresetId") ?? "").trim();
     const channels = formData.getAll("channels");
     const nextDiscord = channels.includes("discord");
@@ -2516,6 +2617,8 @@
     digestEnabledOverride = nextEnabled;
     digestOnlyNewOverride = nextOnlyNew;
     digestIncludeQuoteResurfaceOverride = nextIncludeQuoteResurface;
+    digestIncludeDeadlinesOverride = nextIncludeDeadlines;
+    digestDeadlineLookaheadDaysOverride = nextDeadlineLookaheadDays;
     digestFilterPresetIdOverride = nextFilterPresetId;
     digestDiscordOverride = nextDiscord;
     digestEmailOverride = nextEmail;
@@ -2525,6 +2628,8 @@
         digestEnabledOverride = null;
         digestOnlyNewOverride = null;
         digestIncludeQuoteResurfaceOverride = null;
+        digestIncludeDeadlinesOverride = null;
+        digestDeadlineLookaheadDaysOverride = null;
         digestDiscordOverride = null;
         digestEmailOverride = null;
         digestWebhookOverride = null;
@@ -2560,6 +2665,9 @@
         digestOnlyNewOverride = previousOverrides.onlyNew;
         digestIncludeQuoteResurfaceOverride =
           previousOverrides.includeQuoteResurface;
+        digestIncludeDeadlinesOverride = previousOverrides.includeDeadlines;
+        digestDeadlineLookaheadDaysOverride =
+          previousOverrides.deadlineLookaheadDays;
         digestDiscordOverride = previousOverrides.discord;
         digestEmailOverride = previousOverrides.email;
         digestWebhookOverride = previousOverrides.webhook;
@@ -3171,7 +3279,7 @@
             </h2>
           </div>
           <p class="mt-1 text-sm leading-6 text-surface-700-300">
-            Download your reading history, shortlist, and past decisions. CSV is for spreadsheets and re-imports reading history only. JSON keeps everything, including rereads, tags, and notes. The Markdown vault has one note per book for Obsidian, and the calendar file (.ics) lists upcoming releases.
+            Download your reading history, shortlist, and past decisions. CSV is for spreadsheets and re-imports reading history only. JSON keeps everything, including rereads, tags, and notes. The Markdown vault has one note per book for Obsidian. Calendar files (.ics) export upcoming releases alone or your unified reading calendar (releases, loan due dates, hold expirations, and snoozed books).
           </p>
         </div>
       </div>
@@ -3228,6 +3336,20 @@
             <RefreshCw size={16} class="animate-spin" /> Exporting .ics…
           {:else}
             <Download size={16} /> Upcoming releases (.ics)
+          {/if}
+        </button>
+        <button
+          class="btn btn-reflow min-h-11 preset-tonal-surface"
+          type="button"
+          data-settings-export-reading-calendar
+          onclick={() => downloadLibraryExport("reading_calendar")}
+          disabled={libraryExportFormat !== null}
+          aria-busy={libraryExportFormat === "reading_calendar"}
+        >
+          {#if libraryExportFormat === "reading_calendar"}
+            <RefreshCw size={16} class="animate-spin" /> Exporting reading calendar…
+          {:else}
+            <Download size={16} /> Reading calendar (.ics)
           {/if}
         </button>
         {#if onOpenFindDuplicates}
@@ -5673,6 +5795,50 @@
                 }
               />
             </div>
+            <div class="mt-4 border-t border-surface-300-700/40 pt-4">
+              <div class="relative flex min-w-0 items-center justify-between gap-4 text-sm font-medium text-surface-800-200">
+                <div class="min-w-0 flex-1">
+                  <label id="digest-include-deadlines-label" for="digest-include-deadlines" class="block cursor-pointer text-surface-950-50 after:absolute after:inset-0 after:z-10 after:content-['']">Include upcoming deadlines</label>
+                  <p id="digest-include-deadlines-description" class="mt-1 text-xs font-normal text-surface-700-300">Include active loan due dates, ready library hold expirations, and snoozed books waking soon (plus any overdue items).</p>
+                </div>
+                <SwitchControl
+                  id="digest-include-deadlines"
+                  name="includeDeadlines"
+                  ariaLabelledBy="digest-include-deadlines-label"
+                  ariaDescribedBy="digest-include-deadlines-description"
+                  class="z-20"
+                  bind:checked={
+                    () => digestIncludeDeadlines,
+                    (next) => (digestIncludeDeadlinesOverride = next)
+                  }
+                />
+              </div>
+              {#if digestIncludeDeadlines}
+                <label class="mt-3 block min-w-0 max-w-xs text-sm font-medium text-surface-800-200">
+                  Deadline lookahead (days)
+                  <input
+                    class="input mt-2"
+                    name="deadlineLookaheadDays"
+                    type="number"
+                    min="1"
+                    max="90"
+                    step="1"
+                    value={digestDeadlineLookaheadDays}
+                    oninput={(event) =>
+                      (digestDeadlineLookaheadDaysOverride = (
+                        event.currentTarget as HTMLInputElement
+                      ).value)}
+                    required
+                  />
+                </label>
+              {:else}
+                <input
+                  type="hidden"
+                  name="deadlineLookaheadDays"
+                  value={digestDeadlineLookaheadDays}
+                />
+              {/if}
+            </div>
           </section>
 
           <section aria-labelledby="settings-digest-delivery-heading" class="min-w-0">
@@ -5902,6 +6068,37 @@
               No unread recommendations currently clear your saved minimum score.
             {/if}
           </p>
+        {/if}
+        {#if digestPreview.include_deadlines}
+          <div
+            data-digest-preview-deadlines
+            class="border-t border-surface-300-700/40 pt-3"
+          >
+            <p class="text-xs font-medium text-surface-700-300">
+              Upcoming deadlines (next {digestPreview.deadline_lookahead_days} {digestPreview.deadline_lookahead_days === 1 ? "day" : "days"})
+            </p>
+            {#if digestPreview.upcoming_deadlines.length > 0}
+              <ul class="mt-2 space-y-2">
+                {#each digestPreview.upcoming_deadlines as deadline (`${deadline.kind}-${deadline.id}-${deadline.date}`)}
+                  <li class="flex min-w-0 flex-wrap items-baseline justify-between gap-x-3 gap-y-1 text-surface-800-200">
+                    <span class="min-w-0 break-words">
+                      {#if deadline.overdue}
+                        <span class="badge badge-sm mr-1.5 preset-tonal-warning font-semibold">Overdue</span>
+                      {/if}
+                      <strong class="font-medium text-surface-950-50">{deadline.title}</strong>{#if deadline.author}{" — "}{deadline.author}{/if}
+                    </span>
+                    <span class="shrink-0 text-xs text-surface-700-300 tabular-nums">
+                      {digestDeadlineKindLabel(deadline)} · {deadline.date}{#if deadline.counterparty}{` · ${deadline.counterparty}`}{/if}
+                    </span>
+                  </li>
+                {/each}
+              </ul>
+            {:else}
+              <p class="mt-1 text-xs text-surface-700-300">
+                No loan due dates, hold expirations, or snoozed books due in the next {digestPreview.deadline_lookahead_days} {digestPreview.deadline_lookahead_days === 1 ? "day" : "days"}.
+              </p>
+            {/if}
+          </div>
         {/if}
         {#if digestPreview.include_quote_resurface}
           <div
