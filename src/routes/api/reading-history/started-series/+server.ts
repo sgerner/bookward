@@ -1,12 +1,24 @@
 import type { RequestHandler } from "./$types";
 import { engineStatus, engine } from "#lib/server/engine.js";
 
+export type StartedSeriesVolumeRole = "core" | "novella" | "omnibus";
+
+export type StartedSeriesChecklistEntry = {
+  title: string;
+  volume: string | null;
+  role: StartedSeriesVolumeRole | null;
+  status: "read" | "candidate";
+  first_publication_year: number | null;
+};
+
 export type StartedSeriesApiItem = {
   series_key: string;
   display_name: string;
   author: string;
   read_volumes: string[];
   latest_volume: string | null;
+  missing_volumes?: string[];
+  entries?: StartedSeriesChecklistEntry[];
   read_count: number;
   discover_count: number;
   shortlist_count: number;

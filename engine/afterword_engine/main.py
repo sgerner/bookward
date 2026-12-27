@@ -720,6 +720,7 @@ from .identity import (
     WorkIdentityIndex,
     _folded_author_match_key,
     _isbn_match_keys,
+    _series_entry_volume_sort_key,
     _series_volume_sort_key,
     book_author_display_map,
     book_author_identity_key,
@@ -730,6 +731,7 @@ from .identity import (
     book_row_exact_and_prefix_match_keys,
     candidate_quality_identity_projection,
     canonical_series_key,
+    classify_series_volume,
     derive_series_label,
     derive_series_metadata,
     derive_series_metadata_from_label,
@@ -11409,25 +11411,6 @@ def reading_history_started_series():
         if not started_series.entries:
             return []
 
-        read_counts: dict[str, int] = {}
-        author_counts: dict[str, dict[str, int]] = {}
-        for raw in raw_reads:
-            meta = derive_series_metadata(raw.get("title"))
-            if not meta.series_name:
-                continue
-            series_key = canonical_series_key(
-                meta.series_name, series_label=meta.series_label
-            )
-            if not series_key or series_key not in started_series.entries:
-                continue
-            read_counts[series_key] = read_counts.get(series_key, 0) + 1
-            author_text = str(raw.get("author") or "").strip()
-            if author_text:
-                counts_for_series = author_counts.setdefault(series_key, {})
-                counts_for_series[author_text] = (
-                    counts_for_series.get(author_text, 0) + 1
-                )
-
         discover_rows = _recommendation_rows(
             connection,
             statuses=("recommended",),
@@ -11445,6 +11428,42 @@ def reading_history_started_series():
                 all_candidates,
                 connection=connection,
                 started_series=started_series,
+            )
+        attach_publication_years(connection, raw_reads, all_candidates)
+
+        read_counts: dict[str, int] = {}
+        author_counts: dict[str, dict[str, int]] = {}
+        series_entries_by_key: dict[str, list[dict[str, Any]]] = {}
+        for raw in raw_reads:
+            meta = derive_series_metadata(raw.get("title"))
+            if not meta.series_name:
+                continue
+            series_key = canonical_series_key(
+                meta.series_name, series_label=meta.series_label
+            )
+            if not series_key or series_key not in started_series.entries:
+                continue
+            read_counts[series_key] = read_counts.get(series_key, 0) + 1
+            author_text = str(raw.get("author") or "").strip()
+            if author_text:
+                counts_for_series = author_counts.setdefault(series_key, {})
+                counts_for_series[author_text] = (
+                    counts_for_series.get(author_text, 0) + 1
+                )
+            raw_pub_year = raw.get("first_publication_year")
+            pub_year = (
+                int(raw_pub_year)
+                if isinstance(raw_pub_year, int) and not isinstance(raw_pub_year, bool)
+                else None
+            )
+            series_entries_by_key.setdefault(series_key, []).append(
+                {
+                    "title": str(raw.get("title") or "").strip(),
+                    "volume": meta.series_volume,
+                    "role": meta.series_role,
+                    "status": "read",
+                    "first_publication_year": pub_year,
+                }
             )
 
         discover_counts: dict[str, int] = {}
@@ -11481,6 +11500,27 @@ def reading_history_started_series():
                     upcoming_counts[cand_key] = upcoming_counts.get(cand_key, 0) + 1
                 series_candidates.setdefault(cand_key, []).append(
                     (bucket_rank, candidate)
+                )
+                raw_cand_vol = candidate.get("series_volume")
+                cand_vol = (
+                    str(raw_cand_vol).strip() or None
+                    if raw_cand_vol is not None
+                    else None
+                )
+                raw_cand_year = candidate.get("first_publication_year")
+                cand_pub_year = (
+                    int(raw_cand_year)
+                    if isinstance(raw_cand_year, int) and not isinstance(raw_cand_year, bool)
+                    else None
+                )
+                series_entries_by_key.setdefault(cand_key, []).append(
+                    {
+                        "title": str(candidate.get("title") or "").strip(),
+                        "volume": cand_vol,
+                        "role": classify_series_volume(cand_vol),
+                        "status": "candidate",
+                        "first_publication_year": cand_pub_year,
+                    }
                 )
 
         series_notes_map = fetch_entity_notes_map(
@@ -11543,6 +11583,14 @@ def reading_history_started_series():
                 )
 
             series_note_entry = series_notes_map.get(series_key)
+            ordered_entries = sorted(
+                series_entries_by_key.get(series_key, []),
+                key=lambda item: (
+                    _series_entry_volume_sort_key(item.get("volume")),
+                    0 if item.get("status") == "read" else 1,
+                    str(item.get("title") or "").casefold(),
+                ),
+            )
             results.append(
                 {
                     "series_key": series_key,
@@ -11550,6 +11598,8 @@ def reading_history_started_series():
                     "author": primary_author,
                     "read_volumes": sorted_volumes,
                     "latest_volume": latest_volume,
+                    "missing_volumes": list(entry.missing_volumes),
+                    "entries": ordered_entries,
                     "read_count": read_counts.get(series_key, 0),
                     "discover_count": discover_counts.get(series_key, 0),
                     "shortlist_count": shortlist_counts.get(series_key, 0),

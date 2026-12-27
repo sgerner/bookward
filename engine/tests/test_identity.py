@@ -4319,3 +4319,98 @@ def test_started_series_index_filters_excluded_reads_by_default():
     ) == (True, "Continues Dune")
 
 
+def test_series_volume_classification_and_range_expansion():
+    from afterword_engine.identity import (
+        MAX_SERIES_GAP_VOLUME,
+        canonical_series_key,
+        classify_series_volume,
+        derive_series_metadata,
+        derive_series_metadata_from_label,
+        expand_series_volume_core_numbers,
+        extract_series_info,
+    )
+
+    core = extract_series_info("The Final Empire (Mistborn, #1)")
+    assert core.volume == "1"
+    assert core.volume_role == "core"
+    assert classify_series_volume("1") == "core"
+    assert expand_series_volume_core_numbers("1") == (1,)
+
+    prequel = extract_series_info("The Eleventh Metal (Mistborn, #0.5)")
+    assert prequel.volume == "0.5"
+    assert prequel.volume_role == "novella"
+    assert classify_series_volume("0.5") == "novella"
+    assert expand_series_volume_core_numbers("0.5") == ()
+
+    mid_novella = extract_series_info("Secret History (Mistborn, #1.5)")
+    assert mid_novella.volume == "1.5"
+    assert mid_novella.volume_role == "novella"
+    assert classify_series_volume("1.5") == "novella"
+    assert expand_series_volume_core_numbers("1.5") == ()
+
+    zero_vol = extract_series_info("Prologue (Mistborn, #0)")
+    assert zero_vol.volume == "0"
+    assert zero_vol.volume_role == "novella"
+    assert expand_series_volume_core_numbers("0") == ()
+
+    omnibus = extract_series_info("Mistborn Trilogy (Mistborn, #1-3)")
+    assert omnibus.volume == "1-3"
+    assert omnibus.volume_role == "omnibus"
+    assert classify_series_volume("1-3") == "omnibus"
+    assert expand_series_volume_core_numbers("1-3") == (1, 2, 3)
+
+    omnibus_books = extract_series_info("Mistborn Trilogy (Mistborn, Books 1–3)")
+    assert omnibus_books.volume == "1-3"
+    assert omnibus_books.volume_role == "omnibus"
+
+    meta = derive_series_metadata("Mistborn Trilogy (Mistborn, #1-3)")
+    assert meta.series_label == "Mistborn #1-3"
+    assert meta.series_name == "Mistborn"
+    assert meta.series_volume == "1-3"
+    assert meta.series_role == "omnibus"
+    assert canonical_series_key(series_label=meta.series_label) == "mistborn"
+
+    roundtrip = derive_series_metadata_from_label("Mistborn #1-3")
+    assert roundtrip.series_name == "Mistborn"
+    assert roundtrip.series_volume == "1-3"
+    assert roundtrip.series_role == "omnibus"
+
+    # Inverted ranges are ignored rather than misclassified as omnibuses
+    inverted = extract_series_info("Strange Edition (Mistborn, #3-1)")
+    assert inverted.volume is None
+    assert inverted.volume_role is None
+
+    # Gap expansion caps safely at MAX_SERIES_GAP_VOLUME so years do not explode
+    assert expand_series_volume_core_numbers("2024") == ()
+    assert expand_series_volume_core_numbers("1990-1995") == ()
+    capped = expand_series_volume_core_numbers(f"1-{MAX_SERIES_GAP_VOLUME + 50}")
+    assert capped == tuple(range(1, MAX_SERIES_GAP_VOLUME + 1))
+
+
+def test_started_series_index_missing_volumes():
+    from afterword_engine.identity import StartedSeriesIndex
+
+    index = StartedSeriesIndex.from_reads(
+        [
+            # Gap at #3
+            {"title": "Book One (Gap Saga, #1)", "author": "Author A"},
+            {"title": "Book Two (Gap Saga, #2)", "author": "Author A"},
+            {"title": "Book Four (Gap Saga, #4)", "author": "Author A"},
+            # Omnibus 1-3 + core 4 + novella 0.5 => no gaps
+            {"title": "Prequel (Omni Saga, #0.5)", "author": "Author B"},
+            {"title": "Trilogy Box (Omni Saga, #1-3)", "author": "Author B"},
+            {"title": "Book Four (Omni Saga, #4)", "author": "Author B"},
+            # Malformed year volume does not generate huge gap arrays
+            {"title": "Book One (Year Saga, #1)", "author": "Author C"},
+            {"title": "Special (Year Saga, #2024)", "author": "Author C"},
+        ]
+    )
+
+    assert index.entries["gap saga"].missing_volumes == ("3",)
+    assert index.missing_volumes("gap saga") == ("3",)
+    assert index.entries["omni saga"].missing_volumes == ()
+    assert index.missing_volumes("omni saga") == ()
+    assert index.entries["year saga"].missing_volumes == ()
+
+
+
