@@ -750,6 +750,7 @@ SOURCE_SYNC_MIN_HOURS = 0
 SOURCE_SYNC_MAX_HOURS = 720
 SOURCE_SYNC_ERROR_RETRY_SECONDS = 6 * 60 * 60
 GOODREADS_RSS_MAX_ATTEMPTS = 3
+GOODREADS_RSS_RETRY_COOLDOWN_SECONDS = 15 * 60
 SCHEDULER_INITIAL_DELAY_SECONDS = 5
 SCHEDULER_POLL_SECONDS = 60
 LIFESPAN_SHUTDOWN_TIMEOUT_SECONDS = 20.0
@@ -1671,7 +1672,7 @@ def queue_goodreads_rss_if_due(current_time=None):
             # Status list and created_at range keep this once-a-minute poll on
             # idx_jobs_queue instead of reading every job row.
             scheduled = con.execute(
-                "SELECT id,status,attempts FROM jobs "
+                "SELECT id,status,attempts,finished_at FROM jobs "
                 "WHERE status IN ('queued','running','complete','failed') "
                 "AND created_at>=? AND created_at<? AND kind='goodreads_rss' "
                 "ORDER BY created_at DESC, rowid DESC LIMIT 1",
@@ -1685,6 +1686,19 @@ def queue_goodreads_rss_if_due(current_time=None):
                 if scheduled["status"] == "failed":
                     if int(scheduled["attempts"] or 0) >= GOODREADS_RSS_MAX_ATTEMPTS:
                         return None
+                    finished_at = scheduled["finished_at"]
+                    if finished_at:
+                        try:
+                            finished = datetime.fromisoformat(str(finished_at))
+                        except ValueError:
+                            pass
+                        else:
+                            if finished.tzinfo is None:
+                                finished = finished.replace(tzinfo=UTC)
+                            if now - finished < timedelta(
+                                seconds=GOODREADS_RSS_RETRY_COOLDOWN_SECONDS
+                            ):
+                                return None
                     updated = con.execute(
                         "UPDATE jobs SET status='queued',error=NULL,finished_at=NULL "
                         "WHERE id=? AND status='failed' AND attempts<?",
