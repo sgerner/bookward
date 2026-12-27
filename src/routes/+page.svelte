@@ -15525,17 +15525,17 @@
               (librarrSearchOpen && LibrarrModalComponent) ||
               (removeReadItem && RemoveReadModalComponent),
           )}
-          class="pointer-events-none fixed inset-x-0 z-50 flex flex-col items-end gap-3 px-4 sm:inset-x-auto sm:right-5 sm:w-[min(26rem,calc(100vw-2.5rem))] sm:px-0"
+          class="pointer-events-none fixed right-4 z-50 w-[min(22rem,calc(100vw-2rem))]"
         >
           <div
-            class="pointer-events-auto flex max-h-[calc(100dvh-env(safe-area-inset-top)-5.25rem)] w-full max-w-md flex-col gap-2.5 overflow-x-hidden overflow-y-auto overscroll-contain"
+            class="pointer-events-auto flex max-h-[calc(100dvh-env(safe-area-inset-top)-5.25rem)] w-full flex-col gap-1.5 overflow-x-hidden overflow-y-auto overscroll-contain"
           >
             {#each undoBanners as banner (banner.key)}
               {const bannerTitle = $derived(undoBannerBookTitle(banner))}
               <div
-                in:fly={{ x: 24, y: -8, duration: motionDuration(240) }}
+                in:fly={{ x: 24, y: 8, duration: motionDuration(240) }}
                 out:fly={{ x: 16, duration: motionDuration(170) }}
-                class="relative w-full shrink-0 overflow-hidden rounded-2xl border border-success-500/25 bg-surface-50-950/90 p-4 text-sm shadow-2xl shadow-primary-500/10 backdrop-blur-xl"
+                class="relative w-full shrink-0 overflow-hidden rounded-lg border border-success-500/25 bg-surface-50-950/90 py-1.5 pr-1.5 pl-3 text-xs shadow-lg backdrop-blur-xl"
                 role="group"
                 aria-label={bannerTitle ? `Decision undo notification for ${bannerTitle}` : "Decision undo notification"}
               >
@@ -15543,33 +15543,29 @@
                   aria-hidden="true"
                   class="absolute inset-y-0 left-0 w-1 bg-success-500"
                 ></span>
-                <div class="flex items-start gap-3 pl-1">
+                <div class="flex items-center gap-2">
                   <span
-                    class="mt-0.5 grid size-9 shrink-0 place-items-center rounded-xl preset-tonal-success"
+                    class="shrink-0 text-success-700-300"
                     aria-hidden="true"
                   >
-                    <Check size={18} />
+                    <Check size={16} />
                   </span>
-                  <div class="min-w-0 flex-1">
-                    <p
-                      class="mb-1 text-[0.65rem] font-semibold uppercase tracking-[0.16em] text-success-700-300"
-                    >
-                      All set
-                    </p>
-                    {#if bannerTitle}
-                      <p class="mb-0.5 line-clamp-2 break-words font-semibold leading-snug text-surface-950-50">
-                        {bannerTitle}
+                  <div class="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-1">
+                    <div class="min-w-0 flex-[1_1_8rem] leading-snug wrap-anywhere">
+                      {#if bannerTitle}
+                        <p class="line-clamp-1 font-semibold text-surface-950-50">
+                          {bannerTitle}
+                        </p>
+                      {/if}
+                      <p class="text-surface-900-100">
+                        {banner.message}
                       </p>
-                    {/if}
-                    <p class="leading-relaxed text-surface-900-100">
-                      {banner.message}
-                    </p>
+                    </div>
                     {#if banner.mutedAuthor}
                       {const mutedAuthor = $derived(banner.mutedAuthor)}
                       <form
                         method="POST"
                         action="?/unmuteAuthor"
-                        class="mt-3"
                         {@attach enhance(setPending(
                           banner.key,
                           optimisticUnmuteAuthor(mutedAuthor.key, banner.key),
@@ -15580,7 +15576,7 @@
                         <input type="hidden" name="name" value={mutedAuthor.name} />
                         <button
                           type="submit"
-                          class="btn btn-sm min-h-9 preset-tonal-primary"
+                          class="btn btn-sm min-h-8 px-2 text-xs preset-tonal-primary"
                           data-undo-button={banner.key}
                           disabled={isPending(banner.key)}
                           aria-busy={isPending(banner.key)}
@@ -15596,7 +15592,6 @@
                         <form
                           method="POST"
                           action="?/unfollowAuthor"
-                          class="mt-3"
                           {@attach enhance(setPending(
                             banner.key,
                             optimisticUnfollowAuthor(followedAuthor.key, undefined, banner.key),
@@ -15607,7 +15602,7 @@
                           <input type="hidden" name="name" value={followedAuthor.name} />
                           <button
                             type="submit"
-                            class="btn btn-sm min-h-9 preset-tonal-primary"
+                            class="btn btn-sm min-h-8 px-2 text-xs preset-tonal-primary"
                             data-undo-button={banner.key}
                             aria-disabled={isPending(banner.key) || undefined}
                             aria-busy={isPending(banner.key)}
@@ -15621,7 +15616,6 @@
                         <form
                           method="POST"
                           action="?/followAuthor"
-                          class="mt-3"
                           {@attach enhance(setPending(
                             banner.key,
                             optimisticFollowAuthor(followedAuthor.name, undefined, banner.key),
@@ -15631,7 +15625,7 @@
                           <input type="hidden" name="author" value={followedAuthor.name} />
                           <button
                             type="submit"
-                            class="btn btn-sm min-h-9 preset-tonal-primary"
+                            class="btn btn-sm min-h-8 px-2 text-xs preset-tonal-primary"
                             data-undo-button={banner.key}
                             aria-disabled={isPending(banner.key) || undefined}
                             aria-busy={isPending(banner.key)}
@@ -15647,7 +15641,6 @@
                       <form
                         method="POST"
                         action="?/unmuteSeries"
-                        class="mt-3"
                         {@attach enhance(setPending(
                           banner.key,
                           optimisticUnmuteSeries(mutedSeries.key, banner.key),
@@ -15658,7 +15651,7 @@
                         <input type="hidden" name="name" value={mutedSeries.name} />
                         <button
                           type="submit"
-                          class="btn btn-sm min-h-9 preset-tonal-primary"
+                          class="btn btn-sm min-h-8 px-2 text-xs preset-tonal-primary"
                           data-undo-button={banner.key}
                           disabled={isPending(banner.key)}
                           aria-busy={isPending(banner.key)}
@@ -15673,7 +15666,6 @@
                       <form
                         method="POST"
                         action="?/unmuteGenre"
-                        class="mt-3"
                         {@attach enhance(setPending(
                           banner.key,
                           optimisticUnmuteGenre(mutedGenre.key, banner.key),
@@ -15684,7 +15676,7 @@
                         <input type="hidden" name="name" value={mutedGenre.name} />
                         <button
                           type="submit"
-                          class="btn btn-sm min-h-9 preset-tonal-primary"
+                          class="btn btn-sm min-h-8 px-2 text-xs preset-tonal-primary"
                           data-undo-button={banner.key}
                           disabled={isPending(banner.key)}
                           aria-busy={isPending(banner.key)}
@@ -15698,7 +15690,6 @@
                       <form
                         method="POST"
                         action="?/undoDecision"
-                        class="mt-3"
                         {@attach enhance(submitUndoDecision(banner.key))}
                       >
                         <ProfileField profileId={banner.profileId ?? data.user?.profile_id} view={activeView} />
@@ -15708,7 +15699,7 @@
                         {/each}
                         <button
                           type="submit"
-                          class="btn btn-sm min-h-9 preset-tonal-primary"
+                          class="btn btn-sm min-h-8 px-2 text-xs preset-tonal-primary"
                           data-undo-button={banner.key}
                           disabled={
                             isPending(banner.key) ||
@@ -15729,7 +15720,7 @@
                   </div>
                   <button
                     type="button"
-                    class="btn btn-icon btn-sm min-h-8 min-w-8 shrink-0 preset-tonal-surface"
+                    class="btn btn-icon btn-sm min-h-8 min-w-8 shrink-0 hover:preset-tonal-surface"
                     aria-label={bannerTitle ? `Dismiss undo notification for ${bannerTitle}` : "Dismiss undo notification"}
                     onclick={() => dismissUndoNotification(banner.key)}
                   >
@@ -15754,34 +15745,30 @@
               >
                 {#key transientNotice.id}
                   <div
-                    in:fly={{ x: 24, y: -8, duration: motionDuration(240) }}
+                    in:fly={{ x: 24, y: 8, duration: motionDuration(240) }}
                     out:fly={{ x: 16, duration: motionDuration(170) }}
-                    class={`relative col-start-1 row-start-1 w-full overflow-hidden rounded-2xl border bg-surface-50-950/90 p-4 text-sm shadow-2xl shadow-primary-500/10 backdrop-blur-xl ${formIsError ? "border-error-500/25" : formIsPending ? "border-secondary-500/25" : "border-success-500/25"}`}
+                    class={`relative col-start-1 row-start-1 w-full overflow-hidden rounded-lg border bg-surface-50-950/90 py-1.5 pr-1.5 pl-3 text-xs shadow-lg backdrop-blur-xl ${formIsError ? "border-error-500/25" : formIsPending ? "border-secondary-500/25" : "border-success-500/25"}`}
                   >
                     <span
                       aria-hidden="true"
                       class={`absolute inset-y-0 left-0 w-1 ${formIsError ? "bg-error-500" : formIsPending ? "bg-secondary-500" : "bg-success-500"}`}
                     ></span>
-                    <div class="flex items-start gap-3 pl-1">
+                    <div class="flex items-center gap-2">
                       <span
-                        class={`mt-0.5 grid size-9 shrink-0 place-items-center rounded-xl ${formIsError ? "preset-tonal-error" : formIsPending ? "preset-tonal-secondary" : "preset-tonal-success"}`}
+                        class={`shrink-0 ${formIsError ? "text-error-700-300" : formIsPending ? "text-secondary-700-300" : "text-success-700-300"}`}
                         aria-hidden="true"
                       >
-                        {#if formIsError}<CircleQuestionMark size={18} />{:else if formIsPending}<RefreshCw size={18} class="animate-spin" />{:else}<Check size={18} />{/if}
+                        {#if formIsError}<CircleQuestionMark size={16} />{:else if formIsPending}<RefreshCw size={16} class="animate-spin" />{:else}<Check size={16} />{/if}
                       </span>
                       <div class="min-w-0 flex-1">
-                        <p
-                          class={`mb-1 text-[0.65rem] font-semibold uppercase tracking-[0.16em] ${formIsError ? "text-error-700-300" : formIsPending ? "text-secondary-700-300" : "text-success-700-300"}`}
-                        >
-                          {transientNotice.heading}
-                        </p>
-                        <p class="leading-relaxed text-surface-900-100">
+                        <p class="leading-snug wrap-anywhere text-surface-900-100">
+                          <span class="sr-only">{transientNotice.heading}:</span>
                           {transientNotice.message}
                         </p>
                       </div>
                       <button
                         type="button"
-                        class="btn btn-icon btn-sm min-h-8 min-w-8 shrink-0 preset-tonal-surface"
+                        class="btn btn-icon btn-sm min-h-8 min-w-8 shrink-0 hover:preset-tonal-surface"
                         aria-label="Dismiss notification"
                         onclick={() => notifications.dismissTransient()}
                       >

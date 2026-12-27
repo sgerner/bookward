@@ -10,7 +10,7 @@ import {
   ROOT_SCROLL_PADDING_TOP_VAR,
   SHELL_HEADER_BOTTOM_VAR,
   SHELL_NAV_TOP_VAR,
-  SHELL_TOAST_TOP_VAR,
+  SHELL_TOAST_BOTTOM_VAR,
   computeInnerScrollportPadding,
   computeStickyShellMetrics,
   observeStickyElements,
@@ -194,7 +194,7 @@ describe("sticky shell scroll padding (WCAG 2.2 C43)", () => {
       /@media\s*\(min-width:\s*48rem\)\s*\{\s*html:has\(\[data-sticky-shell\]\)\s*\{\s*scroll-padding-bottom:\s*var\(--sticky-shell-scroll-padding-bottom,\s*0px\);\s*\}\s*\}/s,
     );
     expect(css).toMatch(
-      /\[data-sticky-shell\]\s+\[data-sticky-toast-stack\]\s*\{\s*top:\s*var\(\s*--sticky-shell-toast-top,\s*calc\(4\.75rem\s*\+\s*env\(safe-area-inset-top,\s*0px\)\)\s*\);\s*\}/s,
+      /\[data-sticky-shell\]\s+\[data-sticky-toast-stack\]\s*\{\s*bottom:\s*var\(\s*--sticky-shell-toast-bottom,\s*calc\(5rem\s*\+\s*env\(safe-area-inset-bottom,\s*0px\)\)\s*\);\s*\}/s,
     );
     expect(css).toMatch(
       /\[data-sticky-shell\]\s+\[role=["']switch["']\]\s*\{\s*scroll-margin-block:\s*var\(--sticky-shell-switch-scroll-margin,\s*4rem\);\s*\}/s,
@@ -231,7 +231,7 @@ describe("sticky shell scroll padding (WCAG 2.2 C43)", () => {
       clearViewportHeight: 682,
       scrollPaddingTopPx: 80,
       scrollPaddingBottomPx: 80,
-      toastTopPx: 77,
+      toastOffsetPx: 77,
     });
 
     const wrappedHeaderWithToast = computeStickyShellMetrics({
@@ -244,9 +244,9 @@ describe("sticky shell scroll padding (WCAG 2.2 C43)", () => {
     expect(wrappedHeaderWithToast).toEqual({
       demoted: false,
       clearViewportHeight: 596,
-      scrollPaddingTopPx: 219,
-      scrollPaddingBottomPx: 0,
-      toastTopPx: 130,
+      scrollPaddingTopPx: 133,
+      scrollPaddingBottomPx: 101,
+      toastOffsetPx: 12,
     });
 
     const cramped320At200 = computeStickyShellMetrics({
@@ -262,7 +262,7 @@ describe("sticky shell scroll padding (WCAG 2.2 C43)", () => {
       clearViewportHeight: 152,
       scrollPaddingTopPx: 0,
       scrollPaddingBottomPx: 0,
-      toastTopPx: 0,
+      toastOffsetPx: 0,
     });
 
     // 320x256 short-viewport reflow (max-height: 20rem) always demotes even if desktop/static chrome leaves >= 160px
@@ -279,7 +279,7 @@ describe("sticky shell scroll padding (WCAG 2.2 C43)", () => {
       clearViewportHeight: 191,
       scrollPaddingTopPx: 0,
       scrollPaddingBottomPx: 0,
-      toastTopPx: 0,
+      toastOffsetPx: 0,
     });
 
     // Bounded inner #main-content scrollport (#386 consolidation): avoids double-counting <header> and clamps to 50%
@@ -349,7 +349,7 @@ describe("sticky shell scroll padding (WCAG 2.2 C43)", () => {
     const rootStyle = makeStyle();
     let headerRect = makeBox(0, 0, 375, 65);
     let navRect = makeBox(747, 0, 375, 65);
-    let toastRect = makeBox(77, 16, 343, 64);
+    let toastRect = makeBox(671, 16, 343, 64);
     let focusTargetRect = makeBox(96, 200, 140, 40);
     let toastMounted = false;
     let activeEl: unknown = null;
@@ -456,31 +456,32 @@ describe("sticky shell scroll padding (WCAG 2.2 C43)", () => {
       "calc(80px + env(safe-area-inset-top, 0px))",
     );
     expect(rootStyle.getPropertyValue(ROOT_SCROLL_PADDING_BOTTOM_VAR)).toBe("80px");
-    expect(shellNode.style.getPropertyValue(SHELL_TOAST_TOP_VAR)).toBe(
-      "calc(77px + env(safe-area-inset-top, 0px))",
+    expect(shellNode.style.getPropertyValue(SHELL_TOAST_BOTTOM_VAR)).toBe(
+      "77px",
     );
 
-    // Wrapped header + mounted toast stack updates both toast top and scroll-padding-top
+    // Wrapped header updates scroll-padding-top; a mounted toast stack updates scroll-padding-bottom
     headerRect = makeBox(0, 0, 375, 112);
     toastMounted = true;
-    toastRect = makeBox(124, 16, 343, 70);
+    toastRect = makeBox(665, 16, 343, 70);
     action.update({ toastActive: true, toastKey: "undo:101" });
     const toastAction = stickyShellToast(toastEl);
     resizeCallbacks[0]();
 
-    expect(shellNode.style.getPropertyValue(SHELL_TOAST_TOP_VAR)).toBe(
-      "calc(124px + env(safe-area-inset-top, 0px))",
+    expect(shellNode.style.getPropertyValue(SHELL_TOAST_BOTTOM_VAR)).toBe(
+      "77px",
     );
     expect(rootStyle.getPropertyValue(ROOT_SCROLL_PADDING_TOP_VAR)).toBe(
-      "calc(209px + env(safe-area-inset-top, 0px))",
+      "calc(127px + env(safe-area-inset-top, 0px))",
     );
+    expect(rootStyle.getPropertyValue(ROOT_SCROLL_PADDING_BOTTOM_VAR)).toBe("162px");
 
-    // Focusing an upper-fold control overlapping the resting toast shifts toast below the focused control
-    focusTargetRect = makeBox(140, 200, 140, 44);
+    // Focusing a control overlapping the resting toast lifts the toast above the focused control
+    focusTargetRect = makeBox(680, 200, 140, 44);
     activeEl = focusBtn;
     for (const cb of listeners.get("focusin") ?? []) cb();
-    expect(shellNode.style.getPropertyValue(SHELL_TOAST_TOP_VAR)).toBe(
-      "calc(196px + env(safe-area-inset-top, 0px))",
+    expect(shellNode.style.getPropertyValue(SHELL_TOAST_BOTTOM_VAR)).toBe(
+      "144px",
     );
 
     // Cramped viewport (< 160px clear height) demotes shell to static flow and zeroes scroll-padding
@@ -642,8 +643,9 @@ describe("sticky shell scroll padding (WCAG 2.2 C43)", () => {
     const action = stickyShell(shellNode, { toastActive: true });
     expect(shellNode.getAttribute("data-sticky-demoted")).toBeNull();
     expect(rootStyle.getPropertyValue(ROOT_SCROLL_PADDING_TOP_VAR)).toBe(
-      "calc(559px + env(safe-area-inset-top, 0px))",
+      "calc(352px + env(safe-area-inset-top, 0px))",
     );
+    expect(rootStyle.getPropertyValue(ROOT_SCROLL_PADDING_BOTTOM_VAR)).toBe("222px");
 
     // 2. When genuinely demoted (two live active toast cards = 402px) and then one dismisses,
     // stickyShell scrolls upward so a focused <main> control is not stranded behind the sticky header.
@@ -665,7 +667,7 @@ describe("sticky shell scroll padding (WCAG 2.2 C43)", () => {
     expect(shellNode.getAttribute("data-sticky-demoted")).toBeNull();
     expect(scrollDeltas.length).toBe(1);
     expect(scrollDeltas[0]).toBeLessThan(0);
-    expect(focusTop).toBeGreaterThanOrEqual(559);
+    expect(focusTop).toBeGreaterThanOrEqual(352);
 
     action.destroy();
   });
@@ -880,7 +882,7 @@ describe("sticky shell scroll padding (WCAG 2.2 C43)", () => {
     expect(shellListeners.get("focusout")?.size ?? 0).toBe(0);
     expect(rootStyle.getPropertyValue(ROOT_SCROLL_PADDING_TOP_VAR)).toBe("");
     expect(rootStyle.getPropertyValue(ROOT_SCROLL_PADDING_BOTTOM_VAR)).toBe("");
-    expect(shellNode.style.getPropertyValue(SHELL_TOAST_TOP_VAR)).toBe("");
+    expect(shellNode.style.getPropertyValue(SHELL_TOAST_BOTTOM_VAR)).toBe("");
     expect(shellNode.style.getPropertyValue(SHELL_HEADER_BOTTOM_VAR)).toBe("");
     expect(shellNode.style.getPropertyValue(SHELL_NAV_TOP_VAR)).toBe("");
     expect(shellNode.style.getPropertyValue(MAIN_SCROLL_PADDING_TOP_VAR)).toBe("");
@@ -925,7 +927,8 @@ describe("sticky shell scroll padding (WCAG 2.2 C43)", () => {
     let shortViewport = false;
     let mainOverflowY = "visible";
     let scrollY = 420;
-    let focusTop = 110;
+    let focusTop = 700;
+    let focusLeft = 24;
     let activeEl: unknown = null;
 
     let shellNode: HTMLElement;
@@ -953,12 +956,12 @@ describe("sticky shell scroll padding (WCAG 2.2 C43)", () => {
       children: [],
       contains: () => false,
       querySelector: () => null,
-      getBoundingClientRect: () => makeBox(77, 16, 358, 80),
+      getBoundingClientRect: () => makeBox(687, 16, 343, 80),
     } as unknown as HTMLElement;
 
     const scrollIntoViewCalls: ScrollIntoViewOptions[] = [];
     const focusBtn = {
-      getBoundingClientRect: () => makeBox(focusTop, 24, 160, 44),
+      getBoundingClientRect: () => makeBox(focusTop, focusLeft, 160, 44),
       closest: (sel: string) => (sel === "[data-sticky-shell]" ? shellNode : null),
       scrollIntoView: (opts: ScrollIntoViewOptions) => {
         scrollIntoViewCalls.push(opts);
@@ -1037,23 +1040,34 @@ describe("sticky shell scroll padding (WCAG 2.2 C43)", () => {
 
     const action = stickyShell(shellNode, { toastActive: true });
 
-    // 1. Document scroll: programmatic focus({ preventScroll: true }) behind visible toast scrolls window upward
+    // 1. Document scroll: focus behind the visible toast scrolls the control above it
     focusBtn.focus({ preventScroll: true });
-    expect(focusTop).toBeGreaterThanOrEqual(172); // >= toastBottom (77 + 80 = 157) + 15px buffer
+    expect(focusTop + 44).toBeLessThanOrEqual(687);
 
-    // 2. Document scroll: programmatic focus({ preventScroll: true }) behind mobile <nav> scrolls window downward
+    // 2. A control beside the toast stays put, and only has to clear the mobile <nav>
+    focusLeft = 380;
+    focusTop = 700;
+    focusBtn.focus({ preventScroll: true });
+    expect(focusTop).toBe(700);
     focusTop = 760; // bottom = 804 > navTop (779)
     focusBtn.focus({ preventScroll: true });
     expect(focusTop + 44).toBeLessThanOrEqual(779);
+    expect(focusTop + 44).toBeGreaterThan(687);
 
-    // 3. Bounded #main-content scrollport (#386): programmatic focus behind visible toast adjusts mainEl.scrollTop
+    // Focus behind the sticky header scrolls the control below it
+    focusLeft = 24;
+    focusTop = 20;
+    focusBtn.focus({ preventScroll: true });
+    expect(focusTop).toBeGreaterThanOrEqual(80);
+
+    // 3. Bounded #main-content scrollport (#386): focus behind the visible toast adjusts mainEl.scrollTop
     mainOverflowY = "auto";
     mainEl.scrollTop = 300;
-    focusTop = 120;
+    focusTop = 700;
     action.update({ toastActive: true, toastKey: "inner-scrollport" });
-    expect(shellNode.style.getPropertyValue(MAIN_SCROLL_PADDING_TOP_VAR)).toBe("107px");
+    expect(shellNode.style.getPropertyValue(MAIN_SCROLL_PADDING_BOTTOM_VAR)).toBe("107px");
     focusBtn.focus({ preventScroll: true });
-    expect(mainEl.scrollTop).toBeLessThan(300);
+    expect(mainEl.scrollTop).toBeGreaterThan(300);
 
     // 4. scrollIntoStickyShellView honors prefers-reduced-motion (smooth -> auto) and resetStickyShellScrollTop resets both scrollers
     const scrollYBeforeSmooth = scrollY;

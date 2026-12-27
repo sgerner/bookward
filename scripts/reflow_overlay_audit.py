@@ -540,11 +540,9 @@ def main(argv: list[str] | None = None) -> None:
                           const target = detailsButtons.at(-1);
                           if (!target) return;
                           const rect = target.getBoundingClientRect();
-                          if (rect.top <= banner.getBoundingClientRect().bottom + 8) {
-                            main.scrollTop = Math.max(
-                              0,
-                              main.scrollTop + rect.top - (banner.getBoundingClientRect().bottom + 8),
-                            );
+                          const bannerTop = banner.getBoundingClientRect().top;
+                          if (rect.bottom >= bannerTop - 8) {
+                            main.scrollTop += rect.bottom - (bannerTop - 8);
                           }
                           target.focus({ preventScroll: true });
                         }"""
