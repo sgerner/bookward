@@ -42,7 +42,8 @@ REFERENCE_RELEASE_DAY = date(2017, 9, 19)
 # The combined index needs the later Open Library identity and ambiguity
 # checks, even for the pre-2020 Seattle topics. Use the verified build day.
 CATALOG_BUILD_DAY = date(2026, 12, 26)
-POLICIES = ("v5", "v6")
+POLICIES = ("v5", "v6", "v7")
+PUBLIC_FEATURE_POLICIES = frozenset(("v6", "v7"))
 COVERAGE_METRICS = (
     "book_reference_work_match",
     "reader_model_adjustment",
@@ -79,7 +80,7 @@ def whole_day_cuts(records, min_history=100):
 def replay(
     records, min_history=100, *, history_mode="expanding", cuts=None,
     exact_words=False, semantic_interests=False, book_reference=None,
-    policy="v6", reader_model=None, open_catalog=None, coverage=None, retrospective_catalog=False,
+    policy="v7", reader_model=None, open_catalog=None, coverage=None, retrospective_catalog=False,
 ):
     """A target day's reads and cross-split duplicate editions never enter its history."""
     if policy not in POLICIES:
@@ -128,11 +129,14 @@ def replay(
             reference = book_reference if dates[start] > REFERENCE_RELEASE_DAY else None
             model = (
                 reader_model
-                if policy == "v6" and reference is not None and dates[start] > REFERENCE_RELEASE_DAY
+                if policy in PUBLIC_FEATURE_POLICIES and reference is not None
+                and dates[start] > REFERENCE_RELEASE_DAY
                 else None
             )
             catalog = (
-                open_catalog if policy == "v6" and (retrospective_catalog or dates[start] > CATALOG_BUILD_DAY)
+                open_catalog
+                if policy in PUBLIC_FEATURE_POLICIES
+                and (retrospective_catalog or dates[start] > CATALOG_BUILD_DAY)
                 else None
             )
             rank_options = {
@@ -140,11 +144,14 @@ def replay(
                 "semantic_interests": semantic_interests,
                 "book_reference": reference,
             }
-            if policy == "v6":
+            if policy in PUBLIC_FEATURE_POLICIES:
                 rank_options.update(
                     reader_model=model,
                     open_catalog=catalog,
                     reader_interests=True,
+                    calibrated_topics=(
+                        policy == "v7" and exact_words and not semantic_interests
+                    ),
                 )
             history_vectors, query_vectors = vectors[:history_end], vectors[start:stop]
             query_index = ReadIdentityIndex.from_reads(query)
@@ -340,7 +347,7 @@ def _coverage_summary(indices, usable, coverage):
 
 def evaluate(
     records, *, history_mode="expanding", min_history=100, exact_words=False,
-    semantic_interests=False, book_reference=None, policy="v6", reader_model=None,
+    semantic_interests=False, book_reference=None, policy="v7", reader_model=None,
     open_catalog=None, retrospective_catalog=False,
 ):
     if policy not in POLICIES:
@@ -409,20 +416,21 @@ def evaluate(
         "reference_sha256": REFERENCE_SHA256 if book_reference is not None else None,
         "reference_after_day": REFERENCE_RELEASE_DAY.isoformat() if book_reference is not None else None,
         "reader_model_sha256": MODEL_SHA256
-        if policy == "v6" and book_reference is not None and reader_model is not None else None,
+        if policy in PUBLIC_FEATURE_POLICIES and book_reference is not None and reader_model is not None else None,
         "open_catalog_sha256": CATALOG_SHA256 if catalog_targets else None,
         "library_subjects_sha256": SUBJECTS_SHA256
         if catalog_targets and getattr(open_catalog, "library", None) is not None else None,
         "local_features": {
-            "reader_model": policy == "v6" and book_reference is not None and reader_model is not None,
+            "reader_model": policy in PUBLIC_FEATURE_POLICIES and book_reference is not None and reader_model is not None,
             "open_catalog": catalog_targets > 0,
             "catalog_available_targets": catalog_targets,
             "catalog_after_day": CATALOG_BUILD_DAY.isoformat()
-            if policy == "v6" and open_catalog is not None and not retrospective_catalog else None,
-            "retrospective_catalog": policy == "v6" and open_catalog is not None and retrospective_catalog,
-            "reader_interests": policy == "v6" and (exact_words or semantic_interests),
+            if policy in PUBLIC_FEATURE_POLICIES and open_catalog is not None and not retrospective_catalog else None,
+            "retrospective_catalog": policy in PUBLIC_FEATURE_POLICIES and open_catalog is not None and retrospective_catalog,
+            "reader_interests": policy in PUBLIC_FEATURE_POLICIES and (exact_words or semantic_interests),
+            "calibrated_topics": policy == "v7" and exact_words and not semantic_interests,
             "reader_model_after_day": REFERENCE_RELEASE_DAY.isoformat()
-            if policy == "v6" and book_reference is not None and reader_model is not None else None,
+            if policy in PUBLIC_FEATURE_POLICIES and book_reference is not None and reader_model is not None else None,
         },
         "coverage": {
             "all_scored": _coverage_summary(np.arange(len(records)), usable, coverage),
@@ -434,8 +442,9 @@ def evaluate(
             "current": (
                 f"The selected local {policy} rank_candidates policy applied to historical read records. "
                 "v5 uses the base ranker and, when enabled, the public work reference. v6 adds a calibrated "
-                "reader model after the reference release and an additional reader-interest adjustment, "
-                "optionally enriched by the bundled public catalogs. Neither policy uses provider "
+                "reader model after the reference release and a reader-interest adjustment, optionally "
+                "enriched by the bundled public catalogs. v7 keeps the v6 resource gates and adds calibrated "
+                "topic and author adjustments only for exact local word matching. None of these policies uses provider "
                 "predictions, source weights, or later save and pass decisions."
             ),
             "earlier": "Original pre-neighborhood scorer from evaluate_ranking.baseline.",
@@ -482,8 +491,11 @@ def main():
     parser.add_argument(
         "--policy",
         choices=POLICIES,
-        default="v6",
-        help="Historical ranker policy: v6 local features (default) or reproducible v5 base policy",
+        default="v7",
+        help=(
+            "Historical ranker policy: v7 local features with exact-word topic calibration (default), "
+            "reproducible v6 local features, or reproducible v5 base policy"
+        ),
     )
     parser.add_argument(
         "--without-community-ratings", action="store_true",
@@ -514,7 +526,7 @@ def main():
     book_reference = None if args.without_community_ratings else configured_book_reference()
     reader_model = None
     open_catalog = None
-    if args.policy == "v6" and not args.without_community_ratings:
+    if args.policy in PUBLIC_FEATURE_POLICIES and not args.without_community_ratings:
         reader_model = configured_reader_model()
         open_catalog = configured_open_catalog()
     evaluation_options = {
@@ -525,7 +537,7 @@ def main():
         "book_reference": book_reference,
         "policy": args.policy,
     }
-    if args.policy == "v6":
+    if args.policy in PUBLIC_FEATURE_POLICIES:
         evaluation_options.update(
             reader_model=reader_model, open_catalog=open_catalog, retrospective_catalog=args.retrospective_catalog,
         )
