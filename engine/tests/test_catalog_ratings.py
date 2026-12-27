@@ -283,9 +283,9 @@ def test_sparse_refresh_batch_shares_existing_requests_for_mixed_candidates(monk
             "ratings_average": 4.8, "ratings_count": 120,
         }]})
         google = router.get(GOOGLE_BOOKS_SEARCH).respond(200, json={"items": []})
-        enriched = asyncio.run(enrich_book_metadata([
+        enriched = asyncio.run(enrich_book_metadata(iter([
             item, {**item, "_rating_provider": "openlibrary", "_rating_provider_id": "/works/OL123W"},
-        ]))
+        ])))
     assert ol.call_count == google.call_count == 1
     assert "_catalog_rating" not in enriched[0]
     assert json.loads(enriched[1]["_catalog_rating"])["count"] == 120

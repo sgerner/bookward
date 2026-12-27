@@ -12829,6 +12829,9 @@ _DEFAULT_PARSE_BOOK_ITEMS = parse_book_items
 async def enrich_book_metadata(items, *, feed_url: str | Iterable[str] = ""):
     """Fill summaries and publication dates while preserving source metadata."""
 
+    # The batch-wide field selection and the requests must see the same items,
+    # including when an importer provides a one-shot iterator.
+    items = tuple(items or ())
     if not items:
         return []
     semaphore = asyncio.Semaphore(8)
@@ -12842,9 +12845,7 @@ async def enrich_book_metadata(items, *, feed_url: str | Iterable[str] = ""):
     accepts_extra = any(
         param.kind == inspect.Parameter.VAR_KEYWORD for param in resolve_params.values()
     )
-    accepts_feed_url = "feed_url" in resolve_params or any(
-        param.kind == inspect.Parameter.VAR_KEYWORD for param in resolve_params.values()
-    )
+    accepts_feed_url = "feed_url" in resolve_params or accepts_extra
     # All requests sharing this batch cache must ask for the same fields.
     include_catalog_ratings = bool(settings.community_ratings_enabled and any(
         item.get("_rating_provider") and item.get("_rating_provider_id") for item in items

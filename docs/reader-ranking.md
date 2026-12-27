@@ -67,6 +67,12 @@ pass](discovery-slate-diversity.md) are separate stages.
 | Personal interests | For books without an exact community work estimate, compare subjects and title words with the reader's ratings. The public indexes can supply extra subjects, related books from Open Library lists, imprint and length. An inferred topic is weaker than a direct match. Combined interest points stay within ±6 before metadata shrinkage. Repeated authors get a smaller positive adjustment. |
 | Other catalog averages | Only without a work estimate, use one accepted primary record with matching identity, provider ID, full match confidence and at least five votes. Shrink the deviation from 4.0 for Open Library and Google Books, or 4.4 for Apple Books, by `count / (count + 25)`. Cap the adjustment at −6 to +3. These centers are tuning choices. Existing catalog responses supply the data. |
 
+Catalog verification and later checks for missing book details can both
+supply an average from the verified provider. An older record may lack
+one until a matching check returns enough votes. Bookward makes no
+rating-only requests. A new average can trigger a rescore even if the
+other details stayed the same.
+
 A card summarizes the strongest supporting evidence and caveats. See
 [decision evidence](recommendation-decision-evidence.md) for replay and the
 differences between scoring and serving. A later identity correction also

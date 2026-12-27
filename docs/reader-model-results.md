@@ -6,7 +6,7 @@ that is 627 additional highly rated books. There were six fewer one- or
 two-star books, a difference small enough to be explained by chance.
 The gain also reached unfamiliar authors.
 
-This supports using v6 by default for Discover. The [locked comparison](reader-model-study.md#locked-confirmation-plan)
+This supports using v6 as Discover's default base scorer. The [locked comparison](reader-model-study.md#locked-confirmation-plan)
 passed its primary and transfer criteria. It used only public data, the
 existing local text matcher and the [bundled references](reader-ranking.md#how-v6-uses-this-reference).
 It did not change the embedding model or use LLM predictions. Results
@@ -274,8 +274,12 @@ Some metadata and library associations postdate the target reviews.
 Differences between samples can reflect their pools, available subjects,
 reader populations and rating habits. The base comparison excludes the
 publication-era adjustment, shelf state, provider averages, paid scores
-and feedback. For as-shown saves, passes, completions, abandoned books
-and ratings, use [outcome analysis](outcome-analysis.md) separately.
+and feedback. It includes Discover's variety pass. Live interaction
+personalization, exposure fatigue, optional reranking and exploration
+can further change what a reader sees. The digest selects from stored
+scores with its own rules. For as-shown saves, passes, completions,
+abandoned books and ratings, use [outcome analysis](outcome-analysis.md)
+separately.
 
 ## Reproduction
 
