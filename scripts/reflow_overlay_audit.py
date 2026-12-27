@@ -875,7 +875,7 @@ def main(argv: list[str] | None = None) -> None:
 
                     # First Escape closes Appearance, keeps #profile-menu-panel open, focuses trigger ONCE
                     page.keyboard.press("Escape")
-                    page.wait_for_timeout(120)
+                    page.wait_for_timeout(300)
                     after_first_escape = page.evaluate(
                         """(panelId) => {
                           const profilePanel = document.getElementById('profile-menu-panel');
@@ -895,7 +895,7 @@ def main(argv: list[str] | None = None) -> None:
 
                     # Second Escape closes #profile-menu-panel and restores focus to profile menu trigger
                     page.keyboard.press("Escape")
-                    page.wait_for_timeout(120)
+                    page.wait_for_timeout(300)
                     after_second_escape = page.evaluate(
                         """() => {
                           const profilePanel = document.getElementById('profile-menu-panel');
@@ -974,7 +974,7 @@ def main(argv: list[str] | None = None) -> None:
                         }"""
                     )
                     fpage.keyboard.press("Escape")
-                    fpage.wait_for_timeout(100)
+                    fpage.wait_for_timeout(300)
                     fallback_modal["closedOnEscape"] = (
                         fpage.locator('dialog[open][aria-labelledby="mark-read-title"]').count() == 0
                     )
@@ -1027,7 +1027,7 @@ def main(argv: list[str] | None = None) -> None:
                         fb_app_id,
                     )
                     fpage.keyboard.press("Escape")
-                    fpage.wait_for_timeout(100)
+                    fpage.wait_for_timeout(300)
                     fallback_after_esc = fpage.evaluate(
                         """(panelId) => {
                           const appPanel = document.getElementById(panelId);

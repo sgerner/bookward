@@ -59,12 +59,13 @@
 			panelEl.style.removeProperty('top');
 			panelEl.style.removeProperty('max-height');
 		};
-		if (!compact || !appearanceOpen) {
+		if (!compact) {
 			clearInlineBounds();
 			return;
 		}
+		if (!appearanceOpen) return;
 
-		const cleanupSubscription = subscribeStickyShell(headerRowEl, (snapshot) => {
+		return subscribeStickyShell(headerRowEl, (snapshot) => {
 			if (snapshot.demoted || snapshot.headerBottom <= 0) {
 				clearInlineBounds();
 				return;
@@ -81,10 +82,6 @@
 			panelEl.style.top = `${topOffset}px`;
 			panelEl.style.maxHeight = `min(42rem, ${availableHeight}px)`;
 		});
-		return () => {
-			cleanupSubscription();
-			clearInlineBounds();
-		};
 	});
 
 	onMount(() => {
