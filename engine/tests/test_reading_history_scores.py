@@ -69,6 +69,66 @@ def test_history_score_ranker_enables_short_semantic_history(monkeypatch):
     assert result[0]["algorithm_score"] == 50.0
 
 
+def test_history_score_ranker_requires_local_mode_and_full_reference_stack(monkeypatch):
+    from types import SimpleNamespace
+
+    from afterword_engine.ranking import SHORT_LOCAL_HISTORY_THROUGH
+    from afterword_engine.read_profile import prepare_read_profile
+
+    seen = {}
+    monkeypatch.setattr(main, "rank_candidates_with_profile", lambda *args, **kwargs: seen.update(kwargs) or [])
+    reference, model = object(), object()
+    catalog = SimpleNamespace(library=object())
+    monkeypatch.setattr(main, "configured_book_reference", lambda: reference)
+    monkeypatch.setattr(main, "configured_reader_model", lambda: model)
+    monkeypatch.setattr(main, "configured_open_catalog", lambda: catalog)
+    monkeypatch.setattr(settings, "community_ratings_enabled", True)
+    profile = prepare_read_profile(
+        [{"id": i, "title": f"Favorite {i}", "author": f"Writer {i}", "rating": 5}
+         for i in range(1, 5)],
+        [[1.0, 0.0]] * 4,
+        exact_words=True,
+    )
+
+    def run():
+        main._rank_and_format_reading_history_scores(
+            [{"id": 1}], profile, [{"id": -1, "title": "Favorite Poems", "author": "Poet"}],
+            [[0.0, 1.0]],
+        )
+
+    run()
+    assert seen["short_local_history_through"] == SHORT_LOCAL_HISTORY_THROUGH
+    for book_reference, reader_model, open_catalog in (
+        (None, model, catalog),
+        (reference, None, catalog),
+        (reference, model, None),
+        (reference, model, SimpleNamespace()),
+    ):
+        monkeypatch.setattr(main, "configured_book_reference", lambda value=book_reference: value)
+        monkeypatch.setattr(main, "configured_reader_model", lambda value=reader_model: value)
+        monkeypatch.setattr(main, "configured_open_catalog", lambda value=open_catalog: value)
+        run()
+        assert seen["short_local_history_through"] is None
+
+    monkeypatch.setattr(main, "configured_book_reference", lambda: reference)
+    monkeypatch.setattr(main, "configured_reader_model", lambda: model)
+    monkeypatch.setattr(main, "configured_open_catalog", lambda: catalog)
+    monkeypatch.setattr(settings, "community_ratings_enabled", False)
+    run()
+    assert seen["short_local_history_through"] is None
+
+    monkeypatch.setattr(settings, "community_ratings_enabled", True)
+    semantic_profile = prepare_read_profile(
+        [{"id": 1, "title": "Favorite", "author": "Writer", "rating": 5}],
+        [[1.0, 0.0]], semantic_interests=True,
+    )
+    main._rank_and_format_reading_history_scores(
+        [{"id": 1}], semantic_profile, [{"id": -1, "title": "Favorite Poems", "author": "Poet"}],
+        [[0.0, 1.0]],
+    )
+    assert seen["short_local_history_through"] is None
+
+
 def test_reading_history_scores_endpoint_accepts_200_limit_and_rejects_above_cap(database):
     _seed_reads(10)
     with TestClient(main.app) as client:

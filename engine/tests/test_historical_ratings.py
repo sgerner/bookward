@@ -278,7 +278,7 @@ def test_cli_without_public_resources_never_loads_them(monkeypatch, capsys):
     assert captured["open_catalog"] is None
 
 
-def test_cli_defaults_to_v9_and_loads_the_same_resources_as_v6(monkeypatch, capsys):
+def test_cli_defaults_to_v10_and_loads_the_same_resources_as_v6(monkeypatch, capsys):
     reference, model, catalog = object(), object(), object()
     captured = {}
     monkeypatch.setattr(sys, "argv", ["evaluate_historical_ratings.py", "snapshot.json"])
@@ -300,8 +300,8 @@ def test_cli_defaults_to_v9_and_loads_the_same_resources_as_v6(monkeypatch, caps
 
     historical.main()
 
-    assert json.loads(capsys.readouterr().out)["policy"] == "v9"
-    assert captured["policy"] == "v9"
+    assert json.loads(capsys.readouterr().out)["policy"] == "v10"
+    assert captured["policy"] == "v10"
     assert captured["reader_model"] is model
     assert captured["open_catalog"] is catalog
     assert captured["exact_words"] is True
@@ -324,6 +324,7 @@ def test_historical_short_semantic_uses_only_the_studied_vectors(monkeypatch):
     monkeypatch.setattr(historical, "rank_candidates", score)
     model = "BAAI/bge-small-en-v1.5"
     for policy, backend, name, enabled in (
+        ("v10", "fastembed", model, True),
         ("v9", "fastembed", model, True),
         ("v9", "ollama", model, False),
         ("v9", "fastembed", "other", False),
@@ -334,6 +335,32 @@ def test_historical_short_semantic_uses_only_the_studied_vectors(monkeypatch):
             records, min_history=1, policy=policy, semantic_interests=True, embedding_pair=(backend, name)
         )
         assert seen == [enabled] * 3
+
+
+def test_local_confirmation_observes_the_version_and_catalog_release_day(monkeypatch):
+    records = [
+        (read_time(day), {"id": i, "title": f"Book {i}", "author": f"Writer {i}", "rating": 4},
+         np.array([1.0, 0.0]))
+        for i, day in enumerate(("2026-12-21", "2026-12-22", "2026-12-23", "2026-12-24",
+                                 "2026-12-25", "2026-12-26", "2026-12-27", "2026-12-28"))
+    ]
+    limits = []
+
+    def score(history, vectors, query, query_vectors, **options):
+        limits.append(options.get("short_local_history_through"))
+        return [{**row, "score": 50} for row in query]
+
+    monkeypatch.setattr(historical, "rank_candidates", score)
+    for version, library, expected in (("v10", object(), 6), ("v9", object(), None), ("v10", None, None)):
+        limits.clear()
+        coverage = {key: np.zeros(len(records), dtype=bool) for key in historical.COVERAGE_METRICS}
+        historical.replay(
+            records, min_history=4, policy=version, exact_words=True,
+            book_reference=object(), reader_model=object(), coverage=coverage,
+            open_catalog=SimpleNamespace(match=lambda _: None, library=library),
+        )
+        assert limits == [None, None, expected, expected]
+        assert list(np.flatnonzero(coverage["short_local_history_in_range"])) == ([6] if expected else [])
 
 
 def test_star_metrics_preserve_five_point_error():
@@ -371,11 +398,11 @@ def test_raw_ranking_metrics_are_independent_of_negative_star_calibration(monkey
     )
 
     result = historical.evaluate(records, open_catalog=SimpleNamespace(library=object()))
-    assert result["policy"] == "v9"
+    assert result["policy"] == "v10"
     assert result["local_features"]["catalog_available_targets"] == 0
     assert not result["local_features"]["open_catalog"]
     assert not result["local_features"]["calibrated_topics"]
-    assert "v9" in result["score_definitions"]["current"]
+    assert "v10" in result["score_definitions"]["current"]
     assert result["local_features"]["personal_confidence_min_ratings"] is None
     assert "exact local word matching" in result["score_definitions"]["current"]
     assert result["open_catalog_sha256"] is None and result["library_subjects_sha256"] is None

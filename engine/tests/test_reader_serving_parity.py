@@ -18,7 +18,7 @@ from afterword_engine.open_catalog import catalog_key, load_open_catalog
 from afterword_engine.ranking import LOCAL_CONFIDENCE_MIN_RATINGS, rank_candidates
 from afterword_engine.reader_model import load_reader_model
 from afterword_engine.scoring_evidence import (
-    V6_SCORING_POLICY_VERSION, V7_SCORING_POLICY_VERSION, V9_SCORING_POLICY_VERSION,
+    V6_SCORING_POLICY_VERSION, V7_SCORING_POLICY_VERSION, V10_SCORING_POLICY_VERSION,
     load_scoring_batch, replay_scoring_batch,
 )
 
@@ -256,7 +256,7 @@ def test_local_topic_policy_replays_with_and_without_the_joint_rule(monkeypatch)
         batch = load_scoring_batch(con, batch_id)
     decision = batch["decision"]
     policy = decision["policy"]
-    assert policy["version"] == V9_SCORING_POLICY_VERSION and policy["exact_word_similarity"]
+    assert policy["version"] == V10_SCORING_POLICY_VERSION and policy["exact_word_similarity"]
     assert len(decision["rated_read_inputs"]) == 40
     assert all(r["catalog_subjects"] == ["Mystery"] for r in decision["rated_read_inputs"])
     replay = replay_scoring_batch(batch, compare_v6=True, compare_v7=True)

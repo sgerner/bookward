@@ -545,6 +545,7 @@ from .ranking import (
     LOCAL_CONFIDENCE_MIN_RATINGS,
     normalize_explanation_items,
     rank_candidates_with_profile,
+    short_local_history_limit,
 )
 _SCORING_CACHED_VECTORS = cached_vectors
 from .secret_diagnostics import (
@@ -16358,18 +16359,27 @@ def _rank_and_format_reading_history_scores(
     *,
     short_semantic_history: bool = False,
 ) -> list[dict[str, Any]]:
+    reference = configured_book_reference()
+    reader_model = configured_reader_model()
+    open_catalog = configured_open_catalog()
     ranked = rank_candidates_with_profile(
         read_profile,
         virtual_candidates,
         candidate_vectors,
         exclude_candidate_identity=True,
-        book_reference=configured_book_reference(),
-        reader_model=configured_reader_model(),
-        open_catalog=configured_open_catalog(),
+        book_reference=reference,
+        reader_model=reader_model,
+        open_catalog=open_catalog,
         reader_interests=True,
         calibrated_topics=read_profile.uses_local_topics,
         min_personal_ratings=LOCAL_CONFIDENCE_MIN_RATINGS if read_profile.uses_local_topics else None,
         short_semantic_history=short_semantic_history,
+        short_local_history_through=short_local_history_limit(
+            local=read_profile.uses_local_topics and settings.community_ratings_enabled,
+            book_reference=reference,
+            reader_model=reader_model,
+            open_catalog=open_catalog,
+        ),
     )
     ranked_by_id = {int(item["id"]): item for item in ranked}
     return [

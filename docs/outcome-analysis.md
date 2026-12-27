@@ -18,11 +18,13 @@ UV_PYTHON=3.12 uv run --project engine --locked python engine/scripts/compare_sc
 UV_PYTHON=3.12 uv run --project engine --locked python engine/scripts/compare_scoring_outcomes.py "$SNAPSHOT" --policy v8
 # Compare v8 and v9 on verified v9 impressions.
 UV_PYTHON=3.12 uv run --project engine --locked python engine/scripts/compare_scoring_outcomes.py "$SNAPSHOT" --policy v9
+# Compare v9 and v10 on verified v10 impressions.
+UV_PYTHON=3.12 uv run --project engine --locked python engine/scripts/compare_scoring_outcomes.py "$SNAPSHOT" --policy v10
 ```
 
 The report checks the archived recommendation exposure, identity, score, input
 freshness and scoring batch. The default compares v4 and v5 on v5-scored
-impressions. Select `--policy` with v6, v7, v8 or v9 to compare a later
+impressions. Select `--policy` with v6, v7, v8, v9 or v10 to compare a later
 version with its immediate predecessor on that version's impressions.
 It never pools those scored versions in the outcome metrics. It requires a complete
 batch of the selected version whose unchanged replay matches the archive, a scoring capture no later than the impression,
@@ -49,7 +51,9 @@ Three outcomes are distinct:
   only among books the reader chose to rate.
 
 Each reports the selected policy and its predecessor's base-score ordering on
-the same verified books. The v9 comparison removes the additional
+the same verified books. The v10 comparison removes the short local
+adjustment for four to six ratings, keeping the semantic and longer
+history rules. The v9 comparison removes the additional
 BGE-small title and author evidence and restores the earlier direct
 signal weights. The v8 comparison replays v7's text confidence for
 personal signals using the archived inputs. The v7 comparison retains the archived community

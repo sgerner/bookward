@@ -96,6 +96,12 @@ def _verify_release(directory, digests):
 
 
 def bookcrossing(directory, phase, *, shorter=False):
+    if shorter:
+        return bookcrossing_by_size(directory, phase, 18, 48)
+    return bookcrossing_by_size(directory, phase, 49)
+
+
+def bookcrossing_by_size(directory, phase, minimum, maximum=None):
     """External test only. Zero marks implicit feedback. There are no review dates."""
     if phase != "test":
         raise ValueError("Book-Crossing is reserved for testing")
@@ -112,8 +118,7 @@ def bookcrossing(directory, phase, *, shorter=False):
     selected = []
     for reader in sorted(histories, key=reader_key):
         size = len(histories[reader])
-        include = 18 <= size < 49 if shorter else size >= 49
-        if include:
+        if size >= minimum and (maximum is None or size <= maximum):
             selected.append(sorted(histories[reader], key=lambda e: reader_key(f"bx:{reader}:{e[1]}")))
     wanted = {key for history in selected for _, key, _ in history}
     catalog = {}

@@ -59,6 +59,7 @@ from .ranking import (
     calibrate_publication_era_with_profile,
     rank_candidates,  # noqa: F401 - re-exported for callers/tests
     rank_candidates_with_profile,
+    short_local_history_limit,
 )
 from .read_profile import ReadProfile, prepare_read_profile
 from .rebuild_scheduling import queued_score_job_id, score_input_revision
@@ -1021,7 +1022,7 @@ def _rank_scoring_candidates_stage(
         "book_reference_sha256": REFERENCE_SHA256 if reference is not None else None,
         "reader_model_sha256": MODEL_SHA256 if model is not None else None,
         "open_catalog_sha256": CATALOG_SHA256 if catalog is not None else None,
-        "library_subjects_sha256": SUBJECTS_SHA256 if catalog is not None and catalog.library is not None else None,
+        "library_subjects_sha256": SUBJECTS_SHA256 if getattr(catalog, "library", None) is not None else None,
     }
     ranked = rank_candidates_with_profile(
         read_profile,
@@ -1034,6 +1035,12 @@ def _rank_scoring_candidates_stage(
         reader_interests=True,
         calibrated_topics=read_profile.uses_local_topics,
         min_personal_ratings=LOCAL_CONFIDENCE_MIN_RATINGS if read_profile.uses_local_topics else None,
+        short_local_history_through=short_local_history_limit(
+            local=read_profile.uses_local_topics and settings.community_ratings_enabled,
+            book_reference=reference,
+            reader_model=model,
+            open_catalog=catalog,
+        ),
         short_semantic_history=(
             vectors_use_short_semantic_model(read_vectors)
             and vectors_use_short_semantic_model(all_candidate_vectors)
@@ -2380,6 +2387,9 @@ async def score_single_book(
                 [scoring_item],
                 exclude_candidate_identity=bool(excluded_indices),
             )
+            reference = await asyncio.to_thread(configured_book_reference)
+            reader_model = await asyncio.to_thread(configured_reader_model)
+            open_catalog = await asyncio.to_thread(configured_open_catalog)
             ranked = await asyncio.to_thread(
                 rank_candidates_with_profile,
                 read_profile,
@@ -2387,12 +2397,18 @@ async def score_single_book(
                 [candidate_vector],
                 exclude_candidate_identity=True,
                 era_fit=era_fit,
-                book_reference=await asyncio.to_thread(configured_book_reference),
-                reader_model=await asyncio.to_thread(configured_reader_model),
-                open_catalog=await asyncio.to_thread(configured_open_catalog),
+                book_reference=reference,
+                reader_model=reader_model,
+                open_catalog=open_catalog,
                 reader_interests=True,
                 calibrated_topics=read_profile.uses_local_topics,
                 min_personal_ratings=LOCAL_CONFIDENCE_MIN_RATINGS if read_profile.uses_local_topics else None,
+                short_local_history_through=short_local_history_limit(
+                    local=read_profile.uses_local_topics and settings.community_ratings_enabled,
+                    book_reference=reference,
+                    reader_model=reader_model,
+                    open_catalog=open_catalog,
+                ),
                 short_semantic_history=(
                     uses_short_semantic_model(embedder.name, embedder.model)
                     and vectors_use_short_semantic_model(read_vectors)

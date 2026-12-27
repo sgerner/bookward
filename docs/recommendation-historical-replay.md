@@ -10,10 +10,18 @@ uv run python scripts/evaluate_historical_ratings.py /path/to/private-snapshot.j
   --backend ollama --model qwen3-embedding:4b
 ```
 
-The default `--policy v9` evaluates the current ranker. It adds
+The default `--policy v10` evaluates the current ranker. The
+[local short-history rule](short-history-results.md) requires four to six
+usable ratings after excluding the target, exact-word matching and all
+four public reference files eligible on the target date. The usual
+minimum history of 100 excludes this range. Use `--min-history 4` to
+include shorter histories. The `short_local_history_in_range` count
+checks range and resource availability before the direct-work exclusion.
+
+Use `--policy v9` to omit that rule. V9 and v10 include
 [short-history evidence](semantic-transfer-results.md) for FastEmbed
 with `BAAI/bge-small-en-v1.5` and 6–24 distinct usable ratings. Select
-`--policy v8` for the earlier policy. Both include the
+`--policy v8` for the earlier policy. All three include the
 v6 reader calibration, author and reader-interest features, and v7's calibrated
 topic and author adjustments for exact local word matching. For that local
 word path, v8 applies personal confidence only when at least 10 distinct usable

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+from functools import partial
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -36,15 +37,19 @@ DRAWS = 2000
 CONTROL_BLOCKS = 256
 
 
-def version():
-    """Pin the inputs to a comparison across phases, including the serving implementation."""
+def code_digest():
+    """Pin the study code and serving implementation across phases."""
     paths = [*sorted((ROOT / "afterword_engine").rglob("*.py")), *sorted((ROOT / "scripts").glob("*.py"))]
     digest = sha256()
     for path in paths:
         digest.update(path.relative_to(ROOT).as_posix().encode())
         digest.update(sha256(path.read_bytes()).digest())
+    return digest.hexdigest()
+
+
+def version():
     return {
-        "code": digest.hexdigest(), "embeddings": runtime(),
+        "code": code_digest(), "embeddings": runtime(),
         "reviews": {**REVIEW_DIGESTS, "meta_Books.jsonl.gz": AMAZON_DIGESTS["meta_Books.jsonl.gz"]},
         "book_reference": REFERENCE_SHA256, "reader_model": MODEL_SHA256,
         "catalog": CATALOG_SHA256, "library": SUBJECTS_SHA256,
@@ -93,17 +98,18 @@ def select_blocks(trials, population, condition):
     return [trial for start in starts for trial in trials[start:start + size]]
 
 
-def _peer_metrics(cases, records, heads):
+def _peer_metrics(cases, records, heads, *, block_size=BLOCK, targets=TARGETS, arms=ARMS):
     """Subtract how often peers found each target in exactly the same inventory."""
     pool = cases[0].pool
     if (
-        len(cases) != BLOCK or len(pool) != BLOCK * TARGETS or len(set(pool)) != len(pool)
-        or any(t.pool != pool or len(t.target) != TARGETS for t in cases)
+        block_size < 2 or len(cases) != block_size or len(pool) != block_size * targets
+        or len(set(pool)) != len(pool)
+        or any(t.pool != pool or len(t.target) != targets for t in cases)
         or {k for t in cases for _, k, _ in t.target} != set(pool)
     ):
         raise ValueError("Expected unique target ownership in a shared inventory")
     position = {k: i for i, k in enumerate(pool, 1)}
-    for arm in ARMS:
+    for arm in arms:
         slates = [pair[arm] for pair in heads]
         if any(len(s) != 8 or not s <= set(position.values()) for s in slates):
             raise ValueError("Malformed recommendation page")
@@ -113,7 +119,7 @@ def _peer_metrics(cases, records, heads):
             for _, key, rating in trial.target:
                 cid = position[key]
                 own = int(cid in slate)
-                gain = own - (counts[cid] - own) / (BLOCK - 1)
+                gain = own - (counts[cid] - own) / (block_size - 1)
                 high += gain * (rating >= 4)
                 low += gain * (rating <= 2)
             record[arm].update(personal_high=high, personal_low=low)
@@ -196,6 +202,22 @@ def summarize(records, counts, condition, draws):
     }
 
 
+def paired_effect(report, failures, name, *, support=1, rate=False, base="v8"):
+    stats = report["rates" if rate else "metrics"].get(name, {})
+    record = stats.get(f"vs_{base}", {})
+    ci = record.get("ci95", [])
+    if (
+        stats.get("readers", 0) < (0 if rate else support) or record.get("draws", 0) < 1980
+        or len(ci) != 2 or not np.isfinite([record.get("delta", np.nan), *ci]).all()
+        or ci[0] > ci[1]
+    ):
+        failures.append(f"insufficient support for {name}")
+        return 0.0, 0.0, 0.0
+    # The in-memory bootstrap returns NumPy scalars. Keep the derived
+    # decision flags JSON-compatible before the first report is written.
+    return float(record["delta"]), float(ci[0]), float(ci[1])
+
+
 def decision(report):
     """Return every failed requirement. An unsupported comparison cannot pass."""
     condition = report["condition"]
@@ -212,20 +234,7 @@ def decision(report):
     if (primary or medium) and report["sampling"]["selected_blocks"] != report["blocks"]:
         failures.append("incomplete population")
 
-    def effect(name, *, support=1, rate=False):
-        stats = report["rates" if rate else "metrics"].get(name, {})
-        record = stats.get("vs_v8", {})
-        ci = record.get("ci95", [])
-        if (
-            stats.get("readers", 0) < (0 if rate else support) or record.get("draws", 0) < 1980
-            or len(ci) != 2 or not np.isfinite([record.get("delta", np.nan), *ci]).all()
-            or ci[0] > ci[1]
-        ):
-            failures.append(f"insufficient support for {name}")
-            return 0.0, 0.0, 0.0
-        # The in-memory bootstrap returns NumPy scalars. Keep the derived
-        # decision flags JSON-compatible before the first report is written.
-        return float(record["delta"]), float(ci[0]), float(ci[1])
+    effect = partial(paired_effect, report, failures)
 
     def require(ok, name):
         if not ok:

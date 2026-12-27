@@ -77,7 +77,9 @@ def _metrics(ranked, vectors, labels, new):
     result = _measures(slate, ranked, labels, new, outside)
     unfamiliar, _ = diversify_discovery_slate([r for r in ordered if r["id"] in new], vectors)
     observed, _ = diversify_discovery_slate([r for r in ordered if r["id"] in labels], vectors)
-    first = 1 if len(labels) == 2 else 3
+    # A page containing all three judged titles cannot distinguish the
+    # policies. The short-history studies compare their first choice.
+    first = 1 if len(labels) <= 3 else 3
     stars = [labels[r["id"]] for r in observed[:first]]
     result.update(
         filtered_high=sum(labels.get(r["id"], 0) >= 4 for r in unfamiliar[:8]),

@@ -24,7 +24,7 @@ from afterword_engine.book_reference import REFERENCE_SHA256, configured_book_re
 from afterword_engine.identity import ReadIdentityIndex
 from afterword_engine.lexical import uses_local_words, uses_semantic_model, uses_short_semantic_model
 from afterword_engine.open_catalog import CATALOG_SHA256, SUBJECTS_SHA256, configured_open_catalog
-from afterword_engine.ranking import LOCAL_CONFIDENCE_MIN_RATINGS, rank_candidates
+from afterword_engine.ranking import LOCAL_CONFIDENCE_MIN_RATINGS, rank_candidates, short_local_history_limit
 from afterword_engine.reader_model import MODEL_SHA256, configured_reader_model
 from evaluate_ranking import (
     HISTORY_MODES,
@@ -42,12 +42,13 @@ REFERENCE_RELEASE_DAY = date(2017, 9, 19)
 # The combined index needs the later Open Library identity and ambiguity
 # checks, even for the pre-2020 Seattle topics. Use the verified build day.
 CATALOG_BUILD_DAY = date(2026, 12, 26)
-POLICIES = ("v5", "v6", "v7", "v8", "v9")
-PUBLIC_FEATURE_POLICIES = frozenset(("v6", "v7", "v8", "v9"))
+POLICIES = ("v5", "v6", "v7", "v8", "v9", "v10")
+PUBLIC_FEATURE_POLICIES = frozenset(("v6", "v7", "v8", "v9", "v10"))
 COVERAGE_METRICS = (
     "book_reference_work_match",
     "reader_model_adjustment",
     "catalog_available",
+    "short_local_history_in_range",
     "open_catalog_work_match",
     "reader_interest_adjustment",
     "reader_interest_catalog_evidence",
@@ -80,7 +81,7 @@ def whole_day_cuts(records, min_history=100):
 def replay(
     records, min_history=100, *, history_mode="expanding", cuts=None,
     exact_words=False, semantic_interests=False, book_reference=None,
-    policy="v9", reader_model=None, open_catalog=None, coverage=None, retrospective_catalog=False,
+    policy="v10", reader_model=None, open_catalog=None, coverage=None, retrospective_catalog=False,
     embedding_pair=(None, None),
 ):
     """A target day's reads and cross-split duplicate editions never enter its history."""
@@ -151,22 +152,27 @@ def replay(
                     open_catalog=catalog,
                     reader_interests=True,
                     calibrated_topics=(
-                        policy in {"v7", "v8", "v9"} and exact_words and not semantic_interests
+                        policy in {"v7", "v8", "v9", "v10"} and exact_words and not semantic_interests
                     ),
                 )
-                if policy in {"v8", "v9"}:
+                if policy in {"v8", "v9", "v10"}:
                     rank_options["min_personal_ratings"] = (
                         LOCAL_CONFIDENCE_MIN_RATINGS
                         if exact_words and not semantic_interests else None
                     )
-                if policy == "v9":
+                if policy in {"v9", "v10"}:
                     rank_options["short_semantic_history"] = (
                         semantic_interests and uses_short_semantic_model(*embedding_pair)
+                    )
+                if policy == "v10":
+                    rank_options["short_local_history_through"] = short_local_history_limit(
+                        local=exact_words and not semantic_interests,
+                        book_reference=reference, reader_model=model, open_catalog=catalog,
                     )
             history_vectors, query_vectors = vectors[:history_end], vectors[start:stop]
             query_index = ReadIdentityIndex.from_reads(query)
 
-            def record_coverage(target_indices, scored_rows):
+            def record_coverage(target_indices, scored_rows, size):
                 if coverage is None:
                     return
                 by_id = {row["id"]: row for row in scored_rows}
@@ -174,6 +180,8 @@ def replay(
                     item = items[target_index]
                     scored = by_id[item["id"]]
                     coverage["catalog_available"][target_index] = catalog is not None
+                    through = rank_options.get("short_local_history_through")
+                    coverage["short_local_history_in_range"][target_index] = through is not None and 4 <= size <= through
                     reference_signal = scored.get("book_reference")
                     if reference_signal and reference_signal.get("match") == "work":
                         coverage["book_reference_work_match"][target_index] = True
@@ -194,7 +202,7 @@ def replay(
                     history, history_vectors, query, query_vectors,
                     **rank_options,
                 )
-                record_coverage(range(start, stop), ranked)
+                record_coverage(range(start, stop), ranked, len(history))
                 by_id = {row["id"]: float(row["score"]) for row in ranked}
                 current[start:stop] = [by_id[item["id"]] for item in query]
                 earlier[start:stop] = baseline(history, history_vectors, query, query_vectors)
@@ -212,7 +220,7 @@ def replay(
                             sub_history, sub_vectors, [q_item], q_vec,
                             **rank_options,
                         )
-                        record_coverage([start + offset], ranked)
+                        record_coverage([start + offset], ranked, len(sub_history))
                         current[start + offset] = float(ranked[0]["score"])
                         earlier[start + offset] = float(
                             baseline(sub_history, sub_vectors, [q_item], q_vec)[0]
@@ -357,7 +365,7 @@ def _coverage_summary(indices, usable, coverage):
 
 def evaluate(
     records, *, history_mode="expanding", min_history=100, exact_words=False,
-    semantic_interests=False, book_reference=None, policy="v9", reader_model=None,
+    semantic_interests=False, book_reference=None, policy="v10", reader_model=None,
     open_catalog=None, retrospective_catalog=False, embedding_pair=(None, None),
 ):
     if policy not in POLICIES:
@@ -439,13 +447,13 @@ def evaluate(
             if policy in PUBLIC_FEATURE_POLICIES and open_catalog is not None and not retrospective_catalog else None,
             "retrospective_catalog": policy in PUBLIC_FEATURE_POLICIES and open_catalog is not None and retrospective_catalog,
             "reader_interests": policy in PUBLIC_FEATURE_POLICIES and (exact_words or semantic_interests),
-            "calibrated_topics": policy in {"v7", "v8", "v9"} and exact_words and not semantic_interests,
+            "calibrated_topics": policy in {"v7", "v8", "v9", "v10"} and exact_words and not semantic_interests,
             "short_semantic_history": (
-                policy == "v9" and semantic_interests and uses_short_semantic_model(*embedding_pair)
+                policy in {"v9", "v10"} and semantic_interests and uses_short_semantic_model(*embedding_pair)
             ),
             "personal_confidence_min_ratings": (
                 LOCAL_CONFIDENCE_MIN_RATINGS
-                if policy in {"v8", "v9"} and exact_words and not semantic_interests else None
+                if policy in {"v8", "v9", "v10"} and exact_words and not semantic_interests else None
             ),
             "reader_model_after_day": REFERENCE_RELEASE_DAY.isoformat()
             if policy in PUBLIC_FEATURE_POLICIES and book_reference is not None and reader_model is not None else None,
@@ -465,7 +473,8 @@ def evaluate(
                 "topic and author adjustments only for exact local word matching. v8 keeps those adjustments "
                 "and applies personal confidence only when at least 10 distinct usable ratings remain after "
                 "candidate exclusions. v9 adds bounded semantic evidence for FastEmbed BGE-small "
-                "with 6 to 24 remaining ratings. None of these policies uses provider "
+                "with 6 to 24 remaining ratings. v10 adds local confirmation with 4 to 6 ratings "
+                "when all four public references are available. None of these policies uses provider "
                 "predictions, source weights, or later save and pass decisions."
             ),
             "earlier": "Original pre-neighborhood scorer from evaluate_ranking.baseline.",
@@ -512,9 +521,10 @@ def main():
     parser.add_argument(
         "--policy",
         choices=POLICIES,
-        default="v9",
+        default="v10",
         help=(
-            "v9 short BGE-small histories (default), v8 personal confidence after 10 local ratings, "
+            "v10 local confirmation at 4 to 6 ratings (default), v9 short BGE-small histories, "
+            "v8 personal confidence after 10 local ratings, "
             "v7 topic calibration, v6 local features or v5 base policy"
         ),
     )
@@ -562,7 +572,7 @@ def main():
         evaluation_options.update(
             reader_model=reader_model, open_catalog=open_catalog, retrospective_catalog=args.retrospective_catalog,
         )
-    if args.policy == "v9":
+    if args.policy in {"v9", "v10"}:
         evaluation_options["embedding_pair"] = pair
     result = evaluate(records, **evaluation_options)
     result.update({"backend": pair[0], "model": pair[1], "works": len(records), "excluded": excluded})
