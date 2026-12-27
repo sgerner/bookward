@@ -281,6 +281,33 @@ scores with its own rules. For as-shown saves, passes, completions,
 abandoned books and ratings, use [outcome analysis](outcome-analysis.md)
 separately.
 
+## Equal scores in Discover
+
+The evaluator preserves pool order for equal scores. Discover can use
+feedback and then the newest candidate ID to break a tie. In a [local
+serving fixture](../engine/tests/test_reader_serving_parity.py), stored
+scores and the first eight after filtering and diversification matched
+the direct scorer when the inputs used the database order.
+
+We repeated the three local comparisons below with native subjects,
+changing only the tie order before diversification. **Reverse** puts
+higher pool IDs first. **Random** uses one independent permutation per
+reader, shared between v5 and v6. We used Python's `Random(2612)` anew
+per catalog and sampled a permutation of the pool indices in reader
+order. The three score columns are changes in high hits from v5 to v6.
+The last column counts readers whose v6 top eight included a different
+book on reversing ties.
+
+| Catalog | Original | Reverse | Random | Changed sets |
+| --- | ---: | ---: | ---: | ---: |
+| Goodbooks 25 | +0.2689 | +0.2727 | +0.2753 | 198 / 2,332 |
+| Books 10 | +0.1474 | +0.1453 | +0.1432 | 74 / 468 |
+| Kindle 10 | +0.4406 | +0.4511 | +0.4469 | 407 / 1,911 |
+
+Individual readers can see different books. All three aggregate gains
+persisted. The low-hit change varied by at most 0.0022 between orders
+within a catalog. None of the tie orders models a particular live feed.
+
 ## Reproduction
 
 Use the [pinned inputs and model caches](reader-ranking.md#reproduction),
