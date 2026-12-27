@@ -120,8 +120,16 @@ def test_comparison_reproducible_and_cold_suppresses_all_direct_work_evidence():
     assert comparison == base
     assert updated["hits"]["v6"] == base["metrics"]["hits"]["v6"]
     assert "vs_v6" in updated["hits"]
-    semantic = evaluation.compare([trial], catalog, vectors, vectors, local=False, compare_v7=True, bootstrap=0)
+    both = report(compare_v7=True, compare_v8=True)
+    assert both.pop("v7") == updated
+    # Only eight prior ratings, so the new confidence rule is inactive.
+    assert both.pop("v8")["hits"]["vs_v7"]["delta"] == 0
+    assert both == base
+    semantic = evaluation.compare(
+        [trial], catalog, vectors, vectors, local=False, compare_v7=True, compare_v8=True, bootstrap=0,
+    )
     assert semantic["v7"]["hits"]["vs_v6"]["delta"] == 0
+    assert semantic["v8"]["hits"]["vs_v7"]["delta"] == 0
     assert base["coverage"]["calibrated"] > 0
     controls = base["metrics"]["hits"]
     for arm in (
@@ -153,9 +161,10 @@ def test_extended_report_keeps_primary_and_counts_added_ratings():
     assert extended["metrics"]["auc"]["readers"] == 1
     trial.extra_judgments = []
     result = evaluation.compare(
-        [trial], catalog, vectors, vectors, local=True, bootstrap=0, extended_judgments=True,
+        [trial], catalog, vectors, vectors, local=True, bootstrap=0, extended_judgments=True, compare_v8=True,
     )
     assert result["extended_judgments"]["added"] == {"ratings": 0, "readers": 0, "high": 0, "low": 0}
+    assert result["extended_judgments"]["v8"] == result["v8"]
     trial.extra_judgments = [(None, "9", 1)]
     with pytest.raises(ValueError, match="Invalid extended judgment"):
         evaluation.compare([trial], catalog, vectors, vectors, local=True, extended_judgments=True)

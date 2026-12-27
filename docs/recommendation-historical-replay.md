@@ -10,9 +10,15 @@ uv run python scripts/evaluate_historical_ratings.py /path/to/private-snapshot.j
   --backend ollama --model qwen3-embedding:4b
 ```
 
-The default `--policy v6` evaluates the current local ranker. It adds reader
-calibration from Goodbooks, distinguishes repeat authors from isolated likes
-and can draw on Open Library and Seattle Public Library for subject evidence.
+The default `--policy v8` evaluates the current local ranker. It includes the
+v6 reader calibration, author and reader-interest features, and v7's calibrated
+topic and author adjustments for exact local word matching. For that local
+word path, v8 applies personal confidence only when at least 10 distinct usable
+ratings remain after candidate exclusions. Semantic-interest and legacy policy
+replays do not apply that confidence threshold. Use `--policy v7` to reproduce
+the prior topic-calibration policy, `--policy v6` for its uncalibrated reader
+interests, or `--policy v5` for the earlier base policy with its own reader
+preferences.
 The public rating reference and reader model are withheld through the
 [September 19, 2017 dataset release](https://github.com/zygmuntz/goodbooks-10k/releases/tag/v1.0).
 They are eligible only for later target days. Reader history and reader
@@ -23,12 +29,10 @@ December 26, 2026 build date. The report counts eligible targets under
 when that count is zero. Availability alone does not mean a book matched.
 Use `--retrospective-catalog` to test today's catalog on older decisions.
 This sensitivity check may include subjects and lists added after the
-reader finished a book. Use `--policy v5` to reproduce the earlier base
-policy with its own reader preferences. Use
-`--without-community-ratings` to omit the public reference, reader model and
-library indexes even when enabled in the engine. The report records the
+reader finished a book. Use `--without-community-ratings` to omit the public
+reference, reader model and library indexes even when enabled in the engine. The report records the
 selected policy, resource digests, release cutoff, active local features and
-split-level coverage. Both policies use cached read embeddings and make no
+split-level coverage. All policies use cached read embeddings and make no
 embedding or scoring provider calls. They omit source weights, paid
 predictions and later save and pass decisions. Here `earlier` means the
 original formula before neighborhood scoring. For v4 and v5 on the same

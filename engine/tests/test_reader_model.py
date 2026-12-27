@@ -16,7 +16,7 @@ from afterword_engine.ranking import rank_candidates
 from afterword_engine.reader_model import CalibratedReader, load_reader_model
 from afterword_engine.scoring import score_all, score_single_book
 from afterword_engine.scoring_evidence import (
-    V5_SCORING_POLICY_VERSION, V7_SCORING_POLICY_VERSION, load_scoring_batch, replay_scoring_batch,
+    V5_SCORING_POLICY_VERSION, V8_SCORING_POLICY_VERSION, load_scoring_batch, replay_scoring_batch,
 )
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
@@ -154,7 +154,7 @@ def test_projection_rejects_author_indices_and_scales_with_support():
         model.features(np.array([len(ref.books)]))
 
 
-def test_v7_replay_restores_v5_without_reloading_the_public_bundles(monkeypatch):
+def test_current_replay_restores_v5_without_reloading_the_public_bundles(monkeypatch):
     initialize()
     h = _history()
     query = _query()
@@ -177,7 +177,7 @@ def test_v7_replay_restores_v5_without_reloading_the_public_bundles(monkeypatch)
         batch = load_scoring_batch(con, row["score_batch_id"])
     assert batch["capture_status"] == "complete"
     decision = batch["decision"]
-    assert decision["policy"]["version"] == V7_SCORING_POLICY_VERSION
+    assert decision["policy"]["version"] == V8_SCORING_POLICY_VERSION
     assert decision["policy"]["reader_model_sha256"] == reader_model.MODEL_SHA256
     check = asyncio.run(score_single_book(
         title=query["title"], author=query["author"], enrich=False, embedder=embedder,

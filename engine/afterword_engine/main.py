@@ -542,6 +542,7 @@ from .scoring import (
 )
 from .read_profile import ReadProfile, normalized_vector_matrix, prepare_read_profile
 from .ranking import (
+    LOCAL_CONFIDENCE_MIN_RATINGS,
     normalize_explanation_items,
     rank_candidates_with_profile,
 )
@@ -9598,6 +9599,15 @@ def _complete_tracked_recommendations(
                         active_slate_size = 0
                     else:
                         active_slate_size = min(len(recommended), start + page_limit)
+                if (
+                    active_slate_size != 0
+                    and settings.exploration_enabled
+                    and settings.exploration_epsilon > 0
+                    and len(recommended) - settings.exploration_stable_top_k > 1
+                ):
+                    # Exploration shuffles the entire tail. Every page must
+                    # therefore diversify that same tail before sampling it.
+                    active_slate_size = None
                 if active_slate_size is None:
                     hydrate_window = recommended
                 elif active_slate_size == 0:
@@ -16266,6 +16276,7 @@ def _rank_and_format_reading_history_scores(
         open_catalog=configured_open_catalog(),
         reader_interests=True,
         calibrated_topics=read_profile.uses_local_topics,
+        min_personal_ratings=LOCAL_CONFIDENCE_MIN_RATINGS if read_profile.uses_local_topics else None,
     )
     ranked_by_id = {int(item["id"]): item for item in ranked}
     return [

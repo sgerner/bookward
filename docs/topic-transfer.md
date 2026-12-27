@@ -261,6 +261,9 @@ little assurance that v7 can flag disappointments in a large library.
 
 ## What ships
 
+The [v8 confidence rule](sparse-catalog-results.md) retains this v7
+change and separately handles short or missing book descriptions.
+
 **V7 applies the fixed rule only to the local exact-word scorer.** It uses
 the same four bundled files. Direct ratings, titles and verified subjects
 still work with the community reference disabled. The rule uses all usable

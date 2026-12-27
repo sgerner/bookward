@@ -23,7 +23,8 @@ import compare_scoring_outcomes as audit
 from afterword_engine import evaluation
 from afterword_engine.prediction_reliability import SCORING_POLICIES, ObservationSnapshot, evaluate_forward
 from afterword_engine.scoring_evidence import (
-    V6_SCORING_POLICY_VERSION, V7_SCORING_POLICY_VERSION, load_scoring_batch, replay_scoring_batch,
+    V6_SCORING_POLICY_VERSION, V7_SCORING_POLICY_VERSION, V8_SCORING_POLICY_VERSION,
+    load_scoring_batch, replay_scoring_batch,
 )
 
 
@@ -36,7 +37,7 @@ def _num(value):
         return None
 
 
-def _batch_arms(con, batch_id, scoring_policy_version=V7_SCORING_POLICY_VERSION):
+def _batch_arms(con, batch_id, scoring_policy_version=V8_SCORING_POLICY_VERSION):
     if scoring_policy_version not in SCORING_POLICIES:
         raise ValueError("Unsupported scoring policy version")
     batch = load_scoring_batch(con, batch_id) or {}
@@ -117,7 +118,7 @@ def _batch_arms(con, batch_id, scoring_policy_version=V7_SCORING_POLICY_VERSION)
     return result, "missing_or_ambiguous_prediction"
 
 
-def _make_snapshot(con, source, cutoff, scoring_policy_version=V7_SCORING_POLICY_VERSION):
+def _make_snapshot(con, source, cutoff, scoring_policy_version=V8_SCORING_POLICY_VERSION):
     if scoring_policy_version not in SCORING_POLICIES:
         raise ValueError("Unsupported scoring policy version")
     rows = evaluation.load_rows(source, cutoff=cutoff)
@@ -169,7 +170,7 @@ def _make_snapshot(con, source, cutoff, scoring_policy_version=V7_SCORING_POLICY
     }
 
 
-def report(path, train_at, end_at, policy, scoring_policy_version=V7_SCORING_POLICY_VERSION):
+def report(path, train_at, end_at, policy, scoring_policy_version=V8_SCORING_POLICY_VERSION):
     if scoring_policy_version not in SCORING_POLICIES:
         raise ValueError("Unsupported scoring policy version")
     if Path(str(path) + "-wal").exists() and Path(str(path) + "-wal").stat().st_size:
@@ -193,14 +194,15 @@ def main():
     parser.add_argument("--train-cutoff", required=True, help="UTC ISO timestamp, exclusive")
     parser.add_argument("--holdout-cutoff", required=True, help="UTC ISO timestamp, exclusive")
     parser.add_argument("--prediction-policy", required=True, help="exact archived prediction policy identifier")
-    parser.add_argument("--scoring-policy", choices=("v6", "v7"), default="v7",
-                        help="archived scoring policy to analyze (default: v7)")
+    parser.add_argument("--scoring-policy", choices=("v6", "v7", "v8"), default="v8",
+                        help="archived scoring policy to analyze (default: v8)")
     args = parser.parse_args()
     train_at, end_at = evaluation._time(args.train_cutoff), evaluation._time(args.holdout_cutoff)
     if train_at is None or end_at is None or len(args.train_cutoff.strip()) <= 10 or len(args.holdout_cutoff.strip()) <= 10:
         parser.error("Use precise ISO timestamps for both cutoffs.")
     try:
-        scoring_policy_version = {"v6": V6_SCORING_POLICY_VERSION, "v7": V7_SCORING_POLICY_VERSION}[args.scoring_policy]
+        scoring_policy_version = {"v6": V6_SCORING_POLICY_VERSION, "v7": V7_SCORING_POLICY_VERSION,
+                                  "v8": V8_SCORING_POLICY_VERSION}[args.scoring_policy]
         result = report(args.snapshot, train_at, end_at, args.prediction_policy, scoring_policy_version)
     except (sqlite3.Error, ValueError, TypeError, KeyError, OSError):
         parser.error("Could not verify this standalone profile backup and cutoffs.")

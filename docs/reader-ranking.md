@@ -48,7 +48,7 @@ and language model settings still govern what those providers receive.
 
 ## What changes a score
 
-The [v7 base scorer](../engine/afterword_engine/ranking.py) uses distinct
+The [v8 base scorer](../engine/afterword_engine/ranking.py) uses distinct
 rated works and removes the target's own evidence in historical scoring.
 It leaves community and preference adjustments off when no usable rating
 remains. Bookward still weighs source quality, shrinks uncertain text matches
@@ -73,6 +73,14 @@ outside the community reference. It looks for a topic and a title word
 shared with the same earlier book. Even a subtitle such as “A Cozy
 Mystery” can supply a matching word. Without direct subjects on earlier
 books, only the new author adjustment can apply.
+
+[V8](sparse-catalog-results.md) keeps more of the reader's own preference
+when a listing identifies the book well but gives little text to compare.
+For example, a missing synopsis weakens the text match while past ratings
+for that author still count. The local matcher needs at least ten usable,
+distinct rated books after excluding the candidate. This works even with
+the community reference switched off. A direct community work estimate,
+a shorter history or a semantic embedder keeps the previous behavior.
 
 Catalog verification and later checks for missing book details can both
 supply an average from the verified provider. An older record may lack
@@ -162,6 +170,13 @@ and local [pairwise comparisons](pairwise-reranking.md) are separate opt-in
 experiments.
 
 ## Evaluation on held-out readers
+
+In a [test on 72,528 Amazon readers](sparse-catalog-results.md), v8
+recovered 8,695 more four- or five-star books in the first eight than
+v7, including 3,037 more by unfamiliar authors. It also recovered 339
+more one- or two-star books. The main improvement was finding books
+these readers chose. Distinguishing favorites among their choices
+remained about as hard.
 
 On two additional samples with history subjects, [v7](topic-transfer.md)
 recovered 679 more high-rated books in the first eight across 8,832 Kindle
@@ -850,7 +865,7 @@ platforms may change quantization or tie order.
 ## Checking outcomes on one installation
 
 For current batches, see [outcome analysis](outcome-analysis.md) and
-use `--policy v7`. Use `--policy v6` for older v6 batches. The procedure
+use `--policy v8`. Use `--policy v7` or `--policy v6` for earlier batches. The procedure
 below covers earlier v5 batches.
 
 After running v5, the optional [outcome comparison](../engine/scripts/compare_scoring_outcomes.py)

@@ -49,8 +49,10 @@ LOGGER = logging.getLogger(__name__)
 V5_SCORING_POLICY_VERSION = "rank-candidates-rating-preferences-v5"
 V6_SCORING_POLICY_VERSION = "rank-candidates-reader-model-v6"
 V7_SCORING_POLICY_VERSION = "rank-candidates-topic-calibration-v7"
-SCORING_POLICY_VERSION = V7_SCORING_POLICY_VERSION
-_READER_POLICIES = frozenset({V6_SCORING_POLICY_VERSION, V7_SCORING_POLICY_VERSION})
+V8_SCORING_POLICY_VERSION = "rank-candidates-personal-confidence-v8"
+SCORING_POLICY_VERSION = V8_SCORING_POLICY_VERSION
+_TOPIC_POLICIES = frozenset({V7_SCORING_POLICY_VERSION, V8_SCORING_POLICY_VERSION})
+_READER_POLICIES = _TOPIC_POLICIES | {V6_SCORING_POLICY_VERSION}
 _RATING_PREFERENCE_POLICIES = _READER_POLICIES | {V5_SCORING_POLICY_VERSION}
 _LEGACY_AUTHOR_KEY_SCORING_POLICY_VERSIONS = frozenset(
     {
@@ -1789,10 +1791,11 @@ def load_scoring_batch(connection, batch_id: str) -> dict[str, Any] | None:
 def replay_scoring_batch(
     record_or_decision: Mapping[str, Any], *, compare_v4: bool = False, compare_v5: bool = False,
     compare_v6: bool = False,
+    compare_v7: bool = False,
 ) -> dict[str, Any]:
     """Reproduce a scoring batch and optionally compare older policies on the verified inputs."""
 
-    from .ranking import rank_candidates_with_profile
+    from .ranking import LOCAL_CONFIDENCE_MIN_RATINGS, rank_candidates_with_profile
     from .read_profile import prepare_read_profile
 
     decision, schema_version, vector_map = _evidence_archive.unwrap_replay_decision(
@@ -1952,7 +1955,11 @@ def replay_scoring_batch(
         candidate_vectors,
         rating_preferences=policy_version in _RATING_PREFERENCE_POLICIES,
         reader_interests=policy_version in _READER_POLICIES,
-        calibrated_topics=policy_version == V7_SCORING_POLICY_VERSION and read_profile.uses_local_topics,
+        calibrated_topics=policy_version in _TOPIC_POLICIES and read_profile.uses_local_topics,
+        min_personal_ratings=(
+            LOCAL_CONFIDENCE_MIN_RATINGS
+            if policy_version == V8_SCORING_POLICY_VERSION and read_profile.uses_local_topics else None
+        ),
         replay_reference_signals=True,
     )
     replayed_outputs: list[dict[str, Any]] = []
@@ -2054,9 +2061,15 @@ def replay_scoring_batch(
             read_profile, candidate_inputs, candidate_vectors, rating_preferences=False,
         )
         result["v4_base_scores"] = {int(row["id"]): float(row["score"]) for row in previous}
-    if compare_v6 and policy_version == V7_SCORING_POLICY_VERSION and verification["matches_archived"]:
-        # The only difference from v6 is how the recorded history supports
-        # direct topics and authors. Both use exactly the same frozen lookups.
+    if compare_v7 and policy_version == V8_SCORING_POLICY_VERSION and verification["matches_archived"]:
+        # Recompute before clipping with v7's text confidence on every direct signal.
+        previous = rank_candidates_with_profile(
+            read_profile, candidate_inputs, candidate_vectors, reader_interests=True,
+            calibrated_topics=read_profile.uses_local_topics, replay_reference_signals=True,
+        )
+        result["v7_base_scores"] = {int(row["id"]): float(row["score"]) for row in previous}
+    if compare_v6 and policy_version in _TOPIC_POLICIES and verification["matches_archived"]:
+        # Omit topic calibration and confidence recovery. Keep all frozen lookups.
         previous = rank_candidates_with_profile(
             read_profile, candidate_inputs, candidate_vectors, reader_interests=True,
             replay_reference_signals=True,

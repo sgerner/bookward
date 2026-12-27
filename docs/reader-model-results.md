@@ -7,8 +7,9 @@ two-star books, a difference small enough to be explained by chance.
 The gain also reached unfamiliar authors.
 
 The current scorer keeps the v6 reader model. It adds a
-[v7 refinement for longer histories](topic-transfer.md) with the default
-local text matcher. The Goodbooks high and low counts were unchanged
+[v7 refinement for longer histories](topic-transfer.md) and
+[v8 treatment of sparse descriptions](sparse-catalog-results.md)
+with the default local text matcher. The Goodbooks high and low counts were unchanged
 in a v7 regression check. The results here refer to the original v6 study.
 
 The [locked comparison](reader-model-study.md#locked-confirmation-plan)

@@ -1528,6 +1528,117 @@ def test_shortlist_read_attribution_credits_discovery_exposure_over_non_discover
     }
 
 
+def test_paginated_exploration_uses_same_diversified_tail(database, monkeypatch):
+    import afterword_engine.decision_evidence as evidence_module
+    import afterword_engine.exploration as exploration_module
+    import afterword_engine.main as main_module
+    from afterword_engine.exploration import exploration_rng
+
+    candidate_ids = []
+    with transaction() as con:
+        source_id = con.execute(
+            "SELECT id FROM sources WHERE is_default=1 LIMIT 1"
+        ).fetchone()[0]
+        con.execute("DELETE FROM candidates")
+        for index in range(1, 36):
+            author = "Repeated Author" if 24 <= index <= 27 else f"Author {index}"
+            candidate_id = con.execute(
+                "INSERT INTO candidates(title,author,score,status,source_id,normalized_key) "
+                "VALUES(?,?,?,'recommended',?,?)",
+                (f"Book {index}", author, 90 - index * 0.1, source_id, f"book-{index}"),
+            ).lastrowid
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='accepted' WHERE candidate_id=?",
+                (candidate_id,),
+            )
+            candidate_ids.append(candidate_id)
+
+    monkeypatch.setattr(settings, "exploration_enabled", True)
+    monkeypatch.setattr(settings, "exploration_epsilon", 1.0)
+    monkeypatch.setattr(settings, "exploration_stable_top_k", 8)
+    monkeypatch.setattr(
+        main_module, "exploration_rng", lambda *_: exploration_rng("legacy:session", "0")
+    )
+    monkeypatch.setattr(exploration_module, "exploration_rng", main_module.exploration_rng)
+    slate_sizes = []
+    diversify = main_module.diversify_discovery_slate
+
+    def capture_slate_size(*args, **kwargs):
+        slate_sizes.append(kwargs["slate_size"])
+        return diversify(*args, **kwargs)
+
+    monkeypatch.setattr(main_module, "diversify_discovery_slate", capture_slate_size)
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        overview = client.get("/api/overview?recommendation_limit=24").json()
+        seed_run = overview["recommendation_run_id"]
+        first = [item["id"] for item in overview["recommendations"] if item["status"] == "recommended"]
+        second_response = client.get(
+            f"/api/recommendations?status=recommended&limit=8&offset=24&seed_run_id={seed_run}"
+        )
+        second = [item["id"] for item in second_response.json()]
+        third_response = client.get(
+            f"/api/recommendations?status=recommended&limit=8&offset=32&seed_run_id={seed_run}"
+        )
+        third = [item["id"] for item in third_response.json()]
+
+    assert len(first) == 24
+    assert len(second) == 8
+    assert len(third) == 3
+    assert len(set(first + second + third)) == 35
+    assert set(first + second + third) == set(candidate_ids)
+    assert slate_sizes == [None, None, None]
+    with connect() as con:
+        evidence = load_decision_evidence(con, seed_run)
+    assert evidence is not None
+    assert evidence_module.verify_decision_evidence_replay(evidence)["matches_archived"]
+
+
+@pytest.mark.parametrize(
+    ("enabled", "epsilon", "stable_top_k"),
+    [(False, 1.0, 2), (True, 0.0, 2), (True, 1.0, 9)],
+)
+def test_discovery_keeps_bounded_slate_without_tail_shuffle(
+    database, monkeypatch, enabled, epsilon, stable_top_k
+):
+    import afterword_engine.main as main_module
+
+    with transaction() as con:
+        source_id = con.execute(
+            "SELECT id FROM sources WHERE is_default=1 LIMIT 1"
+        ).fetchone()[0]
+        con.execute("DELETE FROM candidates")
+        for index in range(10):
+            candidate_id = con.execute(
+                "INSERT INTO candidates(title,author,score,status,source_id,normalized_key) "
+                "VALUES(?,?,?,'recommended',?,?)",
+                (f"Book {index}", f"Author {index}", 90 - index, source_id, f"book-{index}"),
+            ).lastrowid
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='accepted' WHERE candidate_id=?",
+                (candidate_id,),
+            )
+
+    monkeypatch.setattr(settings, "exploration_enabled", enabled)
+    monkeypatch.setattr(settings, "exploration_epsilon", epsilon)
+    monkeypatch.setattr(settings, "exploration_stable_top_k", stable_top_k)
+    slate_sizes = []
+    diversify = main_module.diversify_discovery_slate
+
+    def capture_slate_size(*args, **kwargs):
+        slate_sizes.append(kwargs["slate_size"])
+        return diversify(*args, **kwargs)
+
+    monkeypatch.setattr(main_module, "diversify_discovery_slate", capture_slate_size)
+    items, _, has_more = main_module.tracked_recommendations_page(
+        status="recommended", limit=4
+    )
+
+    assert len(items) == 4
+    assert has_more is True
+    assert slate_sizes == [4]
+
+
 def test_paginated_discovery_forms_stable_exploration_partition_with_exact_propensities(
     database, monkeypatch
 ):
@@ -7116,7 +7227,7 @@ def test_learning_digest_and_evaluation_share_identical_reversal_semantics(datab
         assert save_a > 0
 
 
-def test_decision_v4_and_v3_archive_replay_and_scoring_v7(database):
+def test_decision_v4_and_v3_archive_replay_and_scoring_v8(database):
     from afterword_engine.decision_evidence import (
         POLICY_VERSION as DECISION_POLICY_VERSION,
         verify_decision_evidence_replay,
@@ -7136,7 +7247,7 @@ def test_decision_v4_and_v3_archive_replay_and_scoring_v7(database):
         == "rating-kernel-recency-era-confidence-interaction-installation-slate-v4"
     )
     assert SLATE_POLICY_VERSION == "discovery-slate-v4"
-    assert SCORING_POLICY_VERSION == "rank-candidates-topic-calibration-v7"
+    assert SCORING_POLICY_VERSION == "rank-candidates-personal-confidence-v8"
 
     class FakeEmbedder:
         name, model = "test", "lineage-v4-check"
