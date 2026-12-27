@@ -2486,10 +2486,12 @@ describe("WCAG 1.4.4 resize text and 1.4.12 text spacing reflow", () => {
             const librarrJump = await cdp.eval<{
               immediateActiveId: string;
               immediateHeadingTop: number;
+              immediateHeaderBottom: number;
               immediateHeadingBottom: number;
               immediateToastTop: number;
               backupExpanded: boolean;
               settledHeadingTop: number;
+              settledHeaderBottom: number;
               settledHeadingBottom: number;
               settledToastTop: number;
             }>(`(async () => {
@@ -2509,6 +2511,7 @@ describe("WCAG 1.4.4 resize text and 1.4.12 text spacing reflow", () => {
               const immediateToast = document.querySelector('[data-sticky-toast-stack]');
               const immediateActiveId = document.activeElement?.id ?? '';
               const immediateHeadingTop = immediateHeading.getBoundingClientRect().top;
+              const immediateHeaderBottom = document.querySelector('header').getBoundingClientRect().bottom;
               const immediateHeadingBottom = immediateHeading.getBoundingClientRect().bottom;
               const immediateToastTop = immediateToast.getBoundingClientRect().top;
 
@@ -2522,21 +2525,29 @@ describe("WCAG 1.4.4 resize text and 1.4.12 text spacing reflow", () => {
               return {
                 immediateActiveId,
                 immediateHeadingTop,
+                immediateHeaderBottom,
                 immediateHeadingBottom,
                 immediateToastTop,
                 backupExpanded: Boolean(document.querySelector('select[name="backupId"]')),
                 settledHeadingTop: settledHeading.getBoundingClientRect().top,
+                settledHeaderBottom: document.querySelector('header').getBoundingClientRect().bottom,
                 settledHeadingBottom: settledHeading.getBoundingClientRect().bottom,
                 settledToastTop: settledToast.getBoundingClientRect().top,
               };
             })()`);
             expect(librarrJump.immediateActiveId).toBe("librarr-settings");
-            expect(librarrJump.immediateHeadingTop).toBeGreaterThanOrEqual(0);
+            expect(librarrJump.immediateHeaderBottom).toBeGreaterThan(0);
+            expect(librarrJump.immediateHeadingTop).toBeGreaterThanOrEqual(
+              librarrJump.immediateHeaderBottom,
+            );
             expect(librarrJump.immediateHeadingBottom).toBeLessThanOrEqual(
               librarrJump.immediateToastTop,
             );
             expect(librarrJump.backupExpanded).toBe(true);
-            expect(librarrJump.settledHeadingTop).toBeGreaterThanOrEqual(0);
+            expect(librarrJump.settledHeaderBottom).toBeGreaterThan(0);
+            expect(librarrJump.settledHeadingTop).toBeGreaterThanOrEqual(
+              librarrJump.settledHeaderBottom,
+            );
             expect(librarrJump.settledHeadingBottom).toBeLessThanOrEqual(
               librarrJump.settledToastTop,
             );
