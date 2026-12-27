@@ -48,10 +48,11 @@ can still use its full-history prediction immediately after a rollback.
 Books with only a taste prediction can still incur a first full-history
 charge on that version.
 
-Run the normal scoring job after a configuration change if you want
-materialized scores refreshed immediately. A successful scheduled sync also
-detects the change. The engine does not call the scoring provider while serving
-a recommendation request.
+After a change, restart the engine. Profiles with existing scores from a
+different policy get a background scoring job. A successful source refresh
+also checks for a policy change. When Claude scoring is configured, either
+path can queue billable predictions. The engine does not call the scoring
+provider while serving a recommendation request.
 
 The offline prompt and cache checks use mocked provider responses:
 

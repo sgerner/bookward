@@ -37,9 +37,11 @@ Set `COMMUNITY_RATINGS_ENABLED=false`
 in Compose or `AFTERWORD_COMMUNITY_RATINGS_ENABLED=false` for a standalone engine
 to disable the Goodbooks and library references, catalog rating adjustments
 and the preview.
-After an upgrade or a change to this setting, restart the engine. Choose
-**Sources → Refresh all** to refresh feeds and scores now, or wait for the
-next scheduled sync. Previous imports remain ordinary lists. The local text
+Restart the engine after an upgrade or a change to this setting. When the
+scoring policy changes, Bookward queues a background rescore of existing
+rankings even for profiles with no scheduled feeds. Previously stored
+scores can remain visible until the job finishes. **Sources → Refresh all**
+also checks the feeds. Previous imports remain ordinary lists. The local text
 and personal preference changes still apply. No new external service, API
 key or background model download is required. Existing optional embedding
 and language model settings still govern what those providers receive.

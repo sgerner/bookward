@@ -145,6 +145,21 @@ def mark_scores_fresh(con) -> None:
     )
 
 
+def stored_scores_need_new_policy() -> bool:
+    """Refresh existing recommendations on upgrade even without a polling source.
+
+    An expired timestamp alone should not trigger work on every restart.
+    Profiles that only scored manually can have scores without a policy marker.
+    """
+    if not rows(
+        "SELECT 1 FROM candidates WHERE status IN ('recommended','saved','imported','maybe_later') "
+        "AND (score_batch_id IS NOT NULL OR score<>0 OR COALESCE(explanation,'[]') NOT IN ('','[]')) LIMIT 1"
+    ):
+        return False
+    previous = rows("SELECT value FROM settings WHERE key=?", (_SCORED_POLICY,))
+    return not previous or previous[0]["value"] != _score_policy()
+
+
 def scores_are_fresh() -> bool:
     state = {
         entry["key"]: entry["value"]

@@ -2219,7 +2219,7 @@ async def _score_all_for_current_settings() -> tuple[int, bool]:
             )
     except EmbeddingTargetSupersededError:
         return 0, True
-    await asyncio.to_thread(_set_scores_fresh, True)
+    await run_fenced_write_stage(_finish_current_scores)
     return scored, False
 
 
@@ -2238,6 +2238,18 @@ def _set_scores_fresh(fresh: bool) -> None:
             source_fetch_state.mark_scores_fresh(con)
         else:
             source_fetch_state.mark_scores_stale(con)
+
+
+def _finish_current_scores() -> None:
+    # Source sync and explicit score jobs must both schedule any missing,
+    # opted-in predictions. Leave the freshness marker unset on failure.
+    queue_llm_scoring_if_needed()
+    _set_scores_fresh(True)
+
+
+def _queue_score_policy_upgrade() -> None:
+    if not active_job("score") and source_fetch_state.stored_scores_need_new_policy():
+        enqueue_job("score", dedupe=True)
 
 
 @fenced_async
@@ -2394,7 +2406,7 @@ async def handle_job(kind: str):
                 "followup_job_id": followup_job_id,
             }
         digest_job_id = await run_fenced_write_stage(queue_digest_if_due)
-        await run_fenced_write_stage(queue_llm_scoring_if_needed)
+        await run_fenced_write_stage(_finish_current_scores)
         return {"scored": scored, "digest_job_id": digest_job_id}
     if kind == LLM_SCORING_JOB_KIND:
         return await refresh_llm_scores()
@@ -2971,6 +2983,7 @@ async def _engine_lifespan(app):
             continue
         try:
             with profile_scope(profile_id):
+                _queue_score_policy_upgrade()
                 if (
                     not active_job("metadata")
                     and candidate_metadata_refresh_remaining()
