@@ -28,7 +28,7 @@ export const POST: RequestHandler = async ({ request }) => {
         message:
           status === 413
             ? QUOTE_IMPORT_LIMIT_MESSAGE
-            : "Upload a Kindle My Clippings.txt or Readwise CSV file.",
+            : "Upload a Kindle My Clippings.txt, Readwise CSV, or Kobo (.sqlite, .db, .txt, .json) file.",
       },
       { status },
     );
@@ -37,7 +37,10 @@ export const POST: RequestHandler = async ({ request }) => {
   const file = incoming.get("file");
   if (!(file instanceof File) || file.size === 0) {
     return Response.json(
-      { message: "Choose a Kindle My Clippings.txt or Readwise CSV file." },
+      {
+        message:
+          "Choose a Kindle My Clippings.txt, Readwise CSV, or Kobo (.sqlite, .db, .txt, .json) file.",
+      },
       { status: 400 },
     );
   }

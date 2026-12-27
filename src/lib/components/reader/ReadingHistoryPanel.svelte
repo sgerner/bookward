@@ -2067,9 +2067,19 @@
   }
 
   function formatQuoteImportSource(source: QuoteImportSource): string {
-    return source === "readwise_csv"
-      ? "Readwise CSV"
-      : "Kindle My Clippings.txt";
+    switch (source) {
+      case "readwise_csv":
+        return "Readwise CSV";
+      case "kobo_sqlite":
+        return "Kobo SQLite";
+      case "kobo_text":
+        return "Kobo text export";
+      case "kobo_json":
+        return "Kobo JSON export";
+      case "kindle_clippings":
+      default:
+        return "Kindle My Clippings.txt";
+    }
   }
 
   function clearQuotesImport() {
@@ -2268,6 +2278,7 @@
       quotesImportState = "done";
 
       await refreshReadingHistoryAfterQuoteImport();
+      void loadQuoteThemeTags();
       if (quotesSearchOpen || quotesSearchState === "ready") {
         void runQuotesSearch(quotesSearchQuery);
       }
@@ -9200,23 +9211,23 @@
       <section
         id="reading-history-quotes-import-panel"
         data-quotes-import-panel
-        aria-label="Import Kindle clippings or Readwise CSV highlights"
+        aria-label="Import Kindle, Readwise CSV, or Kobo highlights"
         class="card mb-5 min-w-0 bg-surface-50-950/60 p-4"
       >
         <div class="flex flex-wrap items-start justify-between gap-2">
-          <div>
+          <div class="min-w-0 flex-1">
             <h3 class="text-sm font-semibold text-surface-950-50">
               Import highlights
             </h3>
             <p class="mt-0.5 text-xs text-surface-700-300">
-              Upload a Kindle <code class="font-mono">My Clippings.txt</code> file or a Readwise CSV export (up to 10 MB) to preview and attach highlights to books already in your reading history.
+              Upload a Kindle <code class="font-mono">My Clippings.txt</code> file, a Readwise CSV export, or a Kobo export (<code class="font-mono">KoboReader.sqlite</code>, <code class="font-mono">.db</code>, <code class="font-mono">.txt</code>, or <code class="font-mono">.json</code>, up to 10 MB). Inline Action Tags (<code class="font-mono">.c1</code>/<code class="font-mono">.c2</code>, <code class="font-mono">.h1</code>/<code class="font-mono">.h2</code>, <code class="font-mono">.tag</code>) are normalized automatically.
             </p>
           </div>
           <button
             type="button"
             data-quotes-import-close
             aria-label="Close import highlights panel"
-            class="btn btn-xs btn-reflow min-h-8 preset-tonal-surface"
+            class="btn btn-xs btn-reflow min-h-8 shrink-0 preset-tonal-surface"
             onclick={() => void toggleQuotesImportPanel()}
           >
             <X size={14} aria-hidden="true" />
@@ -9229,14 +9240,14 @@
             for="reading-history-quotes-import-file"
             class="sr-only"
           >
-            Choose Kindle My Clippings.txt or Readwise CSV file
+            Choose Kindle, Readwise CSV, or Kobo highlights file
           </label>
           <input
             bind:this={quotesImportInputEl}
             id="reading-history-quotes-import-file"
             data-quotes-import-file
             type="file"
-            accept=".txt,.csv,text/plain,text/csv"
+            accept=".txt,.csv,.sqlite,.db,.json,text/plain,text/csv,application/json,application/x-sqlite3,application/vnd.sqlite3"
             disabled={quotesImportState === "previewing" || quotesImportState === "committing"}
             onchange={handleQuotesImportFileChange}
             class="input min-h-10 max-w-full flex-1 rounded-xl px-3 py-1.5 text-xs preset-tonal-surface file:mr-3 file:rounded-lg file:border-0 file:bg-primary-500/15 file:px-2.5 file:py-1 file:text-xs file:font-semibold file:text-primary-700-300"
@@ -9382,6 +9393,18 @@
                       <p class="line-clamp-1 text-xs text-surface-700-300">
                         Note: {item.note}
                       </p>
+                    {/if}
+                    {#if Array.isArray(item.tags) && item.tags.length > 0}
+                      <div
+                        class="flex flex-wrap items-center gap-1"
+                        data-quotes-import-item-tags
+                      >
+                        {#each item.tags as tag (tag)}
+                          <span class="badge badge-sm rounded-full preset-tonal-primary text-xs">
+                            #{tag}
+                          </span>
+                        {/each}
+                      </div>
                     {/if}
                   </div>
                 {/each}

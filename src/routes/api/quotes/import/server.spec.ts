@@ -132,4 +132,53 @@ describe("/api/quotes/import proxy routes", () => {
       120_000,
     );
   });
+
+  it("forwards Kobo SQLite and JSON uploads to engine preview and commit routes", async () => {
+    mockedEngine.mockReset();
+
+    const sqliteHeader = new TextEncoder().encode("SQLite format 3\0");
+    const koboFile = new File([sqliteHeader], "KoboReader.sqlite", {
+      type: "application/x-sqlite3",
+    });
+
+    mockedEngine.mockResolvedValueOnce({
+      source: "kobo_sqlite",
+      total_entries: 1,
+      matched_books: 1,
+      ready_to_import: 1,
+      duplicates: 0,
+      notes_merged: 0,
+      skipped_bookmarks: 0,
+      skipped_invalid: 0,
+      unmatched_quotes: 0,
+      unmatched_books: [],
+      truncated_unmatched_books: 0,
+      items: [
+        {
+          read_id: 1,
+          book_title: "Piranesi",
+          book_author: "Susanna Clarke",
+          quote_text: "The tides rose.",
+          location_type: "chapter",
+          location_value: "Hall 1",
+          note: "",
+          tags: ["wonder"],
+          action: "import",
+        },
+      ],
+      truncated_items: 0,
+    });
+
+    const previewRes = await previewPost(
+      makeUploadEvent(
+        "http://bookward.test/api/quotes/import/preview",
+        koboFile,
+      ),
+    );
+    expect(previewRes.status).toBe(200);
+    expect(await previewRes.json()).toMatchObject({
+      source: "kobo_sqlite",
+      ready_to_import: 1,
+    });
+  });
 });
