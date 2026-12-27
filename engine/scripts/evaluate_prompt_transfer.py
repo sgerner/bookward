@@ -3,7 +3,11 @@
 
 The experiment is offline except for the pinned local Ollama model used by the
 reused prompt runner. Checkpoints contain aggregate metrics and prompt telemetry,
-never prompts, responses, or book data.
+never prompts, responses, or book data. Goodbooks source pools are trimmed from
+120 to 100 candidates (24 judged targets plus 76 seeded distractors); Books and
+Kindle pools remain 40 candidates (8 judged targets plus 32 distractors). The
+public benchmark candidates intentionally omit release dates to avoid feeding
+possibly post-cutoff publication metadata to the prompt.
 """
 
 from __future__ import annotations
@@ -69,8 +73,9 @@ from goodbooks_data import FILE_DIGESTS
 from reader_model_data import REVIEW_DIGESTS, Trial, goodbooks_trials, review_trials
 
 
-SCRIPT_POLICY = 1
+SCRIPT_POLICY = 2
 POOL_POLICY = "goodbooks-first-24-plus-76-seeded-unjudged-v1"
+REVIEW_POOL_POLICY = "reviews-first-8-plus-32-seeded-precutoff-inventory-v1"
 DEFAULT_SEED = 2612
 DEFAULT_PROFILES = 2
 DEFAULT_BOOTSTRAP = 2000
@@ -241,6 +246,25 @@ def _with_rating_adjustment(
     return adjusted
 
 
+def _prediction_batch_summary(
+    predictions: Mapping[int, tuple[float, float]],
+    diagnostics: Mapping[str, int],
+    expected: int,
+) -> dict[str, Any]:
+    valid = len(predictions)
+    if valid > expected:
+        raise ValueError("Prediction count exceeds the candidate pool")
+    status = "complete" if valid == expected else "partial" if valid else "no_valid"
+    return {
+        "status": status,
+        "expected_predictions": expected,
+        "valid_predictions": valid,
+        "missing_or_invalid_predictions": expected - valid,
+        "coverage": valid / expected if expected else 0.0,
+        "diagnostics": dict(diagnostics),
+    }
+
+
 def _slate_metrics(
     ranked: Sequence[dict[str, Any]],
     vectors: Mapping[int, Sequence[float]],
@@ -327,6 +351,7 @@ def evaluate_trial(
         ),
     }
     prediction_metrics: dict[str, dict[str, float | int | None]] = {}
+    prediction_batches: dict[str, dict[str, Any]] = {}
     call_stats: dict[str, dict[str, Any]] = {}
     diagnostics: dict[str, dict[str, int]] = {}
     ordered_arms = rotated_arm_order(arms, profile_number, seed)
@@ -342,6 +367,9 @@ def evaluate_trial(
             raise RuntimeError("Each prediction arm must score one complete pool batch")
         call_stats[name] = stats
         diagnostics[name] = parse_failures
+        prediction_batches[name] = _prediction_batch_summary(
+            values, parse_failures, len(candidates)
+        )
         rating_values = {candidate_id: value[0] for candidate_id, value in values.items()}
         prediction_metrics[name] = {
             key: value
@@ -391,9 +419,55 @@ def evaluate_trial(
         "judged_pool_size": len(outcomes),
         "arms": metrics,
         "prediction_quality": prediction_metrics,
+        "prediction_batches": prediction_batches,
         "call_stats": call_stats,
         "failure_diagnostics": diagnostics,
     }
+
+
+def _trial_input_payload(
+    trial: Trial, catalog: Mapping[str, Mapping[str, Any]]
+) -> dict[str, Any]:
+    keys = sorted(
+        set(trial.pool)
+        | {key for _stamp, key, _rating in trial.history}
+        | {key for _stamp, key, _rating in trial.target}
+    )
+    missing = [key for key in keys if key not in catalog]
+    if missing:
+        raise ValueError("Selected trial metadata is incomplete")
+    return {
+        "history": [list(event) for event in trial.history],
+        "target": [list(event) for event in trial.target],
+        "pool": list(trial.pool),
+        "metadata": {key: catalog[key] for key in keys},
+    }
+
+
+def _trial_input_digest(
+    trial: Trial, catalog: Mapping[str, Mapping[str, Any]]
+) -> str:
+    encoded = json.dumps(
+        _trial_input_payload(trial, catalog),
+        sort_keys=True,
+        ensure_ascii=False,
+        separators=(",", ":"),
+        allow_nan=False,
+    ).encode()
+    return sha256(encoded).hexdigest()
+
+
+def _selected_inputs_digest(
+    trials: Sequence[Trial], catalog: Mapping[str, Mapping[str, Any]]
+) -> str:
+    encoded = json.dumps(
+        [_trial_input_payload(trial, catalog) for trial in trials],
+        sort_keys=True,
+        ensure_ascii=False,
+        separators=(",", ":"),
+        allow_nan=False,
+    ).encode()
+    return sha256(encoded).hexdigest()
 
 
 def _fingerprint(
@@ -406,6 +480,7 @@ def _fingerprint(
     bootstrap: int,
     arms: Sequence[str],
     model_digest: str,
+    selected_inputs_digest: str,
 ) -> str:
     files = FILE_DIGESTS if dataset == "goodbooks" else REVIEW_DIGESTS
     prompt_digest = sha256(
@@ -417,6 +492,7 @@ def _fingerprint(
     payload = {
         "dataset": dataset,
         "dataset_files": files,
+        "selected_inputs_sha256": selected_inputs_digest,
         "phase": phase,
         "profiles": profiles,
         "skip": skip,
@@ -424,6 +500,7 @@ def _fingerprint(
         "bootstrap": bootstrap,
         "prediction_arms": list(arms),
         "goodbooks_pool_policy": POOL_POLICY,
+        "review_pool_policy": REVIEW_POOL_POLICY,
         "history_size": 25 if dataset == "goodbooks" else 10,
         "source_pool_size": (
             GOODBOOKS_SOURCE_POOL if dataset == "goodbooks" else REVIEW_POOL
@@ -454,6 +531,138 @@ def _fingerprint(
     return sha256(
         json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()
+
+
+def _validate_checkpoint_record(
+    record: Mapping[str, Any],
+    *,
+    fingerprint: str,
+    phase: str,
+    profile_number: int,
+    profile_digest: str,
+    arms: Sequence[str],
+    pool_size: int,
+    judged_pool_size: int,
+) -> None:
+    """Reject matching-fingerprint checkpoint rows that are semantically incomplete."""
+    if (
+        record.get("fingerprint") != fingerprint
+        or record.get("phase") != phase
+        or record.get("profile_number") != profile_number
+        or record.get("profile_digest") != profile_digest
+        or record.get("pool_size") != pool_size
+        or record.get("judged_pool_size") != judged_pool_size
+    ):
+        raise ValueError(
+            f"Checkpoint record identity or counts are invalid for profile {profile_number}"
+        )
+
+    expected_metric_arms = {"v5_no_llm", "v6_no_llm"}
+    for name in arms:
+        expected_metric_arms.update(
+            {f"v6_{name}_half", f"v6_{name}_full"}
+        )
+    if "full_history" in arms:
+        expected_metric_arms.add("v5_full_history_full")
+    metrics = record.get("arms")
+    quality = record.get("prediction_quality")
+    batches = record.get("prediction_batches")
+    call_stats = record.get("call_stats")
+    diagnostics = record.get("failure_diagnostics")
+    if (
+        not isinstance(metrics, Mapping)
+        or not expected_metric_arms <= set(metrics)
+        or any(
+            not isinstance(metrics.get(name), Mapping)
+            or not {
+                "hits",
+                "five_star_hits",
+                "low",
+                "judged",
+                "net_hits",
+                "new_author_books",
+                "new_author_hits",
+                "new_author_low",
+                "outside_hits",
+                "outside_books",
+                "any_hit",
+                "first_hit",
+                "auc",
+                "avoid_low_auc",
+                "five_star_auc",
+                "familiar_author_auc",
+                "new_author_auc",
+                "outside_auc",
+            } <= set(metrics[name])
+            for name in expected_metric_arms
+            if isinstance(metrics, Mapping) and name in metrics
+        )
+        or not isinstance(quality, Mapping)
+        or not set(arms) <= set(quality)
+        or not isinstance(batches, Mapping)
+        or not set(arms) <= set(batches)
+        or not isinstance(call_stats, Mapping)
+        or not set(arms) <= set(call_stats)
+        or not isinstance(diagnostics, Mapping)
+        or not set(arms) <= set(diagnostics)
+    ):
+        raise ValueError(
+            f"Checkpoint record is incomplete for profile {profile_number}"
+        )
+    for name in arms:
+        quality_row = quality[name]
+        batch = batches[name]
+        calls = call_stats[name]
+        if (
+            not isinstance(quality_row, Mapping)
+            or not {
+                "prediction_mae_judged",
+                "prediction_coverage_pool",
+                "prediction_coverage_judged",
+            } <= set(quality_row)
+            or not isinstance(batch, Mapping)
+            or not isinstance(batch.get("diagnostics"), Mapping)
+            or not isinstance(calls, Mapping)
+            or calls.get("calls") != 1
+            or type(calls.get("successful_calls")) is not int
+            or calls["successful_calls"] not in {0, 1}
+            or not {
+                "successful_calls",
+                "failure_counts",
+                "output_limit_count",
+                "input_bytes",
+                "latencies_ms",
+            } <= set(calls)
+            or not isinstance(calls.get("latencies_ms"), list)
+            or len(calls["latencies_ms"]) != 1
+            or type(calls.get("input_bytes")) is not int
+            or calls["input_bytes"] < 0
+            or not isinstance(diagnostics[name], Mapping)
+        ):
+            raise ValueError(
+                f"Checkpoint arm data is incomplete for profile {profile_number}"
+            )
+        valid = batch.get("valid_predictions")
+        expected = batch.get("expected_predictions")
+        missing = batch.get("missing_or_invalid_predictions")
+        if (
+            expected != pool_size
+            or type(valid) is not int
+            or not 0 <= valid <= expected
+            or missing != expected - valid
+            or batch.get("status")
+            != ("complete" if valid == expected else "partial" if valid else "no_valid")
+            or not isinstance(batch.get("coverage"), (int, float))
+            or not isinstance(quality_row.get("prediction_coverage_pool"), (int, float))
+            or not isinstance(quality_row.get("prediction_coverage_judged"), (int, float))
+            or not math.isclose(batch["coverage"], valid / expected)
+            or not math.isclose(
+                float(quality_row["prediction_coverage_pool"]), valid / expected
+            )
+        ):
+            raise ValueError(
+                f"Checkpoint prediction counts are invalid for profile {profile_number}"
+            )
 
 
 def _aggregate(
@@ -503,8 +712,11 @@ def _aggregate(
     for strength in ("half", "full"):
         full = f"v6_full_history_{strength}"
         taste = f"v6_taste_v2_{strength}"
+        shuffled = f"v6_shuffled_taste_v2_{strength}"
         if full in arm_names and taste in arm_names:
             pairs.append((full, taste))
+        if taste in arm_names and shuffled in arm_names:
+            pairs.append((shuffled, taste))
     if "v5_no_llm" in arm_names and "v5_full_history_full" in arm_names:
         pairs.append(("v5_no_llm", "v5_full_history_full"))
     arm_records = [record.get("arms", {}) for record in records]
@@ -519,11 +731,40 @@ def _aggregate(
     for stats in call_stats.values():
         stats["prompt_bytes"] = stats.pop("input_bytes", 0)
         stats["provider_failure_counts"] = stats.pop("failure_counts", {})
+    batch_summaries: dict[str, Any] = {}
+    prediction_arm_names = sorted(
+        {name for record in records for name in (record.get("prediction_batches") or {})}
+    )
+    for name in prediction_arm_names:
+        batches = [
+            (record.get("prediction_batches") or {})[name]
+            for record in records
+            if name in (record.get("prediction_batches") or {})
+        ]
+        diagnostic_counts: dict[str, int] = {}
+        for batch in batches:
+            for key, value in (batch.get("diagnostics") or {}).items():
+                diagnostic_counts[key] = diagnostic_counts.get(key, 0) + int(value)
+        expected_count = sum(int(batch.get("expected_predictions") or 0) for batch in batches)
+        valid_count = sum(int(batch.get("valid_predictions") or 0) for batch in batches)
+        batch_summaries[name] = {
+            "complete_batches": sum(batch.get("status") == "complete" for batch in batches),
+            "partial_batches": sum(batch.get("status") == "partial" for batch in batches),
+            "no_valid_batches": sum(batch.get("status") == "no_valid" for batch in batches),
+            "expected_predictions": expected_count,
+            "valid_predictions": valid_count,
+            "missing_or_invalid_predictions": sum(
+                int(batch.get("missing_or_invalid_predictions") or 0) for batch in batches
+            ),
+            "coverage": valid_count / expected_count if expected_count else 0.0,
+            "diagnostics": diagnostic_counts,
+        }
     return {
         "phase": phase,
         "profiles_completed": len(records),
         "arms": metrics,
         "prediction_quality": quality,
+        "prediction_batches": batch_summaries,
         "paired_differences": paired,
         "call_stats": call_stats,
         "failure_diagnostics": summaries["failure_diagnostics"],
@@ -572,6 +813,7 @@ def run_experiment(
     open_catalog = load_open_catalog() if open_catalog is None else open_catalog
     if reference is None or open_catalog is None or open_catalog.library is None:
         raise ValueError("Pinned public ranking references are required")
+    selected_inputs_digest = _selected_inputs_digest(trials, catalog)
     fingerprint = _fingerprint(
         dataset=dataset,
         phase=phase,
@@ -581,17 +823,31 @@ def run_experiment(
         bootstrap=bootstrap,
         arms=arms,
         model_digest=model["digest"],
+        selected_inputs_digest=selected_inputs_digest,
     )
     existing = read_checkpoint(checkpoint, fingerprint) if checkpoint else {}
     records = []
     for index, trial in enumerate(trials, 1):
         profile_number = skip + index
         key = _checkpoint_record_key(phase, profile_number, fingerprint)
+        profile_digest = _trial_input_digest(trial, catalog)
         if key in existing:
-            records.append(existing[key])
+            cached = existing[key]
+            _validate_checkpoint_record(
+                cached,
+                fingerprint=fingerprint,
+                phase=phase,
+                profile_number=profile_number,
+                profile_digest=profile_digest,
+                arms=arms,
+                pool_size=expected_pool,
+                judged_pool_size=expected_targets,
+            )
+            records.append(cached)
             continue
         record = {
             "fingerprint": fingerprint,
+            "profile_digest": profile_digest,
             **evaluate_trial(
                 ollama,
                 trial,
@@ -605,6 +861,16 @@ def run_experiment(
             ),
         }
         record["phase"] = phase
+        _validate_checkpoint_record(
+            record,
+            fingerprint=fingerprint,
+            phase=phase,
+            profile_number=profile_number,
+            profile_digest=profile_digest,
+            arms=arms,
+            pool_size=expected_pool,
+            judged_pool_size=expected_targets,
+        )
         records.append(record)
         if checkpoint:
             append_checkpoint(checkpoint, record)
@@ -615,6 +881,12 @@ def run_experiment(
             "model": model,
             "history_size": 25 if dataset == "goodbooks" else 10,
             "pool_size": GOODBOOKS_POOL if dataset == "goodbooks" else REVIEW_POOL,
+            "source_pool_size": (
+                GOODBOOKS_SOURCE_POOL if dataset == "goodbooks" else REVIEW_POOL
+            ),
+            "pool_policy": POOL_POLICY if dataset == "goodbooks" else REVIEW_POOL_POLICY,
+            "judged_target_count": expected_targets,
+            "sampled_unjudged_count": expected_pool - expected_targets,
             "prediction_arms": list(arms),
             "arm_order_rotation": "seeded by global profile number",
             "context_size": LARGE_CONTEXT_SIZE,

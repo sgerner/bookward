@@ -198,6 +198,79 @@ def test_rating_adjustment_is_centered_rating_only_and_missing_stays_neutral():
     assert "llm_save_adjustment" not in full[0]
 
 
+def test_prediction_batch_summary_keeps_partial_ids_and_reports_coverage():
+    books = [{"id": index} for index in range(1, 5)]
+    out_of_order = {
+        "ratings": [
+            {"n": 4, "rating": 4.0, "save": 20},
+            {"n": 2, "rating": 3.0, "save": 30},
+            {"n": 1, "rating": 2.0, "save": 40},
+            {"n": 3, "rating": 5.0, "save": 50},
+        ]
+    }
+    values, diagnostics = prompts.parse_prediction_response(json.dumps(out_of_order), books)
+    complete = transfer._prediction_batch_summary(values, diagnostics, len(books))
+    assert complete["status"] == "complete"
+    assert complete["valid_predictions"] == 4
+    assert complete["coverage"] == 1
+
+    missing = {"ratings": [out_of_order["ratings"][0], out_of_order["ratings"][1], out_of_order["ratings"][2]]}
+    values, diagnostics = prompts.parse_prediction_response(json.dumps(missing), books)
+    partial = transfer._prediction_batch_summary(values, diagnostics, len(books))
+    assert partial["status"] == "partial"
+    assert partial["valid_predictions"] == 3
+    assert partial["missing_or_invalid_predictions"] == 1
+    assert partial["coverage"] == 0.75
+
+    duplicate = {
+        "ratings": [
+            {"n": 1, "rating": 2.0, "save": 20},
+            {"n": 2, "rating": 3.0, "save": 30},
+            {"n": 2, "rating": 4.0, "save": 40},
+            {"n": 4, "rating": 5.0, "save": 50},
+        ]
+    }
+    values, diagnostics = prompts.parse_prediction_response(json.dumps(duplicate), books)
+    ambiguous = transfer._prediction_batch_summary(values, diagnostics, len(books))
+    assert ambiguous["status"] == "partial"
+    assert ambiguous["valid_predictions"] == 2
+    assert ambiguous["missing_or_invalid_predictions"] == 2
+    assert ambiguous["diagnostics"]["duplicate_number"] == 1
+
+    invalid = {
+        "ratings": [
+            {"n": 1, "rating": 2.0, "save": 20},
+            {"n": 2, "rating": 6.0, "save": 30},
+            {"n": 3, "rating": 4.0, "save": 40},
+            {"n": 4, "rating": 5.0, "save": 50},
+        ]
+    }
+    values, diagnostics = prompts.parse_prediction_response(json.dumps(invalid), books)
+    rejected = transfer._prediction_batch_summary(values, diagnostics, len(books))
+    assert rejected["status"] == "partial"
+    assert rejected["valid_predictions"] == 3
+    assert rejected["diagnostics"]["invalid_prediction"] == 1
+
+    values, diagnostics = prompts.parse_prediction_response('{"ratings": []}', books)
+    none_valid = transfer._prediction_batch_summary(values, diagnostics, len(books))
+    assert none_valid["status"] == "no_valid"
+    assert none_valid["missing_or_invalid_predictions"] == 4
+
+
+def test_selected_input_digest_is_deterministic_and_covers_metadata():
+    trial = _review_trial()
+    catalog = _catalog(trial)
+    digest = transfer._selected_inputs_digest([trial], catalog)
+
+    assert digest == transfer._selected_inputs_digest([trial], catalog)
+    changed_catalog = {key: dict(item) for key, item in catalog.items()}
+    changed_catalog[trial.pool[0]]["title"] = "Changed public title"
+    assert digest != transfer._selected_inputs_digest([trial], changed_catalog)
+    changed_trial = Trial(trial.history, trial.target, trial.pool[:-1] + ["different-item"])
+    changed_catalog["different-item"] = catalog[trial.pool[0]]
+    assert digest != transfer._selected_inputs_digest([changed_trial], changed_catalog)
+
+
 class _MockOllama:
     context_size = transfer.LARGE_CONTEXT_SIZE
 
@@ -282,6 +355,7 @@ def test_paired_aggregate_uses_common_profiles_and_bootstrap_pairs():
             "v6_no_llm": {"hits": 2, "auc": 0.5},
             "v6_full_history_full": {"hits": 3, "auc": None},
             "v6_taste_v2_full": {"hits": 4, "auc": 0.75},
+            "v6_shuffled_taste_v2_full": {"hits": 2, "auc": 0.25},
         },
         "prediction_quality": {},
         "call_stats": {},
@@ -292,6 +366,7 @@ def test_paired_aggregate_uses_common_profiles_and_bootstrap_pairs():
             "v6_no_llm": {"hits": 3, "auc": 0.6},
             "v6_full_history_full": {"hits": 4, "auc": 0.8},
             "v6_taste_v2_full": {"hits": 2, "auc": 0.4},
+            "v6_shuffled_taste_v2_full": {"hits": 3, "auc": 0.6},
         },
         "prediction_quality": {},
         "call_stats": {},
@@ -310,6 +385,10 @@ def test_paired_aggregate_uses_common_profiles_and_bootstrap_pairs():
     ]
     assert full_vs_taste["hits"]["vs_v6_full_history_full"]["delta"] == -0.5
     assert full_vs_taste["auc"]["readers"] == 1
+    taste_vs_shuffle = result["paired_differences"][
+        "v6_taste_v2_full_vs_v6_shuffled_taste_v2_full"
+    ]
+    assert taste_vs_shuffle["hits"]["vs_v6_shuffled_taste_v2_full"]["delta"] == 0.5
 
 
 def test_aggregate_reports_prompt_bytes_latency_and_failures():
@@ -372,9 +451,39 @@ def test_checkpoint_rejects_config_mismatch_and_contains_no_candidate_ids(tmp_pa
         open_catalog=SimpleNamespace(library=object()),
     )
     assert report["profiles_completed"] == 1
+    assert report["source_pool_size"] == 40
+    assert report["pool_size"] == 40
+    assert report["judged_target_count"] == 8
+    assert report["sampled_unjudged_count"] == 32
     assert "profile_number" not in report
     text = checkpoint.read_text(encoding="utf-8")
     assert "candidate-0" not in text and "read-0" not in text
+    saved_record = json.loads(text)
+    assert saved_record["profile_digest"]
+    assert saved_record["prediction_batches"]["taste_v2"]["status"] == "complete"
+
+    incomplete = dict(saved_record)
+    incomplete["prediction_quality"] = dict(saved_record["prediction_quality"])
+    incomplete["prediction_quality"].pop("taste_v2")
+    checkpoint.write_text(json.dumps(incomplete) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="incomplete"):
+        transfer.run_experiment(
+            fake,
+            [trial],
+            catalog,
+            dataset="books",
+            phase="development",
+            skip=0,
+            seed=7,
+            bootstrap=8,
+            arms=("taste_v2",),
+            checkpoint=checkpoint,
+            reference=object(),
+            reader_model=object(),
+            open_catalog=SimpleNamespace(library=object()),
+        )
+
+    checkpoint.write_text(text, encoding="utf-8")
     with pytest.raises(ValueError, match="fingerprint"):
         transfer.run_experiment(
             fake,
@@ -403,9 +512,42 @@ def test_fingerprint_covers_dataset_selection_model_and_prompt_policy():
         "bootstrap": 2000,
         "arms": ("full_history", "taste_v2"),
         "model_digest": "digest-a",
+        "selected_inputs_digest": "inputs-a",
     }
     baseline = transfer._fingerprint(**base)
 
     assert baseline != transfer._fingerprint(**{**base, "skip": 1})
     assert baseline != transfer._fingerprint(**{**base, "arms": ("taste_v2",)})
     assert baseline != transfer._fingerprint(**{**base, "model_digest": "digest-b"})
+    assert baseline != transfer._fingerprint(**{**base, "selected_inputs_digest": "inputs-b"})
+
+
+def test_aggregate_counts_complete_partial_and_invalid_prediction_batches():
+    def batch(status, valid, diagnostics=None):
+        return {
+            "status": status,
+            "expected_predictions": 4,
+            "valid_predictions": valid,
+            "missing_or_invalid_predictions": 4 - valid,
+            "coverage": valid / 4,
+            "diagnostics": diagnostics or {},
+        }
+
+    records = [
+        {"prediction_batches": {"taste_v2": batch("complete", 4)}},
+        {"prediction_batches": {"taste_v2": batch("partial", 3, {"invalid_prediction": 1})}},
+        {"prediction_batches": {"taste_v2": batch("no_valid", 0, {"provider_http_status": 1})}},
+    ]
+
+    result = transfer._aggregate(records, phase="validation", bootstrap=0)
+
+    assert result["prediction_batches"]["taste_v2"] == {
+        "complete_batches": 1,
+        "partial_batches": 1,
+        "no_valid_batches": 1,
+        "expected_predictions": 12,
+        "valid_predictions": 7,
+        "missing_or_invalid_predictions": 5,
+        "coverage": 7 / 12,
+        "diagnostics": {"invalid_prediction": 1, "provider_http_status": 1},
+    }
