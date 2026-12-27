@@ -5,7 +5,7 @@ import sys
 
 import pytest
 
-from afterword_engine.ranking import _personal_confidence, rank_candidates
+from afterword_engine.ranking import LOCAL_CONFIDENCE_MIN_RATINGS, _personal_confidence, rank_candidates
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import catalog_confidence_data as data
@@ -40,7 +40,8 @@ def test_only_direct_preferences_recover_when_descriptions_are_missing(stars):
     ]
     candidate = {"id": 40, "title": "Fireflies", "author": "A Smith", "catalog_confidence": 1}
     original = _score(history, candidate)
-    result = _score(history, candidate, personal_confidence=True)
+    active = {"min_personal_ratings": LOCAL_CONFIDENCE_MIN_RATINGS}
+    result = _score(history, candidate, **active)
     assert original["metadata_confidence"] == result["metadata_confidence"] == 0.45
     assert (result["score"] - original["score"]) * (stars - 3) > 0
 
@@ -49,10 +50,34 @@ def test_only_direct_preferences_recover_when_descriptions_are_missing(stars):
         {**candidate, "description": "A sentence. " * 60, "genres": ["Music", "Jazz", "Spain", "Art"]},
         {**candidate, "author": "Unaffiliated", "source_weight": 1.25, "llm_adjustment": 7.5},
     ):
-        assert _score(history, other) == _score(history, other, personal_confidence=True)
+        assert _score(history, other) == _score(history, other, **active)
     assert _score(history, candidate, rating_preferences=False) == _score(
-        history, candidate, personal_confidence=True, rating_preferences=False,
+        history, candidate, rating_preferences=False, **active,
     )
+
+
+def test_personal_confidence_counts_distinct_ratings_after_exclusions():
+    history = [
+        {"id": i, "title": f"Book {i}", "author": "A Smith" if i == 1 else f"Author {i}",
+         "rating": 5 if i == 1 else 3}
+        for i in range(1, 11)
+    ]
+    candidate = {"id": 40, "title": "Fireflies", "author": "A Smith", "catalog_confidence": 1}
+    active = {"min_personal_ratings": LOCAL_CONFIDENCE_MIN_RATINGS}
+    assert LOCAL_CONFIDENCE_MIN_RATINGS == 10
+    assert _score(history, candidate, **active) == _score(history, candidate, min_personal_ratings=1)
+    assert _score(history, candidate, **active)["score"] > _score(history, candidate)["score"]
+    earlier = history[:-1]
+    # Duplicate imports and unrated books cannot lift nine distinct ratings over the threshold.
+    padded = [*earlier, {**earlier[1], "id": 35}, {**history[-1], "rating": None}]
+    assert _score(padded, candidate, **active) == _score(padded, candidate)
+    assert _score(earlier, candidate, min_personal_ratings=1)["score"] > _score(earlier, candidate)["score"]
+    # In a historical lookup the candidate itself would otherwise be the tenth work.
+    for reads in (earlier, history):
+        with_candidate = [*reads, {**candidate, "id": 99, "rating": 1}]
+        assert _score(with_candidate, candidate, exclude_candidate_identity=True, **active) == _score(
+            reads, candidate, **active,
+        )
 
 
 def _rows(before, after):

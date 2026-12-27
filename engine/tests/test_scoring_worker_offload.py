@@ -774,6 +774,10 @@ def test_ten_profile_baseline_parity_for_scores_explanations_and_evidence_snapsh
                         open_catalog=scoring.configured_open_catalog(),
                         reader_interests=True,
                         calibrated_topics=isinstance(embedder, LocalHashingEmbedder),
+                        min_personal_ratings=(
+                            ranking.LOCAL_CONFIDENCE_MIN_RATINGS if isinstance(embedder, LocalHashingEmbedder)
+                            else None
+                        ),
                     )
                 }
                 to_read_id = stored[0]["id"]

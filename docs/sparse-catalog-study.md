@@ -1,5 +1,7 @@
 # Does a short description weaken independent rating evidence?
 
+See the [held-out results and deployment scope](sparse-catalog-results.md).
+
 A reader can rate several books by one author even if the next book's
 listing has no synopsis. V7 discounts the reader's author preference in
 that case, along with the text match. This study tests whether recovering

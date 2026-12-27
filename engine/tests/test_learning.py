@@ -7227,7 +7227,7 @@ def test_learning_digest_and_evaluation_share_identical_reversal_semantics(datab
         assert save_a > 0
 
 
-def test_decision_v4_and_v3_archive_replay_and_scoring_v7(database):
+def test_decision_v4_and_v3_archive_replay_and_scoring_v8(database):
     from afterword_engine.decision_evidence import (
         POLICY_VERSION as DECISION_POLICY_VERSION,
         verify_decision_evidence_replay,
@@ -7247,7 +7247,7 @@ def test_decision_v4_and_v3_archive_replay_and_scoring_v7(database):
         == "rating-kernel-recency-era-confidence-interaction-installation-slate-v4"
     )
     assert SLATE_POLICY_VERSION == "discovery-slate-v4"
-    assert SCORING_POLICY_VERSION == "rank-candidates-topic-calibration-v7"
+    assert SCORING_POLICY_VERSION == "rank-candidates-personal-confidence-v8"
 
     class FakeEmbedder:
         name, model = "test", "lineage-v4-check"

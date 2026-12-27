@@ -105,7 +105,8 @@ def evaluate_trial(trial, catalog, reads, queries, options, condition, index, *,
     for name in ARMS:
         ranked = rank_candidates_with_profile(
             profile, candidates, matrix, publication_era=False, reader_interests=True,
-            calibrated_topics=True, personal_confidence=name == "challenger", **options,
+            # Reproduce the study's cold-reader arms as originally registered.
+            calibrated_topics=True, min_personal_ratings=1 if name == "challenger" else None, **options,
         )
         record[name], head = _metrics(ranked, vectors, labels, new)
         heads.append(head)

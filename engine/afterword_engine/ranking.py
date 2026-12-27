@@ -41,6 +41,7 @@ from .subjects import normalize_subjects, resolve_subject_label, subject_display
 
 
 __all__ = [
+    "LOCAL_CONFIDENCE_MIN_RATINGS",
     "NEGATIVE_EXPLANATION_PREFIX",
     "NEGATIVE_EXPLANATION_SEPARATOR",
     "POSITIVE_EXPLANATION_PREFIX",
@@ -65,6 +66,9 @@ __all__ = [
 ]
 
 
+# The sparse-catalog study found mixed results for short histories.
+# Count only distinct usable works left after candidate exclusions.
+LOCAL_CONFIDENCE_MIN_RATINGS = 10
 _BATCH_SIZE = 64
 _KERNEL_NEIGHBORS = 40
 _KERNEL_POWER = 8
@@ -675,7 +679,7 @@ def rank_candidates_with_profile(
     open_catalog: OpenCatalog | None = None,
     reader_interests: bool = False,
     calibrated_topics: bool = False,
-    personal_confidence: bool = False,
+    min_personal_ratings: int | None = None,
     exclude_store_labels: bool = False,
     replay_reference_signals: bool = False,
     skip_missing_vectors: bool = False,
@@ -1145,7 +1149,7 @@ def rank_candidates_with_profile(
             # title-only match dominate the top of discovery.
             score = 50 + metadata_confidence * (score - 50)
             preference_confidence = metadata_confidence
-            if personal_confidence and use_interests and n_eff:
+            if use_interests and min_personal_ratings is not None and n_eff >= min_personal_ratings:
                 # Ratings, author, title and subject matches need no synopsis.
                 # Keep full text shrinkage for neighbors and source weights.
                 direct = preference_points + float((interest_signal or {}).get("points", 0.0))
@@ -1390,7 +1394,7 @@ def rank_candidates(
     open_catalog: OpenCatalog | None = None,
     reader_interests: bool = False,
     calibrated_topics: bool = False,
-    personal_confidence: bool = False,
+    min_personal_ratings: int | None = None,
     read_profile: ReadProfile | None = None,
     exact_words: bool | None = None,
     semantic_interests: bool | None = None,
@@ -1485,7 +1489,7 @@ def rank_candidates(
         open_catalog=open_catalog,
         reader_interests=reader_interests,
         calibrated_topics=calibrated_topics,
-        personal_confidence=personal_confidence,
+        min_personal_ratings=min_personal_ratings,
         skip_missing_vectors=skip_missing_vectors,
         era_fit=era_fit,
     )

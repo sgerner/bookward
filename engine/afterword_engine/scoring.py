@@ -55,6 +55,7 @@ from .jobs import (
     verify_active_job_claim,
 )
 from .ranking import (
+    LOCAL_CONFIDENCE_MIN_RATINGS,
     calibrate_publication_era_with_profile,
     rank_candidates,  # noqa: F401 - re-exported for callers/tests
     rank_candidates_with_profile,
@@ -1026,6 +1027,7 @@ def _rank_scoring_candidates_stage(
         open_catalog=catalog,
         reader_interests=True,
         calibrated_topics=read_profile.uses_local_topics,
+        min_personal_ratings=LOCAL_CONFIDENCE_MIN_RATINGS if read_profile.uses_local_topics else None,
     )
     time.sleep(_WORKER_YIELD_SECONDS)
     candidate_inputs_by_id = {int(item["id"]): item for item in candidates}
@@ -2380,6 +2382,7 @@ async def score_single_book(
                 open_catalog=await asyncio.to_thread(configured_open_catalog),
                 reader_interests=True,
                 calibrated_topics=read_profile.uses_local_topics,
+                min_personal_ratings=LOCAL_CONFIDENCE_MIN_RATINGS if read_profile.uses_local_topics else None,
             )
             scored = ranked[0] if ranked else scoring_item
             to_read_rows = library_ctx.get("to_read_rows")

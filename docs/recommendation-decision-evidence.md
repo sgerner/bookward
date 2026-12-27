@@ -30,7 +30,17 @@ candidate's serving-time embedding document still matches the original scorer
 input. A later description or genre edit can make inputs stale while the archived
 batch still reproduces the historical score.
 
-The current policy `rank-candidates-topic-calibration-v7` uses
+The current policy `rank-candidates-personal-confidence-v8` gives
+[direct rating evidence](sparse-catalog-study.md) more weight when
+the identity of a book is stronger than its description. Replay uses
+the archived local exact-word flags, identity confidence, metadata and
+distinct ratings left after excluding the candidate. With fewer than
+ten ratings, a direct community work estimate or semantic scoring, the
+weights are unchanged. Use `--policy v8` in the
+[outcome comparison](outcome-analysis.md) to recompute v7 on the
+same inputs after the archived v8 scores have been verified.
+
+The earlier policy `rank-candidates-topic-calibration-v7` uses
 [joint title and topic evidence](topic-transfer.md) with the local text
 matcher. The version and the archived exact-word and semantic switches
 determine whether to apply the rule. Replay recomputes it from the
