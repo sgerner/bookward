@@ -3600,8 +3600,6 @@ MIGRATIONS = [
             fetched_at TEXT NOT NULL,
             expires_at TEXT NOT NULL
         );
-        CREATE INDEX IF NOT EXISTS idx_openlibrary_availability_cache_expiry
-            ON openlibrary_availability_cache(expires_at);
         """,
     ),
     (

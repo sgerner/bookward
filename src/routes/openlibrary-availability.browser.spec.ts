@@ -4,7 +4,7 @@ import {
   compileSvelteClientBundle,
 } from "../lib/components/svelte-dom-test-harness";
 
-describe("+page.svelte Open Library Read API badges and links in Chromium", () => {
+describe("+page.svelte Open Library availability in Book Details in Chromium", () => {
   let session: CdpBrowserSession;
 
   beforeAll(async () => {
@@ -122,43 +122,24 @@ describe("+page.svelte Open Library Read API badges and links in Chromium", () =
             },
           ];
 
+          const availability: Record<string, [string, string]> = {
+            "9780143127741": ["free_to_read", "https://openlibrary.org/books/OL1M/Piranesi"],
+            "9780385547345": ["borrowable", "https://archive.org/details/lefthandofdarkness"],
+          };
           const availabilityRequests: string[] = [];
-          let releaseAvailability = () => {};
-          const availabilityGate = new Promise<void>((resolve) => {
-            releaseAvailability = resolve;
-          });
+          const releases: Record<string, () => void> = {};
           const originalFetch = window.fetch.bind(window);
           window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
             const urlStr = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
             const parsed = new URL(urlStr, window.location.origin);
             if (parsed.pathname === "/api/books/openlibrary-availability") {
-              availabilityRequests.push(parsed.pathname + parsed.search);
-              await availabilityGate;
+              availabilityRequests.push(parsed.search);
+              const isbn = parsed.searchParams.get("isbn") ?? "";
+              await new Promise<void>((resolve) => { releases[isbn] = resolve; });
+              const [status, item_url] = availability[isbn];
               return new Response(
                 JSON.stringify({
-                  items: {
-                    "9780143127741": {
-                      isbn: "9780143127741",
-                      status: "free_to_read",
-                      label: "Free to read",
-                      item_url: "https://openlibrary.org/books/OL1M/Piranesi",
-                      cached: false,
-                    },
-                    "9780385547345": {
-                      isbn: "9780385547345",
-                      status: "borrowable",
-                      label: "Borrow on Open Library",
-                      item_url: "https://archive.org/details/lefthandofdarkness",
-                      cached: true,
-                    },
-                    "9780593356159": {
-                      isbn: "9780593356159",
-                      status: "free_to_read",
-                      label: "Free to read",
-                      item_url: "https://archive.org/details/frankenstein",
-                      cached: true,
-                    },
-                  },
+                  items: { [isbn]: { isbn, status, label: "", item_url } },
                   truncated: false,
                 }),
                 { status: 200, headers: { "content-type": "application/json" } },
@@ -206,7 +187,7 @@ describe("+page.svelte Open Library Read API badges and links in Chromium", () =
                 restoreFenced: false,
                 restoreFenceDetail: "",
                 recommendation_run_id: "run-ol-1",
-                books: discoverBooks,
+                books: [...discoverBooks, ...shortlistBooks],
                 recommendations_has_more: false,
                 recommendation_genres: ["Fantasy", "Science Fiction", "Mystery"],
                 decisions: [],
@@ -221,7 +202,7 @@ describe("+page.svelte Open Library Read API badges and links in Chromium", () =
                 preparation: { active: false, scanning: false, scoring: false },
                 hydrated: {
                   discover: true,
-                  saved: false,
+                  saved: true,
                   decisions: false,
                   history: false,
                 },
@@ -290,7 +271,7 @@ describe("+page.svelte Open Library Read API badges and links in Chromium", () =
           flushSync();
           (window as unknown as Record<string, unknown>).__olHarness = {
             availabilityRequests,
-            releaseAvailability: () => releaseAvailability(),
+            release: (isbn: string) => releases[isbn](),
           };
         `,
       },
@@ -303,109 +284,99 @@ describe("+page.svelte Open Library Read API badges and links in Chromium", () =
     await session?.close();
   });
 
-  it("does not ask again for ISBNs still being looked up", async () => {
-    const requestCount = await session.evaluate<number>(`
+  // Shared by the steps below, which run in order on one page.
+  const helpers = `
+    const pause = (ms = 300) => new Promise((r) => setTimeout(r, ms));
+    const until = async (check) => {
+      const deadline = Date.now() + 5000;
+      while (!check()) {
+        if (Date.now() > deadline) throw new Error("Timed out: " + check);
+        await pause(20);
+      }
+    };
+    const harness = window.__olHarness;
+    const card = (id) => document.querySelector('[data-book-card="' + id + '"]');
+    const open = async (id) => {
+      await until(() => card(id));
+      card(id).querySelector('[data-card-action="details"]').click();
+      await until(() => document.querySelector('[data-book-details="' + id + '"]'));
+      await pause();
+    };
+    const close = async () => {
+      document.querySelector('[data-book-details-close]').click();
+      await until(() => !document.querySelector('[data-book-details]'));
+    };
+    const links = () => [...document.querySelectorAll('a[href*="openlibrary.org/books"], a[href*="archive.org"]')]
+      .map((a) => [a.getAttribute("aria-label"), a.getAttribute("href"), a.target, a.rel]);
+  `;
+  const piranesi = [
+    "Free to read: Piranesi",
+    "https://openlibrary.org/books/OL1M/Piranesi",
+    "_blank",
+    "noreferrer",
+  ];
+
+  it("sends no lookup while browsing Discover or Shortlist", async () => {
+    const requests = await session.evaluate<string[]>(`
       (async () => {
-        const pause = (ms) => new Promise((r) => setTimeout(r, ms));
-        while (window.__olHarness.availabilityRequests.length === 0) await pause(20);
-        // Opening a book moves its ISBN to the front of the lookup list.
-        document.querySelector('[data-book-card="102"] [data-card-action="details"]').click();
-        await pause(300);
-        document.querySelector('[role="dialog"] button[aria-label^="Close"]').click();
-        await pause(300);
-        const count = window.__olHarness.availabilityRequests.length;
-        window.__olHarness.releaseAvailability();
-        return count;
+        ${helpers}
+        await until(() => card(101));
+        await pause();
+        [...document.querySelectorAll('nav[aria-label="Primary navigation"] button')]
+          .find((button) => button.textContent.includes("Shortlist")).click();
+        await until(() => card(201));
+        await pause();
+        [...document.querySelectorAll('nav[aria-label="Primary navigation"] button')]
+          .find((button) => button.textContent.includes("Discover")).click();
+        await until(() => card(101));
+        await pause();
+        return harness.availabilityRequests;
       })()
     `);
-    expect(requestCount).toBe(1);
+    expect(requests).toEqual([]);
   });
 
-  it("renders Free to read and Borrow on Open Library badges on Discover cards and Book Details modal", async () => {
-    const cardState = await session.evaluate<{
-      freeBadge: { text: string; href: string; target: string; rel: string } | null;
-      borrowBadge: { text: string; href: string; target: string; rel: string } | null;
-      thirdCardBadges: number;
+  it("looks up only the open book and never shows a late answer on another", async () => {
+    const result = await session.evaluate<{
+      opened: string[];
+      otherBook: string[][];
+      otherBookAnswered: string[][];
+      reopened: string[][];
       requests: string[];
     }>(`
       (async () => {
-        const deadline = Date.now() + 5000;
-        while (Date.now() < deadline) {
-          if (document.querySelector('[data-openlibrary-availability-badge="free_to_read"]')) break;
-          await new Promise((r) => setTimeout(r, 30));
-        }
-        const freeEl = document.querySelector('[data-openlibrary-availability-badge="free_to_read"]');
-        const borrowEl = document.querySelector('[data-openlibrary-availability-badge="borrowable"]');
-        const thirdCard = document.querySelector('[data-book-card="103"]');
-        return {
-          freeBadge: freeEl ? {
-            text: (freeEl.textContent || '').trim(),
-            href: freeEl.getAttribute('href') || '',
-            target: freeEl.getAttribute('target') || '',
-            rel: freeEl.getAttribute('rel') || '',
-          } : null,
-          borrowBadge: borrowEl ? {
-            text: (borrowEl.textContent || '').trim(),
-            href: borrowEl.getAttribute('href') || '',
-            target: borrowEl.getAttribute('target') || '',
-            rel: borrowEl.getAttribute('rel') || '',
-          } : null,
-          thirdCardBadges: thirdCard ? thirdCard.querySelectorAll('[data-openlibrary-availability-badge]').length : -1,
-          requests: window.__olHarness.availabilityRequests,
-        };
+        ${helpers}
+        await open(101);
+        const opened = [...harness.availabilityRequests];
+        await close();
+        await open(102);
+        harness.release("9780143127741");
+        await pause();
+        const otherBook = links();
+        harness.release("9780385547345");
+        await until(() => links().length > 0);
+        const otherBookAnswered = links();
+        await close();
+        await open(101);
+        const reopened = links();
+        await close();
+        await open(103);
+        return { opened, otherBook, otherBookAnswered, reopened, requests: harness.availabilityRequests };
       })()
     `);
 
-    expect(cardState.requests.length).toBe(1);
-    expect(cardState.requests[0]).toContain("9780143127741");
-    expect(cardState.requests[0]).toContain("9780385547345");
-    expect(cardState.freeBadge).toEqual({
-      text: "Free to read",
-      href: "https://openlibrary.org/books/OL1M/Piranesi",
-      target: "_blank",
-      rel: "noreferrer",
-    });
-    expect(cardState.borrowBadge).toEqual({
-      text: "Borrow on Open Library",
-      href: "https://archive.org/details/lefthandofdarkness",
-      target: "_blank",
-      rel: "noreferrer",
-    });
-    expect(cardState.thirdCardBadges).toBe(0);
-
-    // Open Book Details modal for Piranesi and verify direct link beside ExternalLookupControl
-    const detailState = await session.evaluate<{
-      detailLink: { text: string; href: string; target: string; rel: string } | null;
-      hasExternalLookup: boolean;
-    }>(`
-      (async () => {
-        const detailsBtn = document.querySelector('[data-book-card="101"] [data-card-action="details"]');
-        detailsBtn?.click();
-        const deadline = Date.now() + 5000;
-        while (Date.now() < deadline) {
-          if (document.querySelector('[data-openlibrary-availability-detail-link="free_to_read"]')) break;
-          await new Promise((r) => setTimeout(r, 30));
-        }
-        const link = document.querySelector('[data-openlibrary-availability-detail-link="free_to_read"]');
-        const lookupBtn = document.querySelector('[aria-controls="external-lookup-panel-discover-101"]');
-        return {
-          detailLink: link ? {
-            text: (link.textContent || '').trim(),
-            href: link.getAttribute('href') || '',
-            target: link.getAttribute('target') || '',
-            rel: link.getAttribute('rel') || '',
-          } : null,
-          hasExternalLookup: Boolean(lookupBtn),
-        };
-      })()
-    `);
-
-    expect(detailState.detailLink).toEqual({
-      text: "Free to read",
-      href: "https://openlibrary.org/books/OL1M/Piranesi",
-      target: "_blank",
-      rel: "noreferrer",
-    });
-    expect(detailState.hasExternalLookup).toBe(true);
+    expect(result.opened).toEqual(["?isbn=9780143127741"]);
+    expect(result.otherBook).toEqual([]);
+    expect(result.otherBookAnswered).toEqual([
+      [
+        "Borrow on Open Library: The Left Hand of Darkness",
+        "https://archive.org/details/lefthandofdarkness",
+        "_blank",
+        "noreferrer",
+      ],
+    ]);
+    expect(result.reopened).toEqual([piranesi]);
+    // Reopening reuses the answer, and a book without an ISBN asks nothing.
+    expect(result.requests).toEqual(["?isbn=9780143127741", "?isbn=9780385547345"]);
   });
 });
