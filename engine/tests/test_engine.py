@@ -98,8 +98,9 @@ def _assert_retired_llm_removed():
             "SELECT name FROM sqlite_master WHERE type='table' AND name GLOB 'llm_*'"
         )
     }
-    # The local comparison cache is independent of the retired LLM tables.
-    assert tables == {"llm_pairwise_cache"}
+    # The comparison cache and its invalidation counter remain; retired LLM
+    # tables and settings do not.
+    assert tables == {"llm_pairwise_cache", "llm_pairwise_cache_generation"}
     assert row(
         "SELECT key FROM settings WHERE key GLOB 'llm_*' OR key GLOB 'models_catalog*' LIMIT 1"
     ) is None
