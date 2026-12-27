@@ -40,6 +40,7 @@ import {
   type DeferReturnStatus,
 } from "#lib/deferrals.js";
 import { normalizeBookLoan, type BookLoan } from "#lib/book-loans.js";
+import { normalizeLibrarrProblem, type LibrarrProblem } from "#lib/librarr.js";
 import { normalizeBookAwards, type BookAward } from "#lib/book-awards.js";
 import {
   normalizeBookComponents,
@@ -126,6 +127,7 @@ export type Recommendation = {
   moods?: BookMood[];
   pace?: BookPace | null;
   active_loan?: BookLoan | null;
+  librarr_problem?: LibrarrProblem | null;
   awards?: BookAward[];
   copies?: BookCopy[];
   copy_count?: number;
@@ -206,6 +208,7 @@ export type PageBook = {
   moods: BookMood[];
   pace: BookPace | null;
   active_loan: BookLoan | null;
+  librarr_problem?: LibrarrProblem | null;
   awards: BookAward[];
   copies?: BookCopy[];
   copy_count?: number;
@@ -689,6 +692,9 @@ export function toPageBook(book: Recommendation): PageBook {
     moods: normalizeMoods(book.moods),
     pace: normalizePace(book.pace),
     active_loan: normalizeBookLoan(book.active_loan),
+    ...(book.librarr_problem
+      ? { librarr_problem: normalizeLibrarrProblem(book.librarr_problem) }
+      : {}),
     awards: normalizeBookAwards(book.awards),
     copies: normalizeBookCopies(book.copies),
     copy_count: normalizeBookCopies(book.copies).length,

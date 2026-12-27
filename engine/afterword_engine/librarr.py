@@ -41,6 +41,10 @@ class StreamingUnsupportedError(ValueError):
     """Raised when the configured Librarr version has no SSE search route."""
 
 
+class LibrarrRejectedError(ValueError):
+    """Raised when Librarr answers a download with HTTP 200 but did not accept it."""
+
+
 def sanitize_librarr_error(
     error: object,
     *,
@@ -332,7 +336,48 @@ async def download(config: dict[str, Any], result: dict[str, Any], media_type: s
             payload = json.loads(body) if body.strip() else {}
         except ValueError:
             payload = {}
-    return payload if isinstance(payload, dict) else {"result": payload}
+    if not isinstance(payload, dict):
+        return {"result": payload}
+    if payload.get("success") is False:
+        raise LibrarrRejectedError(
+            sanitize_librarr_error(
+                payload.get("error") or "Librarr did not accept this download",
+                api_key=str(config.get("librarr_api_key") or ""),
+            )
+        )
+    return payload
+
+
+async def fetch_delivery_state(
+    config: Mapping[str, Any],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Return Librarr's current downloads and its recent activity."""
+
+    async with httpx.AsyncClient(timeout=30, follow_redirects=False, trust_env=False) as client:
+
+        async def _read(endpoint: str, key: str, params: dict[str, str]) -> list[dict[str, Any]]:
+            target, headers = await _resolve_librarr_target(config, endpoint)
+            _response, body = await send_pinned_bytes_async(
+                "GET",
+                target,
+                client=client,
+                params=params,
+                headers=headers,
+                max_bytes=settings.librarr_max_bytes,
+                allowed_content_types=JSON_CONTENT_TYPES,
+                allow_missing_content_type=True,
+                content_type_error="Librarr returned an unsupported status content type",
+                size_error="Librarr status response is too large",
+            )
+            payload = json.loads(body)
+            items = payload.get(key) if isinstance(payload, dict) else None
+            if items is not None and not isinstance(items, list):
+                raise ValueError("Librarr returned an invalid status response")
+            return [item for item in items or [] if isinstance(item, dict)]
+
+        downloads = await _read("/api/downloads", "downloads", {})
+        events = await _read("/api/activity", "events", {"limit": "500"})
+    return downloads, events
 
 
 async def test_connection(

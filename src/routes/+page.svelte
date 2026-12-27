@@ -249,6 +249,7 @@
     type DiscoverSort,
     type ShortlistSort,
   } from "#lib/shortlist-picker.js";
+  import { librarrProblemLabel, librarrProblemsFirst } from "#lib/librarr.js";
   import {
     normalizeSavedFilterPresets,
     type SavedFilterPreset,
@@ -5279,19 +5280,25 @@
       ),
     );
   });
+  // Custom order is the reader's own; its position controls need it unchanged.
+  const orderedShortlistBooks = $derived(
+    shortlistSort === "custom"
+      ? matchingShortlistBooks
+      : librarrProblemsFirst(matchingShortlistBooks),
+  );
   // An edit can stop a book matching the filters. Keep it in place until its
   // details close, so the dialog does not vanish mid-edit.
   const shortlistBooks = $derived.by(() => {
     if (
       detailsBookId === null ||
-      matchingShortlistBooks.some((book) => book.id === detailsBookId)
+      orderedShortlistBooks.some((book) => book.id === detailsBookId)
     ) {
-      return matchingShortlistBooks;
+      return orderedShortlistBooks;
     }
     const open = savedBooks.find((book) => book.id === detailsBookId);
     return open
-      ? matchingShortlistBooks.toSpliced(detailsBookIndex, 0, open)
-      : matchingShortlistBooks;
+      ? orderedShortlistBooks.toSpliced(detailsBookIndex, 0, open)
+      : orderedShortlistBooks;
   });
   const shortlistFiltersHideItems = $derived(
     shortlistBooks.length < savedBooks.length,
@@ -11365,6 +11372,8 @@
           : undefined,
         { focusSnapshot: librarrFocusSnapshot },
       );
+      // Reload so a book that was sent again stops showing its old problem.
+      if (existingBook?.librarr_problem) librarrNeedsInvalidate = true;
     } else if (reconciliation.shouldInvalidate) {
       librarrNeedsInvalidate = true;
     }
@@ -17876,7 +17885,7 @@
                       >Revisit later</span>
                     {/if}
                   {/if}
-                  {#if book.status === "imported"}<span class="badge badge-sm preset-tonal-success">Added to Librarr</span>{/if}
+                  {#if view === "saved" && book.librarr_problem}<span class="badge badge-sm preset-tonal-warning" data-librarr-problem-badge>{librarrProblemLabel(book.librarr_problem)}</span>{:else if book.status === "imported"}<span class="badge badge-sm preset-tonal-success">Added to Librarr</span>{/if}
                   {#if isUpcomingRelease}<span class="badge badge-sm preset-tonal-primary" data-upcoming-badge>Upcoming</span>{/if}
                   {#if releaseLabel || pageCountLabel}<span class="inline-flex items-center gap-1.5">{#if releaseLabel}<span>{releaseLabel}</span>{/if}{#if releaseLabel && pageCountLabel}<span aria-hidden="true">•</span>{/if}{#if pageCountLabel}<span data-page-count>{pageCountLabel}</span>{/if}</span>{/if}
                   {#if book.series_continuation && book.series_context}<span
@@ -18553,6 +18562,9 @@
                   </ul>
                 {/if}
                 <div class="@container mt-auto">
+                {#if view === "saved" && book.librarr_problem?.reason}
+                  <p class="text-reflow mb-2 line-clamp-2 text-xs text-surface-700-300" data-librarr-problem-reason>{book.librarr_problem.reason}</p>
+                {/if}
                 <div class="flex flex-wrap items-center gap-1.5">
                   {#if view === "saved"}
                     <button
@@ -18565,7 +18577,7 @@
                       onclick={() => openMarkRead(book)}
                     >{#if markReadChunkLoadingBookId === book.id}<RefreshCw size={15} class="animate-spin" />{:else}<Check size={15} class="hidden @min-[19.75rem]:block" />{/if} Mark Read</button>
                     {#if librarrConnected}
-                      <button in:fly={{ y: 8, duration: motionDuration(180) }} type="button" data-card-action="librarr" class="btn btn-sm btn-reflow min-h-10 preset-tonal-secondary" aria-label={`Find: ${book.title} by ${book.author}`} aria-busy={librarrChunkLoadingBookId === book.id || undefined} onclick={() => openLibrarrSearch(book)}>{#if librarrChunkLoadingBookId === book.id}<RefreshCw size={15} class="animate-spin" />{:else}<Search size={15} class="hidden @min-[19.75rem]:block" />{/if} Find</button>
+                      <button in:fly={{ y: 8, duration: motionDuration(180) }} type="button" data-card-action="librarr" class="btn btn-sm btn-reflow min-h-10 preset-tonal-secondary" aria-label={`${book.librarr_problem ? "Search again" : "Find"}: ${book.title} by ${book.author}`} aria-busy={librarrChunkLoadingBookId === book.id || undefined} onclick={() => openLibrarrSearch(book)}>{#if librarrChunkLoadingBookId === book.id}<RefreshCw size={15} class="animate-spin" />{:else}<Search size={15} class="hidden @min-[19.75rem]:block" />{/if} {book.librarr_problem ? "Search again" : "Find"}</button>
                     {/if}
                     {@render snoozeButton()}
                     <form in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(3, 20) }} method="POST" action="?/decide" use:enhance={setPending(`restore-${book.id}`, optimisticDecision)}>

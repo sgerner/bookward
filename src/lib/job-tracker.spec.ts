@@ -4,6 +4,7 @@ import {
 	JOB_MAX_CONSECUTIVE_POLL_ERRORS,
 	JOB_POLL_INTERVAL_MS,
 	createActionJobCoordinator,
+	createEmptyJobTrackerSnapshot,
 	createJobTracker,
 	extractQueuedJobIds,
 	formatCompletedJobNotice,
@@ -467,6 +468,40 @@ describe('job-tracker', () => {
 		expect(completionNotices).toHaveLength(1);
 
 		tracker.destroy();
+	});
+
+	it('reloads after a Librarr delivery check only when an outcome changed', async () => {
+		let refreshes = 0;
+		const coordinator = createActionJobCoordinator({
+			getActiveView: () => 'discover',
+			getTrackerState: () => createEmptyJobTrackerSnapshot(),
+			applyDelta: () => {},
+			refreshDiscoverWorkspace: async () => {
+				refreshes += 1;
+			}
+		});
+		const settle = (updated: number) =>
+			coordinator.handleSettledBatch({
+				completed: [
+					{
+						id: SYNC_UUID,
+						kind: 'librarr_deliveries',
+						actionKey: 'passive',
+						sourceId: null,
+						announceCompletion: false,
+						trackedSeq: 0,
+						result: { checked: 1, updated },
+						error: null
+					}
+				],
+				failed: [],
+				dropped: []
+			});
+
+		await settle(0);
+		expect(refreshes).toBe(0);
+		await settle(1);
+		expect(refreshes).toBe(1);
 	});
 
 	it('reuses #441 deltas without Discover reloads and fences stale or cross-view completions', async () => {

@@ -157,7 +157,12 @@ describe("Shortlist time filters and saved views panel in Chromium", () => {
       metadata_confidence: 0.95,
       explanation: ["Saved for later"],
       reason: "Saved for later",
-      status: "saved",
+      status: "imported",
+      librarr_problem: {
+        status: "missing",
+        reason: "Still downloading after 24 hours.",
+        media_type: "audiobook",
+      },
       owned: true,
       book_format: "audiobook",
       moods: ["mysterious"],
@@ -233,7 +238,7 @@ describe("Shortlist time filters and saved views panel in Chromium", () => {
               goodreads_rss_last_error: "",
               default_source_enabled: 1,
               librar_url: "",
-              librar_connected: 0,
+              librar_connected: 1,
               embedding_backend: "local",
               embedding_model: "local-hash-v1",
               embedding_url: "",
@@ -369,6 +374,56 @@ describe("Shortlist time filters and saved views panel in Chromium", () => {
   }
 
   const allTitles = savedBooks.map((book) => book.title);
+
+  it("puts a book Librarr could not deliver first and offers another search", async () => {
+    await mountFresh();
+    const card = await session.evaluate<{
+      title: string;
+      badge: string;
+      reason: string;
+      action: string;
+      label: string;
+      otherAction: string;
+    }>(`(() => {
+      const [first, second] = document.querySelectorAll("article");
+      const action = first.querySelector('[data-card-action="librarr"]');
+      return {
+        title: first.querySelector("h2").textContent.trim(),
+        badge: first.querySelector("[data-librarr-problem-badge]")?.textContent.trim(),
+        reason: first.querySelector("[data-librarr-problem-reason]")?.textContent.trim(),
+        action: action.textContent.trim(),
+        label: action.getAttribute("aria-label"),
+        otherAction: second.querySelector('[data-card-action="librarr"]').textContent.trim(),
+      };
+    })()`);
+    expect(card).toEqual({
+      title: "Undated Backlog Mystery",
+      badge: "Audiobook hasn't arrived",
+      reason: "Still downloading after 24 hours.",
+      action: "Search again",
+      label: "Search again: Undated Backlog Mystery by Author Five",
+      otherAction: "Find",
+    });
+  });
+
+  it("leaves a custom order as the reader arranged it", async () => {
+    await mountFresh();
+    await session.evaluate(`(() => {
+      const label = [...document.querySelectorAll("label")].find((el) =>
+        el.textContent.includes("Sort by for shortlist"));
+      const select = label.control ?? label.querySelector("select");
+      select.value = "custom";
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    })()`);
+    await waitForCondition(
+      'document.querySelector("[data-shortlist-reorder-bar]") !== null',
+      "custom order controls",
+    );
+    const positions = await session.evaluate<string[]>(
+      `[...document.querySelectorAll("[data-shortlist-position-input]")].map((el) => el.value)`,
+    );
+    expect(positions).toEqual(savedBooks.map((_, index) => `#${index + 1}`));
+  });
 
   it("filters by time on the shortlist and clears when the filter is hidden", async () => {
     await mountFresh();
