@@ -74,15 +74,15 @@ artifacts and preserving the original policy.
 
 ## Public Books and Kindle coverage check
 
-A follow-up measured the current extractor on the public Books and Kindle
-**development and validation** samples prepared by `stage.py`. It used every
-trial and the existing 40-book candidate pools. The command reads only the four
-named sample files and reports their SHA-256 digests; it does not read the test
-phase or contact a provider:
+A follow-up measured the extractor on the public Books and Kindle
+**development and validation** samples. It used every trial and the existing
+40-book candidate pools. The command rebuilds these samples from the
+[pinned Amazon releases](reader-ranking.md#reproduction) and reports the
+input checksums. It never evaluates test outcomes or contacts a provider.
 
 ```bash
 UV_PYTHON=3.12 uv run --project engine --locked python engine/scripts/evaluate_experience_coverage.py \
-  "$BW/samples" > "$OUT/experience-coverage.json"
+  "$AMAZON" > "$OUT/experience-coverage.json"
 ```
 
 Counts below are reader-work or candidate-pool occurrences, not distinct

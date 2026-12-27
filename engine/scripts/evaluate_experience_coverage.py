@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
 """Measure experimental reading-experience cue coverage on public samples only.
 
-Reads the four named Books/Kindle development and validation stage.py sample
-files. No test phase, personal records, network, or serving changes are used.
+Rebuilds the Books and Kindle development and validation pools from the
+pinned Amazon releases. Uses no test outcomes, personal records or network.
 """
 from __future__ import annotations
 
 import argparse
 from collections import Counter
-import hashlib
 import json
 from pathlib import Path
 import sys
@@ -19,7 +18,7 @@ sys.path[:0] = [str(ENGINE), str(ENGINE / "scripts")]
 from afterword_engine.reading_experience import (
     _CONFLICTS, _PATTERNS, ExperienceProfile, extract_experience,
 )
-from reader_model_data import Trial
+from reader_model_data import AMAZON_DIGESTS, REVIEW_DIGESTS, review_trials
 
 DATASETS = ("books", "kindle")
 PHASES = ("development", "validation")
@@ -94,34 +93,34 @@ def measure(trials, catalog, *, enrich_history=False):
     return {"counts": dict(sorted(counts.items())), "candidate_cues": dict(sorted(cue_counts.items()))}
 
 
-def load_public(samples_dir, dataset, phase):
-    if dataset not in DATASETS or phase not in PHASES:
+def load_public(directory, dataset, phases):
+    if dataset not in DATASETS or not phases or not set(phases) <= set(PHASES):
         raise ValueError("Only public development and validation samples are allowed")
-    payload = json.loads((samples_dir / f"{dataset}_{phase}.json").read_text())
-    return [Trial(**item) for item in payload["trials"]], payload["catalog"]
+    return review_trials(directory, kindle=dataset == "kindle", phases=phases)
 
 
-def report(samples_dir):
+def report(directory):
     results = {}
     for dataset in DATASETS:
+        splits, catalog = load_public(directory, dataset, PHASES)
         results[dataset] = {}
         for phase in PHASES:
-            trials, catalog = load_public(samples_dir, dataset, phase)
+            trials = splits[phase]
             results[dataset][phase] = {
-                "sample_sha256": hashlib.sha256((samples_dir / f"{dataset}_{phase}.json").read_bytes()).hexdigest(),
                 "served": measure(trials, catalog),
                 "diagnostic_history_descriptions": measure(trials, catalog, enrich_history=True),
             }
     return {"scope": "Public development and validation samples only; candidate pools, not live outcomes.",
+            "source_sha256": {**AMAZON_DIGESTS, **REVIEW_DIGESTS},
             "results": results}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("samples_directory", type=Path, help="Directory with four public stage.py sample JSON files")
+    parser.add_argument("directory", type=Path, help="Directory containing the pinned Amazon Reviews 2023 releases")
     args = parser.parse_args()
     try:
-        result = report(args.samples_directory)
+        result = report(args.directory)
     except (OSError, ValueError, TypeError, KeyError) as exc:
         parser.error(str(exc))
     print(json.dumps(result, indent=2, sort_keys=True, allow_nan=False))

@@ -36,6 +36,23 @@ def test_served_history_differs_from_diagnostic_enriched_history():
 
 def test_disallow_test_and_unrelated_dataset_before_file_access(tmp_path):
     with pytest.raises(ValueError, match="development and validation"):
-        study.load_public(tmp_path, "books", "test")
+        study.load_public(tmp_path, "books", ("validation", "test"))
     with pytest.raises(ValueError, match="development and validation"):
-        study.load_public(tmp_path, "goodbooks", "development")
+        study.load_public(tmp_path, "goodbooks", ("development",))
+
+
+def test_report_rebuilds_the_two_allowed_phases_per_release(tmp_path, monkeypatch):
+    calls = []
+
+    def trials(directory, *, kindle, phases):
+        calls.append((directory, kindle, phases))
+        return {phase: [Trial([(None, "h", 4)], [], ["c"])] for phase in phases}, {
+            "h": _item(1), "c": _item(2),
+        }
+
+    monkeypatch.setattr(study, "review_trials", trials)
+    report = study.report(tmp_path)
+    assert calls == [(tmp_path, kindle, ("development", "validation")) for kindle in (False, True)]
+    for group in report["results"].values():
+        assert set(group) == {"development", "validation"}
+        assert all(v["served"]["counts"]["candidates"] == 1 for v in group.values())
