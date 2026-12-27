@@ -703,22 +703,30 @@ describe("shell navigation, reactive $app/state, root layout mounting, chunk ret
           const url = req.url;
           if (url.pathname === "/api/recommendations") {
             const isSemantic = url.searchParams.get("search_mode") === "semantic";
+            const isSaved = url.searchParams.get("status") === "saved";
+            const semanticSearch = isSemantic
+              ? isSaved
+                ? {
+                    requested_mode: "semantic",
+                    effective_mode: "literal",
+                    status: "fallback",
+                    reason: "unsupported_backend",
+                  }
+                : {
+                    requested_mode: "semantic",
+                    effective_mode: "semantic",
+                    status: "active",
+                    reason: null,
+                    literal_candidates: 4,
+                  }
+              : null;
             return {
               status: 200,
               body: JSON.stringify({
                 items: [],
                 has_more: false,
                 recommendation_run_id: "run-shell-1001",
-                ...(isSemantic
-                  ? {
-                      semantic_search: {
-                        requested_mode: "semantic",
-                        effective_mode: "literal",
-                        status: "fallback",
-                        reason: "unsupported_backend",
-                      },
-                    }
-                  : {}),
+                ...(semanticSearch ? { semantic_search: semanticSearch } : {}),
               }),
             };
           }
@@ -780,6 +788,27 @@ describe("shell navigation, reactive $app/state, root layout mounting, chunk ret
           mutedGenresTabIndex: mutedSection?.getAttribute("tabindex") ?? null,
           activeElementId: document.activeElement?.id ?? null,
         };
+
+        await window.__goto("/?view=discover", { shallow: true });
+        window.__flush();
+        const discoverSemanticToggle = document.querySelector("[data-semantic-search-toggle]");
+        if (!(discoverSemanticToggle instanceof HTMLButtonElement)) {
+          throw new Error("Discover semantic search toggle not found");
+        }
+        discoverSemanticToggle.click();
+        const discoverSearchInput = document.querySelector('input[aria-label="Search recommendations"]');
+        if (!(discoverSearchInput instanceof HTMLInputElement)) {
+          throw new Error("Discover search input not found");
+        }
+        discoverSearchInput.value = "space opera";
+        discoverSearchInput.dispatchEvent(new Event("input", { bubbles: true }));
+        for (let i = 0; i < 120 && !document.querySelector("[data-semantic-search-notice]"); i++) {
+          await new Promise((r) => setTimeout(r, 20));
+        }
+        const discoverPartialNotice = document.querySelector("[data-semantic-search-notice]");
+        if (!discoverPartialNotice?.textContent?.includes("Semantic search is on. We searched 4 books by text because their indexes weren’t ready.")) {
+          throw new Error("Discover partial semantic coverage notice not found");
+        }
 
         await window.__goto("/?view=saved", { shallow: true });
         window.__flush();

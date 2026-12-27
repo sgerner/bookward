@@ -1713,6 +1713,7 @@
   const SAVED_SEMANTIC_PAGE_SIZE = 24;
   let savedSemanticBooks = $state<PageBook[]>([]);
   let savedSemanticMeta = $state<SemanticSearchMeta | null>(null);
+
   let savedSemanticLoadedKey = $state("");
   let savedSemanticOffset = $state(0);
   let savedSemanticHasMore = $state(false);
@@ -15250,6 +15251,32 @@
     );
   }
 
+  const activeSemanticMeta = $derived.by(() => {
+    if (activeView !== "discover" && activeView !== "saved") return null;
+    if (searchModeForView(activeView) !== "semantic" || !searchForView(activeView).trim()) return null;
+    if (activeView === "saved") return savedSemanticMeta;
+    return digestVisible ? null : discoverSemanticSearch;
+  });
+
+  const semanticSearchNotice = $derived.by(() => {
+    const meta = activeSemanticMeta;
+    if (!meta) return "";
+    if (meta.literal_candidates === 1) {
+      return "Semantic search is on. We searched 1 book by text because its index wasn’t ready.";
+    }
+    if (meta.literal_candidates) {
+      return `Semantic search is on. We searched ${meta.literal_candidates} books by text because their indexes weren’t ready.`;
+    }
+    if (meta.status !== "fallback") return "";
+    if (meta.reason === "unsupported_backend") {
+      return "Semantic search requires a dense embedding provider (such as FastEmbed, Ollama, or an OpenAI-compatible endpoint). Showing literal text matches instead.";
+    }
+    if (meta.reason === "missing_embeddings") {
+      return "Semantic search embeddings for the active model are not ready yet. Showing literal text matches instead.";
+    }
+    return "Semantic search is temporarily unavailable from your embedding provider. Showing literal text matches instead.";
+  });
+
   const shellRecommendationStatus = $derived.by(() => {
     if (
       activeView !== "discover" &&
@@ -15342,29 +15369,32 @@
         decisionFilter === "dnf" &&
         viewBooks.length === 0 &&
         importedDnfLoading);
+    const message = formatRecommendationStatus({
+      view,
+      visibleCount: viewVisibleBooks.length,
+      matchedCount: viewBooks.length,
+      shortlistTotalCount,
+      totalDecisionCount: unfilteredDecisionBooks.length,
+      hasActiveFilter: viewHasFilter,
+      decisionFilter,
+      digestVisible,
+      digestRequested,
+      discoverHasMore: effectiveDiscoverHasMore,
+      decisionsHasMore,
+      hydrating: viewUnhydratedLoading,
+      loading: viewInitialLoading,
+      hasError: Boolean(
+        viewHydrationError || viewPaginationError || viewHasSavedSemanticError,
+      ),
+      emptyDiscoverState,
+      importedDnfCount: filteredImportedDnfItems.length,
+      importedDnfLoading,
+      importedDnfError: Boolean(importedDnfError),
+    });
     return {
-      message: formatRecommendationStatus({
-        view,
-        visibleCount: viewVisibleBooks.length,
-        matchedCount: viewBooks.length,
-        shortlistTotalCount,
-        totalDecisionCount: unfilteredDecisionBooks.length,
-        hasActiveFilter: viewHasFilter,
-        decisionFilter,
-        digestVisible,
-        digestRequested,
-        discoverHasMore: effectiveDiscoverHasMore,
-        decisionsHasMore,
-        hydrating: viewUnhydratedLoading,
-        loading: viewInitialLoading,
-        hasError: Boolean(
-          viewHydrationError || viewPaginationError || viewHasSavedSemanticError,
-        ),
-        emptyDiscoverState,
-        importedDnfCount: filteredImportedDnfItems.length,
-        importedDnfLoading,
-        importedDnfError: Boolean(importedDnfError),
-      }),
+      message: !loading && message && semanticSearchNotice
+        ? `${message} ${semanticSearchNotice}`
+        : message,
       loading,
     };
   });
@@ -17508,22 +17538,13 @@
             </button>
           </div>
         {/if}
-        {#if ((view === "discover" && !digestVisible && discoverSearchMode === "semantic" && discoverSearch.trim() !== "" && discoverSemanticSearch?.status === "fallback") || (view === "saved" && savedSearchMode === "semantic" && savedSearch.trim() !== "" && savedSemanticMeta?.status === "fallback"))}
-          {const activeSemanticFallback = $derived(view === "saved" ? savedSemanticMeta : discoverSemanticSearch)}
+        {#if activeSemanticMeta && semanticSearchNotice}
           <div
             data-semantic-search-notice
             class="mb-6 flex flex-wrap items-center gap-x-3 gap-y-1 px-1 text-sm text-surface-700-300 sm:px-0"
           >
-            <span>
-              {#if activeSemanticFallback?.reason === "unsupported_backend"}
-                Semantic search requires a dense embedding provider (such as FastEmbed, Ollama, or an OpenAI-compatible endpoint). Showing literal text matches instead.
-              {:else if activeSemanticFallback?.reason === "missing_embeddings"}
-                Semantic search embeddings for the active model are not ready yet. Showing literal text matches instead.
-              {:else}
-                Semantic search is temporarily unavailable from your embedding provider. Showing literal text matches instead.
-              {/if}
-            </span>
-            {#if activeSemanticFallback?.reason === "unsupported_backend"}
+            <span>{semanticSearchNotice}</span>
+            {#if activeSemanticMeta.reason === "unsupported_backend"}
               <button
                 type="button"
                 data-semantic-settings-link
@@ -17533,14 +17554,16 @@
                 Open Settings
               </button>
             {/if}
-            <button
-              type="button"
-              data-semantic-switch-literal
-              class="focus-ring inline-flex min-h-8 items-center font-medium text-primary-700-300 underline decoration-primary-500/50 underline-offset-4 hover:text-primary-800-200"
-              onclick={() => setSearchModeForView(view, "literal")}
-            >
-              Switch to literal search
-            </button>
+            {#if activeSemanticMeta.status === "fallback"}
+              <button
+                type="button"
+                data-semantic-switch-literal
+                class="focus-ring inline-flex min-h-8 items-center font-medium text-primary-700-300 underline decoration-primary-500/50 underline-offset-4 hover:text-primary-800-200"
+                onclick={() => setSearchModeForView(view, "literal")}
+              >
+                Switch to literal search
+              </button>
+            {/if}
           </div>
         {/if}
         {#if (view === "discover" || view === "saved") && !digestVisible && viewAuthorFamiliarity === "followed_authors"}

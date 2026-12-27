@@ -60,6 +60,17 @@ import {
 } from "#lib/mood-pace.js";
 import { normalizePersonalTags } from "#lib/personal-tags.js";
 import { normalizeShortlistPosition } from "#lib/shortlist-picker.js";
+import {
+  parseSemanticSearchMeta,
+  type SemanticSearchMeta,
+} from "#lib/semantic-search.js";
+
+export type {
+  SearchMode,
+  SemanticSearchFallbackReason,
+  SemanticSearchMeta,
+} from "#lib/semantic-search.js";
+export { parseSemanticSearchMeta };
 
 export type Recommendation = {
   id: number;
@@ -727,26 +738,6 @@ export function toPageBook(book: Recommendation): PageBook {
   };
 }
 
-export type SearchMode = "literal" | "semantic";
-
-export type SemanticSearchFallbackReason =
-  | "unsupported_backend"
-  | "provider_error"
-  | "timeout"
-  | "invalid_vector"
-  | "target_changed"
-  | "missing_embeddings";
-
-export type SemanticSearchMeta = {
-  requested_mode: "semantic";
-  effective_mode: SearchMode;
-  status: "active" | "fallback";
-  reason: SemanticSearchFallbackReason | null;
-  backend: string;
-  model: string;
-  cached: boolean;
-};
-
 export type SimilarAnchor = {
   entity_type: "read" | "candidate" | "list";
   entity_id: number;
@@ -774,53 +765,6 @@ export type UpstreamRecommendationsPage =
       similar_anchor?: SimilarAnchor | null;
       semantic_search?: SemanticSearchMeta | null;
     };
-
-const VALID_SEMANTIC_FALLBACK_REASONS = new Set<SemanticSearchFallbackReason>([
-  "unsupported_backend",
-  "provider_error",
-  "timeout",
-  "invalid_vector",
-  "target_changed",
-  "missing_embeddings",
-]);
-
-export function parseSemanticSearchMeta(raw: unknown): SemanticSearchMeta | null {
-  let candidate: unknown = raw;
-  if (typeof candidate === "string") {
-    const trimmed = candidate.trim();
-    if (!trimmed) return null;
-    try {
-      candidate = JSON.parse(trimmed);
-    } catch {
-      return null;
-    }
-  }
-  if (!candidate || typeof candidate !== "object") return null;
-  const obj = candidate as Record<string, unknown>;
-  if (obj.requested_mode !== "semantic") return null;
-  const effectiveMode =
-    obj.effective_mode === "semantic" || obj.effective_mode === "literal"
-      ? obj.effective_mode
-      : null;
-  const status =
-    obj.status === "active" || obj.status === "fallback" ? obj.status : null;
-  if (!effectiveMode || !status) return null;
-  const rawReason = obj.reason;
-  const reason =
-    typeof rawReason === "string" &&
-    VALID_SEMANTIC_FALLBACK_REASONS.has(rawReason as SemanticSearchFallbackReason)
-      ? (rawReason as SemanticSearchFallbackReason)
-      : null;
-  return {
-    requested_mode: "semantic",
-    effective_mode: effectiveMode,
-    status,
-    reason,
-    backend: typeof obj.backend === "string" ? obj.backend : "",
-    model: typeof obj.model === "string" ? obj.model : "",
-    cached: obj.cached === true,
-  };
-}
 
 export function parseSimilarAnchor(raw: unknown): SimilarAnchor | null {
   let candidate: unknown = raw;

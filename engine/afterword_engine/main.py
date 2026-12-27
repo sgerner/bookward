@@ -17007,6 +17007,30 @@ def _load_similarity_seeds(
     return result
 
 
+def _current_candidate_vectors(
+    con, items: list[dict[str, Any]], backend: str, model: str, dimensions: int,
+) -> dict[int, np.ndarray]:
+    """Use the same document and cache checks for Find similar and semantic search."""
+    by_id = {int(item["id"]): item for item in items if item.get("id") is not None}
+    ids = list(by_id)
+    vectors: dict[int, np.ndarray] = {}
+    for start in range(0, len(ids), 500):
+        batch_ids = ids[start : start + 500]
+        placeholders = ",".join("?" for _ in batch_ids)
+        for emb_row in con.execute(
+            "SELECT entity_id, vector, dimensions, content_hash FROM embeddings "
+            f"WHERE entity_type='candidate' AND backend=? AND model=? AND entity_id IN ({placeholders})",
+            (backend, model, *batch_ids),
+        ):
+            cid = int(emb_row["entity_id"])
+            if emb_row["content_hash"] != content_hash(document(by_id[cid])):
+                continue
+            vector = _cached_vector_values(emb_row, as_numpy=True)
+            if vector is not None and len(vector) == dimensions:
+                vectors[cid] = vector
+    return vectors
+
+
 def _validate_similarity_anchor_params(
     *,
     similar_to_read: int | None = None,
@@ -17281,24 +17305,9 @@ def _apply_similarity_filter_in_connection(
     if not eligible_items:
         return [], anchor_meta
 
-    eligible_by_id = {int(item["id"]): item for item in eligible_items}
-    eligible_ids = list(eligible_by_id)
-    candidate_vectors_by_id: dict[int, Any] = {}
-    for start in range(0, len(eligible_ids), 500):
-        batch_ids = eligible_ids[start : start + 500]
-        placeholders = ",".join("?" for _ in batch_ids)
-        fetched_rows = con.execute(
-            "SELECT entity_id, vector, dimensions, content_hash FROM embeddings "
-            f"WHERE entity_type='candidate' AND backend=? AND model=? AND entity_id IN ({placeholders})",
-            (backend_name, model_name, *batch_ids),
-        ).fetchall()
-        for emb_row in fetched_rows:
-            row_id = int(emb_row["entity_id"])
-            if emb_row["content_hash"] != content_hash(document(eligible_by_id[row_id])):
-                continue
-            vec = _cached_vector_values(dict(emb_row), as_numpy=True)
-            if vec is not None and len(vec) == anchor_dims:
-                candidate_vectors_by_id[row_id] = vec
+    candidate_vectors_by_id = _current_candidate_vectors(
+        con, eligible_items, backend_name, model_name, anchor_dims,
+    )
 
     scored_items: list[dict[str, Any]] = []
     scored_vectors: list[Any] = []
@@ -17620,45 +17629,35 @@ def _apply_semantic_search_in_connection(
     query_unit: np.ndarray,
     target_fence: EmbeddingTargetFence | None = None,
     min_similarity: float = SEMANTIC_SEARCH_MIN_SIMILARITY,
-) -> tuple[list[dict[str, Any]], bool]:
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Return cosine matches and, separately, books that still need a text search."""
     if not items:
-        return [], False
+        return [], []
     fence = (
         target_fence if target_fence is not None else read_embedding_target_fence(con)
     )
     query_dims = int(query_unit.shape[0])
     if query_dims <= 0:
-        return [], False
+        return [], items
 
-    eligible_items = [item for item in items if item.get("id") is not None]
-    if not eligible_items:
-        return [], False
-
-    eligible_ids = [int(item["id"]) for item in eligible_items]
-    candidate_vectors_by_id: dict[int, Any] = {}
-    for start in range(0, len(eligible_ids), 500):
-        batch_ids = eligible_ids[start : start + 500]
-        placeholders = ",".join("?" for _ in batch_ids)
-        fetched_rows = con.execute(
-            "SELECT entity_id, vector, dimensions FROM embeddings "
-            f"WHERE entity_type='candidate' AND backend=? AND model=? AND entity_id IN ({placeholders})",
-            (fence.backend, fence.model, *batch_ids),
-        ).fetchall()
-        for emb_row in fetched_rows:
-            vec = _cached_vector_values(dict(emb_row), as_numpy=True)
-            if vec is not None and len(vec) == query_dims:
-                candidate_vectors_by_id[int(emb_row["entity_id"])] = vec
+    candidate_vectors_by_id = _current_candidate_vectors(
+        con, items, fence.backend, fence.model, query_dims,
+    )
 
     scored_items: list[dict[str, Any]] = []
     scored_vectors: list[Any] = []
-    for item in eligible_items:
-        vec = candidate_vectors_by_id.get(int(item["id"]))
-        if vec is not None:
-            scored_items.append(item)
-            scored_vectors.append(vec)
+    pending: list[dict[str, Any]] = []
+    for item in items:
+        raw_id = item.get("id")
+        vec = candidate_vectors_by_id.get(int(raw_id)) if raw_id is not None else None
+        if vec is None or not vec.any():
+            pending.append(item)
+            continue
+        scored_items.append(item)
+        scored_vectors.append(vec)
 
     if not scored_items:
-        return [], True
+        return [], pending
 
     candidate_matrix = normalized_vector_matrix(scored_vectors, dimensions=query_dims)
     similarities = candidate_matrix @ query_unit
@@ -17667,8 +17666,6 @@ def _apply_semantic_search_in_connection(
         for idx in range(len(scored_items))
         if float(similarities[idx]) >= float(min_similarity)
     ]
-    if not qualifying:
-        return [], False
     order = sorted(
         qualifying,
         key=lambda idx: (
@@ -17678,7 +17675,7 @@ def _apply_semantic_search_in_connection(
         ),
         reverse=True,
     )
-    return [scored_items[idx] for idx in order], False
+    return [scored_items[idx] for idx in order], pending
 
 
 def _apply_semantic_search(
@@ -17688,7 +17685,7 @@ def _apply_semantic_search(
     query_unit: np.ndarray,
     target_fence: EmbeddingTargetFence | None = None,
     min_similarity: float = SEMANTIC_SEARCH_MIN_SIMILARITY,
-) -> tuple[list[dict[str, Any]], bool]:
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     if connection is not None:
         return _apply_semantic_search_in_connection(
             connection,
@@ -18474,23 +18471,20 @@ def _recommendation_rows(
         semantic_query_vector is not None
         and str(search_mode or "literal").strip().casefold() == "semantic"
     ):
-        semantic_visible, missing_embeddings = _apply_semantic_search(
+        semantic_visible, pending = _apply_semantic_search(
             connection,
             visible,
             query_unit=semantic_query_vector,
             target_fence=semantic_target_fence,
         )
-        if missing_embeddings:
-            visible = [
-                item
-                for item in visible
-                if _matches_recommendation_filter(
-                    item,
-                    search=search,
-                    search_mode="literal",
-                )
-            ]
-            if page_summary is not None:
+        if pending:
+            # Keep cosine order for indexed books. No comparable similarity
+            # exists for the rest, so append their literal hits in input order.
+            semantic_visible.extend(
+                item for item in pending
+                if _matches_recommendation_filter(item, search=search, search_mode="literal")
+            )
+            if page_summary is not None and len(pending) == len(visible):
                 prior_meta = page_summary.get("semantic_search")
                 fallback_backend = (
                     semantic_target_fence.backend
@@ -18517,8 +18511,9 @@ def _recommendation_rows(
                     backend=fallback_backend,
                     model=fallback_model,
                 )
-        else:
-            visible = semantic_visible
+            elif page_summary is not None and isinstance(page_summary.get("semantic_search"), dict):
+                page_summary["semantic_search"]["literal_candidates"] = len(pending)
+        visible = semantic_visible
     if clean_sort == "release_asc":
         if soft_mood_ranking_active:
             visible = rank_items_by_mood_pace_length(

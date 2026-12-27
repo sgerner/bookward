@@ -5810,6 +5810,69 @@ describe("genre exclusion URL state and query serialization", () => {
     });
     expect(missingEmbeddingsResult.items).toEqual([book(8, "recommended")]);
     expect(missingEmbeddingsResult.semanticSearch).toEqual(missingEmbeddingsMeta);
+
+    const partialSemanticMeta = {
+      requested_mode: "semantic" as const,
+      effective_mode: "semantic" as const,
+      status: "active" as const,
+      reason: null,
+      backend: "ollama",
+      model: "nomic-embed-text",
+      cached: true,
+      literal_candidates: 7,
+    };
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          items: [book(9, "saved")],
+          has_more: false,
+          semantic_search: partialSemanticMeta,
+        }),
+        {
+          status: 200,
+          headers: {
+            "Content-Type": "application/json",
+            "X-Bookward-Semantic-Search": JSON.stringify(partialSemanticMeta),
+          },
+        },
+      ),
+    );
+    const partialSemanticResult = await fetchRecommendationsPage<TestBook>({
+      query: {
+        status: "saved",
+        limit: 50,
+        offset: 0,
+        search: "quiet coastal mystery",
+        searchMode: "semantic",
+      },
+      fetchFn: fetchMock,
+    });
+    expect(partialSemanticResult.items).toEqual([book(9, "saved")]);
+    expect(partialSemanticResult.semanticSearch).toEqual(partialSemanticMeta);
+
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          items: [],
+          has_more: false,
+          semantic_search: { ...partialSemanticMeta, literal_candidates: 1.5 },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+    const invalidPartialCount = await fetchRecommendationsPage<TestBook>({
+      query: {
+        status: "saved",
+        limit: 50,
+        offset: 0,
+        search: "quiet coastal mystery",
+        searchMode: "semantic",
+      },
+      fetchFn: fetchMock,
+    });
+    expect(invalidPartialCount.semanticSearch).not.toHaveProperty(
+      "literal_candidates",
+    );
   });
 
   it("applies shortlist_position on restore/compaction and clears it when leaving the shortlist", () => {

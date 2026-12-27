@@ -16,6 +16,13 @@ you. The score is an ordering signal on a 0–100 scale.
 - **Meet new authors.** In Discover, set **Author → New authors** to
   keep your whole rating history while limiting results to unfamiliar
   writers. This can help if well-liked authors dominate the list.
+- **Search by meaning.** With a semantic provider, Discover and the
+  shortlist check that each book’s vector still matches its title,
+  author, description and subjects. Books waiting for a current vector
+  get a text search. With the default sort, those text matches follow
+  the semantic matches. A notice counts the books checked by text,
+  including any that did not match. An empty index gives text results
+  for the entire search.
 - **Explore beyond your feeds.** In **Sources → Import → From ratings**,
   preview up to 20 older books. You need at least one rating of 3½ or higher
   and a connection to the reference through books, authors or topics. Select
