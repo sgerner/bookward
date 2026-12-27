@@ -404,9 +404,14 @@ jobs:
           from afterword_engine import backups, profiles
           from afterword_engine.book_reference import load_book_reference
           from afterword_engine.config import settings
+          from afterword_engine.open_catalog import load_open_catalog
+          from afterword_engine.reader_model import load_reader_model
           from afterword_engine.tenancy import profile_scope
 
           assert load_book_reference() is not None
+          assert load_reader_model() is not None
+          catalog = load_open_catalog()
+          assert catalog is not None and catalog.library is not None
           assert files("afterword_engine").joinpath("reference", "NOTICE.md").is_file()
 
           assert os.environ.get("AFTERWORD_BACKUP_DIR") == "/backups"

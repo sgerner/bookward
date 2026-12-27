@@ -142,6 +142,40 @@ def test_consistent_author_interest_survives_an_unrelated_all_favorites_history(
         assert features.adjustment(query, ratings, 5, (0,), ()) == (0, "")
 
 
+def test_repeat_author_support_requires_consistent_reader_relative_likes_and_respects_caution():
+    def adjustment(stars, *, scale=1.0, **options):
+        history = [_read(i, s, author="Vera North") for i, s in enumerate(stars)]
+        ratings = np.asarray(stars)
+        return RatingPreferences.from_reads(history, ratings).adjustment(
+            _query(author="Vera North"), ratings, 4.0, tuple(range(len(stars))), (),
+            use_interests=True, repeat_author_scale=scale, **options,
+        )[0]
+
+    assert adjustment([4, 4], scale=0) == 6
+    assert adjustment([4, 4]) == pytest.approx(6 + 2 * np.log2(3))
+    assert adjustment([4, 4, 4], scale=0.25) == 7
+    assert adjustment([4] * 20) == 12
+    assert adjustment([4] * 20, semantic=True) == 6
+    assert adjustment([4] * 20, semantic=True, stronger_dislike=True) == 0
+    for history in ([5], [5, 3], [5, 1], [3.5, 4]):
+        assert adjustment(history) == adjustment(history, scale=0)
+
+
+def test_v6_repeat_author_uses_distinct_works_and_excludes_the_target():
+    author = "Vera North"
+    known = [_read(1, 5, author=author), _read(2, 5, author=author)]
+    history = known + [_read(i, 5) for i in range(3, 101)]
+    book = _query(author=author, catalog_confidence=1.0, description="Wind on the water. " * 20)
+    v6 = {"reader_interests": True, "exact_words": True}
+    legacy = _score(history, book, exact_words=True)
+    current = _score(history, book, **v6)
+    assert current["score"] > legacy["score"]
+    assert _score(history + [{**known[0], "id": 200}], book, **v6)["score"] == current["score"]
+    excluded = _score(history + [{**book, "id": 201, "rating": 1}], book, exclude_candidate_identity=True, **v6)
+    assert excluded["score"] == current["score"]
+    assert _score(history[1:], book, **v6)["score"] == _score(history[1:], book, exact_words=True)["score"]
+
+
 def test_local_interest_uses_single_likes_and_dislikes_without_leaking_a_held_out_work():
     query = _query("Birdwatching")
     rows = [_read(1, 5, "Birdwatching"), _read(2, 1, "Birdwatching")]

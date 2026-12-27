@@ -115,12 +115,23 @@ def _score_policy() -> str:
     # or with a public reference that is now disabled or unavailable.
     from .book_reference import REFERENCE_SHA256, configured_book_reference
     from .config import settings
+    from .llm_scoring import configured_prediction_policy
+    from .open_catalog import CATALOG_SHA256, SUBJECTS_SHA256, configured_open_catalog
+    from .reader_model import MODEL_SHA256, configured_reader_model
     from .scoring_evidence import SCORING_POLICY_VERSION
 
-    reference = "off"
+    versions = [SCORING_POLICY_VERSION, configured_prediction_policy() or "no-predictions"]
     if settings.community_ratings_enabled:
-        reference = REFERENCE_SHA256 if configured_book_reference() is not None else "catalog"
-    return f"{SCORING_POLICY_VERSION}:{reference}"
+        versions.append("community")
+        if configured_book_reference() is not None:
+            versions.append(REFERENCE_SHA256)
+            if configured_reader_model() is not None:
+                versions.append(MODEL_SHA256)
+        if (catalog := configured_open_catalog()) is not None:
+            versions.append(CATALOG_SHA256)
+            if catalog.library is not None:
+                versions.append(SUBJECTS_SHA256)
+    return ":".join(versions)
 
 
 def mark_scores_stale(con) -> None:
@@ -132,6 +143,21 @@ def mark_scores_fresh(con) -> None:
         "INSERT OR REPLACE INTO settings(key,value,secret) VALUES(?,?,0)",
         [(_SCORED_AT, datetime.now(UTC).isoformat()), (_SCORED_POLICY, _score_policy())],
     )
+
+
+def stored_scores_need_new_policy() -> bool:
+    """Refresh existing recommendations on upgrade even without a polling source.
+
+    An expired timestamp alone should not trigger work on every restart.
+    Profiles that only scored manually can have scores without a policy marker.
+    """
+    if not rows(
+        "SELECT 1 FROM candidates WHERE status IN ('recommended','saved','imported','maybe_later') "
+        "AND (score_batch_id IS NOT NULL OR score<>0 OR COALESCE(explanation,'[]') NOT IN ('','[]')) LIMIT 1"
+    ):
+        return False
+    previous = rows("SELECT value FROM settings WHERE key=?", (_SCORED_POLICY,))
+    return not previous or previous[0]["value"] != _score_policy()
 
 
 def scores_are_fresh() -> bool:

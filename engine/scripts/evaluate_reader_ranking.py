@@ -437,8 +437,10 @@ def ordering_metrics(labels, ranked, vectors, unfamiliar, unsupported):
     return metrics
 
 
-def summarize(rows, bootstrap, arms=("v4", "local", "combined")):
-    """Macro-average per reader, pairing arms before sampling whole readers."""
+def summarize(rows, bootstrap, arms=("v4", "local", "combined"), *, block_size=1):
+    """Macro-average per reader, pairing arms before sampling whole readers or equal blocks."""
+    if block_size < 1 or len(rows) % block_size:
+        raise ValueError("Expected complete reader blocks")
     rng = np.random.default_rng(2612)
     result = {}
     for metric in rows[0][arms[0]]:
@@ -458,6 +460,10 @@ def summarize(rows, bootstrap, arms=("v4", "local", "combined")):
                 "decreased": int((delta < 0).sum()),
             }
             if bootstrap:
+                if block_size > 1:
+                    if len(delta) != len(rows):
+                        raise ValueError("Cannot drop observations from reader blocks")
+                    delta = delta.reshape(-1, block_size).mean(axis=1)
                 draws = np.concatenate([
                     rng.choice(delta, size=(min(128, bootstrap - i), len(delta))).mean(axis=1)
                     for i in range(0, bootstrap, 128)
@@ -589,6 +595,10 @@ def retrieve(samples, catalog, use_subjects, bootstrap, ease=None):
     }
 
 
+class InsufficientPool(ValueError):
+    """There were not enough distinct works after identity exclusions."""
+
+
 def _mixed_pool(history, target, catalog, population, rng, extra=DEFAULT_POOL - TARGETS):
     """Add distinct, unjudged works sampled at their observed frequency."""
     if extra < 1:
@@ -611,7 +621,7 @@ def _mixed_pool(history, target, catalog, population, rng, extra=DEFAULT_POOL - 
                     return sorted(keys, key=reader_key)
         tried = set(draw)
         remaining = [k for k in remaining if k not in tried]
-    raise ValueError("Too few distinct works for the mixed pool. Reduce --pool-size or increase --readers.")
+    raise InsufficientPool("Too few distinct works for the mixed pool. Reduce --pool-size or increase --readers.")
 
 
 def _history_groups(rated):

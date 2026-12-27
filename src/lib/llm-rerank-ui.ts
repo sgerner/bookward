@@ -1,3 +1,5 @@
+import { isLocalOrPrivateLlmHostname } from "./llm-rerank.js";
+
 export type LlmCatalogProviderChoice = {
   id: string;
   name: string;
@@ -8,6 +10,7 @@ export type LlmCatalogProviderChoice = {
 
 export type LlmRerankSettingsView = {
   enabled: boolean;
+  pairwise_enabled?: boolean;
   mode?: string;
   provider: string;
   api_url: string;
@@ -19,6 +22,34 @@ export type LlmRerankSettingsView = {
   last_success_at?: string;
   cooldown_until?: string;
 };
+
+// The server alone knows its endpoint allowlist. This only detects incompatibilities
+// visible in the form; the absence of a warning does not guarantee eligibility.
+export function pairwiseSettingsIssue(settings: {
+  mode: string;
+  model: string;
+  hasApiKey: boolean;
+  apiUrl: string;
+}): string | null {
+  if (settings.mode !== "ollama") return "Choose Ollama mode.";
+  if (settings.hasApiKey) return "Remove the API key.";
+  const model = settings.model.trim().toLowerCase();
+  if (!model) return "Choose a local model.";
+  if (model.endsWith("-cloud") || model.endsWith(":cloud")) {
+    return "Choose a local model instead of a cloud model.";
+  }
+  try {
+    const host = new URL(settings.apiUrl.trim() || "http://ollama:11434").hostname
+      .toLowerCase().replace(/\.$/, "");
+    const localName = (!host.includes(".") && !host.includes(":")) || [".internal", ".lan", ".home.arpa"].some((suffix) => host.endsWith(suffix));
+    if (!host || (!localName && !isLocalOrPrivateLlmHostname(host))) {
+      return "Choose a local Ollama endpoint.";
+    }
+  } catch {
+    return "Choose a valid local Ollama endpoint.";
+  }
+  return null;
+}
 
 export type LlmRerankOverrides = {
   enabled: boolean | null;

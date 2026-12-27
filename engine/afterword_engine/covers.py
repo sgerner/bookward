@@ -37,6 +37,7 @@ from .catalog_guards import (
     catalog_language_codes,
     catalog_title_allowed,
 )
+from .catalog_ratings import parse_catalog_rating, rating_snapshot
 from .config import settings
 from .http_bounds import JSON_CONTENT_TYPES, ResponseBoundsError, stream_response_async
 from .identity import (
@@ -789,6 +790,7 @@ async def _lookup_open_library_record(
     client: httpx.AsyncClient | None = None,
     *,
     isbn: str = "",
+    include_ratings: bool = False,
 ) -> dict[str, object]:
     query_title = _title_without_format_suffix(title) or title
     query_author = clean_author_query(author)
@@ -805,7 +807,8 @@ async def _lookup_open_library_record(
         ("isbn" if isbn else "title"): isbn or query_title[:500],
         **({} if isbn else {"author": query_author[:300]}),
         "limit": 5,
-        "fields": "key,title,author_name,cover_i,first_publish_year,first_publish_date,first_sentence,description,subject,place,time,isbn,isbn13,language,number_of_pages_median,ddc,lcc",
+        "fields": "key,title,author_name,cover_i,first_publish_year,first_publish_date,first_sentence,description,subject,place,time,isbn,isbn13,language,number_of_pages_median,ddc,lcc"
+        + (",ratings_average,ratings_count" if include_ratings and settings.community_ratings_enabled else ""),
     }
     try:
         if client is None:
@@ -935,6 +938,9 @@ async def _lookup_open_library_record(
             "provider_id": provider_id,
             "catalog_title": str(doc.get("title") or ""),
             "catalog_author": _author_display(authors),
+            **({"rating_average": doc.get("ratings_average"), "rating_count": doc.get("ratings_count")}
+               if include_ratings and settings.community_ratings_enabled
+               and parse_catalog_rating(doc.get("ratings_average"), doc.get("ratings_count")) else {}),
             "title_match": 1.0,
             "author_match": 1.0,
             "_fetched_at": trace["fetched_at"],
@@ -986,6 +992,7 @@ async def _lookup_google_books_record(
     *,
     isbn: str = "",
     google_books_api_key: str = "",
+    include_ratings: bool = False,
 ) -> dict[str, object]:
     query_title = _title_without_format_suffix(title) or title
     query_author = clean_author_query(author)
@@ -1139,6 +1146,9 @@ async def _lookup_google_books_record(
             "provider_id": provider_id,
             "catalog_title": str(info.get("title") or ""),
             "catalog_author": _author_display(info.get("authors")),
+            **({"rating_average": info.get("averageRating"), "rating_count": info.get("ratingsCount")}
+               if include_ratings and settings.community_ratings_enabled
+               and parse_catalog_rating(info.get("averageRating"), info.get("ratingsCount")) else {}),
             "title_match": 1.0,
             "author_match": 1.0,
             "_fetched_at": trace["fetched_at"],
@@ -1277,6 +1287,9 @@ async def resolve_book_metadata(
     google_books_api_key: str = "",
     prefer_isbn_cover: bool = False,
     feed_url: str | Iterable[str] = "",
+    rating_provider: str = "",
+    rating_provider_id: str = "",
+    include_catalog_ratings: bool = False,
 ) -> dict[str, object]:
     """Resolve summary, publication date, and cover from public book catalogs.
 
@@ -1355,6 +1368,8 @@ async def resolve_book_metadata(
                     if lookup is _lookup_google_books_record
                     else {}
                 )
+                if include_catalog_ratings and settings.community_ratings_enabled:
+                    kwargs["include_ratings"] = True
                 if lookup_cache is None:
                     return await lookup(title, author, client=client, isbn=query_isbn, **kwargs)
                 cache_key = (
@@ -1363,6 +1378,7 @@ async def resolve_book_metadata(
                     folded_author_cache_key(author),
                     query_isbn,
                     "google-key" if google_books_api_key else "no-google-key",
+                    "ratings" if kwargs.get("include_ratings") else "no-ratings",
                 )
                 task = lookup_cache.get(cache_key)
                 if task is None:
@@ -1437,6 +1453,20 @@ async def resolve_book_metadata(
             traces.extend(provider_traces)
             if record is not None:
                 records.append(record)
+
+    # Reuse only the expected record; metadata precedence can choose another.
+    if settings.community_ratings_enabled and rating_provider and rating_provider_id:
+        for record in records:
+            if record.get("provider") != rating_provider or record.get("provider_id") != rating_provider_id:
+                continue
+            audit = {
+                **record,
+                "quality_score": 1,
+                "work_id": rating_provider_id if rating_provider == "openlibrary" else "",
+            }
+            if snapshot := rating_snapshot(title, author, audit):
+                result["_catalog_rating"] = snapshot
+                break
 
     description_records = [record for record in records if record.get("description")]
     description_record = max(

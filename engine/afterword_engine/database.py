@@ -216,6 +216,8 @@ BOOK_QUOTES_SPACED_REPETITION_MIGRATION_VERSION = 92
 DEFERRAL_DATES_MIGRATION_VERSION = 93
 CALIBRE_DB_EPUB_SHELF_SOURCES_MIGRATION_VERSION = 94
 DATED_SNOOZE_MIGRATION_VERSION = 95
+LLM_PAIRWISE_CACHE_MIGRATION_VERSION = 96
+PREDICTION_POLICY_CACHE_MIGRATION_VERSION = 97
 CALIBRE_DB_EPUB_SHELF_SOURCES_MIGRATION_MARKER = (
     "-- DYNAMIC_CALIBRE_DB_EPUB_SHELF_SOURCES_V94"
 )
@@ -301,6 +303,13 @@ def normalize_defer_return_status(value: object) -> str | None:
     if cleaned in DEFER_RETURN_STATUSES:
         return cleaned
     return None
+
+
+def candidate_defer_return_sql(con: sqlite3.Connection) -> str:
+    """Read the shortlist return status in queries also used before migration 93."""
+    if con.execute("SELECT 1 FROM pragma_table_info('candidates') WHERE name='defer_return_status'").fetchone():
+        return "c.defer_return_status"
+    return "NULL"
 
 
 def is_on_shortlist(status: object, defer_return_status: object) -> bool:
@@ -3465,6 +3474,105 @@ MIGRATIONS = [
         SET previous_defer_until=date('now', '+3 months'), previous_defer_reason='date',
             previous_defer_return_status='recommended'
         WHERE previous_status='maybe_later' AND previous_defer_until IS NULL;
+        """,
+    ),
+    (
+        LLM_PAIRWISE_CACHE_MIGRATION_VERSION,
+        """
+        CREATE TABLE IF NOT EXISTS llm_pairwise_cache (
+            cache_key TEXT PRIMARY KEY NOT NULL CHECK(
+                length(cache_key)=64 AND cache_key NOT GLOB '*[^0-9a-f]*'
+            ),
+            restore_epoch INTEGER NOT NULL CHECK(restore_epoch >= 0),
+            created_at REAL NOT NULL,
+            expires_at REAL NOT NULL CHECK(expires_at > created_at),
+            payload_json TEXT NOT NULL CHECK(
+                length(payload_json) <= 2048 AND json_valid(payload_json)
+            )
+        );
+        CREATE INDEX IF NOT EXISTS idx_llm_pairwise_cache_expiry
+            ON llm_pairwise_cache(expires_at, created_at);
+        -- Older binaries still reset history by changing restore_epoch and
+        -- erase legacy profiles by deleting settings. Keep this cache subject
+        -- to those operations even while running a downgraded binary.
+        CREATE TABLE IF NOT EXISTS llm_pairwise_cache_generation (
+            id INTEGER PRIMARY KEY CHECK(id=1),
+            generation INTEGER NOT NULL CHECK(generation>=0)
+        );
+        INSERT OR IGNORE INTO llm_pairwise_cache_generation VALUES(1, 0);
+        CREATE TRIGGER IF NOT EXISTS llm_pairwise_settings_insert
+        AFTER INSERT ON settings
+        WHEN NEW.key IN ('restore_epoch', 'llm_rerank_enabled', 'llm_rerank_mode',
+            'llm_rerank_provider', 'llm_rerank_api_url', 'llm_rerank_api_key', 'llm_rerank_model')
+        BEGIN
+            DELETE FROM llm_pairwise_cache;
+            UPDATE llm_pairwise_cache_generation SET generation=generation+1 WHERE id=1;
+        END;
+        CREATE TRIGGER IF NOT EXISTS llm_pairwise_settings_update
+        AFTER UPDATE ON settings
+        WHEN OLD.key IN ('restore_epoch', 'llm_rerank_enabled', 'llm_rerank_mode',
+            'llm_rerank_provider', 'llm_rerank_api_url', 'llm_rerank_api_key', 'llm_rerank_model')
+          AND (OLD.value IS NOT NEW.value OR OLD.secret IS NOT NEW.secret
+               OR (NEW.key='llm_rerank_enabled' AND NEW.value='0'))
+        BEGIN
+            DELETE FROM llm_pairwise_cache;
+            UPDATE llm_pairwise_cache_generation SET generation=generation+1 WHERE id=1;
+        END;
+        CREATE TRIGGER IF NOT EXISTS llm_pairwise_settings_delete
+        AFTER DELETE ON settings
+        WHEN OLD.key IN ('restore_epoch', 'llm_rerank_enabled', 'llm_rerank_mode',
+            'llm_rerank_provider', 'llm_rerank_api_url', 'llm_rerank_api_key', 'llm_rerank_model')
+        BEGIN
+            DELETE FROM llm_pairwise_cache;
+            UPDATE llm_pairwise_cache_generation SET generation=generation+1 WHERE id=1;
+        END;
+        """,
+    ),
+    (
+        PREDICTION_POLICY_CACHE_MIGRATION_VERSION,
+        """
+        CREATE TABLE IF NOT EXISTS predicted_ratings_archive (
+            candidate_id INTEGER NOT NULL REFERENCES candidates(id) ON DELETE CASCADE,
+            predicted_rating REAL,
+            save_chance REAL,
+            model TEXT NOT NULL,
+            history_size INTEGER NOT NULL,
+            scored_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (candidate_id, model)
+        );
+        INSERT INTO predicted_ratings_archive
+            SELECT candidate_id, predicted_rating, save_chance, model, history_size, scored_at
+            FROM predicted_ratings WHERE true
+            ON CONFLICT(candidate_id,model) DO NOTHING;
+        CREATE INDEX IF NOT EXISTS idx_predicted_ratings_archive_model_scored_at
+            ON predicted_ratings_archive(model, scored_at);
+        -- Old versions continue writing the original candidate-keyed table. Keep
+        -- its changes in the archive even while the application is downgraded.
+        CREATE TRIGGER IF NOT EXISTS predicted_ratings_archive_insert AFTER INSERT ON predicted_ratings
+        BEGIN
+            INSERT INTO predicted_ratings_archive VALUES
+                (NEW.candidate_id, NEW.predicted_rating, NEW.save_chance,
+                 NEW.model, NEW.history_size, NEW.scored_at)
+            ON CONFLICT(candidate_id,model) DO UPDATE SET
+                predicted_rating=excluded.predicted_rating, save_chance=excluded.save_chance,
+                history_size=excluded.history_size, scored_at=excluded.scored_at;
+        END;
+        CREATE TRIGGER IF NOT EXISTS predicted_ratings_archive_update AFTER UPDATE ON predicted_ratings
+        BEGIN
+            INSERT INTO predicted_ratings_archive VALUES
+                (NEW.candidate_id, NEW.predicted_rating, NEW.save_chance,
+                 NEW.model, NEW.history_size, NEW.scored_at)
+            ON CONFLICT(candidate_id,model) DO UPDATE SET
+                predicted_rating=CASE WHEN OLD.model<>NEW.model AND NEW.predicted_rating IS NULL
+                    THEN predicted_ratings_archive.predicted_rating ELSE excluded.predicted_rating END,
+                save_chance=CASE WHEN OLD.model<>NEW.model AND NEW.predicted_rating IS NULL
+                    THEN predicted_ratings_archive.save_chance ELSE excluded.save_chance END,
+                history_size=excluded.history_size, scored_at=excluded.scored_at;
+        END;
+        CREATE TRIGGER IF NOT EXISTS predicted_ratings_archive_delete AFTER DELETE ON predicted_ratings
+        BEGIN
+            DELETE FROM predicted_ratings_archive WHERE candidate_id=OLD.candidate_id;
+        END;
         """,
     ),
 ]
@@ -10204,6 +10312,8 @@ _LEGACY_PERSONAL_TABLES = (
     "book_copies",
     "book_components",
     "predicted_ratings",
+    "predicted_ratings_archive",
+    "llm_pairwise_cache",
     "read_completions",
     "reads",
     "candidate_sources",
@@ -10256,7 +10366,7 @@ def erase_profile_database(
     from .decision_evidence import purge_recommendation_evidence
     from .llm_reranker import clear_llm_rerank_cache
 
-    clear_llm_rerank_cache(profile_id)
+    clear_llm_rerank_cache(profile_id, clear_durable=True)
     if profile_id != "legacy":
         db_path = profile_database_path(profile_id)
         lock = database_lock(db_path)
@@ -10398,6 +10508,10 @@ def reset_profile_history(
                 con.execute("DELETE FROM embeddings")
                 if _table_exists(con, "predicted_ratings"):
                     con.execute("DELETE FROM predicted_ratings")
+                if _table_exists(con, "predicted_ratings_archive"):
+                    con.execute("DELETE FROM predicted_ratings_archive")
+                if _table_exists(con, "llm_pairwise_cache"):
+                    con.execute("DELETE FROM llm_pairwise_cache")
                 con.execute("DELETE FROM association_evidence")
                 con.execute("DELETE FROM association_runs")
                 con.execute("DELETE FROM association_requests")
@@ -10527,7 +10641,7 @@ def reset_profile_history(
 
                 score_job_id = enqueue_job("score", dedupe=True)
             _restrict_database_files()
-    clear_llm_rerank_cache(selected)
+    clear_llm_rerank_cache(selected, clear_durable=True)
     return {
         "reset": True,
         "reads_removed": max(0, int(reads_removed)),

@@ -2053,6 +2053,7 @@ def test_candidate_user_link_retention_covers_all_candidate_foreign_keys(databas
         ("candidate_sources", "candidate_id"),
         ("digest_items", "candidate_id"),
         ("predicted_ratings", "candidate_id"),
+        ("predicted_ratings_archive", "candidate_id"),
         ("recommendation_events", "candidate_id"),
         ("recommendation_impressions", "candidate_id"),
     }
