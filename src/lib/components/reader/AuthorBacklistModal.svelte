@@ -662,11 +662,11 @@
         method="POST"
         action={isFollowed ? "?/unfollowAuthor" : "?/followAuthor"}
         class="shrink-0"
-        use:enhance={enhanceModalAction(followPendingKey, () =>
+        {@attach enhance(enhanceModalAction(followPendingKey, () =>
           isFollowed
             ? optimisticUnfollowAuthor?.(matchedFollowed?.key ?? resolvedKey)
             : optimisticFollowAuthor?.(resolvedName),
-        )}
+        ))}
       >
         <ProfileField {profileId} view={activeView} />
         {#if isFollowed}
@@ -699,11 +699,11 @@
         method="POST"
         action={isMuted ? "?/unmuteAuthor" : "?/muteAuthor"}
         class="shrink-0"
-        use:enhance={enhanceModalAction(mutePendingKey, () =>
+        {@attach enhance(enhanceModalAction(mutePendingKey, () =>
           isMuted
             ? optimisticUnmuteAuthor?.(matchedMuted?.key ?? resolvedKey)
             : optimisticMuteAuthor?.(resolvedName),
-        )}
+        ))}
       >
         <ProfileField {profileId} view={activeView} />
         {#if isMuted}
@@ -986,7 +986,7 @@
           {#if summary.shortlist.length > 0}
             <ul class="space-y-2">
               {#each summary.shortlist as book (book.id)}
-                {@const releaseText = formatReleaseDate(book)}
+                {const releaseText = $derived(formatReleaseDate(book))}
                 <li
                   data-author-book-id={book.id}
                   class="flex flex-wrap items-center justify-between gap-2 rounded-container bg-surface-500/10 p-3"
@@ -1014,7 +1014,7 @@
                     <form
                       method="POST"
                       action="?/decide"
-                      use:enhance={enhanceDecision(`restore-${book.id}`, book.id, book.status)}
+                      {@attach enhance(enhanceDecision(`restore-${book.id}`, book.id, book.status))}
                     >
                       <ProfileField {profileId} view={activeView} />
                       <input type="hidden" name="id" value={book.id} />
@@ -1062,7 +1062,7 @@
           {#if summary.discover.length > 0}
             <ul class="space-y-2">
               {#each summary.discover as book (book.id)}
-                {@const releaseText = formatReleaseDate(book)}
+                {const releaseText = $derived(formatReleaseDate(book))}
                 <li
                   data-author-book-id={book.id}
                   class="flex flex-wrap items-center justify-between gap-2 rounded-container bg-surface-500/10 p-3"
@@ -1090,7 +1090,7 @@
                     <form
                       method="POST"
                       action="?/decide"
-                      use:enhance={enhanceDecision(`save-${book.id}`, book.id, book.status)}
+                      {@attach enhance(enhanceDecision(`save-${book.id}`, book.id, book.status))}
                     >
                       <ProfileField {profileId} view={activeView} />
                       <input type="hidden" name="id" value={book.id} />
@@ -1112,7 +1112,7 @@
                     <form
                       method="POST"
                       action="?/decide"
-                      use:enhance={enhanceDecision(`pass-${book.id}`, book.id, book.status)}
+                      {@attach enhance(enhanceDecision(`pass-${book.id}`, book.id, book.status))}
                     >
                       <ProfileField {profileId} view={activeView} />
                       <input type="hidden" name="id" value={book.id} />
@@ -1182,7 +1182,7 @@
                     <form
                       method="POST"
                       action="?/decide"
-                      use:enhance={enhanceDecision(`save-${book.id}`, book.id, book.status)}
+                      {@attach enhance(enhanceDecision(`save-${book.id}`, book.id, book.status))}
                     >
                       <ProfileField {profileId} view={activeView} />
                       <input type="hidden" name="id" value={book.id} />
@@ -1200,7 +1200,7 @@
                     <form
                       method="POST"
                       action="?/decide"
-                      use:enhance={enhanceDecision(`restore-${book.id}`, book.id, book.status)}
+                      {@attach enhance(enhanceDecision(`restore-${book.id}`, book.id, book.status))}
                     >
                       <ProfileField {profileId} view={activeView} />
                       <input type="hidden" name="id" value={book.id} />

@@ -223,6 +223,7 @@
 </script>
 
 <script lang="ts">
+	import { fromAction } from 'svelte/attachments';
 	import type { Snippet } from 'svelte';
 
 	let {
@@ -265,7 +266,7 @@
 	<dialog
 		in:modalIn|global
 		out:modalOut|global
-		use:attachModalDialog={{ onClose, closeOnBackdrop, restoreFocus, opener, fallback }}
+		{@attach fromAction(attachModalDialog, () => ({ onClose, closeOnBackdrop, restoreFocus, opener, fallback }))}
 		{id}
 		aria-label={ariaLabel}
 		aria-labelledby={ariaLabelledby}

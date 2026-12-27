@@ -124,7 +124,12 @@ async function buildReaderShellBundle(): Promise<{ js: string; css: string }> {
       }
       if (id === virtualFormsId) {
         return `
-          export function enhance(formElement) {
+          // Mirrors SvelteKit: an attachment factory, or the deprecated action form.
+          export function enhance(formOrSubmit, submit) {
+            if (typeof formOrSubmit === 'object') return enhanceForm(formOrSubmit, submit);
+            return (form) => enhanceForm(form, formOrSubmit).destroy;
+          }
+          function enhanceForm(formElement) {
             const onSubmit = (event) => event.preventDefault();
             formElement.addEventListener('submit', onSubmit);
             return { destroy() { formElement.removeEventListener('submit', onSubmit); } };

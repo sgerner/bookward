@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { fromAction } from 'svelte/attachments';
 	import { ArrowRight, RefreshCw } from '@lucide/svelte';
 	import { discoverSentinel } from '#lib/actions/discover-sentinel.js';
 	import InlineAlert from '#lib/components/InlineAlert.svelte';
@@ -69,13 +70,13 @@
 <div
 	bind:this={footerEl}
 	data-pagination-footer
-	use:discoverSentinel={{
+	{@attach fromAction(discoverSentinel, () => ({
 		enabled: observeEnabled,
 		loading,
 		error,
 		resetKey,
 		onIntersect: onLoadMore
-	}}
+	}))}
 	class="col-span-full flex flex-col items-center gap-2 pt-1"
 >
 	<InlineAlert message={error} />

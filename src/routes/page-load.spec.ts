@@ -297,7 +297,7 @@ describe("universal +page.ts view preloading and SSR form rendering", () => {
       "$app/navigation":
         "export async function refreshAll() {} export async function goto() {}",
       "$app/forms":
-        "export function enhance() { return { destroy() {} }; } export async function applyAction() {} export function deserialize(t) { return JSON.parse(t); }",
+        "export function enhance(form) { return typeof form === 'object' ? { destroy() {} } : () => {}; } export async function applyAction() {} export function deserialize(t) { return JSON.parse(t); }",
     };
 
     const shimPlugin: Plugin = {

@@ -173,9 +173,9 @@
 		onClear={() => clearFromRadio(resolveRadioTrigger())}
 	>
 		{#snippet item(rating, radio)}
-			{@const fillPercent = starFillPercent(rating, normalizedValue)}
-			{@const active = fillPercent === 100}
-			{@const partial = fillPercent > 0 && fillPercent < 100}
+			{const fillPercent = $derived(starFillPercent(rating, normalizedValue))}
+			{const active = $derived(fillPercent === 100)}
+			{const partial = $derived(fillPercent > 0 && fillPercent < 100)}
 			<button
 				type="button"
 				role="radio"

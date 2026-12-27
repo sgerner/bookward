@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { fromAction } from "svelte/attachments";
   import { ChevronDown, ExternalLink, Library } from "@lucide/svelte";
   import PopoverDialog from "#lib/components/PopoverDialog.svelte";
   import {
@@ -154,7 +155,7 @@
 </script>
 
 {#if links.length === 1}
-  {@const singleLink = links[0]}
+  {const singleLink = $derived(links[0])}
   <a
     href={singleLink.href}
     target="_blank"
@@ -193,7 +194,7 @@
     {/snippet}
     {#snippet children({ close, panelId: activePanelId })}
       <div
-        use:positionLookupMenu={{ open, panelId: activePanelId }}
+        {@attach fromAction(positionLookupMenu, () => ({ open, panelId: activePanelId }))}
         class="flex flex-col gap-0.5"
       >
         {#each links as link (link.id)}

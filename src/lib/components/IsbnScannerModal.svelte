@@ -378,8 +378,7 @@
 				autoplay
 				playsinline
 				muted
-				class="h-full w-full object-cover"
-				class:opacity-0={scannerState === 'error'}
+				class={['h-full w-full object-cover', { 'opacity-0': scannerState === 'error' }]}
 				aria-label="Camera viewfinder for ISBN barcode scanning"
 			></video>
 

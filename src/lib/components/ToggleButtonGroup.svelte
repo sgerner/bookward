@@ -10,6 +10,7 @@
 </script>
 
 <script lang="ts" generics="Value extends string | number | boolean = string | number | boolean">
+	import { fromAction } from 'svelte/attachments';
 	import { rovingFocus } from '#lib/actions/roving-focus.js';
 	import ChipToggle from './ChipToggle.svelte';
 
@@ -127,7 +128,7 @@
 	aria-labelledby={resolvedLabelledBy}
 	aria-describedby={describedBy}
 	class={className}
-	use:rovingFocus={{
+	{@attach fromAction(rovingFocus, () => ({
 		columns,
 		selectedIndex: enabledSelectedPos,
 		itemSelector: 'button[aria-pressed]:not(:disabled)',
@@ -141,11 +142,11 @@
 				}
 			: undefined,
 		onClear: clearable ? () => onClear?.() : undefined,
-	}}
+	}))}
 >
 	{#each options as option, index (option.value)}
-		{@const pressed = value === option.value}
-		{@const isDisabled = disabled || Boolean(option.disabled)}
+		{const pressed = $derived(value === option.value)}
+		{const isDisabled = $derived(disabled || Boolean(option.disabled))}
 		<ChipToggle
 			{pressed}
 			disabled={isDisabled}

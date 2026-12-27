@@ -693,7 +693,12 @@ async function buildTriagePageBundle(): Promise<{ js: string; css: string }> {
       }
       if (id === virtualFormsId) {
         return `
-          export function enhance(formElement, submit) {
+          // Mirrors SvelteKit: an attachment factory, or the deprecated action form.
+          export function enhance(formOrSubmit, submit) {
+            if (typeof formOrSubmit === 'object') return enhanceForm(formOrSubmit, submit);
+            return (form) => enhanceForm(form, formOrSubmit).destroy;
+          }
+          function enhanceForm(formElement, submit) {
             const onSubmit = async (event) => {
               event.preventDefault();
               if (typeof submit !== 'function') return;

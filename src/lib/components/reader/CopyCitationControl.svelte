@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { fromAction } from "svelte/attachments";
   import { Copy, Quote } from "@lucide/svelte";
   import PopoverDialog from "#lib/components/PopoverDialog.svelte";
   import {
@@ -200,7 +201,7 @@
   {/snippet}
   {#snippet children({ close, panelId: activePanelId })}
     <div
-      use:positionCitationMenu={{ open, panelId: activePanelId }}
+      {@attach fromAction(positionCitationMenu, () => ({ open, panelId: activePanelId }))}
       class="flex flex-col gap-0.5"
     >
       <div class="mb-0.5 border-b border-surface-200-800 px-2.5 py-1.5">

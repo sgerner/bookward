@@ -77,7 +77,12 @@ async function buildDiscoverContinuationBundle(): Promise<{ js: string; css: str
       }
       if (id === virtualFormsId) {
         return `
-          export function enhance(formElement, submitFn) {
+          // Mirrors SvelteKit: an attachment factory, or the deprecated action form.
+          export function enhance(formOrSubmit, submit) {
+            if (typeof formOrSubmit === 'object') return enhanceForm(formOrSubmit, submit);
+            return (form) => enhanceForm(form, formOrSubmit).destroy;
+          }
+          function enhanceForm(formElement, submitFn) {
             const onSubmit = async (event) => {
               if (typeof window.__handleEnhancedSubmit !== 'function') return;
               event.preventDefault();

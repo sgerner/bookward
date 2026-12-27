@@ -6852,10 +6852,10 @@
           >
             <div class="flex flex-col gap-4 xl:flex-row xl:items-center xl:justify-between">
               {#if goalProgress.hasGoal}
-                {@const activeGoalCount =
-                  (goalProgress.booksTarget !== null ? 1 : 0) +
+                {const activeGoalCount =
+                  $derived((goalProgress.booksTarget !== null ? 1 : 0) +
                   (goalProgress.pagesTarget !== null ? 1 : 0) +
-                  (goalProgress.hoursTarget !== null ? 1 : 0)}
+                  (goalProgress.hoursTarget !== null ? 1 : 0))}
                 <div
                   class={`grid min-w-0 flex-1 grid-cols-1 gap-4 ${activeGoalCount >= 3 ? "md:grid-cols-3" : activeGoalCount === 2 ? "md:grid-cols-2" : ""}`}
                 >
@@ -6984,7 +6984,7 @@
                   method="POST"
                   action="?/saveReadingGoal"
                   novalidate
-                  use:enhance={handleSaveGoalEnhance}
+                  {@attach enhance(handleSaveGoalEnhance)}
                   data-reading-goal-form
                   class={`flex min-w-0 flex-col gap-2 ${goalProgress.hasGoal ? "xl:border-l xl:border-surface-300-700/40 xl:pl-5" : "w-full"}`}
                 >
@@ -7144,7 +7144,7 @@
               </p>
               <div class="space-y-1">
                 {#each tasteSummary.ratingBands as band (band.key)}
-                  {@const active = readingHistoryRatingFilter === band.key}
+                  {const active = $derived(readingHistoryRatingFilter === band.key)}
                   <button
                     type="button"
                     aria-pressed={active}
@@ -7175,7 +7175,7 @@
               </p>
               <div class="space-y-1">
                 {#each tasteSummary.lengthBuckets as bucket (bucket.key)}
-                  {@const active = readingHistoryLengthFilter === bucket.key}
+                  {const active = $derived(readingHistoryLengthFilter === bucket.key)}
                   <button
                     type="button"
                     aria-pressed={active}
@@ -7207,7 +7207,7 @@
               {#if tasteSummary.topGenres.length > 0}
                 <div class="space-y-1">
                   {#each tasteSummary.topGenres as genre (genre.key)}
-                    {@const active = readingHistoryGenreFilter === genre.key}
+                    {const active = $derived(readingHistoryGenreFilter === genre.key)}
                     <button
                       type="button"
                       aria-pressed={active}
@@ -7246,7 +7246,7 @@
               {#if tasteSummary.moods.length > 0}
                 <div class="space-y-1">
                   {#each tasteSummary.moods as mood (mood.key)}
-                    {@const active = readingHistoryMoodFilters.includes(mood.key)}
+                    {const active = $derived(readingHistoryMoodFilters.includes(mood.key))}
                     <button
                       type="button"
                       aria-pressed={active}
@@ -7287,7 +7287,7 @@
               {#if tasteSummary.paces.some((bucket) => bucket.count > 0)}
                 <div class="space-y-1">
                   {#each tasteSummary.paces as bucket (bucket.key)}
-                    {@const active = readingHistoryPaceFilter === bucket.key}
+                    {const active = $derived(readingHistoryPaceFilter === bucket.key)}
                     <button
                       type="button"
                       aria-pressed={active}
@@ -7330,11 +7330,11 @@
               {#if tasteSummary.topAuthors.length > 0}
                 <div class="space-y-1">
                   {#each tasteSummary.topAuthors as author (author.key)}
-                    {@const active = readingHistoryAuthorFilter === author.key}
-                    {@const followed = isAuthorFollowed(author.name, followedAuthorKeySet)}
-                    {@const matchedFollowed = followedAuthors.find((entry) => entry.key === author.key) ?? followedAuthors.find((entry) => isAuthorFollowed(author.name, new Set([entry.key])))}
-                    {@const followPendingKey = `${followed ? "unfollow" : "follow"}-history-author-${author.key}`}
-                    {@const followPending = isPending?.(followPendingKey) ?? false}
+                    {const active = $derived(readingHistoryAuthorFilter === author.key)}
+                    {const followed = $derived(isAuthorFollowed(author.name, followedAuthorKeySet))}
+                    {const matchedFollowed = $derived(followedAuthors.find((entry) => entry.key === author.key) ?? followedAuthors.find((entry) => isAuthorFollowed(author.name, new Set([entry.key]))))}
+                    {const followPendingKey = $derived(`${followed ? "unfollow" : "follow"}-history-author-${author.key}`)}
+                    {const followPending = $derived(isPending?.(followPendingKey) ?? false)}
                     <div class="flex items-center gap-1.5">
                       <button
                         type="button"
@@ -7363,14 +7363,14 @@
                         method="POST"
                         action={followed ? "?/unfollowAuthor" : "?/followAuthor"}
                         class="shrink-0"
-                        use:enhance={setPending
+                        {@attach enhance(setPending
                           ? setPending(
                               followPendingKey,
                               followed
                                 ? optimisticUnfollowAuthor?.(matchedFollowed?.key ?? author.key)
                                 : optimisticFollowAuthor?.(author.name),
                             )
-                          : noopSubmit}
+                          : noopSubmit)}
                       >
                         <ProfileField {profileId} view={activeView} />
                         {#if followed}
@@ -7430,9 +7430,9 @@
               {#if tasteSummary.topRecommenders.length > 0}
                 <div class="space-y-1">
                   {#each tasteSummary.topRecommenders as recommender (recommender.key)}
-                    {@const active =
-                      readingHistoryRecommendedByFilter.trim().toLowerCase() ===
-                      recommender.key}
+                    {const active =
+                      $derived(readingHistoryRecommendedByFilter.trim().toLowerCase() ===
+                      recommender.key)}
                     <button
                       type="button"
                       aria-pressed={active}
@@ -7475,7 +7475,7 @@
               </p>
               <div class="space-y-1">
                 {#each allTimeTasteSummary.years as entry (entry.year)}
-                  {@const active = readingHistoryYearFilter === entry.year}
+                  {const active = $derived(readingHistoryYearFilter === entry.year)}
                   <button
                     type="button"
                     aria-pressed={active}
@@ -7499,7 +7499,7 @@
                   </button>
                 {/each}
                 {#if allTimeTasteSummary.undatedCount > 0}
-                  {@const active = readingHistoryYearFilter === "undated"}
+                  {const active = $derived(readingHistoryYearFilter === "undated")}
                   <button
                     type="button"
                     aria-pressed={active}
@@ -7711,13 +7711,13 @@
               class="mt-4 divide-y divide-surface-300-700/40 border-t border-surface-300-700/40"
             >
               {#each visibleStartedSeries as series (series.series_key)}
-                {@const active = readingHistorySeriesFilter === series.series_key}
-                {@const mutePendingKey = `mute-series-${series.series_key}`}
-                {@const mutePending = isPending ? isPending(mutePendingKey) : false}
-                {@const holdPendingKey = `hold-series-${series.series_key}`}
-                {@const holdPending = isPending ? isPending(holdPendingKey) : false}
-                {@const isEditingSeriesNote = editingSeriesNoteKey === series.series_key}
-                {@const isSavingSeriesNote = seriesNoteSavingKey === series.series_key}
+                {const active = $derived(readingHistorySeriesFilter === series.series_key)}
+                {const mutePendingKey = $derived(`mute-series-${series.series_key}`)}
+                {const mutePending = $derived(isPending ? isPending(mutePendingKey) : false)}
+                {const holdPendingKey = $derived(`hold-series-${series.series_key}`)}
+                {const holdPending = $derived(isPending ? isPending(holdPendingKey) : false)}
+                {const isEditingSeriesNote = $derived(editingSeriesNoteKey === series.series_key)}
+                {const isSavingSeriesNote = $derived(seriesNoteSavingKey === series.series_key)}
                 <div
                   data-started-series-row={series.series_key}
                   class={`flex flex-col gap-2.5 py-3 ${active ? "-mx-2 rounded-lg bg-primary-500/10 px-2" : ""}`}
@@ -7832,7 +7832,7 @@
                           method="POST"
                           action="?/releaseSeriesHold"
                           class="inline-flex"
-                          use:enhance={setPending(holdPendingKey)}
+                          {@attach enhance(setPending(holdPendingKey))}
                         >
                           <ProfileField profileId={profileId ?? undefined} view={activeView} />
                           <input type="hidden" name="key" value={series.series_key} />
@@ -7853,7 +7853,7 @@
                           method="POST"
                           action="?/holdSeries"
                           class="inline-flex"
-                          use:enhance={setPending(holdPendingKey)}
+                          {@attach enhance(setPending(holdPendingKey))}
                         >
                           <ProfileField profileId={profileId ?? undefined} view={activeView} />
                           <input type="hidden" name="series" value={series.display_name} />
@@ -7877,10 +7877,10 @@
                         method="POST"
                         action="?/muteSeries"
                         class="inline-flex"
-                        use:enhance={setPending(
+                        {@attach enhance(setPending(
                           mutePendingKey,
                           onOptimisticMuteSeries?.(series.display_name, series.author),
-                        )}
+                        ))}
                       >
                         <ProfileField profileId={profileId ?? undefined} view={activeView} />
                         <input type="hidden" name="series" value={series.display_name} />
@@ -8377,7 +8377,7 @@
           >
             <span class="text-xs font-medium text-surface-800-200">Moods:</span>
             {#each MOOD_OPTIONS as opt (opt.value)}
-              {@const active = readingHistoryMoodFilters.includes(opt.value)}
+              {const active = $derived(readingHistoryMoodFilters.includes(opt.value))}
               <button
                 type="button"
                 data-reading-history-mood-pill={opt.value}
@@ -8410,9 +8410,9 @@
               >
                 <span class="text-xs font-medium text-surface-700-300">Setting:</span>
                 {#each readingHistorySettingPlaceOptions as opt (opt.value)}
-                  {@const active =
-                    readingHistorySettingPlaceFilter.toLowerCase() ===
-                    opt.value.toLowerCase()}
+                  {const active =
+                    $derived(readingHistorySettingPlaceFilter.toLowerCase() ===
+                    opt.value.toLowerCase())}
                   <button
                     type="button"
                     data-reading-history-setting-place-pill={opt.value}
@@ -8438,9 +8438,9 @@
               >
                 <span class="text-xs font-medium text-surface-700-300">Era:</span>
                 {#each readingHistorySettingPeriodOptions as opt (opt.value)}
-                  {@const active =
-                    readingHistorySettingPeriodFilter.toLowerCase() ===
-                    opt.value.toLowerCase()}
+                  {const active =
+                    $derived(readingHistorySettingPeriodFilter.toLowerCase() ===
+                    opt.value.toLowerCase())}
                   <button
                     type="button"
                     data-reading-history-setting-period-pill={opt.value}
@@ -8591,8 +8591,8 @@
                   Any missing ({readingHistoryCompletenessSummary.incompleteCount})
                 </button>
                 {#each MISSING_METADATA_FIELD_OPTIONS as opt (opt.field)}
-                  {@const active = readingHistoryMissingFilter === opt.field}
-                  {@const count = readingHistoryCompletenessSummary.counts[opt.field]}
+                  {const active = $derived(readingHistoryMissingFilter === opt.field)}
+                  {const count = $derived(readingHistoryCompletenessSummary.counts[opt.field])}
                   <button
                     type="button"
                     data-reading-history-missing-pill={opt.field}
@@ -8705,7 +8705,7 @@
               All themes
             </button>
             {#each quoteThemeTags as entry (entry.tag)}
-              {@const isSelected = quotesSearchTag === entry.tag}
+              {const isSelected = $derived(quotesSearchTag === entry.tag)}
               <button
                 type="button"
                 data-quotes-theme-chip={entry.tag}
@@ -8720,12 +8720,12 @@
           </div>
         {/if}
         {#if resurfacedQuote && resurfacedQuoteTotal > 0}
-          {@const rediscoverLocBadge = formatQuoteLocationBadge(
+          {const rediscoverLocBadge = $derived(formatQuoteLocationBadge(
             resurfacedQuote.location_type,
             resurfacedQuote.location_value,
-          )}
-          {@const isCaughtUp = resurfacedQuoteDueCount === 0 && !resurfacedQuoteIsDue}
-          {@const showQuoteContent = !isCaughtUp || previewUpcomingQuote}
+          ))}
+          {const isCaughtUp = $derived(resurfacedQuoteDueCount === 0 && !resurfacedQuoteIsDue)}
+          {const showQuoteContent = $derived(!isCaughtUp || previewUpcomingQuote)}
           <article
             data-rediscover-quote-card={resurfacedQuote.id}
             aria-labelledby="rediscover-quote-heading"
@@ -9020,7 +9020,7 @@
             { value: "mastered" as const, label: "Mastered" },
             { value: "archived" as const, label: "Archived" },
           ] as option (option.value)}
-            {@const isSelected = quotesSearchReviewState === option.value}
+            {const isSelected = $derived(quotesSearchReviewState === option.value)}
             <button
               type="button"
               data-quotes-review-state-chip={option.value}
@@ -9111,9 +9111,9 @@
             {:else}
               <div class="divide-y divide-surface-300-700/50 rounded-container bg-surface-500/10">
                 {#each quotesSearchResults as match (match.id)}
-                  {@const locBadge = formatQuoteLocationBadge(match.location_type, match.location_value)}
-                  {@const matchReviewState = match.review_state ?? "active"}
-                  {@const isRetiredMatch = matchReviewState === "mastered" || matchReviewState === "archived"}
+                  {const locBadge = $derived(formatQuoteLocationBadge(match.location_type, match.location_value))}
+                  {const matchReviewState = $derived(match.review_state ?? "active")}
+                  {const isRetiredMatch = $derived(matchReviewState === "mastered" || matchReviewState === "archived")}
                   <div
                     data-quote-search-result={match.id}
                     class="flex flex-col gap-2 px-3 py-2.5 sm:flex-row sm:items-start sm:justify-between"
@@ -9293,8 +9293,8 @@
             {/if}
           </div>
         {:else if (quotesImportState === "ready" || quotesImportState === "committing") && quotesImportPreview}
-          {@const preview = quotesImportPreview}
-          {@const canCommit = preview.ready_to_import > 0 || preview.notes_merged > 0}
+          {const preview = $derived(quotesImportPreview)}
+          {const canCommit = $derived(preview.ready_to_import > 0 || preview.notes_merged > 0)}
           <div
             data-quotes-import-preview
             class="mt-3 space-y-3 rounded-container bg-surface-500/10 p-3"
@@ -9346,7 +9346,7 @@
                 class="max-h-56 divide-y divide-surface-300-700/50 overflow-y-auto rounded-container bg-surface-500/10"
               >
                 {#each preview.items as item, index (`${item.read_id}-${index}`)}
-                  {@const locBadge = formatQuoteLocationBadge(item.location_type, item.location_value)}
+                  {const locBadge = $derived(formatQuoteLocationBadge(item.location_type, item.location_value))}
                   <div class="space-y-1 px-3 py-2 text-xs">
                     <div class="flex flex-wrap items-center justify-between gap-1.5">
                       <span class="font-semibold text-surface-900-100">
@@ -9824,39 +9824,39 @@
     {/if}
     <div class="grid min-w-0 gap-3 sm:gap-4 lg:grid-cols-2">
       {#each visibleReadingHistory as item (item.id)}
-        {@const contributors = formatReadContributors(item.author, item.additional_authors)}
-        {@const savedReview = item.review ?? ""}
-        {@const reviewDraft = readReviewDrafts[item.id] ?? savedReview}
-        {@const reviewPending = pendingReadReviewIds.has(item.id)}
-        {@const reviewUnchanged = normalizeReadReview(reviewDraft) === savedReview}
-        {@const savedReadCwNote = normalizeContentWarningsNote(item.content_warnings) ?? ""}
-        {@const readCwDraft = Object.prototype.hasOwnProperty.call(readContentWarningsDrafts, item.id) ? readContentWarningsDrafts[item.id] : savedReadCwNote}
-        {@const readCwPending = pendingReadContentWarningsIds.has(item.id)}
-        {@const readCwUnchanged = (normalizeContentWarningsNote(readCwDraft) ?? "") === savedReadCwNote}
-        {@const excluded = Boolean(item.exclude_from_recommendations)}
-        {@const excludePending = pendingExclusionIds.has(item.id)}
-        {@const readTags = item.tags ?? []}
-        {@const readTagsEditorOpen = openReadTagsIds.has(item.id)}
-        {@const readTagInputValue = readTagInputs[item.id] ?? ""}
-        {@const readTagsPending = pendingReadTagsIds.has(item.id)}
-        {@const readTagError = readTagErrors[item.id]}
-        {@const itemCompletions = getItemCompletions(item)}
-        {@const readHistoryOpen = openReadHistoryIds.has(item.id)}
-        {@const itemQuotes = getItemQuotes(item)}
-        {@const itemQuoteCount = getItemQuoteCount(item)}
-        {@const bookQuotesOpen = openBookQuotesIds.has(item.id)}
-        {@const quotePending = pendingQuoteReadIds.has(item.id)}
-        {@const newQuoteFormOpen = openNewQuoteIds.has(item.id)}
-        {@const newQuoteDraft = newQuoteDrafts[item.id]}
-        {@const editingQuote = editingQuoteByReadId[item.id]}
-        {@const newReadthroughOpen = openNewReadthroughIds.has(item.id)}
-        {@const newReadthroughDraft = newReadthroughDrafts[item.id] ?? { read_at: "", rating: null, review: "" }}
-        {@const editingCompletion = editingCompletionByReadId[item.id]}
-        {@const completionPending = pendingCompletionReadIds.has(item.id)}
-        {@const readOwned = Boolean(item.owned)}
-        {@const readFormat = normalizeBookFormat(item.book_format) ?? ""}
-        {@const readMetaPending = pendingReadMetadataIds.has(item.id)}
-        {@const readMetaError = readMetadataErrors[item.id] ?? ""}
+        {const contributors = $derived(formatReadContributors(item.author, item.additional_authors))}
+        {const savedReview = $derived(item.review ?? "")}
+        {const reviewDraft = $derived(readReviewDrafts[item.id] ?? savedReview)}
+        {const reviewPending = $derived(pendingReadReviewIds.has(item.id))}
+        {const reviewUnchanged = $derived(normalizeReadReview(reviewDraft) === savedReview)}
+        {const savedReadCwNote = $derived(normalizeContentWarningsNote(item.content_warnings) ?? "")}
+        {const readCwDraft = $derived(Object.prototype.hasOwnProperty.call(readContentWarningsDrafts, item.id) ? readContentWarningsDrafts[item.id] : savedReadCwNote)}
+        {const readCwPending = $derived(pendingReadContentWarningsIds.has(item.id))}
+        {const readCwUnchanged = $derived((normalizeContentWarningsNote(readCwDraft) ?? "") === savedReadCwNote)}
+        {const excluded = $derived(Boolean(item.exclude_from_recommendations))}
+        {const excludePending = $derived(pendingExclusionIds.has(item.id))}
+        {const readTags = $derived(item.tags ?? [])}
+        {const readTagsEditorOpen = $derived(openReadTagsIds.has(item.id))}
+        {const readTagInputValue = $derived(readTagInputs[item.id] ?? "")}
+        {const readTagsPending = $derived(pendingReadTagsIds.has(item.id))}
+        {const readTagError = $derived(readTagErrors[item.id])}
+        {const itemCompletions = $derived(getItemCompletions(item))}
+        {const readHistoryOpen = $derived(openReadHistoryIds.has(item.id))}
+        {const itemQuotes = $derived(getItemQuotes(item))}
+        {const itemQuoteCount = $derived(getItemQuoteCount(item))}
+        {const bookQuotesOpen = $derived(openBookQuotesIds.has(item.id))}
+        {const quotePending = $derived(pendingQuoteReadIds.has(item.id))}
+        {const newQuoteFormOpen = $derived(openNewQuoteIds.has(item.id))}
+        {const newQuoteDraft = $derived(newQuoteDrafts[item.id])}
+        {const editingQuote = $derived(editingQuoteByReadId[item.id])}
+        {const newReadthroughOpen = $derived(openNewReadthroughIds.has(item.id))}
+        {const newReadthroughDraft = $derived(newReadthroughDrafts[item.id] ?? { read_at: "", rating: null, review: "" })}
+        {const editingCompletion = $derived(editingCompletionByReadId[item.id])}
+        {const completionPending = $derived(pendingCompletionReadIds.has(item.id))}
+        {const readOwned = $derived(Boolean(item.owned))}
+        {const readFormat = $derived(normalizeBookFormat(item.book_format) ?? "")}
+        {const readMetaPending = $derived(pendingReadMetadataIds.has(item.id))}
+        {const readMetaError = $derived(readMetadataErrors[item.id] ?? "")}
         <article data-read-card={item.id} class="relative isolate card group grid h-full min-w-0 grid-cols-1 overflow-hidden bg-surface-50-950/60 shadow-lg shadow-primary-500/5 sm:grid-cols-[10rem_minmax(0,1fr)]">
           <BookCoverTrigger
             title={item.title}
@@ -9935,7 +9935,7 @@
             </div>
               <p class="text-xs text-surface-700-300">Bookward score <span class="font-semibold text-surface-950-50">{item.algorithm_score === null ? isReadingHistoryItemScorePending(item) ? "Calculating…" : "Unavailable" : `${item.algorithm_score.toFixed(1)} / 100`}</span></p>
           {#if normalizeContentWarningsNote(item.content_warnings)}
-            {@const savedReadCw = normalizeContentWarningsNote(item.content_warnings)}
+            {const savedReadCw = $derived(normalizeContentWarningsNote(item.content_warnings))}
             <details
               data-read-content-warning-badge={item.id}
               class="group/rcw rounded-container bg-warning-500/10 px-3 py-1.5 text-xs text-surface-900-100"
@@ -10010,7 +10010,7 @@
               {/if}
             </div>
             {#if detailsReadId === item.id && BookDetailsModalComponent}
-              {@const BookDetailsModal = BookDetailsModalComponent}
+              {const BookDetailsModal = $derived(BookDetailsModalComponent)}
               <BookDetailsModal
                 bookId={item.id}
                 title={item.title}
@@ -10038,16 +10038,16 @@
                 </p>
               {/if}
               {#if normalizeSettingFacets(item.setting_places).length > 0 || normalizeSettingFacets(item.setting_periods).length > 0}
-                {@const readSettingPlaces = normalizeSettingFacets(item.setting_places)}
-                {@const readSettingPeriods = normalizeSettingFacets(item.setting_periods)}
+                {const readSettingPlaces = $derived(normalizeSettingFacets(item.setting_places))}
+                {const readSettingPeriods = $derived(normalizeSettingFacets(item.setting_periods))}
                 <div
                   class="mt-1.5 flex flex-wrap items-center gap-1"
                   data-read-setting-facets={item.id}
                 >
                   {#each readSettingPlaces as place (place)}
-                    {@const placeActive =
-                      readingHistorySettingPlaceFilter.toLowerCase() ===
-                      place.toLowerCase()}
+                    {const placeActive =
+                      $derived(readingHistorySettingPlaceFilter.toLowerCase() ===
+                      place.toLowerCase())}
                     <button
                       type="button"
                       data-read-setting-place-badge={item.id}
@@ -10064,9 +10064,9 @@
                     </button>
                   {/each}
                   {#each readSettingPeriods as period (period)}
-                    {@const periodActive =
-                      readingHistorySettingPeriodFilter.toLowerCase() ===
-                      period.toLowerCase()}
+                    {const periodActive =
+                      $derived(readingHistorySettingPeriodFilter.toLowerCase() ===
+                      period.toLowerCase())}
                     <button
                       type="button"
                       data-read-setting-period-badge={item.id}
@@ -10802,7 +10802,7 @@
                   </div>
                   <div class="divide-y divide-surface-300-700/50">
                     {#each itemCompletions as completion, compIndex (completion.id || `fallback-${item.id}-${compIndex}`)}
-                      {@const isEditingThis = editingCompletion?.id === completion.id && completion.id > 0}
+                      {const isEditingThis = $derived(editingCompletion?.id === completion.id && completion.id > 0)}
                       <div
                         data-completion-entry={completion.id || `fallback-${compIndex}`}
                         class="px-3 py-2.5"
@@ -10883,7 +10883,7 @@
                                 class="flex items-center gap-0.5"
                               >
                                 {#each [1, 2, 3, 4, 5] as star (star)}
-                                  {@const selected = (editingCompletion.rating ?? 0) >= star}
+                                  {const selected = $derived((editingCompletion.rating ?? 0) >= star)}
                                   <button
                                     type="button"
                                     disabled={completionPending}
@@ -11086,7 +11086,7 @@
                           class="flex items-center gap-0.5"
                         >
                           {#each [1, 2, 3, 4, 5] as star (star)}
-                            {@const selected = (newReadthroughDraft.rating ?? 0) >= star}
+                            {const selected = $derived((newReadthroughDraft.rating ?? 0) >= star)}
                             <button
                               type="button"
                               disabled={completionPending}
@@ -11217,9 +11217,9 @@
                   {#if itemQuotes.length > 0}
                     <div class="divide-y divide-surface-300-700/50">
                       {#each itemQuotes as quote (quote.id)}
-                        {@const isEditingQuote = editingQuote?.id === quote.id}
-                        {@const locBadge = formatQuoteLocationBadge(quote.location_type, quote.location_value)}
-                        {@const quoteDate = formatQuoteTimestamp(quote.created_at)}
+                        {const isEditingQuote = $derived(editingQuote?.id === quote.id)}
+                        {const locBadge = $derived(formatQuoteLocationBadge(quote.location_type, quote.location_value))}
+                        {const quoteDate = $derived(formatQuoteTimestamp(quote.created_at))}
                         <div
                           data-book-quote-entry={quote.id}
                           class="px-3 py-2.5"

@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { fromAction } from 'svelte/attachments';
 	import type { ActionData, PageData } from './$types';
 	import { ArrowRight, BookOpen, Check, KeyRound, RefreshCw, Sparkles } from '@lucide/svelte';
 	import FormField from '#lib/components/FormField.svelte';
@@ -121,7 +122,7 @@
 					<p id="setup-description" class="mt-3 text-base leading-7 text-surface-700-300">
 						Choose a username and password for the first administrator. Setup closes as soon as this account is created.
 					</p>
-					<form class="mt-8 grid gap-5" method="POST" action="?/setup" use:enhanceValidatedForm={loginEnhanceOptions} aria-describedby="setup-description">
+					<form class="mt-8 grid gap-5" method="POST" action="?/setup" {@attach fromAction(enhanceValidatedForm, () => loginEnhanceOptions)} aria-describedby="setup-description">
 						<FormField
 							id="setup-username"
 							label="Username"
@@ -220,7 +221,7 @@
 							class={`mt-5 border ${data.error_tone === 'warning' ? 'border-warning-500/30' : 'border-error-500/30'} leading-6`}
 						/>
 					{/if}
-					<form class="mt-8 grid gap-5" method="POST" action={loginAction} use:enhanceValidatedForm={loginEnhanceOptions}>
+					<form class="mt-8 grid gap-5" method="POST" action={loginAction} {@attach fromAction(enhanceValidatedForm, () => loginEnhanceOptions)}>
 						<input type="hidden" name="next" value={data.next} />
 						{#if loginBanner}
 							{#if loginRateLimited}
