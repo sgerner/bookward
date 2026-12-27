@@ -129,13 +129,6 @@
     let observer: ResizeObserver | null = null;
     let listening = false;
 
-    const clearInlinePosition = (panelEl: HTMLElement | null) => {
-      if (!panelEl) return;
-      panelEl.style.removeProperty("left");
-      panelEl.style.removeProperty("top");
-      panelEl.style.removeProperty("max-height");
-    };
-
     const syncPosition = () => {
       if (!current.open || typeof window === "undefined") return;
       const panelEl =
@@ -233,10 +226,6 @@
       window.removeEventListener("scroll", syncPosition, true);
       observer?.disconnect();
       observer = null;
-      const panelEl =
-        (document.getElementById(current.panelId) as HTMLElement | null) ??
-        node.closest<HTMLElement>('[role="dialog"]');
-      clearInlinePosition(panelEl);
     };
 
     if (current.open) startListening();

@@ -71,6 +71,9 @@
 
 <script lang="ts">
 	import { tick, type Snippet } from 'svelte';
+	import { cubicOut } from 'svelte/easing';
+	import { Tween } from 'svelte/motion';
+	import { motionDuration } from '#lib/motion.js';
 
 	const FOCUSABLE_SELECTOR = [
 		'a[href]',
@@ -123,6 +126,18 @@
 	let triggerButton = $state<HTMLButtonElement | null>(null);
 	let panelEl = $state<HTMLDivElement | null>(null);
 	let pointerDownInside = false;
+
+	// The panel stays mounted while closed, so a tween fades it instead of `transition:`.
+	const progress = new Tween(open ? 1 : 0, { easing: cubicOut });
+	const visible = $derived(open || progress.current > 0);
+
+	$effect.pre(() => {
+		void progress.set(open ? 1 : 0, { duration: motionDuration(open ? 180 : 130) });
+	});
+
+	$effect(() => {
+		if (visible && topLayer && panelEl) return syncPopoverTopLayer(panelEl, rootEl);
+	});
 
 	function containsNode(node: Node): boolean {
 		return Boolean(rootEl?.contains(node) || panelEl?.contains(node));
@@ -194,9 +209,6 @@
 	$effect(() => {
 		if (!open || typeof window === 'undefined') return;
 
-		const cleanupTopLayer =
-			topLayer && panelEl ? syncPopoverTopLayer(panelEl, rootEl) : undefined;
-
 		const onKeydown = (event: KeyboardEvent) => {
 			if (
 				event.key !== 'Escape' ||
@@ -233,7 +245,6 @@
 		return () => {
 			window.removeEventListener('keydown', onKeydown);
 			document.removeEventListener('pointerdown', onPointerDown, true);
-			cleanupTopLayer?.();
 		};
 	});
 </script>
@@ -267,7 +278,10 @@
 		aria-label={dialogLabel}
 		aria-labelledby={dialogLabelledby}
 		tabindex="-1"
-		hidden={!open}
+		hidden={!visible}
+		inert={!open}
+		style:opacity={progress.current < 1 ? progress.current : undefined}
+		style:transform={progress.current < 1 ? `translateY(${(1 - progress.current) * -8}px)` : undefined}
 		onfocusout={handlePanelFocusOut}
 		class={`popover-panel ${panelClass}`.trim()}
 	>
@@ -278,21 +292,5 @@
 <style>
 	.popover-panel[hidden] {
 		display: none;
-	}
-
-	.popover-panel {
-		transition: opacity 150ms ease;
-	}
-
-	@starting-style {
-		.popover-panel:not([hidden]) {
-			opacity: 0;
-		}
-	}
-
-	@media (prefers-reduced-motion: reduce) {
-		.popover-panel {
-			transition: none;
-		}
 	}
 </style>
