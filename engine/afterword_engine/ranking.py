@@ -426,6 +426,8 @@ def _personal_confidence(
     points: float,
     rated: int,
     known_author: bool,
+    *,
+    positive_share: float = 0.5,
 ) -> float:
     """Recover some direct preference evidence when only the text is sparse."""
     gap = max(0.0, (identity_confidence or 0.0) - text_confidence)
@@ -433,7 +435,7 @@ def _personal_confidence(
     if points > 0:
         # A page of weak positive matches should not crowd out alternatives.
         # The neighborhood also rewards familiar authors in a large library.
-        support *= 0.5
+        support *= positive_share
         if known_author:
             support *= max(0.5, 1.0 - rated / _KERNEL_FULL_HISTORY)
     return text_confidence + support * gap
@@ -680,6 +682,7 @@ def rank_candidates_with_profile(
     reader_interests: bool = False,
     calibrated_topics: bool = False,
     min_personal_ratings: int | None = None,
+    short_semantic_history: bool = False,
     exclude_store_labels: bool = False,
     replay_reference_signals: bool = False,
     skip_missing_vectors: bool = False,
@@ -1167,6 +1170,30 @@ def rank_candidates_with_profile(
                     confidence = max(confidence, _catalog_identity_confidence(candidate) or 0.0)
                 reference_points = float(reference_signal["points"]) * confidence
                 score += reference_points
+            if (
+                short_semantic_history and read_profile.semantic_interests and words is None
+                and not has_work and rating_preferences and read_profile.preferences is not None
+                and 6 <= n_eff < 25
+            ):
+                # Preserve the effect of a well-identified book on a short history.
+                # Fade out by 25 ratings as familiar authors become more common.
+                identity = _catalog_identity_confidence(candidate) or 0.0
+                fade = min(1.0, (25 - n_eff) / 10)
+                direct = preference_points + float((interest_signal or {}).get("points", 0.0))
+                recovered = _personal_confidence(
+                    metadata_confidence, identity, direct, n_eff, bool(author_indices), positive_share=0.75,
+                )
+                preference_confidence = metadata_confidence + fade * (recovered - metadata_confidence)
+                score += (preference_confidence - metadata_confidence) * direct
+                confirmation = read_profile.preferences.semantic_confirmation(
+                    candidate.get("title"), rating_values, author_indices, excluded_indices,
+                    stronger_dislike=negative_max > actual_positive_max,
+                )
+                # Only the author fallback can be present. Preserve its six-point ceiling.
+                prior = min(6.0, max(-6.0, 1.5 * reference_points)) - reference_points
+                support = identity * min(1.0, n_eff / 10) * fade
+                score += support * min(4.0, max(-4.0, confirmation + prior))
+                reference_points += support * prior
             # Do not count a second population average for a work that
             # already has its own community estimate.
             catalog_points, catalog_reason = 0.0, ""
@@ -1395,6 +1422,7 @@ def rank_candidates(
     reader_interests: bool = False,
     calibrated_topics: bool = False,
     min_personal_ratings: int | None = None,
+    short_semantic_history: bool = False,
     read_profile: ReadProfile | None = None,
     exact_words: bool | None = None,
     semantic_interests: bool | None = None,
@@ -1490,6 +1518,7 @@ def rank_candidates(
         reader_interests=reader_interests,
         calibrated_topics=calibrated_topics,
         min_personal_ratings=min_personal_ratings,
+        short_semantic_history=short_semantic_history,
         skip_missing_vectors=skip_missing_vectors,
         era_fit=era_fit,
     )

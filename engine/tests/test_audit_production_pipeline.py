@@ -120,7 +120,7 @@ def test_current_rank_uses_embedding_provenance_and_optional_references(monkeypa
     seen = {}
     monkeypatch.setattr(audit, "rank_candidates", lambda *args, **kwargs: seen.update(kwargs) or [])
     context = audit._current_scoring_context({}, "local", "hashing-768")
-    assert context["policy"] == "v8" and context["policy_source"] == "current_policy_assumed"
+    assert context["policy"] == "v9" and context["policy_source"] == "current_policy_assumed"
     audit._rank_recomputed("current", reads=[], read_vectors=[], candidate_rows=[], candidate_vectors=[], context=context)
     assert seen["exact_words"] is True and seen["semantic_interests"] is False
     assert seen["calibrated_topics"] is True
@@ -236,7 +236,7 @@ def test_judgment_audit_uses_snapshot_model_and_discloses_missing_stages(tmp_pat
     (tmp_path / "judgments-original-private.json").write_text(json.dumps({"judgments": [{"blind_id": "a", "judgment": "interested"}]}))
     report = judgments.run(snapshot_path, tmp_path)
     assert report["protocol"] == "current-policy-base-only-v2"
-    assert report["scoring_context"]["policy"] == "v8"
+    assert report["scoring_context"]["policy"] == "v9"
     assert report["scoring_context"]["embedding_model"] == "hashing-768"
     assert report["scoring_context"]["llm_inputs"] == "unknown_or_not_captured"
     assert any("fatigue" in text for text in report["limitations"])

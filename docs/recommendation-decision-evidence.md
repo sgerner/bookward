@@ -30,7 +30,14 @@ candidate's serving-time embedding document still matches the original scorer
 input. A later description or genre edit can make inputs stale while the archived
 batch still reproduces the historical score.
 
-The current policy `rank-candidates-personal-confidence-v8` gives
+The current policy `rank-candidates-short-semantic-history-v9` uses
+[additional title and author evidence](semantic-transfer-results.md)
+only for FastEmbed with `BAAI/bge-small-en-v1.5` and 6–24 distinct
+rated works. Replay uses the recorded embedding target and archived
+evidence. The policy marker prevents this change from affecting older
+batches. Use `--policy v9` to compare with v8 after verifying replay.
+
+The earlier policy `rank-candidates-personal-confidence-v8` gives
 [direct rating evidence](sparse-catalog-study.md) more weight when
 the identity of a book is stronger than its description. Replay uses
 the archived local exact-word flags, identity confidence, metadata and

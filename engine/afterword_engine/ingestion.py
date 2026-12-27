@@ -12895,8 +12895,9 @@ async def enrich_book_metadata(items, *, feed_url: str | Iterable[str] = ""):
                     **resolve_kwargs,
                 )
                 enriched = {**item, "cover_url": metadata["cover_url"]}
-                if item.get("_rating_provider"):
-                    enriched["_catalog_rating"] = metadata.get("_catalog_rating")
+                enriched.pop("_catalog_rating", None)
+                if item.get("_rating_provider") and "_catalog_rating" in metadata:
+                    enriched["_catalog_rating"] = metadata["_catalog_rating"]
                 resolved_title = _clean_text(
                     metadata.get("resolved_title") or metadata.get("catalog_title") or "",
                     500,
@@ -13982,9 +13983,12 @@ def _persist_missing_candidate_metadata(
     with transaction() as con:
         for previous, item in zip(candidates, enriched):
             snapshot = item.get("_catalog_rating")
+            # Only an explicit null from the verified record can retire a
+            # rating. On an outage or unrelated result there is no key.
+            clearing = "_catalog_rating" in item and snapshot is None
             projection = {"title": previous["title"], "author": previous["author"]}
             attach_catalog_rating(projection, {
-                "_catalog_rating": snapshot,
+                "_catalog_rating": previous.get("_existing_catalog_rating") if clearing else snapshot,
                 "quality_status": "accepted",
                 "catalog_confidence": 1,
                 "quality_provider": previous.get("_rating_provider"),

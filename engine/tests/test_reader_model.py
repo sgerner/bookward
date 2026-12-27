@@ -7,7 +7,7 @@ import sys
 import numpy as np
 import pytest
 
-from afterword_engine import book_reference, open_catalog, reader_model
+from afterword_engine import book_reference, open_catalog, reader_model, scoring
 from afterword_engine.book_reference import ReaderProjection, load_book_reference
 from afterword_engine.config import settings
 from afterword_engine.database import connect, initialize, transaction
@@ -16,7 +16,7 @@ from afterword_engine.ranking import rank_candidates
 from afterword_engine.reader_model import CalibratedReader, load_reader_model
 from afterword_engine.scoring import score_all, score_single_book
 from afterword_engine.scoring_evidence import (
-    V5_SCORING_POLICY_VERSION, V8_SCORING_POLICY_VERSION, load_scoring_batch, replay_scoring_batch,
+    V5_SCORING_POLICY_VERSION, V9_SCORING_POLICY_VERSION, load_scoring_batch, replay_scoring_batch,
 )
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
@@ -154,7 +154,8 @@ def test_projection_rejects_author_indices_and_scales_with_support():
         model.features(np.array([len(ref.books)]))
 
 
-def test_current_replay_restores_v5_without_reloading_the_public_bundles(monkeypatch):
+@pytest.mark.parametrize("semantic", [False, True])
+def test_current_replay_restores_v5_without_reloading_the_public_bundles(monkeypatch, semantic):
     initialize()
     h = _history()
     query = _query()
@@ -170,19 +171,36 @@ def test_current_replay_restores_v5_without_reloading_the_public_bundles(monkeyp
             (query["title"], query["author"], source_id),
         )
         con.execute("UPDATE candidate_quality SET quality_status='accepted',quality_score=1")
-    embedder = LocalHashingEmbedder()
+    class SemanticTestEmbedder:
+        name = "fastembed"
+        model = "BAAI/bge-small-en-v1.5"
+
+        async def embed(self, texts):
+            return await LocalHashingEmbedder().embed(texts)
+
+    embedder = SemanticTestEmbedder() if semantic else LocalHashingEmbedder()
+    ranked_calls = []
+    original_rank = scoring.rank_candidates_with_profile
+
+    def record_rank(*args, **kwargs):
+        ranked_calls.append(kwargs)
+        return original_rank(*args, **kwargs)
+
+    monkeypatch.setattr(scoring, "rank_candidates_with_profile", record_rank)
     assert asyncio.run(score_all(embedder=embedder)) == 1
     with connect() as con:
         row = con.execute("SELECT score,score_batch_id FROM candidates").fetchone()
         batch = load_scoring_batch(con, row["score_batch_id"])
     assert batch["capture_status"] == "complete"
     decision = batch["decision"]
-    assert decision["policy"]["version"] == V8_SCORING_POLICY_VERSION
+    assert decision["policy"]["version"] == V9_SCORING_POLICY_VERSION
     assert decision["policy"]["reader_model_sha256"] == reader_model.MODEL_SHA256
     check = asyncio.run(score_single_book(
         title=query["title"], author=query["author"], enrich=False, embedder=embedder,
     ))
     assert check["score"] == row["score"]
+    assert len(ranked_calls) == 2
+    assert all(call["short_semantic_history"] is semantic for call in ranked_calls)
     q = decision["candidate_inputs"][0]
     vectors = {
         (r["entity_type"], r["entity_id"]): np.frombuffer(r["vector_bytes"], dtype="<f4")
@@ -191,7 +209,8 @@ def test_current_replay_restores_v5_without_reloading_the_public_bundles(monkeyp
     before = rank_candidates(
         decision["rated_read_inputs"],
         [vectors["read", r["id"]] for r in decision["rated_read_inputs"]],
-        [q], [vectors["candidate", q["id"]]], exact_words=True, book_reference=load_book_reference(),
+        [q], [vectors["candidate", q["id"]]], semantic_interests=semantic, exact_words=not semantic,
+        book_reference=load_book_reference(),
     )[0]
     for module, name in [(book_reference, "load_book_reference"), (reader_model, "load_reader_model"),
                          (open_catalog, "load_open_catalog")]:

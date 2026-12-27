@@ -38,7 +38,7 @@ from . import google_books_access, source_fetch_state
 from .book_reference import configured_book_reference
 from .open_catalog import configured_open_catalog
 from .reader_model import configured_reader_model
-from .lexical import document, uses_local_words
+from .lexical import document, uses_local_words, uses_short_semantic_model, vectors_use_short_semantic_model
 from .similar_books import adjust_for_fit, local_similarities
 from .rating_picks import PICK_LIMIT, rating_picks
 from .config import settings
@@ -16267,6 +16267,8 @@ def _rank_and_format_reading_history_scores(
     read_profile: ReadProfile,
     virtual_candidates: list[dict[str, Any]],
     candidate_vectors: Sequence[Sequence[float]],
+    *,
+    short_semantic_history: bool = False,
 ) -> list[dict[str, Any]]:
     ranked = rank_candidates_with_profile(
         read_profile,
@@ -16279,6 +16281,7 @@ def _rank_and_format_reading_history_scores(
         reader_interests=True,
         calibrated_topics=read_profile.uses_local_topics,
         min_personal_ratings=LOCAL_CONFIDENCE_MIN_RATINGS if read_profile.uses_local_topics else None,
+        short_semantic_history=short_semantic_history,
     )
     ranked_by_id = {int(item["id"]): item for item in ranked}
     return [
@@ -16366,6 +16369,10 @@ async def reading_history_scores(
                 read_profile,
                 virtual_candidates,
                 candidate_vectors,
+                short_semantic_history=(
+                    uses_short_semantic_model(embedder.name, embedder.model)
+                    and vectors_use_short_semantic_model(candidate_vectors)
+                ),
             )
         except RestoreEpochError:
             raise

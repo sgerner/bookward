@@ -29,12 +29,7 @@ def parse_catalog_rating(average: object, count: object) -> tuple[float, int] | 
     return None
 
 
-def rating_snapshot(title: str, author: str, audit: Mapping[str, Any]) -> str | None:
-    """Bind one validated aggregate to the accepted primary provider and work."""
-    pair = parse_catalog_rating(audit.get("rating_average"), audit.get("rating_count"))
-    if not settings.community_ratings_enabled or pair is None:
-        return None
-    average, count = pair
+def _rating_binding(title: str, author: str, audit: Mapping[str, Any]) -> tuple[str, str, str] | None:
     provider, provider_id = audit.get("provider"), audit.get("provider_id")
     if (
         not isinstance(provider, str) or provider not in _PROVIDERS or not isinstance(provider_id, str)
@@ -58,10 +53,53 @@ def rating_snapshot(title: str, author: str, audit: Mapping[str, Any]) -> str | 
         audit.get("catalog_title"), audit.get("catalog_author")
     ):
         return None
+    return provider, provider_id, identity
+
+
+def _snapshot(binding: tuple[str, str, str], pair: tuple[float, int] | None) -> str | None:
+    if pair is None:
+        return None
+    provider, provider_id, identity = binding
+    average, count = pair
     return json.dumps({
         "identity": identity, "provider": provider, "provider_id": provider_id,
         "average": round(average, 4), "count": count,
     }, ensure_ascii=False, separators=(",", ":"))
+
+
+def rating_snapshot(title: str, author: str, audit: Mapping[str, Any]) -> str | None:
+    """Bind one validated aggregate to the accepted primary provider and work."""
+    if settings.community_ratings_enabled and (binding := _rating_binding(title, author, audit)):
+        return _snapshot(binding, parse_catalog_rating(audit.get("rating_average"), audit.get("rating_count")))
+    return None
+
+
+def matched_ratings(records: list[dict[str, object]]) -> dict[tuple[str, str, str], str | None]:
+    """Index the records that passed metadata lookup guards, for the lifetime of the batch.
+
+    A missing key means the record was not checked. A present null value
+    means that exact record no longer has a usable aggregate.
+    """
+    results: dict[tuple[str, str, str], str | None] = {}
+    if not settings.community_ratings_enabled:
+        return results
+    for record in records:
+        average, count = record.get("rating_average"), record.get("rating_count")
+        pair = parse_catalog_rating(average, count)
+        # We explicitly request both rating fields from Open Library.
+        # Missing optional Google Books fields and malformed values are
+        # inconclusive. An explicit drop below five votes is conclusive.
+        missing = record.get("provider") == "openlibrary" and average is None and count is None
+        if pair is None and not missing and not (type(count) is int and 0 <= count < 5):
+            continue
+        audit = {
+            **record, "quality_score": 1,
+            "work_id": record.get("provider_id") if record.get("provider") == "openlibrary" else "",
+        }
+        binding = _rating_binding(str(record["catalog_title"]), str(record["catalog_author"]), audit)
+        if binding and not results.get(binding):
+            results[binding] = _snapshot(binding, pair)
+    return results
 
 
 def attach_catalog_rating(item: dict, quality: Mapping[str, Any]) -> None:

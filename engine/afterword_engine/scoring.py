@@ -63,7 +63,13 @@ from .ranking import (
 from .read_profile import ReadProfile, prepare_read_profile
 from .rebuild_scheduling import queued_score_job_id, score_input_revision
 from .read_dates import normalized_date_sql
-from .lexical import document, vectors_use_local_words, vectors_use_semantic_model
+from .lexical import (
+    document,
+    uses_short_semantic_model,
+    vectors_use_local_words,
+    vectors_use_semantic_model,
+    vectors_use_short_semantic_model,
+)
 from .tenancy import ProfileDeletedError
 
 SCORING_BATCH_SIZE = 256
@@ -1028,6 +1034,10 @@ def _rank_scoring_candidates_stage(
         reader_interests=True,
         calibrated_topics=read_profile.uses_local_topics,
         min_personal_ratings=LOCAL_CONFIDENCE_MIN_RATINGS if read_profile.uses_local_topics else None,
+        short_semantic_history=(
+            vectors_use_short_semantic_model(read_vectors)
+            and vectors_use_short_semantic_model(all_candidate_vectors)
+        ),
     )
     time.sleep(_WORKER_YIELD_SECONDS)
     candidate_inputs_by_id = {int(item["id"]): item for item in candidates}
@@ -2383,6 +2393,10 @@ async def score_single_book(
                 reader_interests=True,
                 calibrated_topics=read_profile.uses_local_topics,
                 min_personal_ratings=LOCAL_CONFIDENCE_MIN_RATINGS if read_profile.uses_local_topics else None,
+                short_semantic_history=(
+                    uses_short_semantic_model(embedder.name, embedder.model)
+                    and vectors_use_short_semantic_model(read_vectors)
+                ),
             )
             scored = ranked[0] if ranked else scoring_item
             to_read_rows = library_ctx.get("to_read_rows")
