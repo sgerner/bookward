@@ -9529,6 +9529,15 @@ def _complete_tracked_recommendations(
                         active_slate_size = 0
                     else:
                         active_slate_size = min(len(recommended), start + page_limit)
+                if (
+                    active_slate_size != 0
+                    and settings.exploration_enabled
+                    and settings.exploration_epsilon > 0
+                    and len(recommended) - settings.exploration_stable_top_k > 1
+                ):
+                    # Exploration shuffles the entire tail. Every page must
+                    # therefore diversify that same tail before sampling it.
+                    active_slate_size = None
                 if active_slate_size is None:
                     hydrate_window = recommended
                 elif active_slate_size == 0:
