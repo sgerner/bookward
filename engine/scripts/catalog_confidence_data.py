@@ -148,7 +148,8 @@ def load(directory, group, phase):
         raise ValueError("Unknown evaluation")
     if group == "crossing":
         selected, catalog = bookcrossing(directory, phase, shorter=True)
-        return prepare(list(enumerate(selected)), catalog, group)
+        trials, counts = prepare(list(enumerate(selected)), catalog, group)
+        return trials, catalog, counts
     metadata = _review_metadata(directory, group in {"kindle", "long", "cold-kindle"})
     raw = _histories(directory, group, phase)
     histories = heapq.nsmallest(SHORTLIST, raw) if group.startswith("cold-") else list(raw)

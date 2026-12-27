@@ -153,8 +153,16 @@ def test_crossing_selection_cannot_reuse_earlier_readers(tmp_path, monkeypatch):
     )
     assert [len(r) for r in ranking.bookcrossing(tmp_path, "test")[0]] == [49]
     assert sorted(len(r) for r in ranking.bookcrossing(tmp_path, "test", shorter=True)[0]) == [18, 48]
+    trials, books, sampling = data.load(tmp_path, "crossing", "test")
+    assert not trials  # The two eligible readers do not fill a block.
+    assert sampling["selected"] == 2
+    assert set(books) == {f"b{i}" for i in range(48)}
     group, catalog = _group(data.BLOCK, 18, timed=False)
-    trials, _ = data.prepare(group, catalog, "crossing")
+    monkeypatch.setattr(
+        data, "bookcrossing", lambda *args, **kwargs: ([events for _, events in group], catalog)
+    )
+    trials, books, sampling = data.load(tmp_path, "crossing", "test")
+    assert books == catalog and sampling["readers"] == data.BLOCK
     trial = trials[0]
     trial.target[0] = (None, trial.target[0][1], 4.5)
     assert 4.5 in study._trial_inputs(trial, catalog, "native", 0, timed=False)[2].values()
