@@ -8479,12 +8479,14 @@ def _prepare_tracked_recommendations(
                         now=fatigue_anchor_at,
                         visible_before=fatigue_anchor_at,
                         exclude_run_id=fatigue_exclude_run_id,
+                        candidate_match_keys=candidate_match_keys,
                     )
                 else:
                     visible_day_counts = load_unacted_visible_impression_counts(
                         connection,
                         window_days=settings.impression_fatigue_window_days,
                         now=ranking_at,
+                        candidate_match_keys=candidate_match_keys,
                     )
                 ranked, fatigue_diagnostics = apply_impression_fatigue(
                     ranked,

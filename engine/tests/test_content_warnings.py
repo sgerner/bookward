@@ -918,8 +918,9 @@ def test_digest_formatters_include_matched_content_warnings():
 
 
 @pytest.mark.anyio
-async def test_send_digest_retry_recomputes_matched_content_warnings_without_refiltering(
-    isolated_db, monkeypatch
+@pytest.mark.parametrize("retry_mode", ["flag", "hide"])
+async def test_send_digest_retry_recomputes_matched_content_warnings_and_respects_hide_mode(
+    isolated_db, monkeypatch, retry_mode
 ):
     with database.transaction() as con:
         rec_match_id = _insert_candidate(
@@ -988,9 +989,10 @@ async def test_send_digest_retry_recomputes_matched_content_warnings_without_ref
     assert sent_emails == []
     assert sent_webhooks == []
 
-    # Switching to hide mode before retry must NOT drop previously selected candidates,
-    # and retried channels must still include recomputed matched_content_warnings.
-    set_content_warning_mode("hide")
+    # Already delivered channels are untouched. Remaining channels follow
+    # the reader's current "Hide from Discover & digests" preference.
+    add_content_warning_term("thriller")
+    set_content_warning_mode(retry_mode)
     fail_secondary_channels = False
 
     second = await digest.send_digest(values=digest_values, automatic=False)
@@ -1002,18 +1004,22 @@ async def test_send_digest_retry_recomputes_matched_content_warnings_without_ref
     email_lines = [
         line for line in sent_emails[0][1].splitlines() if line.startswith("• ")
     ]
-    assert len(email_lines) == 2
-    assert "Dark Hospital" in email_lines[0]
-    assert "[Content warnings: medical trauma]" in email_lines[0]
-    assert "Quiet Harbor" in email_lines[1]
-    assert "Content warnings" not in email_lines[1]
-
     webhook_books = {
         book["id"]: book for book in sent_webhooks[0]["body"]["books"]
     }
-    assert set(webhook_books) == {rec_match_id, rec_clean_id}
-    assert webhook_books[rec_match_id]["matched_content_warnings"] == [
-        "medical trauma"
-    ]
+    if retry_mode == "hide":
+        assert len(email_lines) == 1
+        assert "Dark Hospital" not in sent_emails[0][1]
+        assert set(webhook_books) == {rec_clean_id}
+    else:
+        assert len(email_lines) == 2
+        assert "Dark Hospital" in email_lines[0]
+        assert "[Content warnings: medical trauma, thriller]" in email_lines[0]
+        assert set(webhook_books) == {rec_match_id, rec_clean_id}
+        assert webhook_books[rec_match_id]["matched_content_warnings"] == [
+            "medical trauma", "thriller"
+        ]
+    assert "Quiet Harbor" in email_lines[-1]
+    assert "Content warnings" not in email_lines[-1]
     assert webhook_books[rec_clean_id]["matched_content_warnings"] == []
 

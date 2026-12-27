@@ -1,4 +1,4 @@
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 import sqlite3
 import sys
@@ -132,6 +132,159 @@ def test_load_unacted_visible_impression_counts_excludes_acted_and_old(tmp_path:
             now=datetime(2026, 11, 15, tzinfo=UTC),
         )
         assert counts == {10: 2}
+    finally:
+        con.close()
+
+
+def test_fatigue_aggregates_hidden_duplicate_days_with_identity_safeguards(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from afterword_engine.identity import book_row_exact_and_prefix_match_keys
+    from afterword_engine.quality import (
+        _projected_verified_identity_row,
+        _quality_identity_projection,
+    )
+
+    db_path = tmp_path / "fatigue-identity.db"
+    monkeypatch.setattr(settings, "db", str(db_path))
+    initialize(seed_demo=False)
+    now = datetime(2026, 11, 15, 12, 0, tzinfo=UTC)
+
+    con = sqlite3.connect(db_path)
+    con.row_factory = sqlite3.Row
+    try:
+        con.execute(
+            "INSERT OR IGNORE INTO sources(id, name, url, kind, enabled) "
+            "VALUES(999, 'List', 'https://example.com', 'rss', 1)"
+        )
+
+        def add_candidate(
+            candidate_id: int,
+            title: str,
+            author: str,
+            *,
+            hidden: bool = False,
+            isbn: str = "",
+            verified: bool = False,
+        ) -> None:
+            status = "hidden" if hidden else "recommended"
+            flags = '["catalog_unmatched","duplicate_identity"]' if hidden else "[]"
+            con.execute(
+                "INSERT INTO candidates(id, source_id, title, author, status, normalized_key) "
+                "VALUES(?, 999, ?, ?, ?, ?)",
+                (candidate_id, title, author, status, f"fatigue-identity-{candidate_id}"),
+            )
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='accepted', flags_json=?, "
+                "isbn13=?, isbn_verified=?, audit_version='candidate-quality-v7' "
+                "WHERE candidate_id=?",
+                (flags, isbn, verified, candidate_id),
+            )
+
+        add_candidate(901, "Shared Work", "N. Author")
+        add_candidate(902, "Shared Work", "N. Author", hidden=True)
+        add_candidate(903, "Shared Work", "Different Author")
+        add_candidate(904, "The Dark Tower: The Gunslinger", "Stephen King")
+        add_candidate(905, "The Dark Tower: The Drawing of the Three", "Stephen King", hidden=True)
+        add_candidate(906, "Tales", "Author")
+        add_candidate(907, "Tales (Tales, #1-3)", "Author", hidden=True)
+        isbn = "9780306406157"
+        add_candidate(908, "Verified Target", "Target Author", isbn=isbn, verified=True)
+        add_candidate(909, "Verified Alias", "Other Author", hidden=True, isbn=isbn, verified=True)
+        add_candidate(910, "Unverified Target", "Target Author", isbn=isbn)
+        add_candidate(911, "Unverified Alias", "Other Author", hidden=True, isbn=isbn)
+        add_candidate(912, "Same Row", "Author")
+        add_candidate(913, "Same Name: North", "Ambiguous Author")
+        add_candidate(914, "Same Name: South", "Ambiguous Author")
+        add_candidate(915, "Same Name", "Ambiguous Author", hidden=True)
+        add_candidate(916, "An Anthology", "Nina Reed & Sam Cole")
+        add_candidate(917, "An Anthology", "Nina Reed", hidden=True)
+        add_candidate(920, "Reset Work", "Reset Author")
+        add_candidate(921, "Reset Work", "Reset Author", hidden=True)
+        add_candidate(922, "Reset Without Exposure", "Reset Author")
+        add_candidate(923, "Reset Without Exposure", "Reset Author", hidden=True)
+        add_candidate(924, "Reset Without Exposure", "Reset Author", hidden=True)
+
+        impression_index = 0
+
+        def add_visible_days(candidate_id: int, day_offsets: list[int]) -> None:
+            nonlocal impression_index
+            for day_offset in day_offsets:
+                impression_index += 1
+                visible_at = (now - timedelta(days=day_offset)).strftime(
+                    "%Y-%m-%dT10:00:00Z"
+                )
+                run_id = f"identity-fatigue-{impression_index}"
+                con.execute(
+                    "INSERT INTO recommendation_runs(id, policy, policy_version, candidate_count, created_at) "
+                    "VALUES(?, 'default', '1', 1, ?)",
+                    (run_id, visible_at),
+                )
+                con.execute(
+                    "INSERT INTO recommendation_impressions"
+                    "(run_id, candidate_id, rank, score, propensity, presented_at, visible_at) "
+                    "VALUES(?, ?, 1, 80.0, 1.0, ?, ?)",
+                    (run_id, candidate_id, visible_at, visible_at),
+                )
+
+        # Two impressions on the same UTC date count once. History on the hidden
+        # exact duplicate follows its current recommended sibling.
+        add_visible_days(902, [10, 10, 9, 7])
+        add_visible_days(901, [7])
+        for cid in (905, 907, 909, 911, 912, 915, 917):
+            add_visible_days(cid, [10, 9, 8, 7])
+        add_visible_days(921, [10, 1])
+        add_visible_days(924, [10, 1])
+        con.execute(
+            "INSERT INTO recommendation_events(event_key, candidate_id, event_type, source, occurred_at) "
+            "VALUES('restore-reset-work', 920, 'restore', 'ui', '2026-11-12T12:00:00Z'), "
+            "('restore-reset-no-exposure', 923, 'restore', 'ui', '2026-11-12T12:00:00Z')"
+        )
+        con.commit()
+
+        keys = {
+            row["id"]: book_row_exact_and_prefix_match_keys(
+                _projected_verified_identity_row(dict(row))
+            )
+            for row in con.execute(
+                f"SELECT c.*, {_quality_identity_projection(con, include_flags=True)} "
+                "FROM candidates c JOIN candidate_quality q ON q.candidate_id=c.id "
+                "WHERE c.status='recommended'"
+            )
+        }
+        counts = load_unacted_visible_impression_counts(
+            con,
+            window_days=21,
+            now=now,
+            visible_before=now + timedelta(hours=1),
+            exclude_run_id="identity-fatigue-1",
+            candidate_match_keys=keys,
+        )
+        assert counts == {901: 3, 908: 4, 912: 4, 920: 1, 922: 1}
+
+        # Hiding the other sequel cannot turn a bare series title into a
+        # reliable work match, either in a filtered view or after a rejection.
+        for status in ("recommended", "rejected"):
+            con.execute("UPDATE candidates SET status=? WHERE id=913", (status,))
+            filtered = load_unacted_visible_impression_counts(
+                con, now=now, candidate_match_keys={914: keys[914]},
+            )
+            assert 914 not in filtered
+
+        adjusted, diagnostics = apply_impression_fatigue(
+            [{"id": 901, "status": "recommended", "score": 84.0}],
+            counts,
+            grace_days=2,
+            penalty_per_day=0.75,
+            max_penalty=4.5,
+        )
+        assert adjusted[0]["fatigue_penalty"] == 0.75
+        assert adjusted[0]["score"] == 83.25
+        assert diagnostics == {
+            "applied": True,
+            "adjusted_candidates": 1,
+            "max_penalty": 0.75,
+        }
     finally:
         con.close()
 

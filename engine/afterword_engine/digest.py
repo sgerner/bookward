@@ -72,6 +72,7 @@ from .ingestion import (
     read_identity_rows_with_current_verified_work_ids,
     resolve_eligible_candidate_sources,
 )
+from .interaction_personalization import load_cached_candidate_vectors
 from .publication_year_metadata import attach_publication_years
 from .quality import (
     _projected_verified_identity_row,
@@ -801,8 +802,11 @@ def _candidate_rows(
     include_seen: bool = False,
     *,
     preset: dict[str, object] | None = None,
+    retry_ids: Sequence[int] | None = None,
 ) -> list[dict]:
-    params: list = [config["minimum_score"]]
+    """Retry the original picks in order, subject to the same safety filters."""
+    if retry_ids is not None and not retry_ids:
+        return []
     try:
         has_candidate_sources = bool(
             row(
@@ -823,6 +827,7 @@ def _candidate_rows(
     query = (
         "SELECT c.*, s.name AS source_name,"
         "COALESCE(s.enabled, 0) AS source_enabled,"
+        "q.metadata_confidence,"
         "q.openlibrary_work_id quality_openlibrary_work_id,"
         "q.work_id quality_work_id,"
         "q.provider quality_provider,q.provider_id AS quality_provider_id,"
@@ -834,30 +839,40 @@ def _candidate_rows(
         "LEFT JOIN sources s ON s.id=c.source_id "
         "JOIN candidate_quality q ON q.candidate_id=c.id "
         "WHERE c.status='recommended' AND q.quality_status='accepted' "
-        f"AND c.score>=? AND {enabled_clause} "
     )
-    if not include_seen and config["only_new"]:
-        query += " AND NOT EXISTS (SELECT 1 FROM digest_items d WHERE d.candidate_id=c.id)"
-    query += (
-        " ORDER BY c.score DESC, "
-        "COALESCE((SELECT f.id FROM feedback f WHERE f.candidate_id=c.id ORDER BY f.id DESC LIMIT 1), 0) DESC, "
-        "c.updated_at DESC, c.id DESC"
-    )
-    if is_digest_unsupported_semantic_preset(preset):
-        raise ValueError(
-            "Weekly digests do not support Discover saved views with semantic search queries"
+    if retry_ids is None:
+        query += f"AND c.score>=? AND {enabled_clause} "
+        if not include_seen and config["only_new"]:
+            query += " AND NOT EXISTS (SELECT 1 FROM digest_items d WHERE d.candidate_id=c.id)"
+        query += (
+            " ORDER BY c.score DESC, "
+            "COALESCE((SELECT f.id FROM feedback f WHERE f.candidate_id=c.id ORDER BY f.id DESC LIMIT 1), 0) DESC, "
+            "c.updated_at DESC, c.id DESC"
         )
+        if is_digest_unsupported_semantic_preset(preset):
+            raise ValueError(
+                "Weekly digests do not support Discover saved views with semantic search queries"
+            )
+        raw_result = rows(query, [config["minimum_score"]])
+    else:
+        query += "AND c.id IN (" + ",".join("?" for _ in retry_ids) + ")"
+        by_id = {int(item["id"]): item for item in rows(query, list(retry_ids))}
+        raw_result = [by_id[key] for key in dict.fromkeys(retry_ids) if key in by_id]
     preset_filters = _preset_filters(preset)
     preset_source_id = _preset_source_id(preset_filters)
-    raw_result = rows(query, params)
+    if retry_ids is not None:
+        # Preserve prior channel selection and source attribution even after
+        # settings changes. Never substitute a different pick on a retry.
+        preset_filters = None
     eligible_sources = resolve_eligible_candidate_sources(
         raw_result,
         source_id=preset_source_id,
     )
     result = [
         apply_eligible_source_attribution(dict(item), eligible_sources[int(item["id"])])
+        if int(item["id"]) in eligible_sources else dict(item)
         for item in raw_result
-        if int(item["id"]) in eligible_sources
+        if retry_ids is not None or int(item["id"]) in eligible_sources
     ]
     read_rows = rows("SELECT * FROM reads")
     try:
@@ -1028,7 +1043,8 @@ def _candidate_rows(
         selected.append(item)
         seen_candidates.add_keys(exact_keys, prefix_keys)
         if (
-            preset_sort not in {"release_asc", "contrast"}
+            retry_ids is None
+            and preset_sort not in {"release_asc", "contrast"}
             and len(selected) >= config["maximum_books"]
         ):
             break
@@ -1049,10 +1065,16 @@ def _candidate_rows(
                 except sqlite3.OperationalError:
                     pass
             contrast_reads = load_contrast_read_rows()
+            try:
+                with connect() as vector_con:
+                    cached_vectors = load_cached_candidate_vectors(selected, vector_con)
+            except sqlite3.OperationalError:
+                # Older or unavailable caches must not prevent digest delivery.
+                cached_vectors = None
             selected = rank_contrast_recommendations(
                 selected,
                 contrast_reads,
-                cached_vectors=None,
+                cached_vectors=cached_vectors,
                 slate_size=config["maximum_books"],
             )[: config["maximum_books"]]
     result = selected
@@ -1911,13 +1933,49 @@ async def _send_email(config: dict, subject: str, body: str, html: str | None = 
 
 
 _DELIVERY_PAYLOAD_RESURFACED_QUOTE_ID_KEY = "_resurfaced_quote_id"
+_DELIVERY_PICKS_KEY = "_digest_picks_v1"
+
+
+def _pick_fingerprint(item: Mapping) -> str:
+    # SQLite can reuse a deleted candidate's ID. Do not substitute another
+    # work or resend stale rendered text after a title/author correction.
+    identity = [int(item["id"]), item["title"], item["author"]]
+    return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+
+
+def _matching_picks(items: list[dict], stored: dict) -> list[dict]:
+    if _DELIVERY_PICKS_KEY not in stored:
+        return items  # Older deliveries only recorded candidate IDs.
+    keys = stored[_DELIVERY_PICKS_KEY]
+    if not isinstance(keys, list) or not all(isinstance(value, str) for value in keys):
+        return []
+    allowed = set(keys)
+    return [item for item in items if _pick_fingerprint(item) in allowed]
+
+
+def _delivery_candidate_ids(raw: object) -> list[int] | None:
+    """Keep a valid deadline-only delivery distinct from a damaged pick list."""
+    if not isinstance(raw, str):
+        return None
+    try:
+        ids = json.loads(raw)
+    except ValueError:
+        return None
+    if not isinstance(ids, list) or any(
+        type(value) is not int or not 0 < value <= 2**63 - 1 for value in ids
+    ):
+        return None
+    return ids
 
 
 def _stored_delivery_payload(
     payload: dict,
     resurfaced_quote_id: int | None,
+    items: Sequence[dict] = (),
 ) -> dict:
     stored = dict(payload)
+    if items:
+        stored[_DELIVERY_PICKS_KEY] = [_pick_fingerprint(item) for item in items]
     if (
         resurfaced_quote_id is not None
         and not isinstance(resurfaced_quote_id, bool)
@@ -1929,6 +1987,7 @@ def _stored_delivery_payload(
 
 def _extract_delivery_payload(stored: dict) -> tuple[dict, int | None]:
     payload = dict(stored)
+    payload.pop(_DELIVERY_PICKS_KEY, None)
     raw_quote_id = payload.pop(_DELIVERY_PAYLOAD_RESURFACED_QUOTE_ID_KEY, None)
     if isinstance(raw_quote_id, bool) or raw_quote_id is None:
         return payload, None
@@ -1970,17 +2029,39 @@ def _delivery_result(delivery_id: str, success: bool, error: str | None = None) 
 
 def _mark_period_sent(
     key: str,
-    candidate_ids: list[int],
     resurfaced_quote_id: int | None = None,
 ) -> None:
-    """Atomically mark a fully delivered period, its candidates, and any resurfaced quote."""
+    """Close the period using the union of picks actually sent on its channels."""
 
     with transaction() as con:
-        for candidate_id in candidate_ids:
-            con.execute(
-                "INSERT OR IGNORE INTO digest_items(candidate_id,first_period) VALUES(?,?)",
-                (candidate_id, key),
-            )
+        # An earlier successful channel may include books the reader blocked
+        # before recovery. Keep those seen unless their row disappeared or
+        # became a different book.
+        seen: set[int] = set()
+        for delivery in con.execute(
+            "SELECT candidate_ids,payload FROM notification_deliveries WHERE period_key=? AND status='sent'",
+            (key,),
+        ).fetchall():
+            ids = _delivery_candidate_ids(delivery["candidate_ids"])
+            if not ids:
+                continue
+            try:
+                stored = json.loads(delivery["payload"])
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(stored, dict):
+                continue
+            picks = [
+                dict(item) for item in con.execute(
+                    "SELECT id,title,author FROM candidates WHERE id IN (" + ",".join("?" for _ in ids) + ")",
+                    ids,
+                )
+            ]
+            seen.update(int(item["id"]) for item in _matching_picks(picks, stored))
+        con.executemany(
+            "INSERT OR IGNORE INTO digest_items(candidate_id,first_period) VALUES(?,?)",
+            [(candidate_id, key) for candidate_id in seen],
+        )
         if resurfaced_quote_id is not None and resurfaced_quote_id > 0:
             mark_quote_surfaced(con, resurfaced_quote_id)
         _upsert_last_period_if_newer(key, con)
@@ -2041,71 +2122,39 @@ async def send_digest(
     configured_channels = list(channels)
     preset, _ = resolve_digest_filter_preset(config, values=values)
     preset_name = str(preset["name"]) if preset else None
-    preset_source_id = _preset_source_id(_preset_filters(preset))
-    items = _candidate_rows(config, preset=preset)
     existing_deliveries = {
         item["channel"]: item
         for item in rows(
-            "SELECT channel,status,candidate_ids,attempts FROM notification_deliveries WHERE period_key=?",
+            "SELECT channel,status,candidate_ids,attempts,payload FROM notification_deliveries WHERE period_key=? "
+            "ORDER BY created_at, rowid",
             (key,),
         )
     }
-    # If one channel succeeded and another failed, retry only the missing
-    # channel with the same candidate set. This prevents duplicate Discord or
-    # email notifications while the failed channel is being recovered.
-    if existing_deliveries:
-        for delivery in existing_deliveries.values():
-            # A deadline-only digest went out with no books; retry it that way.
-            if delivery["candidate_ids"] == "[]":
-                items = []
-                break
-            if delivery["candidate_ids"]:
-                try:
-                    existing_ids = [int(value) for value in json.loads(delivery["candidate_ids"])]
-                except (TypeError, ValueError, json.JSONDecodeError):
-                    existing_ids = []
-                if existing_ids:
-                    placeholders = ",".join("?" for _ in existing_ids)
-                    raw_items = rows(
-                        f"SELECT c.*, s.name AS source_name, COALESCE(s.enabled, 0) AS source_enabled "
-                        f"FROM candidates c LEFT JOIN sources s ON s.id=c.source_id "
-                        f"JOIN candidate_quality q ON q.candidate_id=c.id "
-                        f"WHERE c.id IN ({placeholders})",
-                        existing_ids,
-                    )
-                    eligible_sources = resolve_eligible_candidate_sources(
-                        raw_items,
-                        source_id=preset_source_id,
-                    )
-                    items = [
-                        apply_eligible_source_attribution(
-                            dict(item),
-                            eligible_sources[int(item["id"])],
-                        )
-                        if int(item["id"]) in eligible_sources
-                        else dict(item)
-                        for item in raw_items
-                    ]
-                    rows_by_id = {int(item["id"]): item for item in items}
-                    items = [
-                        rows_by_id[candidate_id]
-                        for candidate_id in dict.fromkeys(existing_ids)
-                        if candidate_id in rows_by_id
-                    ]
-                    cw_terms = content_warning_terms_list()
-                    for item in items:
-                        try:
-                            item["genres"] = json.loads(item.get("genres") or "[]")
-                        except (TypeError, json.JSONDecodeError):
-                            item["genres"] = []
-                        try:
-                            item["explanation"] = json.loads(item.get("explanation") or "[]")
-                        except (TypeError, json.JSONDecodeError):
-                            item["explanation"] = []
-                        item["matched_content_warnings"] = (
-                            matched_content_warnings(item, cw_terms) if cw_terms else []
-                        )
-                    break
+    # A retry may omit blocked books but must never replace them. Preserve
+    # the original order, including the empty list for deadline-only mail.
+    retry_ids: list[int] | None = None
+    for delivery in existing_deliveries.values():
+        previous = _delivery_candidate_ids(delivery["candidate_ids"])
+        if previous is None:
+            if automatic:
+                # An invalid saved list cannot recover from a provider retry.
+                _mark_period_sent(key)
+            return {"status": "failed", "reason": "invalid_delivery_items",
+                    "period": key, "items": 0, "deliveries": []}
+        if retry_ids is None:
+            retry_ids = previous
+        else:
+            retained = set(previous)
+            retry_ids = [key_id for key_id in retry_ids if key_id in retained]
+    # An empty saved list is a deadline-only digest. Never consult the
+    # current recommendations when retrying a message that had no books.
+    items = [] if retry_ids == [] else _candidate_rows(config, preset=preset, retry_ids=retry_ids)
+    for delivery in existing_deliveries.values():
+        try:
+            stored = json.loads(delivery["payload"])
+        except (TypeError, ValueError):
+            stored = None
+        items = _matching_picks(items, stored) if isinstance(stored, dict) else []
     channels = [
         channel
         for channel in channels
@@ -2119,11 +2168,10 @@ async def send_digest(
     upcoming_deadlines = _upcoming_deadlines(config)
     if not items and not upcoming_deadlines:
         # The scheduler records the period even when the threshold produced no
-        # matches, preventing a tight loop until the next week. Manual runs keep
-        # the weekly schedule armed for books that arrive later in the week.
-        if automatic:
-            with transaction() as con:
-                _upsert_last_period_if_newer(key, con)
+        # matches. An empty manual run leaves the schedule armed unless an
+        # earlier channel already delivered and every remaining pick is blocked.
+        if automatic or any(d["status"] == "sent" for d in existing_deliveries.values()):
+            _mark_period_sent(key)
         return {"status": "skipped", "reason": "no_new_recommendations", "period": key, "items": 0, "deliveries": []}
     if not channels:
         if (
@@ -2132,7 +2180,7 @@ async def send_digest(
             and configured_channels
             and all(existing_deliveries.get(channel, {}).get("status") == "sent" for channel in configured_channels)
         ):
-            _mark_period_sent(key, [int(item["id"]) for item in items])
+            _mark_period_sent(key)
             return {"status": "skipped", "reason": "already_delivered", "period": key, "items": len(items), "deliveries": []}
         if automatic and any(
             int(existing_deliveries.get(channel, {}).get("attempts") or 0)
@@ -2208,7 +2256,7 @@ async def send_digest(
                 ),
             }
             recipient = config["email_to"]
-        stored_payload = _stored_delivery_payload(payload, resurfaced_quote_id)
+        stored_payload = _stored_delivery_payload(payload, resurfaced_quote_id, items)
         delivery_id = _insert_delivery(key, channel, recipient, stored_payload, candidate_ids)
 
         pending.append((channel, payload, delivery_id))
@@ -2247,7 +2295,7 @@ async def send_digest(
     # received the message. Failed channels remain retryable independently.
     fully_delivered = bool(configured_channels) and set(configured_channels).issubset(successful)
     if not test and fully_delivered:
-        _mark_period_sent(key, candidate_ids, resurfaced_quote_id=resurfaced_quote_id)
+        _mark_period_sent(key, resurfaced_quote_id=resurfaced_quote_id)
     return {
         "status": "sent" if (test and successful) or (not test and fully_delivered) else "failed",
         "period": key,
@@ -2275,6 +2323,17 @@ async def retry_delivery(delivery_id: str, values: dict | None = None) -> dict:
         error = "Stored delivery payload is invalid"
         _delivery_result(delivery_id, False, error)
         return {"id": delivery_id, "status": "failed", "error": error}
+    candidate_ids = _delivery_candidate_ids(delivery["candidate_ids"])
+    # Manual retry promises the stored payload, including rendered HTML.
+    # Refuse a stale payload instead of silently changing its contents.
+    items = _candidate_rows(config, retry_ids=candidate_ids) if candidate_ids else []
+    if candidate_ids != [int(item["id"]) for item in items] or (
+        _DELIVERY_PICKS_KEY in raw_payload
+        and raw_payload[_DELIVERY_PICKS_KEY] != [_pick_fingerprint(item) for item in items]
+    ):
+        # No attempt was made. Preserve the scheduler's remaining retry budget.
+        error = "Some books in the stored digest are no longer eligible for delivery."
+        return {"id": delivery_id, "status": "failed", "error": error}
     payload, retry_quote_id = _extract_delivery_payload(raw_payload)
     try:
         if channel == "discord":
@@ -2299,15 +2358,8 @@ async def retry_delivery(delivery_id: str, values: dict | None = None) -> dict:
         if configured_channels and configured_channels.issubset(
             {item["channel"] for item in delivered if item["status"] == "sent"}
         ):
-            try:
-                candidate_ids = [
-                    int(value) for value in json.loads(delivery["candidate_ids"] or "[]")
-                ]
-            except (TypeError, ValueError, json.JSONDecodeError):
-                candidate_ids = []
             _mark_period_sent(
                 delivery["period_key"],
-                candidate_ids,
                 resurfaced_quote_id=retry_quote_id,
             )
         return {"id": delivery_id, "status": "sent"}
