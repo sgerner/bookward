@@ -67,6 +67,15 @@ pass](discovery-slate-diversity.md) are separate stages.
 | Personal interests | For books without an exact community work estimate, compare subjects and title words with the reader's ratings. The public indexes can supply extra subjects, related books from Open Library lists, imprint and length. An inferred topic is weaker than a direct match. Combined interest points stay within ±6 before metadata shrinkage. Repeated authors get a smaller positive adjustment. |
 | Other catalog averages | Only without a work estimate, use one accepted primary record with matching identity, provider ID, full match confidence and at least five votes. Shrink the deviation from 4.0 for Open Library and Google Books, or 4.4 for Apple Books, by `count / (count + 25)`. Cap the adjustment at −6 to +3. These centers are tuning choices. Existing catalog responses supply the data. |
 
+When a background refresh fills in book details, the best synopsis
+may come from another edition. Bookward checks the existing search
+results for the verified record's own average. It issues no extra
+request for ratings. Fewer than five votes retire the old average.
+An exact Open Library match missing both requested rating fields also
+retires it. An outage, an unrelated edition, malformed data or omitted
+Google Books fields leave the stored average alone. A rating change
+schedules a rescore.
+
 With the default local matcher, [v7](topic-transfer.md) gradually
 replaces part of the broad topic bonus after ten ratings for books
 outside the community reference. It looks for a topic and a title word

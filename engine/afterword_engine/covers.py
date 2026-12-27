@@ -37,11 +37,12 @@ from .catalog_guards import (
     catalog_language_codes,
     catalog_title_allowed,
 )
-from .catalog_ratings import parse_catalog_rating, rating_snapshot
+from .catalog_ratings import matched_ratings
 from .config import settings
 from .http_bounds import JSON_CONTENT_TYPES, ResponseBoundsError, stream_response_async
 from .identity import (
     _title_without_format_suffix,
+    book_identity,
     book_openlibrary_work_id,
     clean_author_query,
     folded_author_cache_key,
@@ -939,8 +940,7 @@ async def _lookup_open_library_record(
             "catalog_title": str(doc.get("title") or ""),
             "catalog_author": _author_display(authors),
             **({"rating_average": doc.get("ratings_average"), "rating_count": doc.get("ratings_count")}
-               if include_ratings and settings.community_ratings_enabled
-               and parse_catalog_rating(doc.get("ratings_average"), doc.get("ratings_count")) else {}),
+               if include_ratings and settings.community_ratings_enabled else {}),
             "title_match": 1.0,
             "author_match": 1.0,
             "_fetched_at": trace["fetched_at"],
@@ -981,6 +981,8 @@ async def _lookup_open_library_record(
     evidence, verified = _isbn_identifier_evidence(isbn, returned_identifiers)
     trace["identifier_evidence"] = evidence
     trace["identifier_verified"] = verified
+    if include_ratings and settings.community_ratings_enabled:
+        best["_matched_ratings"] = matched_ratings(matched)
     best["_fetch_trace"] = trace
     return best
 
@@ -1147,8 +1149,7 @@ async def _lookup_google_books_record(
             "catalog_title": str(info.get("title") or ""),
             "catalog_author": _author_display(info.get("authors")),
             **({"rating_average": info.get("averageRating"), "rating_count": info.get("ratingsCount")}
-               if include_ratings and settings.community_ratings_enabled
-               and parse_catalog_rating(info.get("averageRating"), info.get("ratingsCount")) else {}),
+               if include_ratings and settings.community_ratings_enabled else {}),
             "title_match": 1.0,
             "author_match": 1.0,
             "_fetched_at": trace["fetched_at"],
@@ -1189,6 +1190,8 @@ async def _lookup_google_books_record(
     evidence, verified = _isbn_identifier_evidence(isbn, returned_identifiers)
     trace["identifier_evidence"] = evidence
     trace["identifier_verified"] = verified
+    if include_ratings and settings.community_ratings_enabled:
+        best["_matched_ratings"] = matched_ratings(matched)
     best["_fetch_trace"] = trace
     return best
 
@@ -1388,7 +1391,18 @@ async def resolve_book_metadata(
                     lookup_cache[cache_key] = task
                 return await task
 
-            record = await cached_lookup(source_isbn13 or source_isbn10)
+            async def lookup_record(query_isbn: str) -> dict[str, object]:
+                record = await cached_lookup(query_isbn)
+                # The best synopsis can be a different edition. Check the
+                # exact previously accepted record before choosing metadata.
+                ratings = record.get("_matched_ratings")
+                if rating_provider and rating_provider_id and isinstance(ratings, dict):
+                    key = (rating_provider, rating_provider_id, book_identity(title, author))
+                    if key in ratings and not result.get("_catalog_rating"):
+                        result["_catalog_rating"] = ratings[key]
+                return record
+
+            record = await lookup_record(source_isbn13 or source_isbn10)
             trace = record.get("_fetch_trace")
             if isinstance(trace, dict):
                 provider_traces.append(trace)
@@ -1403,7 +1417,7 @@ async def resolve_book_metadata(
                     or trace.get("status") in google_books_access.PAUSED_STATUSES
                 ):
                     return None, provider_traces
-                record = await cached_lookup("")
+                record = await lookup_record("")
                 trace = record.get("_fetch_trace")
                 if isinstance(trace, dict):
                     provider_traces.append(trace)
@@ -1422,7 +1436,7 @@ async def resolve_book_metadata(
                 # ISBN-authoritative cover path and try the broader, still
                 # identity-checked lookup only when no usable source cover
                 # exists.
-                record = await cached_lookup("")
+                record = await lookup_record("")
                 trace = record.get("_fetch_trace")
                 if isinstance(trace, dict):
                     provider_traces.append(trace)
@@ -1453,20 +1467,6 @@ async def resolve_book_metadata(
             traces.extend(provider_traces)
             if record is not None:
                 records.append(record)
-
-    # Reuse only the expected record; metadata precedence can choose another.
-    if settings.community_ratings_enabled and rating_provider and rating_provider_id:
-        for record in records:
-            if record.get("provider") != rating_provider or record.get("provider_id") != rating_provider_id:
-                continue
-            audit = {
-                **record,
-                "quality_score": 1,
-                "work_id": rating_provider_id if rating_provider == "openlibrary" else "",
-            }
-            if snapshot := rating_snapshot(title, author, audit):
-                result["_catalog_rating"] = snapshot
-                break
 
     description_records = [record for record in records if record.get("description")]
     description_record = max(
