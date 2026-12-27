@@ -437,7 +437,7 @@ def test_maybe_later_is_persisted_as_neutral_and_can_be_undone(database):
         )
         deferred = client.post(
             f"/api/recommendations/{candidate_id}/feedback",
-            json={"action": "maybe_later", "run_id": run_id},
+            json={"action": "maybe_later", "defer_until": "2199-01-01", "run_id": run_id},
         )
         decision_id = deferred.json()["decision_id"]
 
@@ -581,7 +581,7 @@ def test_undo_reverses_restore_and_restores_compensation_signal(
     with TestClient(app, headers=authenticated_headers()) as client:
         client.post(
             f"/api/recommendations/{candidate_id}/feedback",
-            json={"action": initial_action, "run_id": run_id},
+            json={"action": initial_action, "run_id": run_id, **({"defer_until": "2199-01-01"} if initial_action == "maybe_later" else {})},
         )
         restored = client.post(
             f"/api/recommendations/{candidate_id}/feedback",
@@ -607,7 +607,10 @@ def test_undo_reverses_restore_and_restores_compensation_signal(
         )
 
     assert undone.status_code == 200
-    assert undone.json() == {"id": candidate_id, "status": initial_status}
+    expected = {"id": candidate_id, "status": initial_status}
+    if initial_status == "maybe_later":
+        expected |= {"defer_until": "2199-01-01", "defer_reason": "date", "defer_return_status": "recommended"}
+    assert undone.json() == expected
     assert row("SELECT status FROM candidates WHERE id=?", (candidate_id,))["status"] == initial_status
     assert row("SELECT undone_at FROM feedback WHERE id=?", (restore_payload["decision_id"],))["undone_at"]
     assert row(
@@ -3140,7 +3143,7 @@ def test_retracted_explicit_outcomes_append_retraction_evidence_and_unmask_read_
 
         deferred = client.post(
             f"/api/recommendations/{first_cand['id']}/feedback",
-            json={"action": "maybe_later", "run_id": run_id},
+            json={"action": "maybe_later", "defer_until": "2199-01-01", "run_id": run_id},
         )
         assert deferred.status_code == 200
         run_rows = [item for item in load_rows(database) if item["run_id"] == run_id]
@@ -5774,7 +5777,7 @@ def test_consecutive_actions_on_one_book_lifo_undo_reconciles_all_consumers(data
         ).json()
         b2 = client.post(
             f"/api/recommendations/{bulk_cid}/feedback",
-            json={"action": "maybe_later", "run_id": run_id},
+            json={"action": "maybe_later", "defer_until": "2199-01-01", "run_id": run_id},
         ).json()
         bulk_resp = client.post(
             "/api/recommendations/bulk-undo",
@@ -5972,7 +5975,7 @@ def test_single_and_bulk_undo_of_restore_and_maybe_later_restore_outcomes_and_ev
         ).json()
         single_defer = client.post(
             f"/api/recommendations/{cand_reject_defer}/feedback",
-            json={"action": "maybe_later"},
+            json={"action": "maybe_later", "defer_until": "2199-01-01"},
         ).json()
         bulk_restore = client.post(
             "/api/recommendations/bulk-feedback",
@@ -5982,7 +5985,7 @@ def test_single_and_bulk_undo_of_restore_and_maybe_later_restore_outcomes_and_ev
         bulk_restore_data = bulk_restore.json()
         defer_for_bulk_undo = client.post(
             f"/api/recommendations/{cand_bulk_reject}/feedback",
-            json={"action": "maybe_later"},
+            json={"action": "maybe_later", "defer_until": "2199-01-01"},
         )
         assert defer_for_bulk_undo.status_code == 200
         defer_for_bulk_undo_data = defer_for_bulk_undo.json()
@@ -6272,7 +6275,7 @@ def test_successive_decisions_enforce_lifo_undo_order_bulk_sorting_and_profile_i
         ).json()["decision_id"]
         d3 = client.post(
             f"/api/recommendations/{cand_chain}/feedback",
-            json={"action": "maybe_later"},
+            json={"action": "maybe_later", "defer_until": "2199-01-01"},
         ).json()["decision_id"]
         d4 = client.post(
             f"/api/recommendations/{cand_chain}/feedback",
@@ -6350,7 +6353,7 @@ def test_successive_decisions_enforce_lifo_undo_order_bulk_sorting_and_profile_i
         # New decision after partial unwind (saved -> maybe_later), then LIFO unwind maybe_later and d1!
         d5 = client.post(
             f"/api/recommendations/{cand_chain}/feedback",
-            json={"action": "maybe_later"},
+            json={"action": "maybe_later", "defer_until": "2199-01-01"},
         ).json()["decision_id"]
         assert (
             client.post(
@@ -6398,7 +6401,7 @@ def test_successive_decisions_enforce_lifo_undo_order_bulk_sorting_and_profile_i
         ).json()["decision_id"]
         ba3 = client.post(
             f"/api/recommendations/{cand_bulk_a}/feedback",
-            json={"action": "maybe_later"},
+            json={"action": "maybe_later", "defer_until": "2199-01-01"},
         ).json()["decision_id"]
         bb1 = client.post(
             f"/api/recommendations/{cand_bulk_b}/feedback",
@@ -6581,7 +6584,7 @@ def test_later_outcome_updates_and_later_reads_keep_outcomes_and_evidence_consis
         # Defer imported candidate, then LIFO unwind maybe_later -> rejected (0.5) -> imported (0.7)
         imp_defer = client.post(
             f"/api/recommendations/{c_imported}/feedback",
-            json={"action": "maybe_later"},
+            json={"action": "maybe_later", "defer_until": "2199-01-01"},
         ).json()["decision_id"]
         assert {r["candidate_id"]: r for r in load_rows(database)}[c_imported]["label"] is None
         assert (
@@ -6986,7 +6989,7 @@ def test_learning_digest_and_evaluation_share_identical_reversal_semantics(datab
         ).json()["decision_id"]
         defer_b = client.post(
             f"/api/recommendations/{cand_b_id}/feedback",
-            json={"action": "maybe_later"},
+            json={"action": "maybe_later", "defer_until": "2199-01-01"},
         ).json()["decision_id"]
 
         # Learning: Alpha is negative (0.0), Beta is neutral (absent from observations & prompt passed/shortlisted).

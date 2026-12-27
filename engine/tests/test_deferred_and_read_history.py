@@ -188,12 +188,12 @@ def test_deferred_archive_orders_most_recent_decision_first_with_bounded_paging(
     ).status_code == 200
     assert client.post(
         f"/api/recommendations/{flipped_id}/feedback",
-        json={"action": "maybe_later"},
+        json={"action": "maybe_later", "defer_until": "2199-01-01"},
     ).status_code == 200
 
     defer_resp = client.post(
         f"/api/recommendations/{deferred_id}/feedback",
-        json={"action": "maybe_later"},
+        json={"action": "maybe_later", "defer_until": "2199-01-01"},
     )
     assert defer_resp.status_code == 200
 
@@ -321,7 +321,7 @@ def test_restoring_candidate_resets_prior_impression_fatigue_until_post_restore_
 
     client = TestClient(app, headers=headers)
     assert client.post(
-        f"/api/recommendations/{cid}/feedback", json={"action": "maybe_later"}
+        f"/api/recommendations/{cid}/feedback", json={"action": "maybe_later", "defer_until": "2199-01-01"}
     ).status_code == 200
     assert client.post(
         f"/api/recommendations/{cid}/feedback", json={"action": "restore"}
@@ -3393,7 +3393,7 @@ def test_decision_archive_attribution_and_restoration_guardrails_across_single_a
     assert (
         client.post(
             f"/api/recommendations/{filtered_single_id}/feedback",
-            json={"action": "maybe_later"},
+            json={"action": "maybe_later", "defer_until": "2199-01-01"},
         ).status_code
         == 200
     )
@@ -3407,7 +3407,7 @@ def test_decision_archive_attribution_and_restoration_guardrails_across_single_a
     assert (
         client.post(
             f"/api/recommendations/{shared_filtered_id}/feedback",
-            json={"action": "maybe_later"},
+            json={"action": "maybe_later", "defer_until": "2199-01-01"},
         ).status_code
         == 200
     )
@@ -3680,7 +3680,7 @@ def test_unicode_casefold_source_filter_eligibility_and_live_source_mutation_pat
     assert (
         client.post(
             f"/api/recommendations/{untagged_book_id}/feedback",
-            json={"action": "maybe_later"},
+            json={"action": "maybe_later", "defer_until": "2199-01-01"},
         ).status_code
         == 200
     )
@@ -4806,7 +4806,7 @@ def test_delete_read_keeps_remaining_read_and_active_shelf_hidden_and_shortlist_
 
     pass_shortlist = client.post(
         f"/api/recommendations/{shortlisted_ed_cid}/feedback",
-        json={"action": "maybe_later"},
+        json={"action": "maybe_later", "defer_until": "2199-01-01"},
     )
     assert pass_shortlist.status_code == 200
     assert row("SELECT status FROM candidates WHERE id=?", (shortlisted_ed_cid,))["status"] == "maybe_later"
@@ -5820,7 +5820,7 @@ def test_delete_reading_history_discover_keeps_active_passed_and_deferred_decisi
     assert (
         client.post(
             f"/api/recommendations/{deferred_sibling_cid}/feedback",
-            json={"action": "maybe_later"},
+            json={"action": "maybe_later", "defer_until": "2199-01-01"},
         ).status_code
         == 200
     )

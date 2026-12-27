@@ -55,7 +55,7 @@ import {
 } from "./mood-pace.js";
 
 export type View = "discover" | "saved" | "decisions" | "sources" | "settings";
-export type DecisionFilter = "all" | "waiting" | "maybe_later" | "rejected" | "dnf" | "read";
+export type DecisionFilter = "all" | "waiting" | "rejected" | "dnf" | "read";
 export type SeriesMode = "all" | "standalone" | "started_series" | "series_starter";
 export type AuthorFamiliarity =
   | "all"
@@ -448,7 +448,6 @@ const VALID_VIEWS = new Set<View>([
 const VALID_DECISION_FILTERS = new Set<DecisionFilter>([
   "all",
   "waiting",
-  "maybe_later",
   "rejected",
   "dnf",
   "read",
@@ -719,6 +718,8 @@ export function readView(value: string | null): View {
 }
 
 export function readDecisionFilter(value: string | null): DecisionFilter {
+  // Links saved before Snooze replaced "Maybe later".
+  if (value === "maybe_later") return "waiting";
   return value && VALID_DECISION_FILTERS.has(value as DecisionFilter)
     ? (value as DecisionFilter)
     : "all";
@@ -4023,7 +4024,7 @@ export interface ApplyBookStatusDeltasOptions<T> {
   activeFilteredKey?: string;
   hasLoadedActiveFilter?: boolean;
   activeFilterMatcher?: (book: T) => boolean;
-  queriedDecisionApiStatus?: "decisions" | "rejected" | "maybe_later" | "waiting" | "dnf";
+  queriedDecisionApiStatus?: "decisions" | "rejected" | "waiting" | "dnf";
   hasLoadedQueriedDecisions?: boolean;
   queriedDecisionMatcher?: (book: T) => boolean;
 }
@@ -4442,14 +4443,12 @@ export function applyBookStatusDeltas<
   const matchesQueriedDecision = (book: T) => {
     const statusOk =
       options.queriedDecisionApiStatus === "waiting"
-        ? isBookDeferred(book as { defer_until?: string | null; series_held?: boolean | null })
+        ? isBookDeferred(book as { status: string; series_held?: boolean | null })
         : options.queriedDecisionApiStatus === "rejected"
           ? book.status === "rejected"
-          : options.queriedDecisionApiStatus === "maybe_later"
-            ? book.status === "maybe_later"
-            : options.queriedDecisionApiStatus === "dnf"
-              ? book.status === "dnf"
-              : isDecisionStatus(book.status);
+          : options.queriedDecisionApiStatus === "dnf"
+            ? book.status === "dnf"
+            : isDecisionStatus(book.status);
     return (
       statusOk &&
       (!options.queriedDecisionMatcher || options.queriedDecisionMatcher(book))

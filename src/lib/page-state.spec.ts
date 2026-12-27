@@ -100,11 +100,11 @@ describe("URL view state helpers", () => {
 
     expect(
       readUrlViewState(
-        new URL("http://bookward.test/?view=decisions&filter=maybe_later"),
+        new URL("http://bookward.test/?view=decisions&filter=waiting"),
       ),
     ).toEqual({
       view: "decisions",
-      decisionFilter: "maybe_later",
+      decisionFilter: "waiting",
       digestMode: false,
       discoverSourceId: null,
       similarToRead: null,
@@ -346,8 +346,8 @@ describe("URL view state helpers", () => {
     controller.go("saved");
     controller.go("saved"); // duplicate active tab click
     controller.go("decisions");
-    controller.selectDecisionFilter("maybe_later");
-    controller.selectDecisionFilter("maybe_later"); // duplicate active sub-filter click
+    controller.selectDecisionFilter("waiting");
+    controller.selectDecisionFilter("waiting"); // duplicate active sub-filter click
     controller.selectDecisionFilter("rejected");
     controller.selectDecisionFilter("read");
     controller.go("sources");
@@ -363,9 +363,9 @@ describe("URL view state helpers", () => {
       { path: "/?view=saved", view: "saved", filter: "all" },
       { path: "/?view=decisions", view: "decisions", filter: "all" },
       {
-        path: "/?view=decisions&filter=maybe_later",
+        path: "/?view=decisions&filter=waiting",
         view: "decisions",
-        filter: "maybe_later",
+        filter: "waiting",
       },
       {
         path: "/?view=decisions&filter=rejected",
@@ -502,13 +502,13 @@ describe("URL view state helpers", () => {
     });
 
     controller.go("decisions");
-    controller.selectDecisionFilter("maybe_later");
+    controller.selectDecisionFilter("waiting");
     expect(historyStack[historyIndex].pathname + historyStack[historyIndex].search).toBe(
-      "/?view=decisions&digest=1&digest_period=2026-W40&filter=maybe_later",
+      "/?view=decisions&digest=1&digest_period=2026-W40&filter=waiting",
     );
     expect(state).toEqual({
       view: "decisions",
-      decisionFilter: "maybe_later",
+      decisionFilter: "waiting",
       digestMode: true,
       discoverSourceId: null,
       similarToRead: null,
@@ -1013,10 +1013,10 @@ describe("batched reading-history score buffering and sorting", () => {
   it("clears Discover search and genre filters via onResetDiscoverFilters when goHome is invoked", () => {
     let state: UrlViewState = {
       view: "decisions",
-      decisionFilter: "maybe_later",
+      decisionFilter: "waiting",
       digestMode: false,
     };
-    let currentUrl = new URL("http://bookward.test/?view=decisions&filter=maybe_later");
+    let currentUrl = new URL("http://bookward.test/?view=decisions&filter=waiting");
     let discoverSearch = "quasar";
     let discoverGenre = "Space Opera";
     let discoverVisibleCount = 16;
@@ -3648,7 +3648,7 @@ describe("scoped overview hydration, shortlist delta counts, and active-view rel
     const afterFirstDiscoverTriage = applyBookStatusDeltas(
       initialSlices,
       [{ id: 1, status: "saved" }],
-      { queriedDecisionApiStatus: "maybe_later", hasLoadedQueriedDecisions: true },
+      { queriedDecisionApiStatus: "waiting", hasLoadedQueriedDecisions: true },
     );
     expect(afterFirstDiscoverTriage.unfilteredDiscoverOffset).toBe(1);
     expect(
@@ -3662,7 +3662,7 @@ describe("scoped overview hydration, shortlist delta counts, and active-view rel
     const afterDrainingDiscover = applyBookStatusDeltas(
       afterFirstDiscoverTriage,
       [{ id: 2, status: "rejected" }],
-      { queriedDecisionApiStatus: "maybe_later", hasLoadedQueriedDecisions: true },
+      { queriedDecisionApiStatus: "waiting", hasLoadedQueriedDecisions: true },
     );
     expect(afterDrainingDiscover.unfilteredDiscoverOffset).toBe(0);
     expect(afterDrainingDiscover.filteredDiscoverOffset).toBe(0);
@@ -3677,7 +3677,7 @@ describe("scoped overview hydration, shortlist delta counts, and active-view rel
     const afterDrainingMaybeLater = applyBookStatusDeltas(
       afterDrainingDiscover,
       [{ id: 10, status: "recommended" }],
-      { queriedDecisionApiStatus: "maybe_later", hasLoadedQueriedDecisions: true },
+      { queriedDecisionApiStatus: "waiting", hasLoadedQueriedDecisions: true },
     );
     expect(afterDrainingMaybeLater.queriedDecisionOffset).toBe(0);
     expect(

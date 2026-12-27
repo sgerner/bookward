@@ -536,7 +536,7 @@
       case "imported":
         return "Imported";
       case "maybe_later":
-        return "Maybe later";
+        return "Snoozed";
       case "rejected":
         return "Dismissed";
       default:
@@ -566,7 +566,7 @@
       case "dnf":
         return "dnf";
       case "maybe_later":
-        return "maybe_later";
+        return "waiting";
       default:
         return null;
     }

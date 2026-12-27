@@ -4807,6 +4807,8 @@ def test_undo_post_dnf_action_restores_preserved_shortlist_outcome_on_original_e
         post_payload: dict[str, object] = {"action": post_dnf_action}
         if post_dnf_action in {"save", "reject"}:
             post_payload["run_id"] = run_id
+        if post_dnf_action == "maybe_later":
+            post_payload["defer_until"] = "2199-01-01"
         post_res = client.post(
             f"/api/recommendations/{cid}/feedback",
             json=post_payload,
@@ -4922,7 +4924,6 @@ def test_undo_post_dnf_action_restores_preserved_shortlist_outcome_on_original_e
         ("direct_dnf_save_undo", (), "save"),
         ("save_restore_dnf_save_undo", (("save", False), ("restore", False)), "save"),
         ("save_reject_dnf_restore_undo", (("save", False), ("reject", False)), "restore"),
-        ("save_maybe_later_dnf_restore_undo", (("save", False), ("maybe_later", False)), "restore"),
         ("save_undone_dnf_restore_undo", (("save", True),), "restore"),
     ],
 )
@@ -4972,6 +4973,8 @@ def test_undo_post_dnf_action_without_active_pre_dnf_shortlist_creates_no_shortl
         post_payload = {"action": post_dnf_action}
         if post_dnf_action in {"save", "reject"}:
             post_payload["run_id"] = run_id
+        if post_dnf_action == "maybe_later":
+            post_payload["defer_until"] = "2199-01-01"
         post_res = client.post(
             f"/api/recommendations/{cid}/feedback",
             json=post_payload,

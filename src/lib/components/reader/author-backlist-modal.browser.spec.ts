@@ -626,7 +626,7 @@ describe("AuthorBacklistModal in Chromium", () => {
     expect(result.shortlistText).toContain("Alecto the Ninth");
     expect(result.discoverText).toContain("Princess Floralinda");
     expect(result.pastText).toContain("Deferred Muir Title");
-    expect(result.pastText).toContain("Maybe later");
+    expect(result.pastText).toContain("Snoozed");
     expect(result.hasUpcomingBadge).toBe(true);
     expect(result.returnedFocusId).toBe("opener-muir");
   });
@@ -926,7 +926,7 @@ describe("AuthorBacklistModal in Chromium", () => {
         insideDialog: boolean;
         focusedClose: boolean;
       };
-      afterDiscoverMaybeLater: {
+      afterDiscoverPassOne: {
         insideDialog: boolean;
         focusedBucket: string | null;
         focusedBookId: string | null;
@@ -976,18 +976,18 @@ describe("AuthorBacklistModal in Chromium", () => {
         focusedClose: Boolean(document.activeElement?.hasAttribute("data-author-modal-close")),
       };
 
-      // 2. Discover action ("Maybe later") on 201 when 301 remains -> focuses remaining Discover row 301
-      const discoverMaybeLaterBtn = document.querySelector(
-        '[data-author-bucket="discover"] [data-author-book-id="201"] button[title="Maybe later"]',
+      // 2. Discover action ("Pass") on 201 when 301 remains -> focuses remaining Discover row 301
+      const discoverPassOneBtn = document.querySelector(
+        '[data-author-bucket="discover"] [data-author-book-id="201"] button[title="Pass"]',
       );
-      discoverMaybeLaterBtn.focus();
-      discoverMaybeLaterBtn.click();
+      discoverPassOneBtn.focus();
+      discoverPassOneBtn.click();
       for (let i = 0; i < 40; i += 1) {
         if (document.querySelector('[data-author-bucket="past_decisions"] [data-author-book-id="201"]')) break;
         await new Promise((r) => setTimeout(r, 25));
       }
       await new Promise((r) => setTimeout(r, 30));
-      const afterDiscoverMaybeLater = {
+      const afterDiscoverPassOne = {
         insideDialog: isInsideDialog(),
         focusedBucket: document.activeElement?.closest("[data-author-bucket]")?.getAttribute("data-author-bucket") ?? null,
         focusedBookId: document.activeElement?.closest("[data-author-book-id]")?.getAttribute("data-author-book-id") ?? null,
@@ -1059,7 +1059,7 @@ describe("AuthorBacklistModal in Chromium", () => {
       await new Promise((r) => setTimeout(r, 30));
       return {
         afterShortlistEmpty,
-        afterDiscoverMaybeLater,
+        afterDiscoverPassOne,
         afterDiscoverEmpty,
         afterPastRestore,
         afterRollback,
@@ -1070,7 +1070,7 @@ describe("AuthorBacklistModal in Chromium", () => {
       insideDialog: true,
       focusedClose: true,
     });
-    expect(result.afterDiscoverMaybeLater).toEqual({
+    expect(result.afterDiscoverPassOne).toEqual({
       insideDialog: true,
       focusedBucket: "discover",
       focusedBookId: "301",

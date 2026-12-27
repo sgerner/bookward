@@ -1010,7 +1010,7 @@ describe("lazy view/modal client interactions and focus restoration", () => {
       shortlistBtn.click();
       window.__flush();
 
-      const findBtn = document.querySelector('button[aria-label^="Find in Librarr:"]');
+      const findBtn = document.querySelector('button[aria-label^="Find:"]');
       findBtn.focus();
       findBtn.click();
       for (let i = 0; i < 30 && !document.querySelector('dialog[open][aria-labelledby="librarr-search-title"]'); i++) {
@@ -1029,7 +1029,7 @@ describe("lazy view/modal client interactions and focus restoration", () => {
     })()`);
     expect(librarrModalFocus).toEqual({
       openedModal: true,
-      restoredAriaLabel: "Find in Librarr: The Dispossessed by Ursula K. Le Guin",
+      restoredAriaLabel: "Find: The Dispossessed by Ursula K. Le Guin",
     });
 
     // 3. Open Reading History (fetches once for profile-a + ?ids=12 only), switch away & back (cached, no re-fetch), then switch profile-b (re-fetches!)
@@ -2381,12 +2381,12 @@ describe("rejected lazy chunk imports across Reading History, Librarr, and view 
       unhandled: [],
       dialogMountedOnFailure: false,
       noticeInertOnFailure: false,
-      restoredFocusFirstFailure: "Find in Librarr: Ancillary Justice by Ann Leckie",
+      restoredFocusFirstFailure: "Find: Ancillary Justice by Ann Leckie",
       alertText: "Librarr search could not be loaded.",
-      restoredFocusSecondFailure: "Find in Librarr: Ancillary Justice by Ann Leckie",
+      restoredFocusSecondFailure: "Find: Ancillary Justice by Ann Leckie",
       openedOnRetry: true,
       alertClearedOnOpen: true,
-      restoredFocusAfterClose: "Find in Librarr: Ancillary Justice by Ann Leckie",
+      restoredFocusAfterClose: "Find: Ancillary Justice by Ann Leckie",
     });
 
     // Entry point 2: Shortlist -> Find in Librarr
@@ -2446,10 +2446,10 @@ describe("rejected lazy chunk imports across Reading History, Librarr, and view 
 
     expect(shortlistLibrarrOutcome).toEqual({
       unhandled: [],
-      restoredFocusOnFailure: "Find in Librarr: The Dispossessed by Ursula K. Le Guin",
+      restoredFocusOnFailure: "Find: The Dispossessed by Ursula K. Le Guin",
       alertText: "Librarr search could not be loaded.",
       openedOnRetry: true,
-      restoredFocusAfterClose: "Find in Librarr: The Dispossessed by Ursula K. Le Guin",
+      restoredFocusAfterClose: "Find: The Dispossessed by Ursula K. Le Guin",
     });
 
     // Entry point 3: Shortlist -> Set up Librarr (goToLibrarrSettings when SettingsView chunk rejects)
@@ -2882,6 +2882,7 @@ describe("rejected lazy chunk imports across Reading History, Librarr, and view 
     expect(outcome.first).toContain("settings-library-export-heading");
     expect(outcome.first).not.toContain("settings-backup-heading");
     expect(outcome.preferences).toEqual([
+      "settings-snooze-heading",
       "settings-followed-authors-heading",
       "settings-muted-authors-heading",
       "settings-muted-series-heading",
@@ -3530,6 +3531,7 @@ describe("rejected lazy chunk imports across Reading History, Librarr, and view 
                   metadata_confidence: 0.95,
                   reason: 'Deferred classic.',
                   status: 'maybe_later',
+                  defer_until: '2199-01-01',
                   source: 'Bookward Curated',
                   recommendation_run_id: '',
                 },
@@ -3540,7 +3542,7 @@ describe("rejected lazy chunk imports across Reading History, Librarr, and view 
         }
         return null;
       });
-      window.__remount('http://bookward.test/?view=decisions&filter=maybe_later');
+      window.__remount('http://bookward.test/?view=decisions&filter=waiting');
       for (let i = 0; i < 30 && !document.querySelector('[data-empty-view-retry="decisions"]'); i++) {
         await new Promise((r) => setTimeout(r, 15));
       }

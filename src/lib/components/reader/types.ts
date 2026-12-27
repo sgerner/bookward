@@ -58,6 +58,7 @@ export type PageProfile = Omit<
   | "muted_genres"
   | "content_warning_terms"
   | "content_warning_mode"
+  | "snooze_months"
   | "external_link_templates"
   | "saved_filter_presets"
   | "reading_goals"
@@ -70,6 +71,7 @@ export type PageProfile = Omit<
   muted_genres?: MutedGenre[];
   content_warning_terms?: ContentWarningTerm[];
   content_warning_mode?: ContentWarningMode;
+  snooze_months?: number;
   external_link_templates?: ExternalLinkTemplate[];
   saved_filter_presets?: SavedFilterPreset[];
   reading_goals?: ReadingGoalsMap;

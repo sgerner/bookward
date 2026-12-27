@@ -97,7 +97,7 @@ The v1 API supports recommendations and feedback, source listing and management,
 
 - `GET /api/v1/overview` — recommendations, reading history, sources, and safe settings.
 - `GET /api/v1/recommendations` — filter with `status=recommended|saved|imported|decisions|rejected|maybe_later|all`, cap with `limit`, and page with `offset`.
-- `POST /api/v1/recommendations/{id}/feedback` — send `{"action":"save"}`, `reject`, `maybe_later`, or `restore`. Only `reject` is a negative learning signal; `maybe_later` is neutral.
+- `POST /api/v1/recommendations/{id}/feedback` — send `{"action":"save"}`, `reject`, or `restore`, or snooze a book with `{"action":"maybe_later","defer_until":"YYYY-MM-DD"}`. Only `reject` is a negative learning signal; snoozing is neutral.
 - `POST /api/v1/recommendations/{id}/undo` — send `{"decision_id":123}` from a recent feedback response to undo the latest choice.
 - `GET /api/v1/sources` — list configured sources.
 - `GET /api/v1/sources/opml` and `POST /api/v1/sources/opml` — export enabled custom feeds as OPML 2.0 XML or batch-import an OPML subscription file (up to 2 MB or 250 feeds).

@@ -147,30 +147,17 @@ def test_feedback_validation_for_defer_fields(client: TestClient):
     )
     assert res.status_code == 422
 
-    # defer_reason without defer_until is ignored (cleared to None)
+    # A snooze always needs a return date
     res = client.post(
         f"/api/v1/recommendations/{cid}/feedback",
         json={"action": "maybe_later", "defer_reason": "release_date"},
     )
-    assert res.status_code == 200
-    assert res.json()["defer_until"] is None
-    assert res.json()["defer_reason"] is None
+    assert res.status_code == 422
 
 
-def test_discover_permanent_vs_timed_deferral_lazy_expiry_and_neutrality(client: TestClient):
-    perm_id, _ = _insert_candidate(title="Permanent Later", author="Author A")
+def test_snooze_expiry_and_neutrality(client: TestClient):
     timed_id, _ = _insert_candidate(title="Timed Later", author="Author B")
 
-    # Permanent maybe_later (no defer_until)
-    res_perm = client.post(
-        f"/api/v1/recommendations/{perm_id}/feedback",
-        json={"action": "maybe_later"},
-    )
-    assert res_perm.status_code == 200
-    assert res_perm.json()["defer_until"] is None
-    assert res_perm.json()["defer_reason"] is None
-
-    # Timed maybe_later with future date
     target_date = _future_iso(45)
     res_timed = client.post(
         f"/api/v1/recommendations/{timed_id}/feedback",
@@ -192,9 +179,8 @@ def test_discover_permanent_vs_timed_deferral_lazy_expiry_and_neutrality(client:
         outcome_count = con.execute("SELECT COUNT(*) FROM recommendation_outcomes").fetchone()[0]
     assert outcome_count == 0
 
-    # Neither appears in Discover; only timed appears in Waiting; both in maybe_later
+    # Hidden from Discover and listed in Waiting
     discover_ids = {b["id"] for b in client.get("/api/recommendations?status=recommended").json()}
-    assert perm_id not in discover_ids
     assert timed_id not in discover_ids
 
     waiting_items = client.get("/api/recommendations?status=waiting").json()
@@ -222,7 +208,6 @@ def test_discover_permanent_vs_timed_deferral_lazy_expiry_and_neutrality(client:
     # No longer in Waiting or maybe_later
     assert client.get("/api/recommendations?status=waiting").json() == []
     later_ids = {b["id"] for b in client.get("/api/recommendations?status=maybe_later").json()}
-    assert perm_id in later_ids
     assert timed_id not in later_ids
 
     with connect() as con:
@@ -583,3 +568,45 @@ def test_waiting_names_the_hold_that_hides_a_book(client: TestClient):
     client.post("/api/settings/held-series", json={"series": "Zed Saga", "author": "Zed"})
     waiting = client.get("/api/recommendations?status=waiting").json()
     assert [(b["id"], b["held_series_key"]) for b in waiting] == [(cid, "zed saga")]
+
+
+def test_migration_gives_undated_maybe_later_books_a_return_date(client: TestClient):
+    from afterword_engine import database
+
+    undated, _ = _insert_candidate(title="Set Aside", author="Auth", status="maybe_later")
+    dated, _ = _insert_candidate(title="Snoozed", author="Auth Two", status="maybe_later")
+    script = dict(database.MIGRATIONS)[database.DATED_SNOOZE_MIGRATION_VERSION]
+    with transaction() as con:
+        con.execute(
+            "UPDATE candidates SET defer_until='2199-01-01', defer_return_status='saved' WHERE id=?",
+            (dated,),
+        )
+        con.execute(
+            "INSERT INTO feedback(candidate_id,action,previous_status) VALUES(?,'reject','maybe_later')",
+            (undated,),
+        )
+        for statement in script.split(";"):
+            con.execute(statement)
+        in_three_months = con.execute("SELECT date('now', '+3 months')").fetchone()[0]
+        rows = {
+            row["id"]: (row["defer_until"], row["defer_return_status"])
+            for row in con.execute("SELECT id, defer_until, defer_return_status FROM candidates")
+        }
+        previous = con.execute("SELECT previous_defer_until FROM feedback").fetchone()[0]
+
+    assert rows[undated] == (in_three_months, "recommended")
+    assert rows[dated] == ("2199-01-01", "saved")
+    assert previous == in_three_months
+    waiting = {b["id"] for b in client.get("/api/recommendations?status=waiting").json()}
+    assert undated in waiting
+
+
+def test_snooze_length_defaults_to_three_months_and_can_be_changed(client: TestClient):
+    def current() -> int:
+        return client.get("/api/overview").json()["settings"]["snooze_months"]
+
+    assert current() == 3
+    assert client.put("/api/settings/snooze", json={"months": 6}).json() == {"snooze_months": 6}
+    assert current() == 6
+    assert client.put("/api/settings/snooze", json={"months": 5}).status_code == 422
+    assert current() == 6

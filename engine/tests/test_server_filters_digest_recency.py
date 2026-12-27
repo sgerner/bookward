@@ -430,7 +430,7 @@ def test_decision_archive_orders_newest_active_decision_first_and_filters_by_sta
         assert (
             client.post(
                 f"/api/recommendations/{deferred_id}/feedback",
-                json={"action": "maybe_later"},
+                json={"action": "maybe_later", "defer_until": "2199-01-01"},
             ).status_code
             == 200
         )

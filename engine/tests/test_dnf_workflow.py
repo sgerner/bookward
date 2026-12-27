@@ -919,7 +919,11 @@ def test_replacing_dnf_directly_clears_dnf_across_live_archive_and_replay(
         else:
             replace_res = client.post(
                 f"/api/recommendations/{cid}/feedback",
-                json={"action": action, "run_id": run_id},
+                json={
+                    "action": action,
+                    "run_id": run_id,
+                    **({"defer_until": "2199-01-01"} if action == "maybe_later" else {}),
+                },
                 headers=headers,
             )
         assert replace_res.status_code == 200, replace_res.text

@@ -4432,7 +4432,7 @@ def test_reversible_overlap_reconciliation_across_undo_source_toggle_and_serving
     ) == ["read_overlap"]
 
     # maybe_later and bulk_feedback reject both keep duplicate editions hidden.
-    feedback(w3_a, FeedbackIn(action="maybe_later"))
+    feedback(w3_a, FeedbackIn(action="maybe_later", defer_until="2199-01-01"))
     assert row("SELECT status FROM candidates WHERE id=?", (w3_a,))["status"] == "maybe_later"
     assert row("SELECT status FROM candidates WHERE id=?", (w3_b,))["status"] == "hidden"
     bulk_feedback(BulkFeedbackIn(ids=[w3_a], action="reject"))
@@ -5671,7 +5671,7 @@ def test_restoring_hidden_candidates_leaves_intrinsically_rejected_items_rejecte
     assert undone_single["status"] == "rejected"
     assert row("SELECT status FROM candidates WHERE id=?", (undo_hidden_rej,))["status"] == "rejected"
 
-    maybe_dec = feedback(int(undo_bulk_rej), FeedbackIn(action="maybe_later"))
+    maybe_dec = feedback(int(undo_bulk_rej), FeedbackIn(action="maybe_later", defer_until="2199-01-01"))
     undone_bulk = bulk_undo_feedback(
         BulkUndoFeedbackIn(
             decisions=[
@@ -6272,7 +6272,7 @@ def test_corrupt_isbn_flags_locally_retries_quarantine_across_v4_to_v7_and_accep
 
     with transaction() as con:
         con.execute("UPDATE candidates SET status='recommended',score=89 WHERE id=?", (corrupt_cid,))
-    feedback(corrupt_cid, FeedbackIn(action="maybe_later"))
+    feedback(corrupt_cid, FeedbackIn(action="maybe_later", defer_until="2199-01-01"))
     visible_ids = {item["id"] for item in recommendation_list(status="recommended", limit=None)}
     assert unrelated_cid in visible_ids
 

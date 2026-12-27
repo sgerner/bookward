@@ -69,12 +69,12 @@ export function normalizeDeferReturnStatus(
   return null;
 }
 
-/** The engine clears `defer_until` when a book wakes, so a date means waiting. */
+/** Snoozed books carry the `maybe_later` status until their return date. */
 export function isBookDeferred(book: {
-  defer_until?: string | null;
+  status: string;
   series_held?: boolean | null;
 }): boolean {
-  return book.series_held === true || normalizeDeferUntil(book.defer_until) !== null;
+  return book.series_held === true || book.status === "maybe_later";
 }
 
 /** Series-held books keep their saved status but are off the shortlist. */
@@ -96,6 +96,22 @@ export function addMonthsIso(months: number, baseDate: Date = new Date()): strin
       Date.UTC(year, monthIndex, Math.min(baseDate.getDate(), lastDayOfTargetMonth)),
     ),
   );
+}
+
+/** How long Snooze lasts; the engine accepts the same choices. */
+export const SNOOZE_MONTHS_CHOICES = [1, 3, 6, 12] as const;
+export type SnoozeMonths = (typeof SNOOZE_MONTHS_CHOICES)[number];
+export const DEFAULT_SNOOZE_MONTHS: SnoozeMonths = 3;
+
+export function normalizeSnoozeMonths(value: unknown): SnoozeMonths {
+  return (
+    SNOOZE_MONTHS_CHOICES.find((months) => months === Number(value)) ??
+    DEFAULT_SNOOZE_MONTHS
+  );
+}
+
+export function snoozeLengthLabel(months: SnoozeMonths): string {
+  return months === 1 ? "1 month" : `${months} months`;
 }
 
 export type DeferralPreset = {

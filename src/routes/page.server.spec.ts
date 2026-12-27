@@ -794,6 +794,30 @@ describe("page actions", () => {
     });
   });
 
+  it("saves the snooze length and rejects lengths that are not offered", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ snooze_months: 6 }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const submit = (months: string) => {
+      const body = new FormData();
+      body.set("months", months);
+      return actions.setSnoozeLength!({
+        request: new Request("http://afterword.test", { method: "POST", body }),
+      } as never);
+    };
+    expect(await submit("5")).toMatchObject({ status: 400 });
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(await submit("6")).toMatchObject({
+      message: "Snooze now lasts 6 months.",
+      delta: { profile: { snooze_months: 6 } },
+    });
+    expect(JSON.parse(String((fetchMock.mock.calls[0][1] as RequestInit).body))).toEqual({ months: 6 });
+  });
+
   it("does not report success when no series hold was released", async () => {
     vi.stubGlobal(
       "fetch",
@@ -868,9 +892,9 @@ describe("page actions", () => {
     });
   });
 
-  it("sends Maybe later as a neutral decision and exposes its undo token", async () => {
+  it("sends Snooze with its return date and exposes its undo token", async () => {
     const fetchMock = vi.fn().mockResolvedValue(
-      new Response(JSON.stringify({ id: 9, status: "maybe_later", decision_id: 55 }), {
+      new Response(JSON.stringify({ id: 9, status: "maybe_later", decision_id: 55, defer_until: "2027-03-01" }), {
         status: 200,
         headers: { "content-type": "application/json" },
       }),
@@ -879,21 +903,28 @@ describe("page actions", () => {
     const body = new FormData();
     body.set("id", "9");
     body.set("status", "maybe_later");
+    const undated = (await actions.decide!({
+      request: new Request("http://afterword.test", { method: "POST", body }),
+    } as never)) as { status: number };
+    expect(undated.status).toBe(400);
+    expect(fetchMock).not.toHaveBeenCalled();
+    body.set("defer_until", "2027-03-01");
     const result = await actions.decide!({
       request: new Request("http://afterword.test", { method: "POST", body }),
     } as never);
 
     expect(result).toEqual({
-      message: "Set aside for later.",
+      message: "Snoozed until Mar 1, 2027.",
       undo_id: 55,
       id: 9,
-      undo_label: "setting this book aside",
+      undo_label: "snoozing this book",
       delta: {
-        books: [{ id: 9, status: "maybe_later" }],
+        books: [{ id: 9, status: "maybe_later", defer_until: "2027-03-01" }],
       },
     });
     expect(JSON.parse(String((fetchMock.mock.calls[0][1] as RequestInit).body))).toEqual({
       action: "maybe_later",
+      defer_until: "2027-03-01",
     });
   });
 
@@ -9077,7 +9108,7 @@ describe("page actions", () => {
     vi.stubGlobal("fetch", fetchMock);
 
     const result = (await load({
-      url: new URL("http://afterword.test/?view=decisions&filter=maybe_later"),
+      url: new URL("http://afterword.test/?view=decisions&filter=waiting"),
       locals: { user: null },
     } as never)) as {
       decision_slice: {
@@ -9092,10 +9123,10 @@ describe("page actions", () => {
     };
 
     expect(requestedPaths.sort()).toEqual([
-      "/api/overview?recommendation_limit=24&decision_limit=24&view=decisions&filter=maybe_later",
-      "/api/recommendations?status=maybe_later&limit=24&offset=0",
+      "/api/overview?recommendation_limit=24&decision_limit=24&view=decisions&filter=waiting",
+      "/api/recommendations?status=waiting&limit=24&offset=0",
     ]);
-    expect(result.decision_slice.status).toBe("maybe_later");
+    expect(result.decision_slice.status).toBe("waiting");
     expect(result.decision_slice.items).toHaveLength(24);
     expect(result.decision_slice.has_more).toBe(true);
     expect(result.decision_slice.items[0]).toMatchObject({

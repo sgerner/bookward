@@ -154,7 +154,7 @@ describe("+page.svelte URL state & Read history initial render", () => {
   });
 
   it("renders a status-filtered Past decisions SSR slice before client pagination starts", async () => {
-    mockPage.url = new URL("http://bookward.test/?view=decisions&filter=maybe_later");
+    mockPage.url = new URL("http://bookward.test/?view=decisions&filter=waiting");
     mockPage.shallow = null;
     const data = await load({
       url: mockPage.url,
@@ -163,7 +163,7 @@ describe("+page.svelte URL state & Read history initial render", () => {
         decisions: [],
         decisions_has_more: false,
         decision_slice: {
-          status: "maybe_later",
+          status: "waiting",
           items: [
             {
               id: 9401,
@@ -186,6 +186,7 @@ describe("+page.svelte URL state & Read history initial render", () => {
               explanation: [],
               reason: "Deferred by the reader",
               status: "maybe_later",
+              defer_until: "2199-01-01",
             },
           ],
           has_more: true,
@@ -202,7 +203,7 @@ describe("+page.svelte URL state & Read history initial render", () => {
 
     expect(body).toContain("SSR Deferred Book");
     expect(body).toContain("Load more decisions");
-    expect(body).not.toContain("No deferred books");
+    expect(body).not.toContain("No books are waiting");
     expect(body).not.toContain("Loading past decisions");
   });
 
@@ -1005,7 +1006,7 @@ describe("+page.svelte URL state & Read history initial render", () => {
         >(`
           (async () => {
             const digestSearchTrigger = document.querySelector(
-              'button[aria-label="Find in Librarr: Digest Pick Alpha by Writer Alpha"]',
+              'button[aria-label="Find: Digest Pick Alpha by Writer Alpha"]',
             );
             if (!digestSearchTrigger) throw new Error('Digest Librarr search trigger not found');
             digestSearchTrigger.click();
@@ -1029,7 +1030,7 @@ describe("+page.svelte URL state & Read history initial render", () => {
             await new Promise((r) => setTimeout(r, 100));
 
             const searchTrigger = document.querySelector(
-              'button[aria-label="Find in Librarr: Shortlisted Acquisition Pick by Archive Author"]',
+              'button[aria-label="Find: Shortlisted Acquisition Pick by Archive Author"]',
             );
             if (!searchTrigger) throw new Error('Shortlist Librarr search trigger not found');
             searchTrigger.click();
@@ -1623,7 +1624,7 @@ describe("+page.svelte URL state & Read history initial render", () => {
             decisions: [],
             decisions_has_more: true,
             decision_slice: {
-              status: "maybe_later",
+              status: "waiting",
               items: [],
               has_more: true,
             },
@@ -1636,7 +1637,7 @@ describe("+page.svelte URL state & Read history initial render", () => {
     expect(decisionsAllPagedSsr).toContain("Load more decisions");
     expect(decisionsAllPagedSsr).not.toContain("No past decisions");
 
-    mockPage.url = new URL("http://bookward.test/?view=decisions&filter=maybe_later");
+    mockPage.url = new URL("http://bookward.test/?view=decisions&filter=waiting");
     mockPage.shallow = null;
     const deferredPagedSsr = render(Page, {
       props: {
@@ -1647,7 +1648,7 @@ describe("+page.svelte URL state & Read history initial render", () => {
             decisions: [],
             decisions_has_more: true,
             decision_slice: {
-              status: "maybe_later",
+              status: "waiting",
               items: [],
               has_more: true,
             },
@@ -1656,9 +1657,9 @@ describe("+page.svelte URL state & Read history initial render", () => {
         form: null,
       },
     }).body;
-    expect(deferredPagedSsr).toContain("More deferred books available");
+    expect(deferredPagedSsr).toContain("More waiting books available");
     expect(deferredPagedSsr).toContain("Load more decisions");
-    expect(deferredPagedSsr).not.toContain("No deferred books");
+    expect(deferredPagedSsr).not.toContain("No books are waiting");
 
     mockPage.url = new URL("http://bookward.test/?view=decisions&filter=rejected");
     mockPage.shallow = null;
