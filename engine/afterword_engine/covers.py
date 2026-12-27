@@ -935,6 +935,7 @@ async def _lookup_open_library_record(
             "ddc": doc_ddc,
             "lcc": doc_lcc,
             "page_count": page_count,
+            "_page_identifiers": identifiers,
             "provider": "openlibrary",
             "provider_id": provider_id,
             "catalog_title": str(doc.get("title") or ""),
@@ -1144,6 +1145,7 @@ async def _lookup_google_books_record(
             "release_date_source_field": "publishedDate" if release_date else "",
             "genres": genres,
             "page_count": page_count,
+            "_page_identifiers": identifiers,
             "provider": "google_books",
             "provider_id": provider_id,
             "catalog_title": str(info.get("title") or ""),
@@ -1192,6 +1194,10 @@ async def _lookup_google_books_record(
     trace["identifier_verified"] = verified
     if include_ratings and settings.community_ratings_enabled:
         best["_matched_ratings"] = matched_ratings(matched)
+    # Synopsis selection can choose a different valid volume from the one that
+    # has the requested ISBN. Retain page evidence from all accepted volumes
+    # without changing which record supplies the other fields.
+    best["_page_candidates"] = _page_candidates(matched)
     best["_fetch_trace"] = trace
     return best
 
@@ -1270,6 +1276,75 @@ def _isbn_identifier_evidence(query: object, returned: object) -> tuple[str, boo
         # Some provider work records omit edition identifiers altogether.
         return "absent", False
     return "mismatch", False
+
+
+def _page_candidates(records: Iterable[dict[str, object]]) -> list[tuple[int, str, str]]:
+    """Keep only unambiguous edition counts from accepted Google volumes."""
+    candidates = []
+    for record in records:
+        identifiers = record.get("_page_identifiers")
+        pages = parse_page_count(record.get("page_count"))
+        if pages is not None and isinstance(identifiers, list):
+            editions = {canonical_isbn(value) for value in identifiers} - {""}
+            if len(editions) == 1:
+                candidates.append((pages, str(record.get("provider_id") or ""), editions.pop()))
+    return candidates
+
+
+def _catalog_page_count(
+    records: list[dict[str, object]], isbn13: str,
+) -> tuple[int | None, dict[str, str]]:
+    """Prefer an unambiguous edition over a compatible work-level estimate."""
+    edition_counts: dict[int, str] = {}
+    estimate: tuple[int | None, dict[str, str]] = (None, {})
+    for record in records:
+        provider = str(record.get("provider") or "")
+        google = provider == "google_books"
+        # The volume with the best synopsis may not be the requested edition.
+        # A volume that names different editions cannot verify either one.
+        volumes = record.get("_page_candidates")
+        if google and isbn13 and isinstance(volumes, list):
+            for pages, volume_id, edition in volumes:
+                if edition == isbn13:
+                    edition_counts.setdefault(pages, volume_id)
+
+        pages = parse_page_count(record.get("page_count"))
+        if pages is None or estimate[0] is not None:
+            continue
+        evidence, _ = _isbn_identifier_evidence(isbn13, record.get("_page_identifiers"))
+        # Multiple Google volumes can disagree on the count for a single
+        # ISBN. Never break that tie with the chosen synopsis. Open Library
+        # supplies a work median even when queried by ISBN.
+        if evidence == "mismatch" or (google and isbn13):
+            continue
+        estimate = pages, _field_provenance(
+            provider, str(record.get("provider_id") or ""), pages, kind="estimate",
+            source_field="pageCount" if google else "number_of_pages_median",
+        )
+    if len(edition_counts) == 1:
+        count, volume_id = edition_counts.popitem()
+        return count, _field_provenance(
+            "google_books", volume_id, count, kind="edition", source_field="pageCount",
+        )
+    return estimate
+
+
+def _record_page_source(
+    provenance: dict, count: int | None, source: dict[str, str],
+) -> None:
+    """Record the selected volume even when a different one supplies the synopsis."""
+    if count is None or not source:
+        return
+    provenance["fields"]["page_count"] = source
+    if source["kind"] != "edition":
+        return
+    for item in provenance["source_payloads"]:
+        if item.get("provider") == source["provider"] and item.get("provider_id") == source["provider_id"]:
+            return
+    provenance["source_payloads"].append({
+        "provider": source["provider"], "provider_id": source["provider_id"],
+        "payload": {"page_count": count},
+    })
 
 
 async def resolve_book_metadata(
@@ -1635,12 +1710,7 @@ async def resolve_book_metadata(
         result["setting_periods_provider"] = setting_periods_source[0]
         result["setting_periods_provider_id"] = setting_periods_source[1]
 
-    page_count_record = next(
-        (record for record in records if parse_page_count(record.get("page_count")) is not None),
-        None,
-    )
-    if page_count_record:
-        result["page_count"] = parse_page_count(page_count_record.get("page_count"))
+    result["page_count"], page_info = _catalog_page_count(records, source_isbn13)
     ddc_record = next(
         (record for record in records if normalize_ddc(record.get("ddc")) is not None),
         None,
@@ -1751,7 +1821,7 @@ async def resolve_book_metadata(
             kind="subject_times",
             source_field="time",
         )
-    result["metadata_provenance"] = {
+    provenance = {
         "fetched_at": _utc_now(),
         "normalization_version": METADATA_NORMALIZATION_VERSION,
         "fields": fields,
@@ -1761,6 +1831,8 @@ async def resolve_book_metadata(
             for record in records
         ],
     }
+    _record_page_source(provenance, result["page_count"], page_info)
+    result["metadata_provenance"] = provenance
     result["cover_url"] = result["cover_url"] or placeholder_cover_url(title, author)
     return result
 
