@@ -8,15 +8,20 @@ from datetime import UTC, datetime
 
 import numpy as np
 
-from .book_reference import configured_book_reference
+from .book_reference import REFERENCE_SHA256, configured_book_reference
+from .open_catalog import CATALOG_SHA256, SUBJECTS_SHA256, configured_open_catalog
+from .reader_model import MODEL_SHA256, configured_reader_model
 from .catalog_ratings import attach_catalog_rating
+from .config import settings
 from .database import (
     JobClaimError,
     RestoreEpochError,
     SupersededEmbeddingTargetError,
+    candidate_defer_return_sql,
     candidate_without_user_links_sql,
     connect,
     fenced_async,
+    is_on_shortlist,
     rows,
     transaction,
     verify_connection_restore_fence,
@@ -55,6 +60,7 @@ from .ranking import (
     rank_candidates_with_profile,
 )
 from .read_profile import ReadProfile, prepare_read_profile
+from .rebuild_scheduling import queued_score_job_id, score_input_revision
 from .read_dates import normalized_date_sql
 from .lexical import document, vectors_use_local_words, vectors_use_semantic_model
 from .tenancy import ProfileDeletedError
@@ -577,6 +583,66 @@ def _scoring_quality_columns(con) -> str:
     )
 
 
+_SCORE_BOOK_FIELDS = (
+    "title", "author", "description", "genres", "isbn13", "isbn10", "normalized_key",
+    "release_date", "date_kind", "status", "source_id", "source_url",
+)
+_SCORE_INPUT_FIELDS = _SCORE_BOOK_FIELDS + (
+    "defer_return_status",
+    "source_name", "source_weight", "source_enabled", "quality_openlibrary_work_id",
+    "quality_work_id", "quality_provider", "quality_provider_id", "_catalog_rating",
+    "quality_isbn13", "quality_isbn10", "quality_isbn_verified", "quality_status",
+    "quality_audit_version", "flags_json", "catalog_confidence",
+)
+
+
+def _scoring_candidate_query(columns: str, quality_columns: str) -> str:
+    return (
+        f"SELECT {columns}, COALESCE(s.name, '') AS source_name, "
+        "COALESCE(s.weight, 1.0) AS source_weight, COALESCE(s.enabled, 0) AS source_enabled, "
+        f"{quality_columns} FROM candidates c "
+        "LEFT JOIN sources s ON s.id=c.source_id "
+        "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
+    )
+
+
+def _score_input_key(row) -> tuple:
+    # Capture raw fields before choosing a secondary source or attaching ratings.
+    # A note edit is harmless. The timestamp alone can miss a same-second import.
+    return tuple(row[field] for field in _SCORE_INPUT_FIELDS)
+
+
+def _changed_score_inputs(con, originals, vectors, backend, model) -> set[int]:
+    """Recheck identity and catalog edits inside the same transaction as the writes."""
+    ids = list(originals)
+    changed: set[int] = set()
+    columns = "c.id," + ",".join(f"c.{field}" for field in _SCORE_BOOK_FIELDS)
+    columns += f",{candidate_defer_return_sql(con)} AS defer_return_status"
+    query = _scoring_candidate_query(columns, _scoring_quality_columns(con))
+    hashes = getattr(vectors, "document_hashes", None) or {}
+    for start in range(0, len(ids), SCORING_BATCH_SIZE):
+        verify_active_job_claim(con)
+        page = ids[start : start + SCORING_BATCH_SIZE]
+        marks = ",".join("?" for _ in page)
+        current = {r["id"]: r for r in con.execute(query + f"WHERE c.id IN ({marks})", page)}
+        for cid in page:
+            row = current.get(cid)
+            if row is not None and _score_input_key(row) == originals[cid]:
+                continue
+            changed.add(cid)
+            # An embedding request can finish after a delete or replacement.
+            # Do not leave that book's stale vector available as a fallback or
+            # erase a newer vector written by another worker.
+            old_hash = hashes.get(cid)
+            if old_hash and (row is None or content_hash(document(dict(row))) != old_hash):
+                con.execute(
+                    "DELETE FROM embeddings WHERE entity_type='candidate' AND entity_id=? "
+                    "AND backend=? AND model=? AND content_hash=?",
+                    (cid, backend, model, old_hash),
+                )
+    return changed
+
+
 def _load_scoring_inputs_stage(*, expected_fence: EmbeddingTargetFence | None = None):
     verify_restore_fence(for_write=True)
     verify_active_job_claim()
@@ -593,6 +659,9 @@ def _load_scoring_inputs_stage(*, expected_fence: EmbeddingTargetFence | None = 
         else:
             verify_embedding_target_fence(con, fence)
         quality_columns = _scoring_quality_columns(con)
+        defer_return = candidate_defer_return_sql(con)
+        pending_score = queued_score_job_id(con)
+        pending_score_revision = score_input_revision(con)
     read_history = rows("SELECT * FROM reads ORDER BY id")
     reads = _filter_rated_reads(read_history)
     read_metadata_rows = rows(
@@ -647,14 +716,9 @@ def _load_scoring_inputs_stage(*, expected_fence: EmbeddingTargetFence | None = 
         else ""
     )
     candidates = rows(
-        "SELECT c.*, COALESCE(s.name, '') AS source_name, "
-        "COALESCE(s.weight, 1.0) AS source_weight, "
-        "COALESCE(s.enabled, 0) AS source_enabled, "
-        f"{quality_columns} "
-        "FROM candidates c "
-        "LEFT JOIN sources s ON s.id=c.source_id "
-        "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
-        "WHERE c.status IN ('saved','imported') "
+        _scoring_candidate_query("c.*,NULL AS defer_return_status" if defer_return == "NULL" else "c.*", quality_columns)
+        + "WHERE c.status IN ('saved','imported') "
+        f"OR (c.status='maybe_later' AND {defer_return} IN ('saved','imported')) "
         "OR (c.status IN ('new','recommended','maybe_later') "
         "    AND q.quality_status='accepted' "
         f"    AND (COALESCE(s.enabled, 0)=1 {cs_enabled_clause})) "
@@ -666,12 +730,14 @@ def _load_scoring_inputs_stage(*, expected_fence: EmbeddingTargetFence | None = 
         item
         for item in candidates
         if item["status"] in {"new", "recommended", "maybe_later", "rejected", "dnf"}
+        and not is_on_shortlist(item["status"], item.get("defer_return_status"))
     ]
     eligible_sources = resolve_eligible_candidate_sources(source_gated_candidates)
     discover_eligible_ids = {
         int(item["id"])
         for item in candidates
         if item["status"] in {"new", "recommended", "maybe_later"}
+        and not is_on_shortlist(item["status"], item.get("defer_return_status"))
         and int(item["id"]) in eligible_sources
     }
     demote_ids = [
@@ -704,7 +770,7 @@ def _load_scoring_inputs_stage(*, expected_fence: EmbeddingTargetFence | None = 
     for idx, item in enumerate(candidates):
         if idx and idx % 64 == 0:
             time.sleep(_WORKER_YIELD_SECONDS)
-        is_saved_or_imported = item["status"] in {"saved", "imported"}
+        is_saved_or_imported = is_on_shortlist(item["status"], item.get("defer_return_status"))
         eligible_source = (
             None
             if is_saved_or_imported
@@ -727,6 +793,7 @@ def _load_scoring_inputs_stage(*, expected_fence: EmbeddingTargetFence | None = 
         int, tuple[set[tuple[str, ...]], set[tuple[str, ...]]]
     ] = {}
     eligible_candidates = []
+    original_inputs: dict[int, tuple] = {}
     for idx, (
         item,
         is_saved_or_imported,
@@ -741,6 +808,7 @@ def _load_scoring_inputs_stage(*, expected_fence: EmbeddingTargetFence | None = 
             continue
         cid = int(item["id"])
         candidate_keys_by_id[cid] = candidate_keys
+        original_inputs[cid] = _score_input_key(item)
         attributed_item = (
             dict(item)
             if is_saved_or_imported
@@ -861,6 +929,9 @@ def _load_scoring_inputs_stage(*, expected_fence: EmbeddingTargetFence | None = 
         batch_index_keys_by_id,
         to_read_lookup,
         currently_reading_lookup,
+        original_inputs,
+        pending_score,
+        pending_score_revision,
     )
 
 
@@ -933,12 +1004,28 @@ def _rank_scoring_candidates_stage(
         for item, vector in zip(candidate_items, all_candidate_vectors)
     }
     candidate_vectors = [vectors_by_id[int(item["id"])] for item in candidates]
+    # Capture the files actually available to this pass. A short history or
+    # an unrelated pool can yield no matches even with every index loaded.
+    reference = configured_book_reference()
+    model = configured_reader_model()
+    catalog = configured_open_catalog()
+    reference_availability = {
+        "enabled": settings.community_ratings_enabled,
+        "book_reference_sha256": REFERENCE_SHA256 if reference is not None else None,
+        "reader_model_sha256": MODEL_SHA256 if model is not None else None,
+        "open_catalog_sha256": CATALOG_SHA256 if catalog is not None else None,
+        "library_subjects_sha256": SUBJECTS_SHA256 if catalog is not None and catalog.library is not None else None,
+    }
     ranked = rank_candidates_with_profile(
         read_profile,
         candidates,
         candidate_vectors,
         era_fit=resolved_era_fit,
-        book_reference=configured_book_reference(),
+        book_reference=reference,
+        reader_model=model,
+        open_catalog=catalog,
+        reader_interests=True,
+        calibrated_topics=read_profile.uses_local_topics,
     )
     time.sleep(_WORKER_YIELD_SECONDS)
     candidate_inputs_by_id = {int(item["id"]): item for item in candidates}
@@ -983,6 +1070,7 @@ def _rank_scoring_candidates_stage(
         planned_written,
         planned_to_read_ids,
         planned_to_read_sources,
+        reference_availability,
     )
 
 
@@ -1040,6 +1128,7 @@ def _compress_scoring_evidence_stage(
     planned_written,
     planned_to_read_ids,
     planned_to_read_sources=None,
+    reference_availability=None,
     read_vectors,
     all_candidate_vectors=None,
     backend_name: str,
@@ -1079,6 +1168,7 @@ def _compress_scoring_evidence_stage(
             scoring_batch_size=SCORING_BATCH_SIZE,
             to_read_candidate_ids=planned_to_read_ids,
             to_read_candidate_sources=planned_to_read_sources,
+            reference_availability=reference_availability,
             **_evidence_cache_kwargs(
                 read_vectors,
                 all_candidate_vectors,
@@ -1114,9 +1204,13 @@ def _persist_scores_stage(
     precompressed_evidence,
     planned_written_ids: set[int],
     evidence_failed: bool,
+    reference_availability=None,
+    pending_score=None,
+    pending_score_revision=0,
     read_identity_history,
     reads,
     candidate_inputs_by_id,
+    original_inputs,
     vectors_by_id,
     read_vectors,
     all_candidate_vectors=None,
@@ -1124,16 +1218,34 @@ def _persist_scores_stage(
     model_name: str,
     batch_index_keys_by_id=None,
     expected_fence: EmbeddingTargetFence | None = None,
-) -> None:
+) -> int:
     verify_restore_fence(for_write=True)
     verify_active_job_claim()
     with fenced_write_transaction(
         expected_fence=expected_fence,
         check_embedding_target=True,
     ) as con:
+        changed = _changed_score_inputs(con, original_inputs, all_candidate_vectors, backend_name, model_name)
+        followup = queued_score_job_id(con)
+        if (
+            score_input_revision(con) != pending_score_revision
+            or (followup and followup != pending_score)
+        ):
+            # History, shelf and source edits can invalidate the entire profile
+            # without touching a candidate. A revision also catches edits that
+            # reuse a follow-up job which was already queued at input capture.
+            # Keep the last published batch until the new job runs, but still
+            # discard obsolete vectors above.
+            LOGGER.info("Deferring score publication to a newer queued scoring job")
+            return 0
+        if changed:
+            LOGGER.info("Skipped %d candidates changed during scoring", len(changed))
+        processed = len(original_inputs) - len(changed)
         for hid_idx, hidden_id in enumerate(hidden_ids):
             if hid_idx and hid_idx % 64 == 0:
                 verify_active_job_claim(con)
+            if hidden_id in changed:
+                continue
             con.execute(
                 "UPDATE candidates SET status='hidden', score=0, explanation='[]', score_batch_id=NULL, "
                 "updated_at=CURRENT_TIMESTAMP WHERE id=? AND status IN ('new', 'recommended')",
@@ -1151,6 +1263,8 @@ def _persist_scores_stage(
             if upd_idx and upd_idx % 32 == 0:
                 verify_active_job_claim(con)
                 time.sleep(_WORKER_YIELD_SECONDS)
+            if candidate["id"] in changed:
+                continue
             cursor = con.execute(
                 "UPDATE candidates SET score=?, explanation=?, score_batch_id=NULL, "
                 "status=CASE WHEN status='new' THEN 'recommended' ELSE status END, "
@@ -1172,7 +1286,7 @@ def _persist_scores_stage(
             verify_active_job_claim(con)
             if evidence_failed:
                 LOGGER.warning("Could not persist base-score evidence; scores were still written")
-                return
+                return processed
             written_ids = {int(item["id"]) for item in written}
             try:
                 from .scoring_evidence import (
@@ -1208,6 +1322,7 @@ def _persist_scores_stage(
                         scoring_batch_size=SCORING_BATCH_SIZE,
                         to_read_candidate_ids=to_read_written_ids,
                         to_read_candidate_sources=to_read_written_sources,
+                        reference_availability=reference_availability,
                         **_evidence_cache_kwargs(
                             read_vectors,
                             all_candidate_vectors,
@@ -1261,6 +1376,7 @@ def _persist_scores_stage(
                 except Exception:
                     pass
                 LOGGER.warning("Could not persist base-score evidence; scores were still written")
+    return processed
 
 
 def _release_precompressed_evidence(evidence_box: list[object]) -> None:
@@ -1304,9 +1420,11 @@ async def score_all(
         batch_index_keys_by_id,
         to_read_lookup,
         currently_reading_lookup,
+        original_inputs,
+        pending_score,
+        pending_score_revision,
     ) = loaded
     loaded = None
-    scored_count = len(candidates)
     await _checkpoint_stage()
 
     if embedder is None:
@@ -1368,6 +1486,7 @@ async def score_all(
         planned_written,
         planned_to_read_ids,
         planned_to_read_sources,
+        reference_availability,
     ) = await asyncio.to_thread(
         _rank_scoring_candidates_stage,
         reads,
@@ -1400,6 +1519,7 @@ async def score_all(
             planned_written=planned_written,
             planned_to_read_ids=planned_to_read_ids,
             planned_to_read_sources=planned_to_read_sources,
+            reference_availability=reference_availability,
             read_vectors=read_vectors,
             all_candidate_vectors=all_candidate_vectors,
             backend_name=embedder.name,
@@ -1414,7 +1534,7 @@ async def score_all(
     try:
         await _checkpoint_stage()
 
-        await run_fenced_write_stage(
+        scored_count = await run_fenced_write_stage(
             _persist_scores_stage,
             batch_id=batch_id,
             captured_at=captured_at,
@@ -1423,9 +1543,13 @@ async def score_all(
             precompressed_evidence=evidence_box[0],
             planned_written_ids=planned_written_ids,
             evidence_failed=evidence_failed,
+            reference_availability=reference_availability,
             read_identity_history=read_identity_history,
             reads=reads,
             candidate_inputs_by_id=candidate_inputs_by_id,
+            original_inputs=original_inputs,
+            pending_score=pending_score,
+            pending_score_revision=pending_score_revision,
             vectors_by_id=vectors_by_id,
             read_vectors=read_vectors,
             all_candidate_vectors=all_candidate_vectors,
@@ -2252,6 +2376,10 @@ async def score_single_book(
                 exclude_candidate_identity=True,
                 era_fit=era_fit,
                 book_reference=await asyncio.to_thread(configured_book_reference),
+                reader_model=await asyncio.to_thread(configured_reader_model),
+                open_catalog=await asyncio.to_thread(configured_open_catalog),
+                reader_interests=True,
+                calibrated_topics=read_profile.uses_local_topics,
             )
             scored = ranked[0] if ranked else scoring_item
             to_read_rows = library_ctx.get("to_read_rows")

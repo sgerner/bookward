@@ -130,6 +130,7 @@ class Settings(BaseSettings):
     impression_fatigue_penalty_per_day: float = 0.75
     impression_fatigue_max_penalty: float = 4.5
     llm_rerank_enabled: bool = False
+    llm_pairwise_enabled: bool = False
     llm_rerank_mode: str = ""
     llm_rerank_api_url: str = "https://api.openai.com/v1/chat/completions"
     llm_rerank_api_key: str = ""
@@ -141,6 +142,7 @@ class Settings(BaseSettings):
     # Saved full-history Claude predictions. Off until both are set.
     anthropic_api_key: str = ""
     llm_scoring_model: str = ""
+    llm_taste_enabled: bool = False
     # Hard monthly limit shared by every profile.
     llm_scoring_monthly_budget_usd: float = 10.0
     # A shared secret between the SvelteKit server and engine. Leave blank only

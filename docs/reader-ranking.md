@@ -31,19 +31,24 @@ you. The score is an ordering signal on a 0–100 scale.
   the resemblance. Personal fit can change that strength by up to 40% either
   way. A high score alone cannot create a resemblance.
 
-Community ratings are enabled by default. Set `COMMUNITY_RATINGS_ENABLED=false`
+Community ratings are enabled by default. The four bundled files total
+20,377,349 bytes (19.43 MiB) on disk. Their in-memory indexes are larger.
+Set `COMMUNITY_RATINGS_ENABLED=false`
 in Compose or `AFTERWORD_COMMUNITY_RATINGS_ENABLED=false` for a standalone engine
-to disable the bundled reference, catalog rating adjustments and the preview.
-After an upgrade or a change to this setting, restart the engine. Choose
-**Sources → Refresh all** to refresh feeds and scores now, or wait for the
-next scheduled sync. Previous imports remain ordinary lists. The local text
+to disable the Goodbooks and library references, catalog rating adjustments
+and the preview.
+Restart the engine after an upgrade or a change to this setting. When the
+scoring policy changes, Bookward queues a background rescore of existing
+rankings even for profiles with no scheduled feeds. Previously stored
+scores can remain visible until the job finishes. **Sources → Refresh all**
+also checks the feeds. Previous imports remain ordinary lists. The local text
 and personal preference changes still apply. No new external service, API
 key or background model download is required. Existing optional embedding
 and language model settings still govern what those providers receive.
 
 ## What changes a score
 
-The [v5 base scorer](../engine/afterword_engine/ranking.py) uses distinct
+The [v7 base scorer](../engine/afterword_engine/ranking.py) uses distinct
 rated works and removes the target's own evidence in historical scoring.
 It leaves community and preference adjustments off when no usable rating
 remains. Bookward still weighs source quality, shrinks uncertain text matches
@@ -58,8 +63,22 @@ pass](discovery-slate-diversity.md) are separate stages.
 | Rated neighbors | Retain the up-to-40-neighbor kernel with cosine to the eighth power, effective sample size shrinkage `ESS / (ESS + 5)` and an eight-year recency term. Both adjustments ramp up through 100 rated works. |
 | Personal patterns | Compare author and same-author series ratings with the reader's mean, with two neutral observations for each. Add four points for the next numbered volume after a liked installment. Repeated subjects need two observations and shrink with eight neutral observations. Verified read subjects are separate from the embedding text. |
 | Books outside the reference | Without an exact work match, use likes and dislikes for authors, topics and distinctive title words even if all ratings are similar. Topic and title influence decay with history size. Embedding providers other than the local hashing model use half the positive author bonus and skip extra positive signals from these three cues when a disliked book is closer than every liked book. The combined [personal adjustment](../engine/afterword_engine/rating_preferences.py) is bounded to ±18 points before metadata shrinkage. |
-| Community reference | Match a normalized title and primary author, or use a weaker author estimate. Estimate likely rating and, for an exact work, affinity and audience fit. Work adjustments stay within ±22 points, author estimates within ±6. Positive points shrink as the share of the history with exact matches falls. Negative evidence retains its weight. |
+| Community reference | Match a normalized title and primary author, or use a weaker author estimate. The first estimate is bounded to ±22 points for a work and ±6 for an author. With enough matching history, calibration can adjust an exact work by up to eight points, within −22 to +30 overall. Positive adjustments shrink as the share of exact matches falls. |
+| Personal interests | For books without an exact community work estimate, compare subjects and title words with the reader's ratings. The public indexes can supply extra subjects, related books from Open Library lists, imprint and length. An inferred topic is weaker than a direct match. Combined interest points stay within ±6 before metadata shrinkage. Repeated authors get a smaller positive adjustment. |
 | Other catalog averages | Only without a work estimate, use one accepted primary record with matching identity, provider ID, full match confidence and at least five votes. Shrink the deviation from 4.0 for Open Library and Google Books, or 4.4 for Apple Books, by `count / (count + 25)`. Cap the adjustment at −6 to +3. These centers are tuning choices. Existing catalog responses supply the data. |
+
+With the default local matcher, [v7](topic-transfer.md) gradually
+replaces part of the broad topic bonus after ten ratings for books
+outside the community reference. It looks for a topic and a title word
+shared with the same earlier book. Even a subtitle such as “A Cozy
+Mystery” can supply a matching word. Without direct subjects on earlier
+books, only the new author adjustment can apply.
+
+Catalog verification and later checks for missing book details can both
+supply an average from the verified provider. An older record may lack
+one until a matching check returns enough votes. Bookward makes no
+rating-only requests. A new average can trigger a rescore even if the
+other details stayed the same.
 
 A card summarizes the strongest supporting evidence and caveats. See
 [decision evidence](recommendation-decision-evidence.md) for replay and the
@@ -106,7 +125,61 @@ damaged, scoring continues without it.
    effects. Preview also uses a modest popularity term that weakens with
    history size. Discover never adds a raw popularity bonus.
 
+### How v6 uses this reference
+
+The [calibration model](../engine/afterword_engine/reader_model.py) estimates
+three things separately. Which books might the reader choose? Which might
+they rate four or five stars? Which might they rate one or two? It uses a
+second set of choice factors trained on the same training partition and
+combines signals using 3,265 separate development readers. It requires at
+least five exact works, more than 30% coverage and at least three ratings
+of 3½ or higher among the matched works. Confidence grows with support.
+The output is a ranking adjustment. It does not estimate a probability.
+
+The [library indexes](../engine/afterword_engine/open_catalog.py) cover
+932,042 distinct title and author keys across the two sources. For 159,588
+ambiguous Open Library entries, the engine requires a matching work ID.
+Seattle supplies subject labels from book records through 2019 and weak
+topic clues for books with no labels. Circulation counts never contribute
+points. List links describe books grouped together by different Open
+Library contributors. Neither a list nor a subject establishes that the
+reader liked a book. The [interest scorer](../engine/afterword_engine/reader_interests.py)
+looks for supporting or conflicting ratings in the reader's own history.
+It excludes broad store labels such as Kindle Store from topic preferences.
+
+V7 retains the v6 reader model. With the local exact-word matcher and
+more than ten ratings, it reduces the weight of broad topic support.
+A match in both title and subject on the same earlier book carries more
+weight. So do your ratings for that author relative to your average.
+These changes fade in very large libraries. A community work match and
+optional semantic embeddings retain their v6 behavior.
+
+See the [v6 results](reader-model-results.md) for the comparison with v5,
+the [factor study](factor-comparison.md) for alternative algorithms, and
+the [retrieval study](rating-pick-retrieval-study.md) for why **From ratings**
+keeps its existing selection method. Hosted [taste profiles](llm-taste.md)
+and local [pairwise comparisons](pairwise-reranking.md) are separate opt-in
+experiments.
+
 ## Evaluation on held-out readers
+
+On two additional samples with history subjects, [v7](topic-transfer.md)
+recovered 679 more high-rated books in the first eight across 8,832 Kindle
+readers and 177 more across 4,512 Books readers than v6. It also recovered
+20 more low-rated books on Kindle and nine fewer on Books. The benefit
+was uncertain with missing history subjects and there was little change
+in how well v7 distinguished favorites among books people actually rated.
+
+With 25 prior ratings on 2,332 new Goodbooks readers, v6 found **3.31
+books rated four or five stars** in the first eight, up from 3.04 with
+v5. On shorter Amazon histories, v6 recovered more highly rated books
+and sometimes more low-rated ones too. The [full results](reader-model-results.md)
+cover both outcomes. A [test with identical pools](recent-discovery.md)
+checks how much of the benefit is specific to the reader.
+
+The following sections document the **earlier v4 to v5 study**. In these
+tables “new” and “combined” refer to v5. The v6 evaluation uses additional
+readers and different controls.
 
 With 25 prior ratings, the new scorer placed an average of **3.02 known
 favorites** in the first eight Goodbooks results, up from 2.21. On Amazon
@@ -775,6 +848,10 @@ it byte-for-byte on the study machine. Different numerical libraries or
 platforms may change quantization or tie order.
 
 ## Checking outcomes on one installation
+
+For current batches, see [outcome analysis](outcome-analysis.md) and
+use `--policy v7`. Use `--policy v6` for older v6 batches. The procedure
+below covers earlier v5 batches.
 
 After running v5, the optional [outcome comparison](../engine/scripts/compare_scoring_outcomes.py)
 can measure how the two base scorers would have ordered the same books.

@@ -36,6 +36,8 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field, HttpUrl, TypeAdapter, ValidationError, field_validator, model_validator
 from . import google_books_access, source_fetch_state
 from .book_reference import configured_book_reference
+from .open_catalog import configured_open_catalog
+from .reader_model import configured_reader_model
 from .lexical import document, uses_local_words
 from .similar_books import adjust_for_fit, local_similarities
 from .rating_picks import PICK_LIMIT, rating_picks
@@ -409,8 +411,10 @@ from .scoring_batch_lineage import candidates_need_scoring_lineage_refresh
 from .rebuild_scheduling import (
     enqueue_followup_job,
     ensure_superseded_job_followup,
+    queued_score_job_id,
     schedule_eager_rescore_if_needed,
     schedule_embedding_rebuild_for_target_change,
+    score_input_revision,
     should_schedule_embedding_rebuild,
 )
 from .maintenance import set_storage_retention_enabled
@@ -2277,7 +2281,7 @@ async def _score_all_for_current_settings() -> tuple[int, bool]:
     fresh_config = await asyncio.to_thread(private_settings)
     fresh_fence = embedding_target_fence_from_settings(fresh_config)
     # Stays stale if scoring fails or is superseded, so the next sync retries.
-    await asyncio.to_thread(_set_scores_fresh, False)
+    revision = await run_fenced_write_stage(_begin_current_scores)
     try:
         with embedding_target_fence_scope(fresh_fence):
             scored = await score_all(
@@ -2288,8 +2292,8 @@ async def _score_all_for_current_settings() -> tuple[int, bool]:
             )
     except EmbeddingTargetSupersededError:
         return 0, True
-    await asyncio.to_thread(_set_scores_fresh, True)
-    return scored, False
+    followup = await run_fenced_write_stage(_finish_current_scores, scored, revision)
+    return (0, True) if followup else (scored, False)
 
 
 def _quality_statuses() -> list[tuple[int, str]]:
@@ -2301,12 +2305,37 @@ def _quality_statuses() -> list[tuple[int, str]]:
     ]
 
 
-def _set_scores_fresh(fresh: bool) -> None:
-    with transaction() as con:
-        if fresh:
-            source_fetch_state.mark_scores_fresh(con)
-        else:
-            source_fetch_state.mark_scores_stale(con)
+def _begin_current_scores() -> int:
+    with fenced_write_transaction() as con:
+        source_fetch_state.mark_scores_stale(con)
+        return score_input_revision(con)
+
+
+def _finish_current_scores(scored: int, revision: int) -> str | None:
+    # A shelf edit can reuse a queued embedding rebuild. There may be no
+    # separate score job when publication has deferred to that rebuild.
+    with connect() as con:
+        changed = score_input_revision(con) != revision
+        if not changed and not scored:
+            if followup := queued_score_job_id(con):
+                return followup
+    if not changed:
+        queue_llm_scoring_if_needed()
+        # Check again under the write lock. An edit can also arrive between
+        # publishing the batch and scheduling its missing predictions.
+        with fenced_write_transaction() as con:
+            if score_input_revision(con) == revision:
+                source_fetch_state.mark_scores_fresh(con)
+                return None
+    # An in-progress rebuild may itself be finishing here. Only a queued
+    # rebuild or score job can take responsibility for newer inputs.
+    with fenced_write_transaction() as con:
+        return schedule_eager_rescore_if_needed(connection=con)
+
+
+def _queue_score_policy_upgrade() -> None:
+    if not active_job("score") and source_fetch_state.stored_scores_need_new_policy():
+        enqueue_job("score", dedupe=True)
 
 
 @fenced_async
@@ -2419,6 +2448,7 @@ async def handle_job(kind: str):
         # Embedding vectors are model-specific. Rebuild the selected provider's
         # set first, then remove incompatible vectors only after success so an
         # unavailable remote provider cannot erase the previous cache.
+        revision = await run_fenced_write_stage(_begin_current_scores)
         rebuild_result: dict[str, Any] | None = None
         try:
             with embedding_target_fence_scope(embedding_fence):
@@ -2444,9 +2474,14 @@ async def handle_job(kind: str):
                 "skipped": "superseded_embedding_target",
                 "followup_job_id": followup_job_id,
             }
-        await run_fenced_write_stage(queue_llm_scoring_if_needed)
+        followup = await run_fenced_write_stage(
+            _finish_current_scores, rebuild_result["scored"], revision
+        )
+        if followup:
+            return {"embeddings": rebuild_result["embeddings"], "scored": 0, "followup_job_id": followup}
         return {"embeddings": rebuild_result["embeddings"], "scored": rebuild_result["scored"]}
     if kind == "score":
+        revision = await run_fenced_write_stage(_begin_current_scores)
         try:
             with embedding_target_fence_scope(embedding_fence):
                 scored = await score_all(
@@ -2465,8 +2500,10 @@ async def handle_job(kind: str):
                 "skipped": "superseded_embedding_target",
                 "followup_job_id": followup_job_id,
             }
+        followup = await run_fenced_write_stage(_finish_current_scores, scored, revision)
+        if followup:
+            return {"scored": 0, "digest_job_id": None, "followup_job_id": followup}
         digest_job_id = await run_fenced_write_stage(queue_digest_if_due)
-        await run_fenced_write_stage(queue_llm_scoring_if_needed)
         return {"scored": scored, "digest_job_id": digest_job_id}
     if kind == LLM_SCORING_JOB_KIND:
         return await refresh_llm_scores()
@@ -2526,8 +2563,6 @@ async def handle_job(kind: str):
                 score_job_id = await run_fenced_write_stage(
                     ensure_superseded_job_followup, "score"
                 )
-            elif not superseded:
-                await run_fenced_write_stage(queue_llm_scoring_if_needed)
         else:
             scored = 0
         summary = await asyncio.to_thread(quality_summary)
@@ -2676,8 +2711,6 @@ async def handle_job(kind: str):
             if score_superseded
             else await run_fenced_write_stage(queue_digest_if_due)
         )
-        if not score_superseded:
-            await run_fenced_write_stage(queue_llm_scoring_if_needed)
         updated_source = await asyncio.to_thread(row, "SELECT * FROM sources WHERE id=?", (source_id,))
         metadata_job_id = post_audit["metadata_job_id"] or metadata_job_id_before
         quality_job_id = post_audit["quality_job_id"]
@@ -2807,6 +2840,9 @@ async def handle_job(kind: str):
             and await asyncio.to_thread(source_fetch_state.scores_are_fresh)
         ):
             scored, score_superseded = 0, False
+            # Even when an unchanged sync can reuse fresh local scores,
+            # the weekly threshold for a small prediction batch can expire.
+            await run_fenced_write_stage(queue_llm_scoring_if_needed)
         else:
             scored, score_superseded = await _score_all_for_current_settings()
         digest_job_id = (
@@ -2814,8 +2850,6 @@ async def handle_job(kind: str):
             if score_superseded
             else await run_fenced_write_stage(queue_digest_if_due)
         )
-        if not score_superseded:
-            await run_fenced_write_stage(queue_llm_scoring_if_needed)
         updated_sources = await asyncio.to_thread(
             rows,
             "SELECT * FROM sources WHERE is_default=0 AND kind!=? ORDER BY id ASC",
@@ -3049,6 +3083,7 @@ async def _engine_lifespan(app):
             continue
         try:
             with profile_scope(profile_id):
+                _queue_score_policy_upgrade()
                 if (
                     not active_job("metadata")
                     and candidate_metadata_refresh_remaining()
@@ -8521,6 +8556,7 @@ def _prepare_tracked_recommendations(
                                         if seed_rerank_state.get("max_delta") is not None
                                         else settings.llm_rerank_max_delta
                                     ),
+                                    rerank_enabled=llm_cfg["enabled"],
                                     mode=llm_cfg.get("mode", ""),
                                 )
                             llm_needs_network = False
@@ -8588,6 +8624,7 @@ def _prepare_tracked_recommendations(
                                         model=llm_cfg["model"],
                                         top_k=top_k,
                                         max_delta=settings.llm_rerank_max_delta,
+                                        rerank_enabled=llm_cfg["enabled"],
                                         mode=llm_cfg.get("mode", ""),
                                     )
                                 llm_needs_network = not cache_only and cached_llm_result is None
@@ -9246,6 +9283,7 @@ def _complete_tracked_recommendations(
                                 "background_on_miss": True,
                             }
                             if rerank_fn is llm_reranker._DEFAULT_RERANK_SYNC_FN:
+                                rerank_kwargs["rerank_enabled"] = llm_cfg["enabled"]
                                 rerank_kwargs["database_path"] = prepared[
                                     "llm_database_path"
                                 ]
@@ -9292,6 +9330,8 @@ def _complete_tracked_recommendations(
                         not in {
                             "adjustments",
                             "rankings",
+                            "swaps",
+                            "expected_head_ids",
                             "cache_key",
                             "restore_epoch",
                         }
@@ -16109,6 +16149,10 @@ def _rank_and_format_reading_history_scores(
         candidate_vectors,
         exclude_candidate_identity=True,
         book_reference=configured_book_reference(),
+        reader_model=configured_reader_model(),
+        open_catalog=configured_open_catalog(),
+        reader_interests=True,
+        calibrated_topics=read_profile.uses_local_topics,
     )
     ranked_by_id = {int(item["id"]): item for item in ranked}
     return [
@@ -26978,6 +27022,7 @@ def safe_llm_rerank_settings(connection=None, private=None) -> dict:
     )
     return {
         "enabled": effective["enabled"],
+        "pairwise_enabled": bool(settings.llm_pairwise_enabled),
         "mode": effective.get("mode", ""),
         "provider": effective["provider"],
         "api_url": effective["api_url"],

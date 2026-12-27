@@ -30,6 +30,28 @@ candidate's serving-time embedding document still matches the original scorer
 input. A later description or genre edit can make inputs stale while the archived
 batch still reproduces the historical score.
 
+The current policy `rank-candidates-topic-calibration-v7` uses
+[joint title and topic evidence](topic-transfer.md) with the local text
+matcher. The version and the archived exact-word and semantic switches
+determine whether to apply the rule. Replay recomputes it from the
+archived reads, subjects and candidates. Use `--policy v7` to compare
+with v6 on the same verified inputs. Semantic scoring remains unchanged.
+
+The earlier policy `rank-candidates-reader-model-v6` retains the v5
+fields described below. A calibrated work estimate preserves its previous
+`v5_points`. An interest adjustment records its points, explanation category,
+catalog contribution and any inferred subject evidence. The policy identifies
+the contributing model and catalog files by SHA-256. Separately,
+`reference_availability` records whether the reference was enabled and the
+checksums of the files loaded for that pass. A loaded file can contribute
+no points, for example when a history has too few matches. Older archives
+without that field leave availability unknown. Replay takes the actual
+adjustments from the verified archive and needs no live lookup or provider
+call. The [outcome comparison](outcome-analysis.md) with `--policy v6`
+restores the v5 points, drops the extra interest adjustment and reapplies
+v5 subject handling. It compares the same served, labeled books, so it
+cannot measure the value of books that were never shown.
+
 The base scoring policy `rank-candidates-rating-preferences-v5` records verified
 read subjects in `catalog_subjects`, the `exact_word_similarity` and
 `semantic_interests` switches and the candidate's verified `catalog_rating`

@@ -938,6 +938,19 @@ def test_erasing_legacy_wipes_personal_rows_and_snapshots_while_preserving_share
     identity_store,
 ):
     _populate_profile_activity("legacy")
+    with profile_scope("legacy"):
+        generation_before = row(
+            "SELECT generation FROM llm_pairwise_cache_generation WHERE id=1"
+        )["generation"]
+        with transaction() as con:
+            con.execute(
+                """
+                INSERT INTO llm_pairwise_cache
+                    (cache_key, restore_epoch, created_at, expires_at, payload_json)
+                VALUES (?, 0, 100, 200, '{}')
+                """,
+                ("a" * 64,),
+            )
     co_admin = profiles.create_account(
         "second-admin", _fake_cred("second-1"), "Second Admin", role="admin"
     )
@@ -1035,6 +1048,12 @@ def test_erasing_legacy_wipes_personal_rows_and_snapshots_while_preserving_share
             "read_completions",
         ):
             assert row(f"SELECT COUNT(*) AS count FROM {table}")["count"] == 0
+        assert row("SELECT COUNT(*) AS count FROM llm_pairwise_cache")["count"] == 0
+        generation = row(
+            "SELECT generation FROM llm_pairwise_cache_generation WHERE id=1"
+        )
+        assert generation is not None
+        assert generation["generation"] >= generation_before
 
     # Restarting lifespan works cleanly and does not re-seed demo books into disabled legacy.
     with TestClient(app) as restarted_client:
@@ -1067,6 +1086,8 @@ def test_legacy_personal_tables_cover_latest_schema(tmp_path: Path, monkeypatch)
 
     non_personal_and_evidence_purged_tables = {
         "schema_migrations",
+        # Operational invalidation state; cache payload rows are erased separately.
+        "llm_pairwise_cache_generation",
         "recommendation_evidence_budget",
         # Cleared by purge_recommendation_evidence(..., clear_all_evidence=True)
         # and/or cascading deletes from recommendation_runs / recommendation_run_evidence.
@@ -3116,6 +3137,12 @@ def test_reset_profile_history_deletes_predicted_ratings_and_cancels_llm_scores_
                 (seeded["candidate_id"], 4.8, 92.0, "claude-sonnet-5-6", 30),
             )
             con.execute(
+                "INSERT INTO llm_pairwise_cache(cache_key,restore_epoch,created_at,expires_at,payload_json) "
+                "VALUES(?,0,100,200,'{}')",
+                ("a" * 64,),
+            )
+            assert con.execute("SELECT COUNT(*) FROM predicted_ratings_archive").fetchone()[0] == 1
+            con.execute(
                 "INSERT INTO jobs(id,kind,status,attempts,started_at) VALUES(?,?,?,?,?)",
                 ("reset-llm-queued", "llm_scores", "queued", 0, None),
             )
@@ -3137,6 +3164,8 @@ def test_reset_profile_history_deletes_predicted_ratings_and_cancels_llm_scores_
         result = database.reset_profile_history(profile_id)
         assert result["reset"] is True
         assert row("SELECT COUNT(*) AS count FROM predicted_ratings")["count"] == 0
+        assert row("SELECT COUNT(*) AS count FROM predicted_ratings_archive")["count"] == 0
+        assert row("SELECT COUNT(*) AS count FROM llm_pairwise_cache")["count"] == 0
         assert row("SELECT id FROM jobs WHERE id='reset-llm-queued'") is None
         assert row("SELECT id FROM jobs WHERE id='reset-llm-running'") is None
         assert row("SELECT id FROM jobs WHERE id='reset-llm-complete'") is not None

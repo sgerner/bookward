@@ -48,6 +48,7 @@ const baseProfile: PageProfile = {
   },
   llm_rerank: {
     enabled: false,
+    pairwise_enabled: false,
     mode: "",
     provider: "",
     api_url: "",

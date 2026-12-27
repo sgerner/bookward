@@ -1697,6 +1697,18 @@ async def resolve_catalog_match(
             else:
                 chosen = dict(prior)
                 other = match
+            if other and not parse_catalog_rating(chosen.get("rating_average"), chosen.get("rating_count")):
+                # Both copies must independently satisfy the strict binding.
+                with_rating = {
+                    **chosen,
+                    "rating_average": other.get("rating_average"),
+                    "rating_count": other.get("rating_count"),
+                }
+                if rating_snapshot(title, effective_author, other) and rating_snapshot(
+                    title, effective_author, with_rating
+                ):
+                    chosen["rating_average"] = other["rating_average"]
+                    chosen["rating_count"] = other["rating_count"]
             if other and other.get("identifier_verified") and not chosen.get("identifier_verified"):
                 chosen["identifier_verified"] = True
                 chosen["identifier_evidence"] = "matched"
