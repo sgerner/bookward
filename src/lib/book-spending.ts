@@ -118,11 +118,8 @@ export type LibrarySavingsSummary = {
   borrowedCount: number;
   activeLoanCount: number;
   librarySourceCount: number;
-  explicitValueCount: number;
   estimatedValueCount: number;
-  byFormat: Record<BookFormat, number>;
   totalsByCurrency: CurrencyTotal[];
-  defaultValues: LibrarySavingsFormatValues;
   defaultCurrencyKey: string;
 };
 
@@ -131,36 +128,26 @@ export type ShelfUtilizationSummary = {
   unreadOwnedCount: number;
   totalActiveOwnedCount: number;
   utilizationPercentage: number | null;
-  shortlistLoaded: boolean;
   unloadedShortlist: boolean;
 };
 
 export type UnreadShelfAgeSummary = {
-  referenceDate: string;
   datedUnreadCount: number;
   undatedUnreadCount: number;
   medianAgeDays: number | null;
   oldestAgeDays: number | null;
   oldestTitle: string | null;
-  oldestAcquiredAt: string | null;
-  shortlistLoaded: boolean;
-  unloadedShortlist: boolean;
 };
 
 export type CurrencyAverage = {
   currencyKey: string;
-  totalAmount: number;
   averageAmount: number;
-  formattedTotal: string;
   formattedAverage: string;
-  pricedCount: number;
 };
 
 export type CostPerFinishedOwnedSummary = {
-  finishedOwnedCount: number;
   pricedCount: number;
   freeCount: number;
-  unparsedCount: number;
   averagesByCurrency: CurrencyAverage[];
 };
 
@@ -1078,7 +1065,6 @@ export function computeBookSpendingAnalytics(
   const costPerFinishedCurrencyMap = new Map<string, MutableCurrencyBucket>();
   let costPerFinishedPricedCount = 0;
   let costPerFinishedFreeCount = 0;
-  let costPerFinishedUnparsedCount = 0;
 
   for (const item of readItems) {
     const { isActiveOwned, primaryActiveCopy } = getActiveOwnedState(item);
@@ -1095,8 +1081,6 @@ export function computeBookSpendingAnalytics(
       );
     } else if (parsed.status === "free") {
       costPerFinishedFreeCount += 1;
-    } else if (parsed.status === "unparsed") {
-      costPerFinishedUnparsedCount += 1;
     }
   }
 
@@ -1109,7 +1093,6 @@ export function computeBookSpendingAnalytics(
   let medianAgeDays: number | null = null;
   let oldestAgeDays: number | null = null;
   let oldestTitle: string | null = null;
-  let oldestAcquiredAt: string | null = null;
   if (unreadAgeEntries.length > 0) {
     const sortedAges = unreadAgeEntries
       .map((entry) => entry.ageDays)
@@ -1128,7 +1111,6 @@ export function computeBookSpendingAnalytics(
     });
     oldestAgeDays = sortedByOldest[0].ageDays;
     oldestTitle = sortedByOldest[0].title;
-    oldestAcquiredAt = sortedByOldest[0].acquiredAt;
   }
 
   const costPerFinishedTotals = finalizeCurrencyTotals(
@@ -1141,14 +1123,11 @@ export function computeBookSpendingAnalytics(
       );
       return {
         currencyKey: entry.currencyKey,
-        totalAmount: entry.amount,
         averageAmount,
-        formattedTotal: entry.formatted,
         formattedAverage: formatCurrencyAmount(
           averageAmount,
           entry.currencyKey,
         ),
-        pricedCount: entry.pricedCount,
       };
     },
   );
@@ -1158,13 +1137,7 @@ export function computeBookSpendingAnalytics(
   let libraryBorrowedCount = 0;
   let libraryActiveLoanCount = 0;
   let librarySourceOnlyCount = 0;
-  let libraryExplicitValueCount = 0;
   let libraryEstimatedValueCount = 0;
-  const libraryByFormat: Record<BookFormat, number> = {
-    print: 0,
-    ebook: 0,
-    audiobook: 0,
-  };
 
   const countedLoanIds = new Set<number>();
 
@@ -1179,11 +1152,9 @@ export function computeBookSpendingAnalytics(
       librarySourceOnlyCount += 1;
     }
     const format: BookFormat = normalizeBookFormat(item.book_format) ?? "print";
-    libraryByFormat[format] += 1;
 
     const parsedReplacement = parsePurchasePrice(item.replacement_value);
     if (parsedReplacement.status === "parsed") {
-      libraryExplicitValueCount += 1;
       addCurrencyAmount(
         librarySavingsCurrencyMap,
         parsedReplacement.currencyKey,
@@ -1389,11 +1360,8 @@ export function computeBookSpendingAnalytics(
       borrowedCount: libraryBorrowedCount,
       activeLoanCount: libraryActiveLoanCount,
       librarySourceCount: librarySourceOnlyCount,
-      explicitValueCount: libraryExplicitValueCount,
       estimatedValueCount: libraryEstimatedValueCount,
-      byFormat: libraryByFormat,
       totalsByCurrency: librarySavingsTotalsByCurrency,
-      defaultValues,
       defaultCurrencyKey: DEFAULT_LIBRARY_SAVINGS_CURRENCY,
     },
     shelfUtilization: {
@@ -1401,25 +1369,18 @@ export function computeBookSpendingAnalytics(
       unreadOwnedCount: ownedUnreadCount,
       totalActiveOwnedCount,
       utilizationPercentage,
-      shortlistLoaded,
       unloadedShortlist,
     },
     unreadShelfAge: {
-      referenceDate: resolvedReferenceDate,
       datedUnreadCount: unreadAgeEntries.length,
       undatedUnreadCount,
       medianAgeDays,
       oldestAgeDays,
       oldestTitle,
-      oldestAcquiredAt,
-      shortlistLoaded,
-      unloadedShortlist,
     },
     costPerFinishedOwned: {
-      finishedOwnedCount,
       pricedCount: costPerFinishedPricedCount,
       freeCount: costPerFinishedFreeCount,
-      unparsedCount: costPerFinishedUnparsedCount,
       averagesByCurrency,
     },
     hasData,

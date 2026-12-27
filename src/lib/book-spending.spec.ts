@@ -634,13 +634,7 @@ describe("book-spending", () => {
       expect(analytics.librarySavings.borrowedCount).toBe(5);
       expect(analytics.librarySavings.activeLoanCount).toBe(2);
       expect(analytics.librarySavings.librarySourceCount).toBe(3);
-      expect(analytics.librarySavings.explicitValueCount).toBe(1);
       expect(analytics.librarySavings.estimatedValueCount).toBe(4);
-      expect(analytics.librarySavings.byFormat).toEqual({
-        print: 2,
-        ebook: 2,
-        audiobook: 1,
-      });
       // USD: $15 + $25 + $18 + $18 = $76.00; EUR: €21.50 (kept isolated)
       expect(
         analytics.librarySavings.totalsByCurrency.map((c) => [
@@ -785,7 +779,6 @@ describe("book-spending", () => {
         unreadOwnedCount: 5,
         totalActiveOwnedCount: 9,
         utilizationPercentage: 44.4,
-        shortlistLoaded: true,
         unloadedShortlist: false,
       });
 
@@ -795,18 +788,15 @@ describe("book-spending", () => {
       // 2026-12-09 -> 10 days
       // 2027-02-01 -> clamped to 0 days (never negative!)
       // Sorted: [0, 10, 201, 717] -> median = round((10 + 201) / 2) = 106
-      expect(analytics.unreadShelfAge.referenceDate).toBe("2026-12-19");
       expect(analytics.unreadShelfAge.datedUnreadCount).toBe(4);
       expect(analytics.unreadShelfAge.undatedUnreadCount).toBe(1);
       expect(analytics.unreadShelfAge.medianAgeDays).toBe(106);
       expect(analytics.unreadShelfAge.oldestAgeDays).toBe(717);
       expect(analytics.unreadShelfAge.oldestTitle).toBe("Year Only Book");
-      expect(analytics.unreadShelfAge.oldestAcquiredAt).toBe("2025");
 
       // Cost per finished owned book:
       // USD: ($20 + $10) / 2 = $15.00
       // EUR: €18 / 1 = €18.00
-      expect(analytics.costPerFinishedOwned.finishedOwnedCount).toBe(4);
       expect(analytics.costPerFinishedOwned.pricedCount).toBe(3);
       expect(analytics.costPerFinishedOwned.freeCount).toBe(1);
       expect(
@@ -814,11 +804,10 @@ describe("book-spending", () => {
           entry.currencyKey,
           entry.averageAmount,
           entry.formattedAverage,
-          entry.pricedCount,
         ]),
       ).toEqual([
-        ["USD", 15, "$15.00", 2],
-        ["EUR", 18, "€18.00", 1],
+        ["USD", 15, "$15.00"],
+        ["EUR", 18, "€18.00"],
       ]);
     });
 
