@@ -58,6 +58,7 @@ from afterword_engine.api_tokens import hash_api_token, legacy_hash_api_token
 from afterword_engine.quality import has_candidate_quality_audit_candidates
 from afterword_engine.main import (
     GOODREADS_RSS_MAX_ATTEMPTS,
+    GOODREADS_RSS_RETRY_COOLDOWN_SECONDS,
     SOURCE_SYNC_ERROR_RETRY_SECONDS,
     app,
     handle_job,
@@ -2560,19 +2561,115 @@ def test_goodreads_rss_scheduler_retries_failed_daily_job_with_a_cap(database):
     now = datetime.now(UTC).replace(hour=3, minute=0, second=0, microsecond=0)
     job_id = queue_goodreads_rss_if_due(now)
     assert job_id
+    failed_at = now.isoformat()
     with transaction() as con:
-        con.execute("UPDATE jobs SET status='failed',attempts=1 WHERE id=?", (job_id,))
-
-    assert queue_goodreads_rss_if_due(now) == job_id
-    assert row("SELECT status,attempts FROM jobs WHERE id=?", (job_id,)) == {
-        "status": "queued",
-        "attempts": 1,
-    }
-    with transaction() as con:
-        con.execute("UPDATE jobs SET status='failed',attempts=? WHERE id=?", (GOODREADS_RSS_MAX_ATTEMPTS, job_id))
+        con.execute(
+            "UPDATE jobs SET status='failed',attempts=1,finished_at=? WHERE id=?",
+            (failed_at, job_id),
+        )
 
     assert queue_goodreads_rss_if_due(now) is None
+    assert (
+        queue_goodreads_rss_if_due(
+            now + timedelta(seconds=GOODREADS_RSS_RETRY_COOLDOWN_SECONDS - 1)
+        )
+        is None
+    )
+    assert row(
+        "SELECT status,attempts,finished_at FROM jobs WHERE id=?", (job_id,)
+    ) == {
+        "status": "failed",
+        "attempts": 1,
+        "finished_at": failed_at,
+    }
+
+    retry_at = now + timedelta(seconds=GOODREADS_RSS_RETRY_COOLDOWN_SECONDS)
+    assert queue_goodreads_rss_if_due(retry_at) == job_id
+    assert row(
+        "SELECT status,attempts,finished_at FROM jobs WHERE id=?", (job_id,)
+    ) == {
+        "status": "queued",
+        "attempts": 1,
+        "finished_at": None,
+    }
+    with transaction() as con:
+        con.execute(
+            "UPDATE jobs SET status='failed',attempts=?,finished_at=? WHERE id=?",
+            (GOODREADS_RSS_MAX_ATTEMPTS, retry_at.isoformat(), job_id),
+        )
+
+    assert (
+        queue_goodreads_rss_if_due(
+            retry_at + timedelta(seconds=GOODREADS_RSS_RETRY_COOLDOWN_SECONDS)
+        )
+        is None
+    )
     assert row("SELECT status FROM jobs WHERE id=?", (job_id,))["status"] == "failed"
+
+
+def test_goodreads_rss_scheduler_retry_cooldown_edge_cases(database):
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO settings(key,value,secret) VALUES('goodreads_rss_url',?,1) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value,secret=1",
+            ("https://www.goodreads.com/review/list_rss/test",),
+        )
+    now = datetime.now(UTC).replace(hour=3, minute=0, second=0, microsecond=0)
+    job_id = queue_goodreads_rss_if_due(now)
+    assert job_id
+
+    # Missing finished_at fails open and allows retry.
+    with transaction() as con:
+        con.execute(
+            "UPDATE jobs SET status='failed',attempts=1,finished_at=NULL WHERE id=?",
+            (job_id,),
+        )
+    assert queue_goodreads_rss_if_due(now) == job_id
+
+    # Malformed finished_at fails open and allows retry.
+    with transaction() as con:
+        con.execute(
+            "UPDATE jobs SET status='failed',attempts=1,finished_at='not-a-timestamp' WHERE id=?",
+            (job_id,),
+        )
+    assert queue_goodreads_rss_if_due(now) == job_id
+
+    # Naive ISO finished_at normalizes to UTC and enforces the cooldown.
+    naive_finished_at = now.replace(tzinfo=None).isoformat()
+    with transaction() as con:
+        con.execute(
+            "UPDATE jobs SET status='failed',attempts=1,finished_at=? WHERE id=?",
+            (naive_finished_at, job_id),
+        )
+    assert (
+        queue_goodreads_rss_if_due(
+            now + timedelta(seconds=GOODREADS_RSS_RETRY_COOLDOWN_SECONDS - 1)
+        )
+        is None
+    )
+    assert (
+        queue_goodreads_rss_if_due(
+            now + timedelta(seconds=GOODREADS_RSS_RETRY_COOLDOWN_SECONDS)
+        )
+        == job_id
+    )
+
+    # Clock skew where finished_at is ahead of now waits until cooldown elapses.
+    future_finished_at = (now + timedelta(minutes=5)).isoformat()
+    with transaction() as con:
+        con.execute(
+            "UPDATE jobs SET status='failed',attempts=1,finished_at=? WHERE id=?",
+            (future_finished_at, job_id),
+        )
+    assert queue_goodreads_rss_if_due(now) is None
+    assert (
+        queue_goodreads_rss_if_due(
+            now
+            + timedelta(minutes=5)
+            + timedelta(seconds=GOODREADS_RSS_RETRY_COOLDOWN_SECONDS)
+        )
+        == job_id
+    )
 
 
 def test_goodreads_rss_scheduler_requeues_same_day_after_url_replacement_following_failures(

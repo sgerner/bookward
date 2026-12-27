@@ -1269,4 +1269,84 @@ def test_sources_overview_opt_in_recommendation_genres_preserves_duplicate_work_
     assert enrichment_calls == []
 
 
+def test_discover_and_sources_overview_use_untruncated_genre_groups_past_index_seven(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _seed_workspace(tmp_path, monkeypatch)
+    headers = authenticated_headers()
+
+    with transaction() as con:
+        con.execute("DELETE FROM candidates WHERE status='recommended'")
+        default_source_id = int(
+            con.execute("SELECT id FROM sources WHERE is_default=1 LIMIT 1").fetchone()[0]
+        )
+        subjects = [
+            "Fiction",
+            "Subject 1",
+            "Subject 2",
+            "Subject 3",
+            "Subject 4",
+            "Subject 5",
+            "Subject 6",
+            "Subject 7",
+            "Science fiction",
+        ]
+        seeded_id = _seed_candidate(
+            con,
+            title="Deep Space Chronicle",
+            author="Author Nine Subjects",
+            score=96.0,
+            source_id=default_source_id,
+            status="recommended",
+            genres=subjects,
+        )
+        upsert_settings({"llm_rerank_enabled": "0"}, connection=con)
+
+    with TestClient(app, headers=headers) as client:
+        discover_res = client.get(
+            "/api/overview",
+            params={
+                "view": "discover",
+                "track_impressions": "false",
+            },
+        )
+        sources_res = client.get(
+            "/api/overview",
+            params={
+                "view": "sources",
+                "track_impressions": "false",
+                "include_recommendation_genres": "true",
+            },
+        )
+        sf_recs_res = client.get(
+            "/api/recommendations",
+            params={
+                "status": "recommended",
+                "genre": "group:Science fiction",
+            },
+        )
+        general_recs_res = client.get(
+            "/api/recommendations",
+            params={
+                "status": "recommended",
+                "genre": "group:General fiction",
+            },
+        )
+
+    assert discover_res.status_code == 200
+    assert sources_res.status_code == 200
+    discover_genres = discover_res.json()["recommendation_genres"]
+    sources_genres = sources_res.json()["recommendation_genres"]
+    assert discover_genres == ["group:Science fiction"]
+    assert sources_genres == ["group:Science fiction"]
+    assert "group:General fiction" not in discover_genres
+    assert "group:General fiction" not in sources_genres
+
+    assert sf_recs_res.status_code == 200
+    assert [item["id"] for item in sf_recs_res.json()] == [seeded_id]
+    assert general_recs_res.status_code == 200
+    assert general_recs_res.json() == []
+
+
+
 

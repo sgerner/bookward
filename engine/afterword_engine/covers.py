@@ -1000,8 +1000,9 @@ async def _lookup_google_books_record(
     if not isbn and (not _normalized_title(title) or _is_unknown_cover_author(query_author)):
         trace["status"] = "skipped"
         return {"_fetch_trace": trace}
-    if not google_books_access.available(google_books_api_key):
-        trace["status"] = google_books_access.PAUSED_STATUS
+    active_pause = google_books_access.pause_status(google_books_api_key)
+    if active_pause:
+        trace["status"] = active_pause
         return {"_fetch_trace": trace}
     params = {"q": f"isbn:{isbn}" if isbn else f"intitle:{query_title[:300]} inauthor:{query_author[:200]}", "maxResults": 5}
     # Google Books accepts credentials as a query parameter. The URL is
@@ -1036,7 +1037,10 @@ async def _lookup_google_books_record(
                 size_error="Google Books response is too large",
             )
         if google_books_access.note_quota_response(google_books_api_key, response):
-            trace["status"] = google_books_access.PAUSED_STATUS
+            trace["status"] = (
+                google_books_access.pause_status(google_books_api_key)
+                or google_books_access.PAUSED_STATUS
+            )
             return {"_fetch_trace": trace}
         trace["http_status"] = response.status_code
         if response.is_error:
@@ -1380,7 +1384,7 @@ async def resolve_book_metadata(
                 # broader query; it cannot recover from an outage in this job.
                 if isinstance(trace, dict) and (
                     trace.get("status") in _CATALOG_PROVIDER_FAILURE_STATUSES
-                    or trace.get("status") == google_books_access.PAUSED_STATUS
+                    or trace.get("status") in google_books_access.PAUSED_STATUSES
                 ):
                     return None, provider_traces
                 record = await cached_lookup("")

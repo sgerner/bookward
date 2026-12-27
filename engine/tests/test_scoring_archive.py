@@ -1,13 +1,15 @@
 import asyncio
 import json
 import lzma
+import threading
+import time
 from pathlib import Path
 
 import pytest
 
 from afterword_engine import backups, decision_evidence, scoring_archive
 from afterword_engine.config import settings
-from afterword_engine.database import connect, initialize, transaction
+from afterword_engine.database import connect, database_lock, initialize, transaction
 from afterword_engine.decision_evidence import (
     purge_recommendation_evidence,
     rotate_recommendation_evidence_if_needed,
@@ -436,3 +438,254 @@ def test_compaction_waits_quietly_for_free_disk_space(database, monkeypatch):
     monkeypatch.setattr(backups.shutil, "disk_usage", lambda _path: usage._replace(free=10**12))
     assert backups.run_scoring_archive_step() == 0
     assert calls == [1]
+
+
+def test_quiesce_interrupts_scoring_archive_compression_without_holding_connection(
+    database, monkeypatch
+):
+    _create_production_shape(database)
+    _passes(5)
+    ids = _batch_ids()
+    before = _snapshot(ids)
+    lock = database_lock(Path(database))
+    monkeypatch.setattr(settings, "backup_interval_hours", 0)
+    monkeypatch.setattr(backups, "maintenance_is_due", lambda now=None: False)
+
+    real_compressor_cls = scoring_archive.lzma.LZMACompressor
+    entered_compress = threading.Event()
+    connection_held_during_compress: list[bool] = []
+
+    class _ObservingCompressor:
+        def __init__(self, *args, **kwargs):
+            self._inner = real_compressor_cls(*args, **kwargs)
+
+        def compress(self, data: bytes) -> bytes:
+            tid = threading.get_ident()
+            with lock._condition:
+                connection_held_during_compress.append(
+                    lock._connections_by_thread.get(tid, 0) > 0
+                )
+            entered_compress.set()
+            # Give the concurrent quiesce thread a chance to signal while compressing.
+            time.sleep(0.05)
+            return self._inner.compress(data)
+
+        def flush(self) -> bytes:
+            return self._inner.flush()
+
+    monkeypatch.setattr(scoring_archive.lzma, "LZMACompressor", _ObservingCompressor)
+
+    worker_errors: list[BaseException] = []
+
+    def run_scheduler():
+        try:
+            backups._run_scheduled_profile_backup("legacy")
+        except BaseException as exc:
+            worker_errors.append(exc)
+
+    worker = threading.Thread(target=run_scheduler)
+    worker.start()
+    try:
+        assert entered_compress.wait(timeout=5.0)
+        start = time.monotonic()
+        with lock.quiesce(timeout=2.0) as deadline:
+            with lock.exclusive(deadline):
+                elapsed = time.monotonic() - start
+        assert elapsed < 1.5
+    finally:
+        worker.join(timeout=5.0)
+
+    assert not worker.is_alive()
+    assert worker_errors == []
+    assert connection_held_during_compress
+    assert not any(connection_held_during_compress)
+    assert _stored("scoring_batch_archives") == 0
+    assert _batch_ids() == ids
+    assert _snapshot(ids) == before
+
+    # Subsequent uncontended step completes normally.
+    monkeypatch.setattr(scoring_archive.lzma, "LZMACompressor", real_compressor_cls)
+    assert backups.run_scoring_archive_step() == 3
+
+
+def test_quiesce_interrupts_throttled_live_row_deletes_and_resumes_cleanly(
+    database, monkeypatch
+):
+    _create_production_shape(database)
+    _passes(5)
+    ids = _batch_ids()
+    before = _snapshot(ids)
+    lock = database_lock(Path(database))
+    monkeypatch.setattr(settings, "backup_interval_hours", 0)
+    monkeypatch.setattr(backups, "maintenance_is_due", lambda now=None: False)
+    monkeypatch.setattr(scoring_archive, "SCORING_ARCHIVE_DELETE_PAUSE_SECONDS", 1.5)
+
+    real_sleep = scoring_archive.time.sleep
+    entered_delete_pause = threading.Event()
+
+    def observing_sleep(seconds: float) -> None:
+        entered_delete_pause.set()
+        real_sleep(seconds)
+
+    monkeypatch.setattr(scoring_archive.time, "sleep", observing_sleep)
+
+    worker_errors: list[BaseException] = []
+
+    def run_scheduler():
+        try:
+            backups._run_scheduled_profile_backup("legacy")
+        except BaseException as exc:
+            worker_errors.append(exc)
+
+    worker = threading.Thread(target=run_scheduler)
+    worker.start()
+    try:
+        assert entered_delete_pause.wait(timeout=5.0)
+        start = time.monotonic()
+        with lock.quiesce(timeout=2.0) as deadline:
+            with lock.exclusive(deadline):
+                elapsed = time.monotonic() - start
+        assert elapsed < 0.75
+    finally:
+        worker.join(timeout=5.0)
+
+    assert not worker.is_alive()
+    assert worker_errors == []
+    assert _stored("scoring_batch_archives") == 1
+    assert _batch_ids() == ids[1:]
+    assert _snapshot(ids) == before
+
+    # Resuming on the next poll finishes deleting the remaining live rows.
+    monkeypatch.setattr(scoring_archive, "SCORING_ARCHIVE_DELETE_PAUSE_SECONDS", 0)
+    assert backups.run_scoring_archive_step() == 2
+    assert _batch_ids() == ids[3:]
+    assert _snapshot(ids) == before
+
+
+def test_scheduled_compaction_runs_outside_scheduler_guard_and_skips_when_backup_lock_busy(
+    database, monkeypatch, caplog
+):
+    monkeypatch.setattr(backups, "ARCHIVE_COMPACT_MIN_FREE_BYTES", 1)
+    monkeypatch.setattr(settings, "backup_interval_hours", 0)
+    monkeypatch.setattr(backups, "maintenance_is_due", lambda now=None: False)
+    _create_production_shape(database)
+    _passes(5)
+    with connect() as con:
+        con.execute("PRAGMA auto_vacuum=NONE")
+        con.commit()
+        con.execute("VACUUM")
+        con.execute("CREATE TABLE filler(data BLOB)")
+        con.execute("INSERT INTO filler VALUES(zeroblob(8000000))")
+        con.commit()
+        con.execute("DROP TABLE filler")
+
+    # Archive the backlog first so the next poll triggers post-archive compaction.
+    assert backups.run_scoring_archive_step() == 3
+
+    live_path = Path(database)
+    lock = database_lock(live_path)
+    real_compact = backups.compact_database
+    active_schedulers_during_compact: list[int] = []
+
+    def observing_compact():
+        with lock._condition:
+            active_schedulers_during_compact.append(len(lock._active_schedulers))
+        return real_compact()
+
+    monkeypatch.setattr(backups, "compact_database", observing_compact)
+    caplog.set_level("WARNING", logger="afterword_engine.backups")
+
+    # Simulate a concurrent restore_backup() holding _profile_backup_lock in another thread.
+    worker_errors: list[BaseException] = []
+    worker_results: list[object] = []
+
+    def run_scheduler():
+        try:
+            worker_results.append(backups._run_scheduled_profile_backup("legacy"))
+        except BaseException as exc:
+            worker_errors.append(exc)
+
+    with backups._profile_backup_lock(live_path):
+        worker = threading.Thread(target=run_scheduler)
+        worker.start()
+        worker.join(timeout=5.0)
+
+    assert not worker.is_alive()
+    assert worker_errors == []
+    assert worker_results == [None]
+    assert active_schedulers_during_compact == [0]
+    assert not [record for record in caplog.records if record.levelno >= 40]
+    with connect() as con:
+        assert con.execute("PRAGMA auto_vacuum").fetchone()[0] == 0
+
+    # Once the backup lock is free, scheduled post-archive compaction succeeds.
+    assert backups._run_scheduled_profile_backup("legacy") is None
+    assert active_schedulers_during_compact == [0, 0]
+    with connect() as con:
+        assert con.execute("PRAGMA auto_vacuum").fetchone()[0] == 2
+
+
+@pytest.mark.parametrize("hold_mode", ["active_string", "unreadable_true"])
+def test_scheduled_profile_backup_enforces_recovery_hold_when_interval_disabled(
+    database, monkeypatch, hold_mode
+):
+    _create_production_shape(database)
+    _passes(5)
+    monkeypatch.setattr(settings, "backup_interval_hours", 0)
+    monkeypatch.setattr(backups, "maintenance_is_due", lambda now=None: True)
+
+    if hold_mode == "active_string":
+        with transaction() as con:
+            con.execute(
+                "INSERT OR REPLACE INTO settings(key,value,secret) VALUES(?,?,0)",
+                (backups.RECOVERY_HOLD_KEY, "2026-01-01T00:00:00+00:00"),
+            )
+    else:
+        monkeypatch.setattr(backups, "_recovery_hold_value", lambda: True)
+
+    maintenance_calls: list[int] = []
+    archive_calls: list[int] = []
+    compact_calls: list[int] = []
+    monkeypatch.setattr(
+        backups, "run_scheduled_maintenance", lambda *a, **kw: maintenance_calls.append(1) or {}
+    )
+    monkeypatch.setattr(
+        backups, "run_scoring_archive_step", lambda *a, **kw: archive_calls.append(1) or 0
+    )
+    monkeypatch.setattr(
+        backups, "_compact_after_archiving", lambda *a, **kw: compact_calls.append(1)
+    )
+
+    assert backups._run_scheduled_profile_backup("legacy") is None
+    assert maintenance_calls == []
+    assert archive_calls == []
+    assert compact_calls == []
+    assert _stored("scoring_batch_archives") == 0
+
+
+def test_run_scoring_archive_step_stops_before_vacuum_and_checkpoint_when_stopped(
+    database, monkeypatch
+):
+    stop = threading.Event()
+    vacuum_calls: list[int] = []
+    checkpoint_calls: list[int] = []
+
+    def fake_pack_next_group(should_stop=None):
+        assert should_stop is not None
+        assert not should_stop()
+        stop.set()
+        assert should_stop()
+        return 3
+
+    monkeypatch.setattr(scoring_archive, "pack_next_group", fake_pack_next_group)
+    monkeypatch.setattr(
+        backups, "_reclaim_incremental_pages_step", lambda *a, **kw: vacuum_calls.append(1) or 0
+    )
+    monkeypatch.setattr(
+        backups, "_checkpoint_wal_unlocked", lambda *a, **kw: checkpoint_calls.append(1)
+    )
+
+    assert backups.run_scoring_archive_step(stop=stop) == 3
+    assert vacuum_calls == []
+    assert checkpoint_calls == []
+

@@ -7287,7 +7287,7 @@ def _trace_is_transient_work_failure(trace: object) -> bool:
     return status == "http_error" and trace.get("http_status") != 404
 
 
-def _read_metadata_attempt_is_due(read, retry_before):
+def _read_metadata_attempt_is_due(read, retry_before, *, now: datetime | None = None):
     current_work_id = book_openlibrary_work_id(read)
     if not any(isbn_parts(read.get("isbn"))) and not current_work_id:
         return False
@@ -7305,19 +7305,34 @@ def _read_metadata_attempt_is_due(read, retry_before):
         return True
     if attempted.tzinfo is None:
         attempted = attempted.replace(tzinfo=UTC)
-    transient_retry_before = datetime.now(UTC) - timedelta(hours=READ_METADATA_TRANSIENT_RETRY_HOURS)
-    if attempted > transient_retry_before:
-        # The job requeues itself while reads are due, so a completed lookup must
-        # always wait, whatever it saved. Otherwise one odd book loops forever.
-        return False
-    if current_work_id and cached_work_id and cached_work_id != current_work_id:
-        return True
+    reference_time = now or datetime.now(UTC)
+    if reference_time.tzinfo is None:
+        reference_time = reference_time.replace(tzinfo=UTC)
     try:
         provenance = json.loads(read.get("cached_metadata_provenance") or "{}")
     except (TypeError, ValueError, json.JSONDecodeError):
         provenance = {}
     attempt = provenance.get("last_attempt", provenance) if isinstance(provenance, dict) else {}
     traces = attempt.get("fetch_trace", []) if isinstance(attempt, dict) else []
+    has_daily_pause = isinstance(traces, list) and any(
+        isinstance(trace, dict)
+        and trace.get("status") == google_books_access.PAUSED_STATUS
+        for trace in traces
+    )
+    has_short_pause = isinstance(traces, list) and any(
+        isinstance(trace, dict)
+        and trace.get("status") == google_books_access.SHORT_PAUSED_STATUS
+        for trace in traces
+    )
+    if has_short_pause and not has_daily_pause:
+        return attempted <= google_books_access.short_pause_retry_before(reference_time)
+    transient_retry_before = reference_time - timedelta(hours=READ_METADATA_TRANSIENT_RETRY_HOURS)
+    if attempted > transient_retry_before:
+        # The job requeues itself while reads are due, so a completed lookup must
+        # always wait, whatever it saved. Otherwise one odd book loops forever.
+        return False
+    if current_work_id and cached_work_id and cached_work_id != current_work_id:
+        return True
     transient_statuses = {
         "request_error",
         "rate_limited",
@@ -7336,15 +7351,7 @@ def _read_metadata_attempt_is_due(read, retry_before):
         isinstance(attempt, dict)
         and attempt.get("attempt_status") == "work_title_variant"
     )
-    if (
-        attempted < google_books_access.last_quota_reset()
-        and isinstance(traces, list)
-        and any(
-            isinstance(trace, dict)
-            and trace.get("status") == google_books_access.PAUSED_STATUS
-            for trace in traces
-        )
-    ):
+    if attempted < google_books_access.last_quota_reset(reference_time) and has_daily_pause:
         return True
     if current_work_id and not transient:
         if cached_work_id == current_work_id:
@@ -13608,12 +13615,15 @@ def _candidate_metadata_retry_status(item: dict) -> str:
     has_google_transient = False
     has_google_credential_error = False
     google_paused = False
+    google_short_paused = False
     for trace in traces:
         if not isinstance(trace, dict):
             continue
         is_google = trace.get("provider") == "google_books"
         if trace.get("status") == google_books_access.PAUSED_STATUS:
             google_paused = True
+        elif trace.get("status") == google_books_access.SHORT_PAUSED_STATUS:
+            google_short_paused = True
         if _trace_failure_is_transient(trace):
             has_transient = True
             if is_google:
@@ -13633,6 +13643,8 @@ def _candidate_metadata_retry_status(item: dict) -> str:
         return "google_books_error"
     if google_paused:
         return google_books_access.PAUSED_RETRY_STATUS
+    if google_short_paused:
+        return google_books_access.SHORT_PAUSED_RETRY_STATUS
     return ""
 
 
@@ -13785,6 +13797,7 @@ def candidate_metadata_refresh_remaining(
             OR q.metadata_checked_at<=CASE
               WHEN q.metadata_retry_status IN ('transient','google_books_transient') THEN ?
               WHEN q.metadata_retry_status='google_books_paused' THEN ?
+              WHEN q.metadata_retry_status='google_books_rate_limited' THEN ?
               WHEN c.cover_url='' OR c.cover_url LIKE '%/b/isbn/%'
                 OR c.cover_url LIKE 'https://placehold.co/%'
               THEN ? ELSE ? END{corrupted_clause}
@@ -13795,6 +13808,9 @@ def candidate_metadata_refresh_remaining(
             METADATA_NORMALIZATION_VERSION,
             transient_retry_before,
             google_books_access.last_quota_reset(reference_time).isoformat(timespec="seconds"),
+            google_books_access.short_pause_retry_before(reference_time).isoformat(
+                timespec="seconds"
+            ),
             cover_retry_before,
             retry_before,
             *corrupted_ids,
@@ -13833,6 +13849,10 @@ def candidate_untagged_and_awaiting_metadata_refresh(
         ).isoformat(timespec="seconds")
     elif retry_status == google_books_access.PAUSED_RETRY_STATUS:
         cutoff = google_books_access.last_quota_reset(reference_time).isoformat(
+            timespec="seconds"
+        )
+    elif retry_status == google_books_access.SHORT_PAUSED_RETRY_STATUS:
+        cutoff = google_books_access.short_pause_retry_before(reference_time).isoformat(
             timespec="seconds"
         )
     elif (
@@ -13882,6 +13902,7 @@ def _prepare_missing_candidate_metadata_inputs(
         "q.metadata_checked_at<=CASE "
         "WHEN q.metadata_retry_status IN ('transient','google_books_transient') THEN ? "
         "WHEN q.metadata_retry_status='google_books_paused' THEN ? "
+        "WHEN q.metadata_retry_status='google_books_rate_limited' THEN ? "
         "WHEN c.cover_url='' OR c.cover_url LIKE '%/b/isbn/%' "
         "OR c.cover_url LIKE 'https://placehold.co/%' THEN ? ELSE ? END) "
         "ORDER BY CASE WHEN q.metadata_version!=? THEN 0 ELSE 1 END,"
@@ -13894,6 +13915,9 @@ def _prepare_missing_candidate_metadata_inputs(
                 - timedelta(hours=CANDIDATE_METADATA_TRANSIENT_RETRY_HOURS)
             ).isoformat(timespec="seconds"),
             google_books_access.last_quota_reset(reference_time).isoformat(timespec="seconds"),
+            google_books_access.short_pause_retry_before(reference_time).isoformat(
+                timespec="seconds"
+            ),
             (
                 reference_time
                 - timedelta(days=CANDIDATE_METADATA_COVER_RETRY_DAYS)
