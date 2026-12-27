@@ -133,7 +133,9 @@ last prior rating and the same inventory.
 The masked, sparse, reference-off, long, cold and external comparisons
 can veto promotion. Hold if the interval is wholly adverse and the
 point loss exceeds 0.01 high per eight, 0.03 high by unfamiliar authors
-or 0.01 in either AUC. Also hold if low increases by over 0.01 and
+on the ordinary mixed page, or 0.01 in either AUC. The separate page
+restricted to unfamiliar authors has a gate only on the primary samples.
+Also hold if low increases by over 0.01 and
 both low count and low fraction have positive lower limits. Require 200
 complete groups and 500 readers with each AUC defined on each primary
 sample, 50 groups and 50 such readers per safety comparison, and at

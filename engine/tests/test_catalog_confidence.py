@@ -176,6 +176,10 @@ def test_decision_requires_both_satisfaction_and_discovery_checks():
         "rates": {"hits": measure(0.0), "low": measure(0.0)},
     }
     assert study.decision(report, "books", "native")["status"] == "pass"
+    assert study.decision(report, "books", "native", max_blocks=250)["role"] == "diagnostic"
+    assert study.decision(report, "long", "native", max_blocks=256)["role"] == "diagnostic"
+    assert study.decision(report, "kindle", "masked", max_blocks=250)["role"] == "diagnostic"
+    assert study.decision(report, "kindle", "masked", max_blocks=256)["role"] == "safety"
     report["metrics"]["auc"] = measure(-0.005)
     assert study.decision(report, "books", "native")["failed"] == ["preference"]
     assert study.decision(report, "long", "native")["status"] == "pass"

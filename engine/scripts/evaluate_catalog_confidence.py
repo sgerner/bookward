@@ -167,10 +167,15 @@ def select(trials, group, max_blocks):
     return [r for start in starts for r in trials[start:start + size]]
 
 
-def decision(report, group, condition):
+def decision(report, group, condition, *, max_blocks=0):
     """One cell of the predeclared decision. An unavailable bound cannot pass."""
     if condition in {"shuffled", "single"}:
         return {"role": "diagnostic"}
+    if condition == "native":
+        if max_blocks:
+            return {"role": "diagnostic", "reason": "native comparisons require all blocks"}
+    elif group not in {"books", "kindle"} or max_blocks != 256:
+        return {"role": "diagnostic", "reason": "unregistered control sample"}
     primary = group in {"books", "kindle"} and condition == "native"
     metrics = report["metrics"]
     rates = report["rates"]
@@ -230,7 +235,7 @@ def main():
         "max_blocks": args.max_blocks, "bootstrap": args.bootstrap, "seed": SEED,
         "digests": {**releases, "reference": REFERENCE_SHA256,
                     "reader_model": MODEL_SHA256, "catalog": CATALOG_SHA256, "library": SUBJECTS_SHA256},
-        "decision": decision(summary, args.group, args.condition), **summary,
+        "decision": decision(summary, args.group, args.condition, max_blocks=args.max_blocks), **summary,
     }, indent=2, sort_keys=True, allow_nan=False))
 
 
