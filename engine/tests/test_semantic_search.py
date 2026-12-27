@@ -71,10 +71,15 @@ def _insert_embedding(
     model: str = "BAAI/bge-small-en-v1.5",
 ) -> None:
     arr = np.asarray(vector, dtype=np.float32)
+    assert entity_type == "candidate"
+    item = dict(con.execute("SELECT * FROM candidates WHERE id=?", (entity_id,)).fetchone())
     con.execute(
         "INSERT OR REPLACE INTO embeddings(entity_type, entity_id, backend, model, vector, dimensions, content_hash) "
         "VALUES (?, ?, ?, ?, ?, ?, ?)",
-        (entity_type, entity_id, backend, model, arr.tobytes(), int(arr.size), "hash-1"),
+        (
+            entity_type, entity_id, backend, model, arr.tobytes(), int(arr.size),
+            embeddings.content_hash(main.document(item)),
+        ),
     )
 
 
@@ -262,6 +267,125 @@ def test_semantic_search_discover_ranks_by_cosine_preserves_filters_and_cuts_off
         assert literal_res.status_code == 200
         assert literal_res.json() == []
         assert "X-Bookward-Semantic-Search" not in literal_res.headers
+
+
+@pytest.mark.parametrize("status", ["recommended", "saved"])
+def test_semantic_search_keeps_current_neighbors_and_checks_pending_books_by_text(monkeypatch, status):
+    initialize(seed_demo=False)
+    stub = _StubDenseEmbedder()
+    monkeypatch.setattr(main, "get_embedder", lambda *args, **kwargs: stub)
+    with transaction() as con:
+        _set_embedding_target(con)
+        source_id = _insert_source(con, "Coast", "https://example.com/coast.xml")
+
+        def book(title, score, vector=None, genre="Fantasy"):
+            cid = _insert_candidate(
+                con, title=title, author=f"Writer {title}", source_id=source_id,
+                score=score, status=status, genres=[genre], description="Exploring a distant island.",
+            )
+            if vector is not None:
+                _insert_embedding(con, entity_type="candidate", entity_id=cid, vector=vector)
+            return cid
+
+        near = [1, 0, 0, 0]
+        far = [0, 1, 0, 0]
+        semantic = book("An Ocean Away", 35, near)
+        stale = book("Silent Mountains", 94, near)
+        corrected = book("Lanterns at Dusk", 89, far)
+        pending = book("Tideglass Village", 82)
+        book("Tideglass Atlas", 91, genre="Nonfiction")
+        book("Tideglass Valley", 99, far)  # A valid, below-threshold vector stays out.
+        con.execute("UPDATE candidates SET genres='[\"Fantasy\",\"Hiking\"]' WHERE id=?", (stale,))
+        con.execute("UPDATE candidates SET description='A tideglass chronicle.' WHERE id=?", (corrected,))
+
+    params = dict(status=status, search_mode="semantic", search="tideglass", genre="Fantasy")
+    with TestClient(main.app) as client:
+        headers = authenticated_headers()
+
+        def page(**extra):
+            response = client.get("/api/recommendations", params={**params, **extra}, headers=headers)
+            assert response.status_code == 200
+            meta = json.loads(response.headers["X-Bookward-Semantic-Search"])
+            assert meta["effective_mode"] == "semantic"
+            assert meta["status"] == "active"
+            return [item["id"] for item in response.json()], meta
+
+        ids, meta = page()
+        assert ids == [semantic, corrected, pending]
+        assert meta["literal_candidates"] == 3
+        assert page(limit=2, offset=0)[0] == ids[:2]
+        later, later_meta = page(limit=2, offset=2)
+        assert later == ids[2:]
+        assert later_meta["literal_candidates"] == 3
+        assert later_meta["cached"] is True
+
+        with transaction() as con:
+            for cid in (stale, corrected, pending):
+                _insert_embedding(con, entity_type="candidate", entity_id=cid, vector=far)
+        fresh, fresh_meta = page()
+        assert fresh == [semantic]
+        assert "literal_candidates" not in fresh_meta
+        assert len(stub.calls) == 1
+
+
+@pytest.mark.parametrize("problem", ["edited", "zero", "invalid"])
+def test_semantic_search_falls_back_when_no_current_vector_is_usable(monkeypatch, problem):
+    initialize(seed_demo=False)
+    stub = _StubDenseEmbedder()
+    monkeypatch.setattr(main, "get_embedder", lambda *args, **kwargs: stub)
+    with transaction() as con:
+        _set_embedding_target(con)
+        source_id = _insert_source(con, "Coast", "https://example.com/coast.xml")
+        cid = _insert_candidate(con, title="Lighthouse", author="Iris Vale", source_id=source_id, score=80)
+        vector = [0, 1, 0, 0] if problem == "edited" else [0, 0, 0, 0]
+        _insert_embedding(con, entity_type="candidate", entity_id=cid, vector=vector)
+        if problem == "edited":
+            con.execute("UPDATE candidates SET author='Wren Bell' WHERE id=?", (cid,))
+        if problem == "invalid":
+            con.execute("UPDATE embeddings SET vector=X'01' WHERE entity_type='candidate' AND entity_id=?", (cid,))
+
+    with TestClient(main.app) as client:
+        response = client.get(
+            "/api/recommendations",
+            params=dict(status="recommended", search_mode="semantic", search="lighthouse"),
+            headers=authenticated_headers(),
+        )
+    assert response.status_code == 200
+    assert [item["id"] for item in response.json()] == [cid]
+    meta = json.loads(response.headers["X-Bookward-Semantic-Search"])
+    assert meta["effective_mode"] == "literal"
+    assert meta["reason"] == "missing_embeddings"
+    assert "literal_candidates" not in meta
+
+
+def test_semantic_search_checks_content_across_sql_batches_and_separates_pending_from_nonmatches():
+    initialize(seed_demo=False)
+    items = [dict(id=i, title=f"Sea {i}", author="Writer") for i in range(1, 504)]
+    with transaction() as con:
+        _set_embedding_target(con, backend="ollama", model="fixture")
+        # Use the first and last rows of each SQL batch. The last book has
+        # a valid embedding below the threshold and should stay out of both lists.
+        con.executemany(
+            "INSERT INTO embeddings(entity_type,entity_id,backend,model,vector,dimensions,content_hash) "
+            "VALUES ('candidate',?,'ollama','fixture',?,2,?)",
+            [
+                (
+                    item["id"], np.array(vector, dtype=np.float32).tobytes(),
+                    embeddings.content_hash(main.document(item)),
+                )
+                for item, vector in [
+                    (items[0], [0.9, 0.1]), (items[499], [1, 0]), (items[500], [1, 0]),
+                    (items[501], [1, 0]), (items[502], [0, 1]),
+                ]
+            ],
+        )
+        items[499]["title"] = "Updated"
+        items[500]["author"] = "Different"
+        matched, pending = main._apply_semantic_search(
+            con, items, query_unit=np.array([1.0, 0.0]), min_similarity=0.5,
+        )
+    assert matched == [items[501], items[0]]
+    assert pending == items[1:501]
 
 
 def test_semantic_search_shortlist_ranks_saved_candidates_by_cosine(monkeypatch):

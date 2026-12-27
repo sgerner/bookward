@@ -366,6 +366,30 @@ describe("GET /api/recommendations proxy", () => {
     );
     const fallbackBody = await fallbackResponse.json();
     expect(fallbackBody.semantic_search).toEqual(missingEmbeddingsMeta);
+
+    const partialSemanticMeta = {
+      ...semanticMeta,
+      literal_candidates: 7,
+    };
+    mockedEngineWithHeaders.mockResolvedValueOnce({
+      data: [],
+      headers: new Headers({
+        "X-Bookward-Has-More": "false",
+        "X-Bookward-Semantic-Search": JSON.stringify(partialSemanticMeta),
+      }),
+    });
+    const partialResponse = await GET(
+      makeEvent(
+        "http://bookward.test/api/recommendations?status=saved&search=quiet+coastal+mystery&search_mode=semantic",
+      ),
+    );
+    expect(partialResponse.status).toBe(200);
+    expect(partialResponse.headers.get("X-Bookward-Semantic-Search")).toBe(
+      JSON.stringify(partialSemanticMeta),
+    );
+    expect((await partialResponse.json()).semantic_search).toEqual(
+      partialSemanticMeta,
+    );
   });
 
   it("rejects search_mode=semantic combined with similar_to_read or invalid search_mode with HTTP 400", async () => {
