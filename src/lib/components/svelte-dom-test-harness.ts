@@ -1069,7 +1069,12 @@ const SVELTEKIT_SHIMS_BY_ID: Record<string, string> = {
 		export function deserialize(text) {
 			return JSON.parse(text);
 		}
-		export function enhance(formElement, submit) {
+		// Mirrors SvelteKit: an attachment factory, or the deprecated action form.
+		export function enhance(formOrSubmit, submit) {
+			if (typeof formOrSubmit === 'object') return enhanceForm(formOrSubmit, submit);
+			return (form) => enhanceForm(form, formOrSubmit).destroy;
+		}
+		function enhanceForm(formElement, submit) {
 			if (typeof globalThis.__bookwardEnhance === 'function') {
 				return globalThis.__bookwardEnhance(formElement, submit);
 			}

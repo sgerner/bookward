@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { fromAction } from 'svelte/attachments';
 	import { Check, Copy, Link2 } from '@lucide/svelte';
 	import FormField from '#lib/components/FormField.svelte';
 	import InlineAlert from '#lib/components/InlineAlert.svelte';
@@ -372,7 +373,7 @@
 						{/if}
 					</button>
 					{#if createdSetupLink.accountId}
-						<form method="POST" action="?/revokeSetupLink" use:enhanceValidatedForm={adminEnhanceOptions}>
+						<form method="POST" action="?/revokeSetupLink" {@attach fromAction(enhanceValidatedForm, () => adminEnhanceOptions)}>
 							<ProfileField profileId={data.user?.profile_id} />
 							<input type="hidden" name="account_id" value={createdSetupLink.accountId} />
 							<button class="btn btn-sm btn-reflow preset-tonal-error" type="submit">Revoke link</button>
@@ -390,7 +391,7 @@
 				{/if}
 			</div>
 		{/if}
-		<form method="POST" action="?/create" use:enhanceValidatedForm={adminEnhanceOptions} class="mt-5 grid min-w-0 items-start gap-4 sm:grid-cols-3">
+		<form method="POST" action="?/create" {@attach fromAction(enhanceValidatedForm, () => adminEnhanceOptions)} class="mt-5 grid min-w-0 items-start gap-4 sm:grid-cols-3">
 			<ProfileField profileId={data.user?.profile_id} />
 			<FormField
 				id="create-username"
@@ -460,60 +461,60 @@
 			<p class="text-reflow rounded-xl p-3 text-sm preset-tonal-error" role="alert">{accountsSectionError}</p>
 		{/if}
 		{#each data.accounts as account}
-			{@const hasLocalUsername = account.has_local_username ?? !account.username.trim().toLowerCase().startsWith('oidc:')}
-			{@const hasPassword = account.has_password !== false}
-			{@const loginLabel = hasLocalUsername ? account.username : 'SSO-only'}
-			{@const headingLabel = account.display_name || loginLabel}
-			{@const accountHeadingId = `account-heading-${account.id}`}
-			{@const lockedCount = account.locked_bucket_count ?? 0}
-			{@const failedCount = account.recent_failed_attempts ?? 0}
-			{@const statusFormId = `setStatus-${account.id}`}
-			{@const unlockFormId = `unlock-${account.id}`}
-			{@const roleFormId = `setRole-${account.id}`}
-			{@const nextRole = account.role === 'admin' ? 'user' : 'admin'}
-			{@const demoteConfirmTarget = hasLocalUsername ? account.username : account.display_name.trim() || 'DEMOTE'}
-			{@const roleHasError = Boolean(
+			{const hasLocalUsername = $derived(account.has_local_username ?? !account.username.trim().toLowerCase().startsWith('oidc:'))}
+			{const hasPassword = $derived(account.has_password !== false)}
+			{const loginLabel = $derived(hasLocalUsername ? account.username : 'SSO-only')}
+			{const headingLabel = $derived(account.display_name || loginLabel)}
+			{const accountHeadingId = $derived(`account-heading-${account.id}`)}
+			{const lockedCount = $derived(account.locked_bucket_count ?? 0)}
+			{const failedCount = $derived(account.recent_failed_attempts ?? 0)}
+			{const statusFormId = $derived(`setStatus-${account.id}`)}
+			{const unlockFormId = $derived(`unlock-${account.id}`)}
+			{const roleFormId = $derived(`setRole-${account.id}`)}
+			{const nextRole = $derived(account.role === 'admin' ? 'user' : 'admin')}
+			{const demoteConfirmTarget = $derived(hasLocalUsername ? account.username : account.display_name.trim() || 'DEMOTE')}
+			{const roleHasError = $derived(Boolean(
 				fieldError(form, roleFormId, 'current_password') ||
 					fieldError(form, roleFormId, 'confirm_username') ||
 					formErrorBanner(form, roleFormId)
-			)}
-			{@const roleRateLimited = Boolean(
+			))}
+			{const roleRateLimited = $derived(Boolean(
 				form && form.formId === roleFormId && 'rateLimited' in form && form.rateLimited
-			)}
-			{@const resetFormId = `resetPassword-${account.id}`}
-			{@const generateLinkFormId = `generateSetupLink-${account.id}`}
-			{@const generateLinkHasError = Boolean(
+			))}
+			{const resetFormId = $derived(`resetPassword-${account.id}`)}
+			{const generateLinkFormId = $derived(`generateSetupLink-${account.id}`)}
+			{const generateLinkHasError = $derived(Boolean(
 				fieldError(form, generateLinkFormId, 'current_password') ||
 					formErrorBanner(form, generateLinkFormId)
-			)}
-			{@const generateLinkRateLimited = Boolean(
+			))}
+			{const generateLinkRateLimited = $derived(Boolean(
 				form && form.formId === generateLinkFormId && 'rateLimited' in form && form.rateLimited
-			)}
-			{@const revokeLinkFormId = `revokeSetupLink-${account.id}`}
-			{@const rowSetupLink = formSetupLink(form, generateLinkFormId)}
-			{@const pendingLink = account.pending_setup_link ?? null}
-			{@const deleteFormId = `deleteAccount-${account.id}`}
-			{@const deleteHasError = Boolean(
+			))}
+			{const revokeLinkFormId = $derived(`revokeSetupLink-${account.id}`)}
+			{const rowSetupLink = $derived(formSetupLink(form, generateLinkFormId))}
+			{const pendingLink = $derived(account.pending_setup_link ?? null)}
+			{const deleteFormId = $derived(`deleteAccount-${account.id}`)}
+			{const deleteHasError = $derived(Boolean(
 				fieldError(form, deleteFormId, 'current_password') ||
 					fieldError(form, deleteFormId, 'confirm_username') ||
 					formErrorBanner(form, deleteFormId)
-			)}
-			{@const deleteRateLimited = Boolean(
+			))}
+			{const deleteRateLimited = $derived(Boolean(
 				form && form.formId === deleteFormId && 'rateLimited' in form && form.rateLimited
-			)}
-			{@const revokeSessionFormId = `revokeUserSession-${account.id}`}
-			{@const revokeAllFormId = `revokeAllUserSessions-${account.id}`}
-			{@const confirmReauthFormId = `confirmReauth-${account.id}`}
-			{@const activeSessionCount = account.active_session_count ?? 0}
-			{@const sessionsDrawer = sessionDrawers[account.id]}
-			{@const sessionsPanelId = `sessions-panel-${account.id}`}
-			{@const sessionsOpen = Boolean(
+			))}
+			{const revokeSessionFormId = $derived(`revokeUserSession-${account.id}`)}
+			{const revokeAllFormId = $derived(`revokeAllUserSessions-${account.id}`)}
+			{const confirmReauthFormId = $derived(`confirmReauth-${account.id}`)}
+			{const activeSessionCount = $derived(account.active_session_count ?? 0)}
+			{const sessionsDrawer = $derived(sessionDrawers[account.id])}
+			{const sessionsPanelId = $derived(`sessions-panel-${account.id}`)}
+			{const sessionsOpen = $derived(Boolean(
 				sessionsDrawer?.open ||
 					(account.id !== data.current_user_id &&
 						(form?.formId === revokeSessionFormId ||
 							form?.formId === revokeAllFormId ||
 							form?.formId === confirmReauthFormId))
-			)}
+			))}
 			<article class="min-w-0 rounded-2xl border border-surface-300-700 p-5" aria-labelledby={accountHeadingId}>
 				<div class="flex min-w-0 flex-wrap items-start justify-between gap-4">
 					<div class="min-w-0">
@@ -558,7 +559,7 @@
 								Sessions ({activeSessionCount})
 							</button>
 						{/if}
-						<form method="POST" action="?/unlock" use:enhanceValidatedForm={adminEnhanceOptions} class="min-w-0 max-w-full">
+						<form method="POST" action="?/unlock" {@attach fromAction(enhanceValidatedForm, () => adminEnhanceOptions)} class="min-w-0 max-w-full">
 							<ProfileField profileId={data.user?.profile_id} />
 							<input type="hidden" name="account_id" value={account.id} />
 							<button
@@ -580,7 +581,7 @@
 							<form
 								method="POST"
 								action="?/setRole"
-								use:enhanceValidatedForm={adminEnhanceOptions}
+								{@attach fromAction(enhanceValidatedForm, () => adminEnhanceOptions)}
 								class="mt-3 grid max-w-xs min-w-0 gap-3 rounded-xl border border-surface-300-700 bg-surface-50-900 p-3"
 							>
 								<ProfileField profileId={data.user?.profile_id} />
@@ -646,13 +647,13 @@
 						</details>
 
 						{#if account.id !== data.current_user_id}
-							{@const confirmTarget = hasLocalUsername ? account.username : account.display_name.trim() || 'DELETE'}
-							<form method="POST" action="?/setStatus" use:enhanceValidatedForm={adminEnhanceOptions} class="min-w-0 max-w-full">
+							{const confirmTarget = $derived(hasLocalUsername ? account.username : account.display_name.trim() || 'DELETE')}
+							<form method="POST" action="?/setStatus" {@attach fromAction(enhanceValidatedForm, () => adminEnhanceOptions)} class="min-w-0 max-w-full">
 								<ProfileField profileId={data.user?.profile_id} /><input type="hidden" name="account_id" value={account.id} /><input type="hidden" name="status" value={account.status === 'active' ? 'disabled' : 'active'} /><button class="btn btn-sm btn-reflow {account.status === 'active' ? 'preset-tonal-error' : 'preset-tonal-success'}" type="submit" aria-label={`${account.status === 'active' ? 'Disable' : 'Enable'} account ${headingLabel}`}>{account.status === 'active' ? 'Disable' : 'Enable'}</button>
 							</form>
 							<details open={deleteHasError} class="min-w-0 max-w-full">
 								<summary class="btn btn-sm btn-reflow cursor-pointer preset-tonal-error" aria-label={`Delete account ${headingLabel}`}>Delete</summary>
-								<form method="POST" action="?/deleteAccount" use:enhanceValidatedForm={adminEnhanceOptions} class="mt-3 grid max-w-xs min-w-0 gap-3 rounded-xl border border-surface-300-700 bg-surface-50-900 p-3">
+								<form method="POST" action="?/deleteAccount" {@attach fromAction(enhanceValidatedForm, () => adminEnhanceOptions)} class="mt-3 grid max-w-xs min-w-0 gap-3 rounded-xl border border-surface-300-700 bg-surface-50-900 p-3">
 									<ProfileField profileId={data.user?.profile_id} />
 									<input type="hidden" name="account_id" value={account.id} />
 									<p class="text-reflow text-xs text-surface-700-300">Permanently removes this login, profile database, encryption key, and snapshots.</p>
@@ -752,7 +753,7 @@
 										Recent authentication active for 10 minutes
 									</p>
 									{#if (sessionsDrawer?.sessions.length ?? 0) > 0 || (!sessionsDrawer?.loaded && activeSessionCount > 0)}
-										<form method="POST" action="?/revokeAllUserSessions" use:enhanceValidatedForm={adminEnhanceOptions} class="min-w-0 max-w-full">
+										<form method="POST" action="?/revokeAllUserSessions" {@attach fromAction(enhanceValidatedForm, () => adminEnhanceOptions)} class="min-w-0 max-w-full">
 											<ProfileField profileId={data.user?.profile_id} />
 											<input type="hidden" name="account_id" value={account.id} />
 											<button
@@ -769,7 +770,7 @@
 								<form
 									method="POST"
 									action="?/confirmReauth"
-									use:enhanceValidatedForm={adminEnhanceOptions}
+									{@attach fromAction(enhanceValidatedForm, () => adminEnhanceOptions)}
 									class="grid min-w-0 gap-3 rounded-xl border border-surface-300-700 bg-surface-50-900 p-3"
 								>
 									<ProfileField profileId={data.user?.profile_id} />
@@ -863,7 +864,7 @@
 												<form
 													method="POST"
 													action="?/revokeUserSession"
-													use:enhanceValidatedForm={adminEnhanceOptions}
+													{@attach fromAction(enhanceValidatedForm, () => adminEnhanceOptions)}
 													class="min-w-0 max-w-full self-start sm:self-center"
 												>
 													<ProfileField profileId={data.user?.profile_id} />
@@ -926,7 +927,7 @@
 									<form
 										method="POST"
 										action="?/generateSetupLink"
-										use:enhanceValidatedForm={adminEnhanceOptions}
+										{@attach fromAction(enhanceValidatedForm, () => adminEnhanceOptions)}
 										class="mt-3 grid max-w-xs min-w-0 gap-3 rounded-xl border border-surface-300-700 bg-surface-50-900 p-3"
 									>
 										<ProfileField profileId={data.user?.profile_id} />
@@ -978,7 +979,7 @@
 									</form>
 								</details>
 								{#if pendingLink}
-									<form method="POST" action="?/revokeSetupLink" use:enhanceValidatedForm={adminEnhanceOptions}>
+									<form method="POST" action="?/revokeSetupLink" {@attach fromAction(enhanceValidatedForm, () => adminEnhanceOptions)}>
 										<ProfileField profileId={data.user?.profile_id} />
 										<input type="hidden" name="account_id" value={account.id} />
 										<button class="btn btn-sm btn-reflow preset-tonal-error" type="submit" aria-label={`Revoke setup link for ${headingLabel}`}>
@@ -989,7 +990,7 @@
 							</div>
 						</div>
 						{#if rowSetupLink}
-							{@const isRowInvite = rowSetupLink.purpose === 'invite'}
+							{const isRowInvite = $derived(rowSetupLink.purpose === 'invite')}
 							<div class="mt-3 grid min-w-0 gap-3 rounded-xl border border-primary-500/30 bg-surface-100-900/70 p-4" role="region" aria-label={isRowInvite ? `Invite link for ${headingLabel}` : `Reset link for ${headingLabel}`}>
 								<div class="flex min-w-0 flex-wrap items-center justify-between gap-2">
 									<p class="text-reflow inline-flex items-center gap-2 text-sm font-semibold text-surface-950-50">
@@ -1078,7 +1079,7 @@
 					Protects user logins, role assignments, and profile mappings separately from individual reading databases.
 				</p>
 			</div>
-			<form method="POST" action="?/createAuthBackup" use:enhanceValidatedForm={adminEnhanceOptions} class="min-w-0 max-w-full">
+			<form method="POST" action="?/createAuthBackup" {@attach fromAction(enhanceValidatedForm, () => adminEnhanceOptions)} class="min-w-0 max-w-full">
 				<ProfileField profileId={data.user?.profile_id} />
 				<button class="btn btn-reflow min-h-11 preset-filled-secondary-500" type="submit">
 					Create registry backup now
@@ -1092,7 +1093,7 @@
 			<p class="text-reflow mt-4 rounded-xl p-3 text-sm preset-tonal-error" role="alert">{formErrorBanner(form, 'createAuthBackup')}</p>
 		{/if}
 		{#if data.identityBackup}
-			{@const backup = data.identityBackup}
+			{const backup = $derived(data.identityBackup)}
 			<p class="text-reflow mt-3 text-sm text-surface-700-300">
 				{#if backup.recovery_hold}
 					Scheduled identity-registry snapshots and retention pruning are paused to protect existing snapshots.

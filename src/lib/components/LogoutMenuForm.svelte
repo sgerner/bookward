@@ -19,7 +19,7 @@
 <form
 	method="POST"
 	action="/auth/logout"
-	use:enhance={onSubmit}
+	{@attach enhance(onSubmit)}
 	class={inline ? 'inline-flex shrink-0' : 'border-t border-surface-300-700/40 pt-2'}
 >
 	<ProfileField {profileId} />

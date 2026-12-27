@@ -1027,7 +1027,7 @@
     {:else}
       <ul class="grid gap-2" data-book-copies-list={`${scope}-${itemId}`}>
         {#each copies as copy (copy.id)}
-          {@const deaccessioned = isCopyDeaccessioned(copy)}
+          {const deaccessioned = $derived(isCopyDeaccessioned(copy))}
           <li
             data-book-copy-row={`${scope}-${itemId}-${copy.id}`}
             data-book-copy-deaccessioned={deaccessioned ? "true" : "false"}

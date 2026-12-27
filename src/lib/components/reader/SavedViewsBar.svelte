@@ -265,11 +265,11 @@
       </span>
       {#if viewPresets.length > 0}
         {#each viewPresets as preset (preset.id)}
-          {@const active = doesPresetMatchCurrentFilters(preset, currentFilters, {
+          {const active = $derived(doesPresetMatchCurrentFilters(preset, currentFilters, {
             fallbackSourceId,
-          })}
-          {@const matchCount = countForPreset(preset.id)}
-          {@const isEditing = editingPresetId === preset.id}
+          }))}
+          {const matchCount = $derived(countForPreset(preset.id))}
+          {const isEditing = $derived(editingPresetId === preset.id)}
           <div
             data-saved-view-item={preset.id}
             class={`inline-flex max-w-full items-center rounded-full transition-colors ${
@@ -309,7 +309,7 @@
             <form
               method="POST"
               action="?/deleteFilterPreset"
-              use:enhance={handleDeleteEnhance(preset)}
+              {@attach enhance(handleDeleteEnhance(preset))}
               class="inline-flex shrink-0"
             >
               <ProfileField {profileId} {view} />
@@ -337,7 +337,7 @@
       <form
         method="POST"
         action="?/updateFilterPreset"
-        use:enhance={handleUpdateEnhance(editingPreset)}
+        {@attach enhance(handleUpdateEnhance(editingPreset))}
         data-edit-saved-view-form={editingPreset.id}
         class="flex w-full min-w-0 flex-wrap items-center gap-2 sm:ml-auto sm:w-auto"
       >
@@ -390,7 +390,7 @@
       <form
         method="POST"
         action="?/saveFilterPreset"
-        use:enhance={handleSaveEnhance}
+        {@attach enhance(handleSaveEnhance)}
         class="flex w-full min-w-0 flex-wrap items-center gap-2 sm:ml-auto sm:w-auto"
       >
         <ProfileField {profileId} {view} />

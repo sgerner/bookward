@@ -329,7 +329,7 @@
           data-cover-picker-results={`${scope}-${itemId}`}
         >
           {#each searchResults as option, idx (option.cover_url)}
-            {@const isSelected = coverUrl === option.cover_url}
+            {const isSelected = $derived(coverUrl === option.cover_url)}
             <button
               type="button"
               data-cover-option={`${scope}-${itemId}-${idx}`}

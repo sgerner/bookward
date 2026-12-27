@@ -1,7 +1,9 @@
 <script lang="ts">
+	import { fromAction } from 'svelte/attachments';
 	import {
 		LIVE_STATUS_DEBOUNCE_MS,
 		liveStatus,
+		type LiveStatusActionParams,
 	} from '#lib/live-status.js';
 
 	let {
@@ -32,12 +34,12 @@
 	{role}
 	aria-live={ariaLive}
 	aria-atomic="true"
-	use:liveStatus={{
+	{@attach fromAction<HTMLDivElement, LiveStatusActionParams>(liveStatus, () => ({
 		message,
 		immediate,
 		announceOnMount,
 		debounceMs,
 		contextKey,
 		paused,
-	}}
+	}))}
 ></div>

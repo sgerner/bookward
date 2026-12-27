@@ -757,7 +757,7 @@
       class="mb-4 flex flex-wrap gap-2"
     >
       {#each lists as list (list.id)}
-        {@const active = list.id === effectiveListId}
+        {const active = $derived(list.id === effectiveListId)}
         <button
           type="button"
           data-custom-list-tab={list.id}
@@ -1001,12 +1001,12 @@
         {:else}
           <ol data-custom-list-items class="grid gap-2.5">
             {#each detail.items as item (item.id)}
-              {@const totalItems = detail.items.length}
-              {@const posInputValue =
-                item.id in positionDrafts
+              {const totalItems = $derived(detail.items.length)}
+              {const posInputValue =
+                $derived(item.id in positionDrafts
                   ? positionDrafts[item.id]
-                  : `#${item.position}`}
-              {@const noteEditing = editingItemNoteId === item.id}
+                  : `#${item.position}`)}
+              {const noteEditing = $derived(editingItemNoteId === item.id)}
               <li
                 data-custom-list-item={item.id}
                 class="rounded-container bg-surface-500/10 p-3"

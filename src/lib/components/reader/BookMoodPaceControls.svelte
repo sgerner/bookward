@@ -162,7 +162,7 @@
         class="flex flex-wrap gap-1.5"
       >
         {#each PACE_OPTIONS as option (option.value)}
-          {@const selected = draftPace === option.value}
+          {const selected = $derived(draftPace === option.value)}
           <button
             type="button"
             data-pace-option={`${scope}-${itemId}-${option.value}`}
@@ -189,7 +189,7 @@
         class="flex flex-wrap gap-1.5"
       >
         {#each MOOD_OPTIONS as option (option.value)}
-          {@const selected = draftMoods.includes(option.value)}
+          {const selected = $derived(draftMoods.includes(option.value))}
           <button
             type="button"
             data-mood-option={`${scope}-${itemId}-${option.value}`}
