@@ -17,9 +17,10 @@ from typing import Any
 import numpy as np
 
 from .evaluation import _time, ips_auc
-from .scoring_evidence import V6_SCORING_POLICY_VERSION
+from .scoring_evidence import V6_SCORING_POLICY_VERSION, V7_SCORING_POLICY_VERSION
 
 SIGNALS = ("save", "rating")
+SCORING_POLICIES = frozenset({V6_SCORING_POLICY_VERSION, V7_SCORING_POLICY_VERSION})
 _BOOTSTRAP = 1000
 _MIN_ROWS = 200
 _MIN_RUNS = 20
@@ -51,6 +52,7 @@ class ReliabilityPolicy:
     as_of: datetime
     save_factor: float = 1.0
     rating_factor: float = 1.0
+    scoring_policy_version: str = V7_SCORING_POLICY_VERSION
 
     def factor(self, signal: str) -> float:
         if signal == "save":
@@ -78,6 +80,7 @@ def _number(value: Any) -> float | None:
 
 
 def _cohort(snapshot: ObservationSnapshot, signal: str, policy_id: str, *,
+            scoring_policy_version: str = V7_SCORING_POLICY_VERSION,
             exclude_identity: str | None = None, after: datetime | None = None,
             exclude_identities: frozenset[str] = frozenset()) -> tuple[list[dict[str, Any]], dict[str, int]]:
     cutoff = _timestamp(snapshot.as_of)
@@ -85,6 +88,8 @@ def _cohort(snapshot: ObservationSnapshot, signal: str, policy_id: str, *,
         raise ValueError("A precise snapshot cutoff is required")
     if signal not in SIGNALS or not isinstance(policy_id, str) or not policy_id.strip():
         raise ValueError("Signal and exact prediction policy are required")
+    if scoring_policy_version not in SCORING_POLICIES:
+        raise ValueError("A supported scoring policy version is required")
     rejected: Counter[str] = Counter()
     eligible = []
     for item in snapshot.observations:
@@ -93,7 +98,7 @@ def _cohort(snapshot: ObservationSnapshot, signal: str, policy_id: str, *,
             continue
         if item.get("signal") != signal:
             continue
-        if item.get("scoring_policy_version") != V6_SCORING_POLICY_VERSION:
+        if item.get("scoring_policy_version") != scoring_policy_version:
             rejected["other_or_missing_scoring_policy"] += 1
             continue
         identity, run = item.get("identity"), item.get("run_id")
@@ -212,6 +217,7 @@ def _compare(groups: list[list[dict[str, Any]]], arm: str) -> dict[str, Any]:
 
 
 def fit_policy(snapshot: ObservationSnapshot, prediction_policy: str, *,
+               scoring_policy_version: str = V7_SCORING_POLICY_VERSION,
                exclude_identity: str | None = None) -> tuple[ReliabilityPolicy, dict[str, Any]]:
     """Fit two independent discount gates using strictly prior paired run data.
 
@@ -224,7 +230,8 @@ def fit_policy(snapshot: ObservationSnapshot, prediction_policy: str, *,
     factors = {}
     diagnostics: dict[str, Any] = {}
     for signal in SIGNALS:
-        rows, rejected = _cohort(snapshot, signal, prediction_policy, exclude_identity=exclude_identity)
+        rows, rejected = _cohort(snapshot, signal, prediction_policy, scoring_policy_version=scoring_policy_version,
+                                 exclude_identity=exclude_identity)
         groups = _paired_runs(rows)
         stats = _diagnostics(rows, groups)
         below = _gate(stats)
@@ -249,17 +256,19 @@ def fit_policy(snapshot: ObservationSnapshot, prediction_policy: str, *,
             factors[signal] = 1.0
             diagnostics[signal]["selected_factor"] = 1.0
             diagnostics[signal]["simultaneous_discount_withheld"] = True
-    return ReliabilityPolicy(prediction_policy, as_of, factors["save"], factors["rating"]), diagnostics
+    return ReliabilityPolicy(prediction_policy, as_of, factors["save"], factors["rating"],
+                             scoring_policy_version), diagnostics
 
 
 def evaluate_forward(train: ObservationSnapshot, holdout: ObservationSnapshot,
-                     prediction_policy: str) -> dict[str, Any]:
+                     prediction_policy: str, *,
+                     scoring_policy_version: str = V7_SCORING_POLICY_VERSION) -> dict[str, Any]:
     """Fit at train cutoff, then evaluate frozen arms on later, distinct works.
 
     Both snapshots must be reconstructed as of their respective cutoffs. A
     single profile's repeated recommendation runs are not independent people.
     """
-    policy, training = fit_policy(train, prediction_policy)
+    policy, training = fit_policy(train, prediction_policy, scoring_policy_version=scoring_policy_version)
     holdout_cutoff = _timestamp(holdout.as_of)
     if holdout_cutoff is None or holdout_cutoff <= policy.as_of:
         raise ValueError("Holdout must end after the training cutoff")
@@ -268,11 +277,12 @@ def evaluate_forward(train: ObservationSnapshot, holdout: ObservationSnapshot,
     # exposures, including unlabeled ones, before constructing the holdout.
     prior_identities = train.known_exposure_identities | frozenset(
         row["identity"] for signal in SIGNALS
-        for row in _cohort(train, signal, prediction_policy)[0]
+        for row in _cohort(train, signal, prediction_policy, scoring_policy_version=scoring_policy_version)[0]
     )
     tests: dict[str, Any] = {}
     for signal in SIGNALS:
-        rows, rejected = _cohort(holdout, signal, prediction_policy, after=policy.as_of,
+        rows, rejected = _cohort(holdout, signal, prediction_policy, scoring_policy_version=scoring_policy_version,
+                                 after=policy.as_of,
                                  exclude_identities=prior_identities)
         groups = _paired_runs(rows)
         stats = _diagnostics(rows, groups)
@@ -291,4 +301,5 @@ def evaluate_forward(train: ObservationSnapshot, holdout: ObservationSnapshot,
                 report["brier"] = sum(w * (r["prediction"] / 100 - r["label"]) ** 2 for w, r in zip(weights, paired, strict=True)) / total
         tests[signal] = report
     return {"scope": "One profile; observed, paired runs only; not a causal or population estimate.",
+            "scoring_policy_version": scoring_policy_version,
             "training": training, "holdout": tests}

@@ -3,8 +3,9 @@
 This offline experiment asks whether reducing a saved LLM prediction's contribution
 improves the ordering of observed outcomes for one profile. It is not enabled in
 ranking and does not establish a causal effect. No model calls or writes to the
-source snapshot occur. The adapter includes only verified v6 scoring batches;
-it never pools v5 and v6. Existing archives without a verified `prediction_policy`
+source snapshot occur. The adapter defaults to verified v7 scoring batches and
+can also analyze verified v6 batches. Each run selects one version and excludes
+all others. Existing archives without a verified `prediction_policy`
 are excluded; a current prediction table cannot establish which model or prompt
 produced an earlier impression. The archived policy is the exact provider/model
 key, with the configured taste-policy suffix when applicable.
@@ -19,7 +20,9 @@ UV_PYTHON=3.12 uv run --project engine --locked python engine/scripts/evaluate_p
 
 The backup is copied into a private temporary directory and removed afterward;
 a nonempty WAL is rejected. Keep the snapshot and output private. Reports contain
-aggregate counts and metrics, not book names or identifiers.
+aggregate counts and metrics, not book names or identifiers. To reproduce a v6
+analysis, add `--scoring-policy v6`. The report records the selected full scoring
+policy identifier; the default is `--scoring-policy v7`.
 
 The adapter reconstructs outcomes separately as of each exclusive cutoff, checks
 the original exposure, identity, input freshness and scoring batch, and requires
@@ -69,7 +72,9 @@ caller must provide identity-verified exact replay scores and outcome state
 reconstructed at the snapshot cutoff, including reversals. Reconstructing from
 current labels and merely filtering timestamps leaks future information. The
 pure API rejects inconsistent action labels, nonfinite values and observations
-without the v6 scoring-policy identifier. It still trusts the caller to verify
+without the selected scoring-policy identifier. Its `scoring_policy_version`
+keyword defaults to v7; pass `V6_SCORING_POLICY_VERSION` explicitly to reproduce
+v6 fitting or forward evaluation. It still trusts the caller to verify
 that identifier and the underlying exposure and replay against the archive.
 Before any serving integration, capture and version the policy ID, cutoff, fitting data
 lineage and factors in scoring evidence; rebuild or invalidate any cache after

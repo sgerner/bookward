@@ -21,8 +21,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import compare_scoring_outcomes as audit
 from afterword_engine import evaluation
-from afterword_engine.prediction_reliability import ObservationSnapshot, evaluate_forward
-from afterword_engine.scoring_evidence import V6_SCORING_POLICY_VERSION, load_scoring_batch, replay_scoring_batch
+from afterword_engine.prediction_reliability import SCORING_POLICIES, ObservationSnapshot, evaluate_forward
+from afterword_engine.scoring_evidence import (
+    V6_SCORING_POLICY_VERSION, V7_SCORING_POLICY_VERSION, load_scoring_batch, replay_scoring_batch,
+)
 
 
 def _num(value):
@@ -34,11 +36,13 @@ def _num(value):
         return None
 
 
-def _batch_arms(con, batch_id):
+def _batch_arms(con, batch_id, scoring_policy_version=V7_SCORING_POLICY_VERSION):
+    if scoring_policy_version not in SCORING_POLICIES:
+        raise ValueError("Unsupported scoring policy version")
     batch = load_scoring_batch(con, batch_id) or {}
     if batch.get("capture_status") != "complete":
         return {}, "missing_batch"
-    if batch.get("decision", {}).get("policy", {}).get("version") != V6_SCORING_POLICY_VERSION:
+    if batch.get("decision", {}).get("policy", {}).get("version") != scoring_policy_version:
         return {}, "other_policy"
     replay = replay_scoring_batch(batch)
     if not replay["verification"]["matches_archived"]:
@@ -106,14 +110,16 @@ def _batch_arms(con, batch_id):
                 continue
             result[(cid, identities[cid], signal)] = {
                 "prediction_policy": policy, "prediction": predicted if signal == "rating" else chance,
-                "scoring_policy_version": V6_SCORING_POLICY_VERSION,
+                "scoring_policy_version": scoring_policy_version,
                 "full": full[cid], "half": half_lo, "zero": zero_lo,
                 "scored_at": batch.get("captured_at"),
             }
     return result, "missing_or_ambiguous_prediction"
 
 
-def _make_snapshot(con, source, cutoff):
+def _make_snapshot(con, source, cutoff, scoring_policy_version=V7_SCORING_POLICY_VERSION):
+    if scoring_policy_version not in SCORING_POLICIES:
+        raise ValueError("Unsupported scoring policy version")
     rows = evaluation.load_rows(source, cutoff=cutoff)
     exclusions = defaultdict(Counter)
     all_by_run = defaultdict(list)
@@ -144,7 +150,7 @@ def _make_snapshot(con, source, cutoff):
     result = []
     for batch_id, items in audit._linked_batches(con, observations, exclusions).items():
         try:
-            scores, reason = _batch_arms(con, batch_id)
+            scores, reason = _batch_arms(con, batch_id, scoring_policy_version)
         except (ValueError, TypeError, KeyError, OverflowError):
             scores, reason = {}, "invalid_batch"
         for signal, row, identity in items:
@@ -163,7 +169,9 @@ def _make_snapshot(con, source, cutoff):
     }
 
 
-def report(path, train_at, end_at, policy):
+def report(path, train_at, end_at, policy, scoring_policy_version=V7_SCORING_POLICY_VERSION):
+    if scoring_policy_version not in SCORING_POLICIES:
+        raise ValueError("Unsupported scoring policy version")
     if Path(str(path) + "-wal").exists() and Path(str(path) + "-wal").stat().st_size:
         raise ValueError("Standalone backup required")
     with tempfile.TemporaryDirectory(prefix="bookward-reliability-") as directory:
@@ -172,9 +180,9 @@ def report(path, train_at, end_at, policy):
         with closing(sqlite3.connect(snapshot.resolve().as_uri() + "?mode=ro", uri=True)) as con:
             con.row_factory = sqlite3.Row
             con.execute("PRAGMA query_only=ON")
-            training, train_excluded = _make_snapshot(con, snapshot, train_at)
-            holdout, test_excluded = _make_snapshot(con, snapshot, end_at)
-            result = evaluate_forward(training, holdout, policy)
+            training, train_excluded = _make_snapshot(con, snapshot, train_at, scoring_policy_version)
+            holdout, test_excluded = _make_snapshot(con, snapshot, end_at, scoring_policy_version)
+            result = evaluate_forward(training, holdout, policy, scoring_policy_version=scoring_policy_version)
             result["adapter_exclusions"] = {"train": train_excluded, "holdout_snapshot": test_excluded}
             return result
 
@@ -185,12 +193,15 @@ def main():
     parser.add_argument("--train-cutoff", required=True, help="UTC ISO timestamp, exclusive")
     parser.add_argument("--holdout-cutoff", required=True, help="UTC ISO timestamp, exclusive")
     parser.add_argument("--prediction-policy", required=True, help="exact archived prediction policy identifier")
+    parser.add_argument("--scoring-policy", choices=("v6", "v7"), default="v7",
+                        help="archived scoring policy to analyze (default: v7)")
     args = parser.parse_args()
     train_at, end_at = evaluation._time(args.train_cutoff), evaluation._time(args.holdout_cutoff)
     if train_at is None or end_at is None or len(args.train_cutoff.strip()) <= 10 or len(args.holdout_cutoff.strip()) <= 10:
         parser.error("Use precise ISO timestamps for both cutoffs.")
     try:
-        result = report(args.snapshot, train_at, end_at, args.prediction_policy)
+        scoring_policy_version = {"v6": V6_SCORING_POLICY_VERSION, "v7": V7_SCORING_POLICY_VERSION}[args.scoring_policy]
+        result = report(args.snapshot, train_at, end_at, args.prediction_policy, scoring_policy_version)
     except (sqlite3.Error, ValueError, TypeError, KeyError, OSError):
         parser.error("Could not verify this standalone profile backup and cutoffs.")
     print(json.dumps(result, indent=2, sort_keys=True, allow_nan=False))
