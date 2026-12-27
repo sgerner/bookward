@@ -78,8 +78,11 @@ It requires a verified v5 batch and a matching exposure.
 Serving remains a separate policy. Archive loaders support schema v1, v2
 full-pool snapshots and compact stage deltas. The archived `policy_version`
 selects the applicable personalization rounding and explanation rules.
-`rating-kernel-recency-era-confidence-interaction-installation-slate-v4`
-uses post-clamp rounding and identifies LLM reductions as caveats.
+Composite policy v4 introduced post-clamp rounding and identifies LLM reductions as caveats.
+The current policy, `rating-kernel-recency-era-confidence-interaction-installation-slate-v5`,
+keeps those rules. Its visible-day count can also include an accepted
+listing hidden as a duplicate. Both versions replay the archived counts
+directly. No alias list or additional browsing history is needed.
 Scores without a valid complete batch link remain `unknown`, `incomplete`, or
 `partial`. A serving run is complete when its own online stages are replayable,
 regardless of older unlinked base scores. Runtime source hashes identify

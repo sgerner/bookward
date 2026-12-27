@@ -66,6 +66,7 @@ Choose the feeds that shape your recommendations. A permanent source can refresh
 - Add permanent feeds or one-time imports from public, HTTPS-accessible pages, or batch-import and export custom feed subscriptions as OPML.
 - Set source refresh cadence to manual-only, every 6 hours, daily, or weekly.
 - Send weekly digests to Discord, SMTP email, or both, with minimum-score and “only new books” controls. Emails include an HTML version with covers and synopses (covers load from their original image hosts) and a plain-text version.
+- Automatic retries keep the original order and skip books that are now read, muted, or otherwise ineligible. They leave gaps unfilled. A manual retry sends the stored message only if all its picks are still eligible. When delivery completes, “only new books” remembers picks from every successful channel.
 - Digests can also list loans, hold pickups, and snoozed books due soon (14 days by default, plus anything overdue), and are then sent for those deadlines even with no new books. This is off by default: turning on “Include upcoming deadlines” in Settings sends the names of people and libraries books are loaned to or from to every enabled channel. The same dates download from Settings as a reading calendar (`.ics`).
 
 ### For self-hosters
