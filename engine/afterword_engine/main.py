@@ -23930,11 +23930,9 @@ def export_library(format: Annotated[str, Query()] = "csv") -> Response:
     )
 
 
-@app.get("/api/export/upcoming-releases.ics")
-def export_upcoming_releases_ics(
-    scope: Annotated[str, Query()] = "all",
-    author_familiarity: Annotated[str | None, Query()] = None,
-) -> Response:
+def _parse_release_export_filters(
+    scope: str, author_familiarity: str | None
+) -> tuple[str, str | None]:
     normalized_scope = (scope or "all").strip().lower()
     if normalized_scope not in {"all", "shortlist", "discover"}:
         raise HTTPException(
@@ -23952,7 +23950,12 @@ def export_upcoming_releases_ics(
             400,
             "Unsupported author_familiarity filter. Use 'all', 'followed_authors', 'read_authors', or 'new_authors'.",
         )
+    return normalized_scope, clean_author_familiarity
 
+
+def _release_export_items(
+    normalized_scope: str, clean_author_familiarity: str | None
+) -> list[dict[str, Any]]:
     if normalized_scope == "shortlist":
         items, _, _ = tracked_recommendations_page(
             status="saved",
@@ -24010,6 +24013,18 @@ def export_upcoming_releases_ics(
             merged.append(entry)
         merged.sort(key=release_date_sort_key)
         items = merged
+    return items
+
+
+@app.get("/api/export/upcoming-releases.ics")
+def export_upcoming_releases_ics(
+    scope: Annotated[str, Query()] = "all",
+    author_familiarity: Annotated[str | None, Query()] = None,
+) -> Response:
+    normalized_scope, clean_author_familiarity = _parse_release_export_filters(
+        scope, author_familiarity
+    )
+    items = _release_export_items(normalized_scope, clean_author_familiarity)
 
     payload = build_upcoming_releases_ics(items, scope=normalized_scope)
     filename = upcoming_calendar_filename(normalized_scope)
@@ -24034,81 +24049,14 @@ def export_reading_calendar_ics(
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
 
-    normalized_scope = (scope or "all").strip().lower()
-    if normalized_scope not in {"all", "shortlist", "discover"}:
-        raise HTTPException(
-            400,
-            "Unsupported export scope. Use 'all', 'shortlist', or 'discover'.",
-        )
-
-    raw_familiarity = (author_familiarity or "").strip().lower()
-    if not raw_familiarity or raw_familiarity == "all":
-        clean_author_familiarity: str | None = None
-    elif raw_familiarity in {"followed_authors", "read_authors", "new_authors"}:
-        clean_author_familiarity = raw_familiarity
-    else:
-        raise HTTPException(
-            400,
-            "Unsupported author_familiarity filter. Use 'all', 'followed_authors', 'read_authors', or 'new_authors'.",
-        )
-
-    releases: list[dict[str, Any]] = []
-    if "releases" in categories:
-        if normalized_scope == "shortlist":
-            releases, _, _ = tracked_recommendations_page(
-                status="saved",
-                limit=None,
-                release_status="upcoming",
-                sort="release_asc",
-                author_familiarity=clean_author_familiarity,
-                include_imported=True,
-                track=False,
-                track_impressions=False,
-            )
-        elif normalized_scope == "discover":
-            releases, _, _ = tracked_recommendations_page(
-                status="recommended",
-                limit=None,
-                release_status="upcoming",
-                sort="release_asc",
-                author_familiarity=clean_author_familiarity,
-                track=False,
-                track_impressions=False,
-            )
-        else:
-            shortlist_items, _, _ = tracked_recommendations_page(
-                status="saved",
-                limit=None,
-                release_status="upcoming",
-                sort="release_asc",
-                author_familiarity=clean_author_familiarity,
-                include_imported=True,
-                track=False,
-                track_impressions=False,
-            )
-            discover_items, _, _ = tracked_recommendations_page(
-                status="recommended",
-                limit=None,
-                release_status="upcoming",
-                sort="release_asc",
-                author_familiarity=clean_author_familiarity,
-                track=False,
-                track_impressions=False,
-            )
-            seen_ids: set[int] = set()
-            for entry in (*shortlist_items, *discover_items):
-                raw_id = entry.get("id")
-                if raw_id is not None:
-                    try:
-                        cid = int(raw_id)
-                    except (TypeError, ValueError):
-                        cid = None
-                    if cid is not None:
-                        if cid in seen_ids:
-                            continue
-                        seen_ids.add(cid)
-                releases.append(entry)
-            releases.sort(key=release_date_sort_key)
+    normalized_scope, clean_author_familiarity = _parse_release_export_filters(
+        scope, author_familiarity
+    )
+    releases = (
+        _release_export_items(normalized_scope, clean_author_familiarity)
+        if "releases" in categories
+        else []
+    )
 
     loans: list[dict[str, Any]] = []
     holds: list[dict[str, Any]] = []

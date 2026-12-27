@@ -527,3 +527,58 @@ def test_send_digest_delivers_deadline_only_and_skips_when_both_empty(
     stored = row("SELECT status, payload FROM notification_deliveries WHERE channel='email'")
     assert stored is not None and stored["status"] == "sent"
     assert "Due Soon Novel" in json.loads(stored["payload"])["body"]
+
+
+def test_far_future_due_date_does_not_break_the_calendar() -> None:
+    # 9999-12-31 passes loan validation but has no following day for DTEND.
+    ics = build_reading_calendar_ics(
+        loans=[{"id": 1, "title": "Forever", "due_at": "9999-12-31"}]
+    )
+    assert "BEGIN:VEVENT" not in ics
+
+
+def test_retry_of_deadline_only_digest_does_not_pick_up_new_books(
+    calendar_db, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    discord: list[str] = []
+
+    async def fake_email(*_args):
+        return "smtp"
+
+    async def fake_discord(_config, payload):
+        discord.append(payload["content"])
+        if len(discord) == 1:
+            raise RuntimeError("discord is down")
+
+    monkeypatch.setattr(digest, "_send_email", fake_email)
+    monkeypatch.setattr(digest, "_send_discord", fake_discord)
+    with transaction() as con:
+        read_id = int(
+            con.execute(
+                "INSERT INTO reads (title, author, source) VALUES ('Due', 'A', 'manual')"
+            ).lastrowid
+        )
+        con.execute(
+            "INSERT INTO book_loans (read_id, direction, counterparty, loaned_at, due_at) "
+            "VALUES (?, 'borrowed', 'Library', ?, ?)",
+            (read_id, _day(-1), _day(3)),
+        )
+    values = {
+        "digest_channels": "email,discord",
+        "digest_email_to": "reader@example.com",
+        "digest_discord_webhook_url": "https://discord.com/api/webhooks/1/tok",
+    }
+    assert asyncio.run(digest.send_digest(values))["status"] == "failed"
+
+    # A book arrives before the retry; the email channel already went without it.
+    monkeypatch.setattr(
+        digest,
+        "_candidate_rows",
+        lambda *_args, **_kwargs: [
+            {"id": 999, "title": "Late Arrival", "author": "B", "score": 99}
+        ],
+    )
+    retried = asyncio.run(digest.send_digest(values))
+    assert retried["status"] == "sent"
+    assert retried["items"] == 0
+    assert "Late Arrival" not in discord[1]

@@ -203,6 +203,59 @@ def _build_event_description(item: Mapping[str, Any], release_day: date) -> str:
     return "\n".join(lines)
 
 
+def _all_day_event(
+    item: Mapping[str, Any],
+    *,
+    uid: str,
+    dtstamp: str,
+    day: date,
+    summary: str,
+    description: str,
+    category: str,
+) -> list[str]:
+    lines = [
+        "BEGIN:VEVENT",
+        f"UID:{uid}",
+        f"DTSTAMP:{dtstamp}",
+        f"DTSTART;VALUE=DATE:{day.strftime('%Y%m%d')}",
+        f"DTEND;VALUE=DATE:{(day + timedelta(days=1)).strftime('%Y%m%d')}",
+        "TRANSP:TRANSPARENT",
+        f"SUMMARY:{escape_ical_text(summary)}",
+        f"DESCRIPTION:{escape_ical_text(description)}",
+        f"CATEGORIES:{category}",
+    ]
+    source_url = _sanitize_http_url(item.get("source_url"))
+    if source_url:
+        lines.append(f"URL:{source_url}")
+    lines.append("END:VEVENT")
+    return lines
+
+
+def _release_event(
+    item: Mapping[str, Any], dtstamp: str
+) -> tuple[date, str, str, list[str]] | None:
+    """Return ``(day, summary, uid, lines)`` for a day-precision release."""
+    release_day = _extract_exact_release_day(item)
+    if release_day is None:
+        return None
+    title = _clean_text(item.get("title")) or "Untitled book"
+    author = _clean_text(item.get("author"))
+    summary = f"{title} — {author}" if author else title
+    uid = upcoming_release_uid(
+        item.get("id"), title=title, author=author, release_day=release_day
+    )
+    lines = _all_day_event(
+        item,
+        uid=uid,
+        dtstamp=dtstamp,
+        day=release_day,
+        summary=summary,
+        description=_build_event_description(item, release_day),
+        category="Book Release",
+    )
+    return release_day, summary, uid, lines
+
+
 def build_upcoming_releases_ics(
     items: Iterable[Mapping[str, Any]],
     *,
@@ -223,39 +276,9 @@ def build_upcoming_releases_ics(
     ]
 
     for item in items:
-        release_day = _extract_exact_release_day(item)
-        if release_day is None:
-            continue
-
-        title = _clean_text(item.get("title")) or "Untitled book"
-        author = _clean_text(item.get("author"))
-        summary = f"{title} — {author}" if author else title
-        next_day = release_day + timedelta(days=1)
-        uid = upcoming_release_uid(
-            item.get("id"),
-            title=title,
-            author=author,
-            release_day=release_day,
-        )
-        description = _build_event_description(item, release_day)
-        source_url = _sanitize_http_url(item.get("source_url"))
-
-        lines.extend(
-            [
-                "BEGIN:VEVENT",
-                f"UID:{uid}",
-                f"DTSTAMP:{dtstamp}",
-                f"DTSTART;VALUE=DATE:{release_day.strftime('%Y%m%d')}",
-                f"DTEND;VALUE=DATE:{next_day.strftime('%Y%m%d')}",
-                "TRANSP:TRANSPARENT",
-                f"SUMMARY:{escape_ical_text(summary)}",
-                f"DESCRIPTION:{escape_ical_text(description)}",
-                "CATEGORIES:Book Release",
-            ]
-        )
-        if source_url:
-            lines.append(f"URL:{source_url}")
-        lines.append("END:VEVENT")
+        event = _release_event(item, dtstamp)
+        if event is not None:
+            lines.extend(event[3])
 
     lines.append("END:VCALENDAR")
     return _CRLF.join(fold_ical_line(line) for line in lines) + _CRLF
@@ -331,9 +354,11 @@ def parse_iso_calendar_day(value: Any) -> date | None:
     if not raw or not _ISO_DATE_RE.match(raw):
         return None
     try:
-        return date.fromisoformat(raw)
+        day = date.fromisoformat(raw)
     except ValueError:
         return None
+    # date.max has no following day for an all-day event's DTEND.
+    return day if day < date.max else None
 
 
 def _table_exists(con: sqlite3.Connection, table_name: str) -> bool:
@@ -508,33 +533,10 @@ def build_reading_calendar_ics(
     events: list[tuple[date, int, str, str, list[str]]] = []
 
     for item in releases:
-        release_day = _extract_exact_release_day(item)
-        if release_day is None:
-            continue
-        title = _clean_text(item.get("title")) or "Untitled book"
-        author = _clean_text(item.get("author"))
-        summary = f"{title} — {author}" if author else title
-        next_day = release_day + timedelta(days=1)
-        uid = upcoming_release_uid(
-            item.get("id"), title=title, author=author, release_day=release_day
-        )
-        description = _build_event_description(item, release_day)
-        source_url = _sanitize_http_url(item.get("source_url"))
-        event_lines = [
-            "BEGIN:VEVENT",
-            f"UID:{uid}",
-            f"DTSTAMP:{dtstamp}",
-            f"DTSTART;VALUE=DATE:{release_day.strftime('%Y%m%d')}",
-            f"DTEND;VALUE=DATE:{next_day.strftime('%Y%m%d')}",
-            "TRANSP:TRANSPARENT",
-            f"SUMMARY:{escape_ical_text(summary)}",
-            f"DESCRIPTION:{escape_ical_text(description)}",
-            "CATEGORIES:Book Release",
-        ]
-        if source_url:
-            event_lines.append(f"URL:{source_url}")
-        event_lines.append("END:VEVENT")
-        events.append((release_day, 3, summary.casefold(), uid, event_lines))
+        event = _release_event(item, dtstamp)
+        if event is not None:
+            release_day, summary, uid, event_lines = event
+            events.append((release_day, 3, summary.casefold(), uid, event_lines))
 
     for item in loans:
         due_day = parse_iso_calendar_day(item.get("due_at"))
@@ -545,24 +547,16 @@ def build_reading_calendar_ics(
         direction = _clean_text(item.get("direction")).lower()
         prefix = "Lent book due" if direction == "lent" else "Loan due"
         summary = f"{prefix}: {title} — {author}" if author else f"{prefix}: {title}"
-        next_day = due_day + timedelta(days=1)
         uid = loan_due_uid(item.get("id"), title=title, author=author, due_day=due_day)
-        description = _build_loan_description(item, due_day)
-        source_url = _sanitize_http_url(item.get("source_url"))
-        event_lines = [
-            "BEGIN:VEVENT",
-            f"UID:{uid}",
-            f"DTSTAMP:{dtstamp}",
-            f"DTSTART;VALUE=DATE:{due_day.strftime('%Y%m%d')}",
-            f"DTEND;VALUE=DATE:{next_day.strftime('%Y%m%d')}",
-            "TRANSP:TRANSPARENT",
-            f"SUMMARY:{escape_ical_text(summary)}",
-            f"DESCRIPTION:{escape_ical_text(description)}",
-            "CATEGORIES:Book Loan",
-        ]
-        if source_url:
-            event_lines.append(f"URL:{source_url}")
-        event_lines.append("END:VEVENT")
+        event_lines = _all_day_event(
+            item,
+            uid=uid,
+            dtstamp=dtstamp,
+            day=due_day,
+            summary=summary,
+            description=_build_loan_description(item, due_day),
+            category="Book Loan",
+        )
         events.append((due_day, 1, summary.casefold(), uid, event_lines))
 
     for item in holds:
@@ -576,26 +570,18 @@ def build_reading_calendar_ics(
             if author
             else f"Hold pickup expires: {title}"
         )
-        next_day = expires_day + timedelta(days=1)
         uid = hold_pickup_uid(
             item.get("id"), title=title, author=author, expires_day=expires_day
         )
-        description = _build_hold_description(item, expires_day)
-        source_url = _sanitize_http_url(item.get("source_url"))
-        event_lines = [
-            "BEGIN:VEVENT",
-            f"UID:{uid}",
-            f"DTSTAMP:{dtstamp}",
-            f"DTSTART;VALUE=DATE:{expires_day.strftime('%Y%m%d')}",
-            f"DTEND;VALUE=DATE:{next_day.strftime('%Y%m%d')}",
-            "TRANSP:TRANSPARENT",
-            f"SUMMARY:{escape_ical_text(summary)}",
-            f"DESCRIPTION:{escape_ical_text(description)}",
-            "CATEGORIES:Library Hold",
-        ]
-        if source_url:
-            event_lines.append(f"URL:{source_url}")
-        event_lines.append("END:VEVENT")
+        event_lines = _all_day_event(
+            item,
+            uid=uid,
+            dtstamp=dtstamp,
+            day=expires_day,
+            summary=summary,
+            description=_build_hold_description(item, expires_day),
+            category="Library Hold",
+        )
         events.append((expires_day, 0, summary.casefold(), uid, event_lines))
 
     for item in deferrals:
@@ -605,26 +591,18 @@ def build_reading_calendar_ics(
         title = _clean_text(item.get("title")) or "Untitled book"
         author = _clean_text(item.get("author"))
         summary = f"Revisit: {title} — {author}" if author else f"Revisit: {title}"
-        next_day = defer_day + timedelta(days=1)
         uid = deferral_wakeup_uid(
             item.get("id"), title=title, author=author, defer_day=defer_day
         )
-        description = _build_deferral_description(item, defer_day)
-        source_url = _sanitize_http_url(item.get("source_url"))
-        event_lines = [
-            "BEGIN:VEVENT",
-            f"UID:{uid}",
-            f"DTSTAMP:{dtstamp}",
-            f"DTSTART;VALUE=DATE:{defer_day.strftime('%Y%m%d')}",
-            f"DTEND;VALUE=DATE:{next_day.strftime('%Y%m%d')}",
-            "TRANSP:TRANSPARENT",
-            f"SUMMARY:{escape_ical_text(summary)}",
-            f"DESCRIPTION:{escape_ical_text(description)}",
-            "CATEGORIES:Deferred Book",
-        ]
-        if source_url:
-            event_lines.append(f"URL:{source_url}")
-        event_lines.append("END:VEVENT")
+        event_lines = _all_day_event(
+            item,
+            uid=uid,
+            dtstamp=dtstamp,
+            day=defer_day,
+            summary=summary,
+            description=_build_deferral_description(item, defer_day),
+            category="Deferred Book",
+        )
         events.append((defer_day, 2, summary.casefold(), uid, event_lines))
 
     events.sort(key=lambda entry: (entry[0], entry[1], entry[2], entry[3]))

@@ -2055,6 +2055,10 @@ async def send_digest(
     # email notifications while the failed channel is being recovered.
     if existing_deliveries:
         for delivery in existing_deliveries.values():
+            # A deadline-only digest went out with no books; retry it that way.
+            if delivery["candidate_ids"] == "[]":
+                items = []
+                break
             if delivery["candidate_ids"]:
                 try:
                     existing_ids = [int(value) for value in json.loads(delivery["candidate_ids"])]
