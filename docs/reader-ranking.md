@@ -48,7 +48,7 @@ and language model settings still govern what those providers receive.
 
 ## What changes a score
 
-The [v9 base scorer](../engine/afterword_engine/ranking.py) uses distinct
+The [v10 base scorer](../engine/afterword_engine/ranking.py) uses distinct
 rated works and removes the target's own evidence in historical scoring.
 It leaves community and preference adjustments off when no usable rating
 remains. Bookward still weighs source quality, shrinks uncertain text matches
@@ -99,6 +99,15 @@ additional vote in either direction. A closer disliked book prevents
 the positive title and author bonuses. Support tapers after 15 books.
 This uses the same small model and works with community ratings disabled.
 Other semantic models keep their previous scoring.
+
+[V10](short-history-results.md) uses direct author, topic and title
+evidence for readers with **four to six distinct ratings** on the
+local exact-word matcher. A disliked book that shares many words
+counts more strongly against a candidate than a liked one counts for
+it. The additional vote stays within five points. It requires the book
+reference, reader model, Open Library catalog and Seattle supplement.
+It skips direct community work matches. Seven to nine ratings keep
+the earlier weights because the extension missed two checks in Kindle.
 
 Catalog verification and later checks for missing book details can both
 supply an average from the verified provider. An older record may lack
@@ -188,6 +197,13 @@ and local [pairwise comparisons](pairwise-reranking.md) are separate opt-in
 experiments.
 
 ## Evaluation on held-out readers
+
+In the [short local study](short-history-results.md), v10 found 2,741
+more high-rated books and 74 more low-rated books in the first eight
+for 75,920 readers with four to six ratings. Of the extra high ratings,
+1,308 came from unfamiliar authors. Shuffling the earlier stars kept
+much of the recovery gain. Agreement on which of the books a reader
+chose would earn high ratings was essentially flat.
 
 With [FastEmbed BGE-small](semantic-transfer-results.md), v9 recovered
 4,824 more highly rated books and 102 more low-rated books in the first
@@ -890,7 +906,7 @@ platforms may change quantization or tie order.
 ## Checking outcomes on one installation
 
 For current batches, see [outcome analysis](outcome-analysis.md) and
-use `--policy v9`. Select v8, v7 or v6 for earlier batches. The procedure
+use `--policy v10`. Select v9, v8, v7 or v6 for earlier batches. The procedure
 below covers earlier v5 batches.
 
 After running v5, the optional [outcome comparison](../engine/scripts/compare_scoring_outcomes.py)

@@ -24,9 +24,9 @@ TARGETS = 4
 POPULATIONS = ("books", "kindle")
 
 
-def eligible(records: list[bytes]) -> list[Event] | None:
+def eligible(records: list[bytes], *, minimum: int = 10) -> list[Event] | None:
     """Apply the development sampler's raw-event and previous-study guards."""
-    if not 10 <= len(records) < 18:
+    if not minimum <= len(records) < 18:
         return None
     events = sorted(_events(records), key=lambda event: (event[0], reader_key(event[1])))
     earlier = sum(t < CUTOFF for t, _, _ in events)
@@ -125,8 +125,13 @@ def _medium_histories(directory: Path, population: str, phase: str, counts: Coun
         yield reader_key(identifier.decode("ascii")), sorted(events, key=lambda event: (event[0], reader_key(event[1])))
 
 
-def prepare(histories: list[tuple[bytes, list[Event]]], catalog: Catalog, *, minimum: int = 10):
+def prepare(
+    histories: list[tuple[bytes, list[Event]]], catalog: Catalog, *, minimum: int = 10,
+    block_size: int = BLOCK, targets: int = TARGETS, timed: bool = True,
+):
     """Build complete blocks using the development sampler's greedy order."""
+    if block_size < 2 or targets < 1 or minimum <= targets:
+        raise ValueError("Expected multiple readers and a nonempty history and target set")
     counts: Counter[str] = Counter({
         "selected_raw_readers": len(histories),
         "excluded_insufficient_distinct": 0,
@@ -139,10 +144,10 @@ def prepare(histories: list[tuple[bytes, list[Event]]], catalog: Catalog, *, min
         if len(distinct) < minimum:
             counts["excluded_insufficient_distinct"] += 1
             continue
-        if distinct[-5][0] // DAY_MS >= distinct[-4][0] // DAY_MS:
+        if timed and distinct[-targets - 1][0] // DAY_MS >= distinct[-targets][0] // DAY_MS:
             counts["excluded_same_day_boundary"] += 1
             continue
-        readers.append((distinct[-4][0], identifier, distinct[:-4], distinct[-4:]))
+        readers.append((distinct[-targets][0], identifier, distinct[:-targets], distinct[-targets:]))
     readers.sort()
     counts["usable_readers"] = len(readers)
     used, prior = BookRowIdentityMatcher(), BookRowIdentityMatcher()
@@ -158,15 +163,15 @@ def prepare(histories: list[tuple[bytes, list[Event]]], catalog: Catalog, *, min
         for _, key, _ in future:
             used.add(catalog[key])
         block.append((history, future))
-        if len(block) == BLOCK:
+        if len(block) == block_size:
             pool = sorted((key for _, target in block for _, key, _ in target), key=reader_key)
             trials.extend(Trial(history, target, pool) for history, target in block)
             block = []
             used, prior = BookRowIdentityMatcher(), BookRowIdentityMatcher()
     counts["excluded_incomplete_block"] = len(block)
-    counts["selected_blocks"] = len(trials) // BLOCK
+    counts["selected_blocks"] = len(trials) // block_size
     counts["selected_readers"] = len(trials)
-    counts["choices_per_pool"] = BLOCK * TARGETS
+    counts["choices_per_pool"] = block_size * targets
     return trials, counts
 
 

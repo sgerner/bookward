@@ -52,8 +52,12 @@ V6_SCORING_POLICY_VERSION = "rank-candidates-reader-model-v6"
 V7_SCORING_POLICY_VERSION = "rank-candidates-topic-calibration-v7"
 V8_SCORING_POLICY_VERSION = "rank-candidates-personal-confidence-v8"
 V9_SCORING_POLICY_VERSION = "rank-candidates-short-semantic-history-v9"
-SCORING_POLICY_VERSION = V9_SCORING_POLICY_VERSION
-_TOPIC_POLICIES = frozenset({V7_SCORING_POLICY_VERSION, V8_SCORING_POLICY_VERSION, V9_SCORING_POLICY_VERSION})
+V10_SCORING_POLICY_VERSION = "rank-candidates-short-local-history-v10"
+SCORING_POLICY_VERSION = V10_SCORING_POLICY_VERSION
+_TOPIC_POLICIES = frozenset({
+    V7_SCORING_POLICY_VERSION, V8_SCORING_POLICY_VERSION,
+    V9_SCORING_POLICY_VERSION, V10_SCORING_POLICY_VERSION,
+})
 _READER_POLICIES = _TOPIC_POLICIES | {V6_SCORING_POLICY_VERSION}
 _RATING_PREFERENCE_POLICIES = _READER_POLICIES | {V5_SCORING_POLICY_VERSION}
 _LEGACY_AUTHOR_KEY_SCORING_POLICY_VERSIONS = frozenset(
@@ -350,6 +354,19 @@ def _replay_has_short_semantic_vectors(
             return False
         counts[entity_type] += 1
     return all(counts.values())
+
+
+def _replay_has_full_local_reference_stack(policy: Mapping[str, Any]) -> bool:
+    availability = policy.get("reference_availability")
+    if not isinstance(availability, Mapping) or availability.get("enabled") is not True:
+        return False
+    return all(
+        _is_hex64(availability.get(key))
+        for key in (
+            "book_reference_sha256", "reader_model_sha256", "open_catalog_sha256",
+            "library_subjects_sha256",
+        )
+    )
 
 
 def _batch_embedding_columns(evidence: Mapping[str, Any]) -> tuple[str, str]:
@@ -1814,10 +1831,13 @@ def replay_scoring_batch(
     compare_v6: bool = False,
     compare_v7: bool = False,
     compare_v8: bool = False,
+    compare_v9: bool = False,
 ) -> dict[str, Any]:
     """Reproduce a scoring batch and optionally compare older policies on the verified inputs."""
 
-    from .ranking import LOCAL_CONFIDENCE_MIN_RATINGS, rank_candidates_with_profile
+    from .ranking import (
+        LOCAL_CONFIDENCE_MIN_RATINGS, SHORT_LOCAL_HISTORY_THROUGH, rank_candidates_with_profile,
+    )
     from .read_profile import prepare_read_profile
 
     decision, schema_version, vector_map = _evidence_archive.unwrap_replay_decision(
@@ -1971,6 +1991,21 @@ def replay_scoring_batch(
         legacy_author_keys=use_legacy_author_keys,
         legacy_read_identity=use_legacy_read_identity,
     )
+    replay_short_semantic = (
+        policy_version in {V9_SCORING_POLICY_VERSION, V10_SCORING_POLICY_VERSION}
+        and isinstance(policy, Mapping)
+        and _replay_has_short_semantic_vectors(decision, policy)
+    )
+    replay_short_local_through = (
+        SHORT_LOCAL_HISTORY_THROUGH
+        if (
+            policy_version == V10_SCORING_POLICY_VERSION
+            and isinstance(policy, Mapping)
+            and read_profile.uses_local_topics
+            and _replay_has_full_local_reference_stack(policy)
+        )
+        else None
+    )
     ranked = rank_candidates_with_profile(
         read_profile,
         candidate_inputs,
@@ -1980,14 +2015,13 @@ def replay_scoring_batch(
         calibrated_topics=policy_version in _TOPIC_POLICIES and read_profile.uses_local_topics,
         min_personal_ratings=(
             LOCAL_CONFIDENCE_MIN_RATINGS
-            if policy_version in {V8_SCORING_POLICY_VERSION, V9_SCORING_POLICY_VERSION}
+            if policy_version in {
+                V8_SCORING_POLICY_VERSION, V9_SCORING_POLICY_VERSION, V10_SCORING_POLICY_VERSION,
+            }
             and read_profile.uses_local_topics else None
         ),
-        short_semantic_history=(
-            policy_version == V9_SCORING_POLICY_VERSION
-            and isinstance(policy, Mapping)
-            and _replay_has_short_semantic_vectors(decision, policy)
-        ),
+        short_semantic_history=replay_short_semantic,
+        short_local_history_through=replay_short_local_through,
         replay_reference_signals=True,
     )
     replayed_outputs: list[dict[str, Any]] = []
@@ -2089,14 +2123,16 @@ def replay_scoring_batch(
             read_profile, candidate_inputs, candidate_vectors, rating_preferences=False,
         )
         result["v4_base_scores"] = {int(row["id"]): float(row["score"]) for row in previous}
-    if compare_v7 and policy_version in {V8_SCORING_POLICY_VERSION, V9_SCORING_POLICY_VERSION} and verification["matches_archived"]:
+    if compare_v7 and policy_version in {
+        V8_SCORING_POLICY_VERSION, V9_SCORING_POLICY_VERSION, V10_SCORING_POLICY_VERSION,
+    } and verification["matches_archived"]:
         # Recompute before clipping with v7's text confidence on every direct signal.
         previous = rank_candidates_with_profile(
             read_profile, candidate_inputs, candidate_vectors, reader_interests=True,
             calibrated_topics=read_profile.uses_local_topics, replay_reference_signals=True,
         )
         result["v7_base_scores"] = {int(row["id"]): float(row["score"]) for row in previous}
-    if compare_v8 and policy_version == V9_SCORING_POLICY_VERSION and verification["matches_archived"]:
+    if compare_v8 and policy_version in {V9_SCORING_POLICY_VERSION, V10_SCORING_POLICY_VERSION} and verification["matches_archived"]:
         # Recompute the frozen v8 arm with the same captured inputs and
         # confidence settings, omitting only the adopted short-history rule.
         previous = rank_candidates_with_profile(
@@ -2109,6 +2145,19 @@ def replay_scoring_batch(
             replay_reference_signals=True,
         )
         result["v8_base_scores"] = {int(row["id"]): float(row["score"]) for row in previous}
+    if compare_v9 and policy_version == V10_SCORING_POLICY_VERSION and verification["matches_archived"]:
+        # v9 preserves the studied semantic rule, but has no local short-history extension.
+        previous = rank_candidates_with_profile(
+            read_profile, candidate_inputs, candidate_vectors,
+            reader_interests=True,
+            calibrated_topics=read_profile.uses_local_topics,
+            min_personal_ratings=(
+                LOCAL_CONFIDENCE_MIN_RATINGS if read_profile.uses_local_topics else None
+            ),
+            short_semantic_history=replay_short_semantic,
+            replay_reference_signals=True,
+        )
+        result["v9_base_scores"] = {int(row["id"]): float(row["score"]) for row in previous}
     if compare_v6 and policy_version in _TOPIC_POLICIES and verification["matches_archived"]:
         # Omit topic calibration and confidence recovery. Keep all frozen lookups.
         previous = rank_candidates_with_profile(

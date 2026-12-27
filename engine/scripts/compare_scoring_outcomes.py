@@ -28,11 +28,11 @@ from afterword_engine.decision_evidence import load_decision_evidence
 from afterword_engine.run_metadata import is_discovery_exposure_snapshot
 from afterword_engine.scoring_evidence import (
     V5_SCORING_POLICY_VERSION, V6_SCORING_POLICY_VERSION, V7_SCORING_POLICY_VERSION, V8_SCORING_POLICY_VERSION,
-    V9_SCORING_POLICY_VERSION, load_scoring_batch, replay_scoring_batch,
+    V9_SCORING_POLICY_VERSION, V10_SCORING_POLICY_VERSION, load_scoring_batch, replay_scoring_batch,
 )
 
 
-PREVIOUS_POLICY = {"v5": "v4", "v6": "v5", "v7": "v6", "v8": "v7", "v9": "v8"}
+PREVIOUS_POLICY = {"v5": "v4", "v6": "v5", "v7": "v6", "v8": "v7", "v9": "v8", "v10": "v9"}
 FACETS = {
     "rating_4plus": evaluation.RATING_KINDS,
     "save_vs_pass": frozenset({"save", "reject", "explicit_feedback"}),
@@ -119,7 +119,10 @@ def _batch_scores(con, batch_id):
     if batch.get("capture_status") != "complete":
         return {}, "missing_batch"
     version = decision.get("policy", {}).get("version")
-    if version == V8_SCORING_POLICY_VERSION:
+    if version == V10_SCORING_POLICY_VERSION:
+        old, current = "v9", "v10"
+        replay = replay_scoring_batch(batch, compare_v9=True)
+    elif version == V8_SCORING_POLICY_VERSION:
         old, current = "v7", "v8"
         replay = replay_scoring_batch(batch, compare_v7=True)
     elif version == V9_SCORING_POLICY_VERSION:

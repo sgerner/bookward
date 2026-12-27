@@ -283,15 +283,15 @@ def test_actual_scoring_archive_can_be_replayed_for_ablations(tmp_path):
     with connect() as con:
         batch = con.execute("SELECT score_batch_id FROM candidates WHERE id=?", (candidate,)).fetchone()[0]
         archive = audit.load_scoring_batch(con, batch)
-        assert archive["decision"]["policy"]["version"] == audit.V9_SCORING_POLICY_VERSION
+        assert archive["decision"]["policy"]["version"] == audit.V10_SCORING_POLICY_VERSION
         scores, _ = audit._batch_scores(con, batch)
     result = next(iter(scores.values()))
-    assert result["neither"] == result["v9"]
-    assert "v8" in result and "v7" not in result and "v6" not in result
+    assert result["neither"] == result["v10"]
+    assert {k for k in result if k.startswith("v") and k[1:].isdigit()} == {"v9", "v10"}
     assert not result["rating_available"] and not result["save_available"]
 
 
-def test_served_v9_and_legacy_archives_have_the_right_counterfactuals(tmp_path, monkeypatch):
+def test_served_v10_and_legacy_archives_have_the_right_counterfactuals(tmp_path, monkeypatch):
     import asyncio
     import copy
 
@@ -341,12 +341,12 @@ def test_served_v9_and_legacy_archives_have_the_right_counterfactuals(tmp_path, 
         scores, _ = audit._batch_scores(con, batch_id)
 
     decision = archive["decision"]
-    assert decision["policy"]["version"] == audit.V9_SCORING_POLICY_VERSION
+    assert decision["policy"]["version"] == audit.V10_SCORING_POLICY_VERSION
     current = next(iter(scores.values()))
-    assert current["v9"] == decision["candidate_outputs"][0]["base_score"]
+    assert current["v10"] == decision["candidate_outputs"][0]["base_score"]
     assert current["rating_available"] and current["save_available"]
-    assert current["neither"] < current["rating_only"] < current["v9"]
-    assert current["neither"] < current["save_only"] < current["v9"]
+    assert current["neither"] < current["rating_only"] < current["v10"]
+    assert current["neither"] < current["save_only"] < current["v10"]
     vectors = {(v["entity_type"], v["entity_id"]): np.frombuffer(v["vector_bytes"], dtype="<f4")
                for v in decision["vectors"]}
     previous = rank_candidates(
@@ -358,15 +358,16 @@ def test_served_v9_and_legacy_archives_have_the_right_counterfactuals(tmp_path, 
         decision["candidate_inputs"], [vectors["candidate", candidate]], exact_words=True, reader_interests=True,
         calibrated_topics=True,
     )[0]
-    assert current["v8"] == rank_candidates(
+    v8_actual = rank_candidates(
         decision["rated_read_inputs"],
         [vectors["read", item["id"]] for item in decision["rated_read_inputs"]],
         decision["candidate_inputs"], [vectors["candidate", candidate]],
         exact_words=True, reader_interests=True, calibrated_topics=True,
         min_personal_ratings=LOCAL_CONFIDENCE_MIN_RATINGS,
-    )[0]["score"]
-    assert current["v8"] != previous["score"]
-    assert current["v8"] == current["v9"]
+    )[0]
+    assert current["v9"] == v8_actual["score"]
+    assert current["v9"] != previous["score"]
+    assert current["v9"] == current["v10"]
     damaged = copy.deepcopy(archive)
     damaged["decision"]["candidate_outputs"][0]["base_score"] += 1
     monkeypatch.setattr(audit, "load_scoring_batch", lambda *_: damaged)
@@ -383,13 +384,15 @@ def test_served_v9_and_legacy_archives_have_the_right_counterfactuals(tmp_path, 
         decision["candidate_inputs"], [vectors["candidate", candidate]], exact_words=True, rating_preferences=False,
     )[0]
     for version, name, predecessor, flag in (
+        (audit.V9_SCORING_POLICY_VERSION, "v9", "v8", "compare_v8"),
+        (audit.V8_SCORING_POLICY_VERSION, "v8", "v7", "compare_v7"),
         (audit.V7_SCORING_POLICY_VERSION, "v7", "v6", "compare_v6"),
         (audit.V6_SCORING_POLICY_VERSION, "v6", "v5", "compare_v5"),
         (audit.V5_SCORING_POLICY_VERSION, "v5", "v4", "compare_v4"),
     ):
         legacy = copy.deepcopy(archive)
         legacy["decision"]["policy"]["version"] = version
-        independent = {"v7": v7_actual, "v6": previous, "v5": v5_actual}[name]
+        independent = {"v9": v8_actual, "v8": v8_actual, "v7": v7_actual, "v6": previous, "v5": v5_actual}[name]
         output = legacy["decision"]["candidate_outputs"][0]
         output.update(base_score=independent["score"], score=independent["score"],
                       explanation=independent["explanation"], metadata_confidence=independent["metadata_confidence"])
@@ -400,7 +403,9 @@ def test_served_v9_and_legacy_archives_have_the_right_counterfactuals(tmp_path, 
         row = next(iter(legacy_scores.values()))
         assert row[name] == verified["candidate_outputs"][0]["base_score"]
         assert row[predecessor] == verified[f"{predecessor}_base_scores"][candidate]
-        assert row[predecessor] == {"v7": previous, "v6": v5_actual, "v5": v4_actual}[name]["score"]
+        assert row[predecessor] == {
+            "v9": v8_actual, "v8": v7_actual, "v7": previous, "v6": v5_actual, "v5": v4_actual,
+        }[name]["score"]
         assert {key for key in row if key.startswith("v") and key[1:].isdigit()} == {name, predecessor}
         assert row["rating_available"] and row["save_available"]
         legacy["decision"]["candidate_outputs"][0]["base_score"] += 1
