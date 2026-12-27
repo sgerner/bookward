@@ -21,6 +21,19 @@ export type DigestPreviewResurfacedQuote = {
   note: string;
 };
 
+export type DigestPreviewDeadline = {
+  kind: "loan_due" | "hold_pickup" | "deferral_wakeup";
+  id: number;
+  title: string;
+  author: string;
+  date: string;
+  days_until: number;
+  overdue: boolean;
+  counterparty: string | null;
+  direction: "lent" | "borrowed" | "hold" | null;
+  hold_status: "waiting" | "ready" | "suspended" | null;
+};
+
 export type DigestPreviewResponse = {
   period: string;
   items: DigestPreviewItem[];
@@ -33,10 +46,59 @@ export type DigestPreviewResponse = {
   filter_preset_missing?: boolean;
   include_quote_resurface?: boolean;
   resurfaced_quote?: DigestPreviewResurfacedQuote | null;
+  include_deadlines?: boolean;
+  deadline_lookahead_days?: number;
+  upcoming_deadlines?: DigestPreviewDeadline[];
 };
 
 const errorMessage = (error: unknown) =>
   error instanceof Error ? error.message : "Could not load digest preview.";
+
+function projectDeadline(raw: unknown): DigestPreviewDeadline | null {
+  if (!raw || typeof raw !== "object") return null;
+  const candidate = raw as Record<string, unknown>;
+  const rawKind = candidate.kind;
+  const kind: DigestPreviewDeadline["kind"] | null =
+    rawKind === "loan_due" ||
+    rawKind === "hold_pickup" ||
+    rawKind === "deferral_wakeup"
+      ? rawKind
+      : null;
+  if (!kind) return null;
+  const date = String(candidate.date ?? "").trim();
+  if (!date) return null;
+  const rawDirection = candidate.direction;
+  const direction: DigestPreviewDeadline["direction"] =
+    rawDirection === "lent" ||
+    rawDirection === "borrowed" ||
+    rawDirection === "hold"
+      ? rawDirection
+      : null;
+  const rawHoldStatus = candidate.hold_status;
+  const holdStatus: DigestPreviewDeadline["hold_status"] =
+    rawHoldStatus === "waiting" ||
+    rawHoldStatus === "ready" ||
+    rawHoldStatus === "suspended"
+      ? rawHoldStatus
+      : null;
+  const rawCounterparty = candidate.counterparty;
+  const counterparty =
+    typeof rawCounterparty === "string" && rawCounterparty.trim()
+      ? rawCounterparty.trim()
+      : null;
+  return {
+    kind,
+    id: Number(candidate.id ?? 0),
+    title: String(candidate.title ?? ""),
+    author: String(candidate.author ?? ""),
+    date,
+    days_until: Number(candidate.days_until ?? 0),
+    overdue: Boolean(candidate.overdue),
+    counterparty,
+    direction,
+    hold_status: holdStatus,
+  };
+}
 
 function projectResurfacedQuote(
   raw: unknown,
@@ -83,6 +145,21 @@ export const GET: RequestHandler = async () => {
     const resurfacedQuote = includeQuoteResurface
       ? projectResurfacedQuote(preview.resurfaced_quote)
       : null;
+    const includeDeadlines =
+      preview.include_deadlines === undefined
+        ? true
+        : Boolean(preview.include_deadlines);
+    const deadlineLookaheadDays =
+      typeof preview.deadline_lookahead_days === "number" &&
+      Number.isFinite(preview.deadline_lookahead_days)
+        ? Math.max(1, Math.min(90, Math.round(preview.deadline_lookahead_days)))
+        : 14;
+    const upcomingDeadlines =
+      includeDeadlines && Array.isArray(preview.upcoming_deadlines)
+        ? preview.upcoming_deadlines
+            .map((entry) => projectDeadline(entry))
+            .filter((entry): entry is DigestPreviewDeadline => entry !== null)
+        : [];
     return Response.json({
       period: String(preview.period ?? ""),
       items,
@@ -99,6 +176,9 @@ export const GET: RequestHandler = async () => {
       filter_preset_missing: Boolean(preview.filter_preset_missing),
       include_quote_resurface: includeQuoteResurface,
       resurfaced_quote: resurfacedQuote,
+      include_deadlines: includeDeadlines,
+      deadline_lookahead_days: deadlineLookaheadDays,
+      upcoming_deadlines: upcomingDeadlines,
     });
   } catch (error) {
     return Response.json({ message: errorMessage(error) }, { status: engineStatus(error) });

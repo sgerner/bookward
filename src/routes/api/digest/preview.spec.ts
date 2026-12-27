@@ -56,6 +56,9 @@ describe("GET /api/digest/preview", () => {
       filter_preset_missing: false,
       include_quote_resurface: false,
       resurfaced_quote: null,
+      include_deadlines: true,
+      deadline_lookahead_days: 14,
+      upcoming_deadlines: [],
       items: [
         {
           id: 42,
@@ -113,6 +116,55 @@ describe("GET /api/digest/preview", () => {
       note: "Opening mood",
     });
     expect(JSON.stringify(body)).not.toContain("should-not-leak");
+  });
+
+  it("projects upcoming_deadlines safely without leaking extra fields", async () => {
+    engineMock.mockResolvedValue({
+      period: "2026-W48",
+      count: 0,
+      channels: ["email"],
+      minimum_score: 80,
+      maximum_books: 5,
+      include_deadlines: true,
+      deadline_lookahead_days: 21,
+      upcoming_deadlines: [
+        {
+          kind: "hold_pickup",
+          id: 9,
+          title: "The Left Hand of Darkness",
+          author: "Ursula K. Le Guin",
+          date: "2026-12-01",
+          days_until: -1,
+          overdue: true,
+          counterparty: "City Library",
+          direction: "hold",
+          hold_status: "ready",
+          private_note: "do-not-leak",
+        },
+      ],
+      items: [],
+    });
+
+    const res = await GET({} as never);
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.include_deadlines).toBe(true);
+    expect(body.deadline_lookahead_days).toBe(21);
+    expect(body.upcoming_deadlines).toEqual([
+      {
+        kind: "hold_pickup",
+        id: 9,
+        title: "The Left Hand of Darkness",
+        author: "Ursula K. Le Guin",
+        date: "2026-12-01",
+        days_until: -1,
+        overdue: true,
+        counterparty: "City Library",
+        direction: "hold",
+        hold_status: "ready",
+      },
+    ]);
+    expect(JSON.stringify(body)).not.toContain("do-not-leak");
   });
 
   it("forwards saved Discover view metadata and missing-preset fallback flags", async () => {

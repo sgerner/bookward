@@ -35,6 +35,8 @@ export type SavedDigestSettings = {
   maximum_books: number;
   only_new: boolean;
   include_quote_resurface?: boolean;
+  include_deadlines?: boolean;
+  deadline_lookahead_days?: number;
   filter_preset_id?: string | null;
   filter_preset_name?: string | null;
   filter_preset_missing?: boolean;
@@ -71,6 +73,8 @@ export type DigestFormDraft = {
   maximumBooks: string;
   onlyNew: boolean;
   includeQuoteResurface?: boolean;
+  includeDeadlines?: boolean;
+  deadlineLookaheadDays?: string;
   filterPresetId?: string;
   appUrl: string;
   discordWebhook: string;
@@ -146,6 +150,17 @@ export function hasUnsavedDigestChanges(
     Boolean(draft.includeQuoteResurface) !== Boolean(saved.include_quote_resurface)
   ) {
     return true;
+  }
+  if (
+    draft.includeDeadlines !== undefined &&
+    Boolean(draft.includeDeadlines) !== (saved.include_deadlines ?? true)
+  ) {
+    return true;
+  }
+  if (draft.deadlineLookaheadDays !== undefined) {
+    const lookahead = draft.deadlineLookaheadDays.trim();
+    const savedLookahead = Number(saved.deadline_lookahead_days ?? 14);
+    if (!lookahead || Number(lookahead) !== savedLookahead) return true;
   }
   const savedChannels = Array.isArray(saved.channels) ? saved.channels : [];
   const savedDiscord = savedChannels.includes("discord");

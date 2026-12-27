@@ -178,6 +178,59 @@ def _quote_block(text: str, attribution: str, note: str) -> str:
     )
 
 
+def _deadline_kind_label(deadline: Mapping[str, object]) -> str:
+    kind = str(deadline.get("kind") or "")
+    direction = str(deadline.get("direction") or "")
+    if kind == "loan_due":
+        return "Lent book due" if direction == "lent" else "Loan due"
+    if kind == "hold_pickup":
+        return "Hold pickup expires"
+    if kind == "deferral_wakeup":
+        return "Snoozed book wakes"
+    return "Reading deadline"
+
+
+def _deadlines_block(deadlines: Sequence[Mapping[str, object]]) -> str:
+    if not deadlines:
+        return ""
+    rows_html: list[str] = []
+    for index, deadline in enumerate(deadlines):
+        title = str(deadline.get("title") or "Untitled book")
+        author = str(deadline.get("author") or "")
+        date_str = str(deadline.get("date") or "")
+        overdue = bool(deadline.get("overdue"))
+        counterparty = str(deadline.get("counterparty") or "").strip()
+        kind_label = _deadline_kind_label(deadline)
+        title_line = f"{title} — {author}" if author else title
+        meta_parts = [kind_label]
+        if date_str:
+            meta_parts.append(date_str)
+        if counterparty:
+            meta_parts.append(counterparty)
+        status_badge = (
+            '<span class="warning" style="font-weight:700;color:#8a4a00;">OVERDUE · </span>'
+            if overdue
+            else ""
+        )
+        border = "border-top:1px solid #e0dcee;" if index > 0 else ""
+        rows_html.append(
+            f'<tr><td style="padding:10px 0;{border}">'
+            f'<p class="ink" style="margin:0;{_SANS}font-size:15px;line-height:1.4;font-weight:600;color:#211a3d;word-break:break-word;">'
+            f"{status_badge}{escape(title_line)}</p>"
+            f'<p class="muted" style="margin:4px 0 0;{_SANS}font-size:13px;line-height:1.45;color:#625c78;">'
+            f"{escape(' · '.join(meta_parts))}</p>"
+            "</td></tr>"
+        )
+    return (
+        f'<tr><td style="padding:0 0 14px;">{_TABLE} class="card" bgcolor="#ffffff" '
+        'style="background-color:#ffffff;border:1px solid #e0dcee;border-radius:14px;">'
+        f'<tr><td style="padding:20px;">'
+        f'<h2 class="accent" style="margin:0 0 8px;{_SANS}font-size:14px;font-weight:700;color:#5a45c7;">Upcoming deadlines</h2>'
+        f'{_TABLE}>{"".join(rows_html)}</table>'
+        "</td></tr></table></td></tr>"
+    )
+
+
 def render_digest_email(
     *,
     heading: str,
@@ -187,16 +240,18 @@ def render_digest_email(
     link: str,
     books: Sequence[Mapping[str, object]] = (),
     quote: tuple[str, str, str] | None = None,
+    deadlines: Sequence[Mapping[str, object]] = (),
 ) -> str:
     """Render the message. ``quote`` is ``(text, attribution, note)``."""
 
     cards = "".join(
         _book_card(book, link, featured=index == 0) for index, book in enumerate(books)
     )
+    deadlines_html = _deadlines_block(deadlines)
     quote_html = _quote_block(*quote) if quote else ""
     closing = (
         f'<tr><td align="center" style="padding:10px 0 28px;">{_button(button_label, link)}</td></tr>'
-        if books
+        if books or deadlines
         else ""
     )
     score_note = (
@@ -229,7 +284,7 @@ def render_digest_email(
         f'<h1 style="margin:34px 0 0;{_SERIF}font-size:34px;line-height:1.15;font-weight:700;color:#ffffff;">{escape(heading)}</h1>'
         f'<p style="margin:12px 0 24px;{_SANS}font-size:16px;line-height:1.5;color:#e6e1ff;">{escape(intro)}</p>'
         f"{_button(button_label, link)}</td></tr></table></td></tr>"
-        f"{cards}{closing}{quote_html}"
+        f"{cards}{deadlines_html}{closing}{quote_html}"
         f'<tr><td class="muted" align="center" style="padding:6px 20px 24px;{_SANS}font-size:12px;line-height:1.6;color:#625c78;">'
         f"{score_note}You get this email because weekly digests are set up in your Bookward settings."
         "</td></tr></table></td></tr></table></body></html>"
