@@ -344,6 +344,27 @@ describe("BookDetailsModal bookFacts filter chips close modal and apply filters"
       { width: 390, height: 844 },
       {
         onRequest: async (req) => {
+          if (req.url.pathname === "/api/contributors/summary") {
+            const role = req.url.searchParams.get("role") ?? "narrator";
+            const name = req.url.searchParams.get("name") ?? "Contributor";
+            return {
+              status: 200,
+              body: JSON.stringify({
+                role,
+                display_name: name,
+                canonical_key: name.toLowerCase(),
+                note: "",
+                note_updated_at: null,
+                read_count: 1,
+                average_rating: 4.5,
+                counts: { read: 1, shortlist: 1, discover: 1, past_decisions: 1 },
+                read: [],
+                shortlist: [],
+                discover: [],
+                past_decisions: [],
+              }),
+            };
+          }
           if (req.url.pathname === "/api/recommendations") {
             const status = req.url.searchParams.get("status") ?? "";
             const source =
@@ -370,32 +391,42 @@ describe("BookDetailsModal bookFacts filter chips close modal and apply filters"
     await session?.close();
   });
 
-  it("closes BookDetailsModal and filters Discover when clicking narrator, translator, setting place, and setting period chips", async () => {
-    // 1. Narrator chip
+  it("opens contributor modal from narrator/translator chips and filters Discover when using modal filter or setting chips", async () => {
+    // 1. Narrator chip opens ContributorProfileModal, and Filter current tab filters Discover
     await mountView("discover");
     await openBookDetails(101);
-    await session.evaluate(`document.querySelector('[data-book-details="101"] [data-narrator-search]').click()`);
+    await session.evaluate(`document.querySelector('[data-book-details="101"] [data-narrator-profile]').click()`);
+    await waitForCondition(
+      `document.querySelector('[data-contributor-profile-modal="narrator"] [data-contributor-modal-filter-tab]') !== null`,
+      "Narrator ContributorProfileModal opened on Discover",
+    );
+    await session.evaluate(`document.querySelector('[data-contributor-modal-filter-tab]').click()`);
     await waitForCondition(
       `document.querySelector('[data-book-details]') === null`,
-      "BookDetailsModal closed after narrator click on Discover",
+      "BookDetailsModal closed after narrator modal filter on Discover",
     );
     await waitForCondition(
       `document.querySelectorAll('article[data-book-card]').length === 1`,
-      "Discover filtered to 1 card after narrator click",
+      "Discover filtered to 1 card after narrator modal filter",
     );
     expect(await visibleCardIds()).toEqual([101]);
 
-    // 2. Translator chip
+    // 2. Translator chip opens ContributorProfileModal, and Filter current tab filters Discover
     await mountView("discover");
     await openBookDetails(101);
-    await session.evaluate(`document.querySelector('[data-book-details="101"] [data-translator-search]').click()`);
+    await session.evaluate(`document.querySelector('[data-book-details="101"] [data-translator-profile]').click()`);
+    await waitForCondition(
+      `document.querySelector('[data-contributor-profile-modal="translator"] [data-contributor-modal-filter-tab]') !== null`,
+      "Translator ContributorProfileModal opened on Discover",
+    );
+    await session.evaluate(`document.querySelector('[data-contributor-modal-filter-tab]').click()`);
     await waitForCondition(
       `document.querySelector('[data-book-details]') === null`,
-      "BookDetailsModal closed after translator click on Discover",
+      "BookDetailsModal closed after translator modal filter on Discover",
     );
     await waitForCondition(
       `document.querySelectorAll('article[data-book-card]').length === 1`,
-      "Discover filtered to 1 card after translator click",
+      "Discover filtered to 1 card after translator modal filter",
     );
     expect(await visibleCardIds()).toEqual([101]);
 
@@ -440,15 +471,38 @@ describe("BookDetailsModal bookFacts filter chips close modal and apply filters"
     expect(await visibleCardIds()).toEqual([101]);
   });
 
-  it("closes BookDetailsModal and filters Shortlist when clicking narrator, translator, setting place, and setting period chips", async () => {
-    const selectors = [
-      { name: "narrator", selector: '[data-book-details="201"] [data-narrator-search]' },
-      { name: "translator", selector: '[data-book-details="201"] [data-translator-search]' },
+  it("opens contributor modal from narrator/translator chips and filters Shortlist via modal or setting chips", async () => {
+    const contributorSelectors = [
+      { name: "narrator", role: "narrator", selector: '[data-book-details="201"] [data-narrator-profile]' },
+      { name: "translator", role: "translator", selector: '[data-book-details="201"] [data-translator-profile]' },
+    ];
+
+    for (const { name, role, selector } of contributorSelectors) {
+      await mountView("saved");
+      await openBookDetails(201);
+      await session.evaluate(`document.querySelector(${JSON.stringify(selector)}).click()`);
+      await waitForCondition(
+        `document.querySelector('[data-contributor-profile-modal="${role}"] [data-contributor-modal-filter-tab]') !== null`,
+        `ContributorProfileModal opened for ${name} on Shortlist`,
+      );
+      await session.evaluate(`document.querySelector('[data-contributor-modal-filter-tab]').click()`);
+      await waitForCondition(
+        `document.querySelector('[data-book-details]') === null`,
+        `BookDetailsModal closed after ${name} modal filter on Shortlist`,
+      );
+      await waitForCondition(
+        `document.querySelectorAll('article[data-book-card]').length === 1`,
+        `Shortlist filtered to 1 card after ${name} modal filter`,
+      );
+      expect(await visibleCardIds()).toEqual([201]);
+    }
+
+    const settingSelectors = [
       { name: "setting place", selector: '[data-book-details="201"] [data-book-setting-place-badge="201"]' },
       { name: "setting period", selector: '[data-book-details="201"] [data-book-setting-period-badge="201"]' },
     ];
 
-    for (const { name, selector } of selectors) {
+    for (const { name, selector } of settingSelectors) {
       await mountView("saved");
       await openBookDetails(201);
       await session.evaluate(`document.querySelector(${JSON.stringify(selector)}).click()`);
@@ -464,7 +518,7 @@ describe("BookDetailsModal bookFacts filter chips close modal and apply filters"
     }
   });
 
-  it("closes BookDetailsModal and filters Decisions when clicking narrator and translator chips", async () => {
+  it("opens contributor modal from narrator and translator chips on Decisions and filters via modal", async () => {
     // Verify setting badges remain read-only spans on Decisions
     await mountView("decisions");
     await openBookDetails(301);
@@ -475,28 +529,38 @@ describe("BookDetailsModal bookFacts filter chips close modal and apply filters"
     expect(settingTagNames).toEqual({ place: "SPAN", period: "SPAN" });
 
     // 1. Narrator chip
-    await session.evaluate(`document.querySelector('[data-book-details="301"] [data-narrator-search]').click()`);
+    await session.evaluate(`document.querySelector('[data-book-details="301"] [data-narrator-profile]').click()`);
+    await waitForCondition(
+      `document.querySelector('[data-contributor-profile-modal="narrator"] [data-contributor-modal-filter-tab]') !== null`,
+      "Narrator ContributorProfileModal opened on Decisions",
+    );
+    await session.evaluate(`document.querySelector('[data-contributor-modal-filter-tab]').click()`);
     await waitForCondition(
       `document.querySelector('[data-book-details]') === null`,
-      "BookDetailsModal closed after narrator click on Decisions",
+      "BookDetailsModal closed after narrator modal filter on Decisions",
     );
     await waitForCondition(
       `document.querySelectorAll('article[data-book-card]').length === 1`,
-      "Decisions filtered to 1 card after narrator click",
+      "Decisions filtered to 1 card after narrator modal filter",
     );
     expect(await visibleCardIds()).toEqual([301]);
 
     // 2. Translator chip
     await mountView("decisions");
     await openBookDetails(301);
-    await session.evaluate(`document.querySelector('[data-book-details="301"] [data-translator-search]').click()`);
+    await session.evaluate(`document.querySelector('[data-book-details="301"] [data-translator-profile]').click()`);
+    await waitForCondition(
+      `document.querySelector('[data-contributor-profile-modal="translator"] [data-contributor-modal-filter-tab]') !== null`,
+      "Translator ContributorProfileModal opened on Decisions",
+    );
+    await session.evaluate(`document.querySelector('[data-contributor-modal-filter-tab]').click()`);
     await waitForCondition(
       `document.querySelector('[data-book-details]') === null`,
-      "BookDetailsModal closed after translator click on Decisions",
+      "BookDetailsModal closed after translator modal filter on Decisions",
     );
     await waitForCondition(
       `document.querySelectorAll('article[data-book-card]').length === 1`,
-      "Decisions filtered to 1 card after translator click",
+      "Decisions filtered to 1 card after translator modal filter",
     );
     expect(await visibleCardIds()).toEqual([301]);
   });

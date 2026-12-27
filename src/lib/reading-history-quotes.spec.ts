@@ -124,6 +124,14 @@ describe("reading-history-quotes helpers", () => {
       ok: true,
       value: "series",
     });
+    expect(parseEntityNoteType("Narrator")).toEqual({
+      ok: true,
+      value: "narrator",
+    });
+    expect(parseEntityNoteType("  TRANSLATOR ")).toEqual({
+      ok: true,
+      value: "translator",
+    });
     expect(parseEntityNoteType("publisher").ok).toBe(false);
     expect(parseEntityNoteType(123).ok).toBe(false);
 

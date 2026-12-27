@@ -460,6 +460,7 @@
     onFindSimilarList = undefined,
     onOpenSeriesInView,
     onOpenAuthorModal = undefined,
+    onOpenContributorModal = undefined,
     mutedSeries = [],
     readingGoals = {},
     readingChallenges = [],
@@ -530,6 +531,12 @@
     onOpenSeriesInView?: (view: "discover" | "saved", seriesName: string) => void;
     onOpenAuthorModal?: (
       author: string,
+      opener: HTMLElement | null,
+      key?: string | null,
+    ) => void;
+    onOpenContributorModal?: (
+      role: "narrator" | "translator",
+      name: string,
       opener: HTMLElement | null,
       key?: string | null,
     ) => void;
@@ -10223,9 +10230,49 @@
                 void ratingSession.controller.update(item, nextRating, "history", trigger, clearedViaButton)}
             />
               {#if item.narrator || item.translator}
-                <p class="text-reflow mt-0.5 text-xs text-surface-700-300" data-read-contributor-credits={item.id}>
-                  {#if item.narrator}<span>Narrated by {item.narrator}</span>{/if}{#if item.narrator && item.translator}<span aria-hidden="true"> · </span>{/if}{#if item.translator}<span>Translated by {item.translator}</span>{/if}
-                </p>
+                <div class="mt-1 flex flex-wrap items-center gap-1.5 text-xs text-surface-700-300" data-read-contributor-credits={item.id}>
+                  {#if item.narrator}
+                    {#if onOpenContributorModal}
+                      <button
+                        type="button"
+                        data-read-narrator-trigger={item.id}
+                        data-narrator-profile
+                        class="focus-ring inline-flex min-h-8 cursor-pointer items-center gap-1 rounded-full border border-surface-300-700/60 bg-surface-500/10 px-2.5 py-0.5 text-left text-xs text-surface-800-200 transition-colors hover:border-primary-500/50 hover:text-primary-700-300"
+                        aria-label={`View narrator profile for ${item.narrator}`}
+                        title={`View narrator profile for ${item.narrator}`}
+                        onclick={(event) =>
+                          onOpenContributorModal?.(
+                            "narrator",
+                            item.narrator ?? "",
+                            event.currentTarget,
+                          )}
+                      >Narrated by {item.narrator}</button>
+                    {:else}
+                      <span>Narrated by {item.narrator}</span>
+                    {/if}
+                  {/if}
+                  {#if item.translator}
+                    {#if onOpenContributorModal}
+                      <button
+                        type="button"
+                        data-read-translator-trigger={item.id}
+                        data-translator-profile
+                        class="focus-ring inline-flex min-h-8 cursor-pointer items-center gap-1 rounded-full border border-surface-300-700/60 bg-surface-500/10 px-2.5 py-0.5 text-left text-xs text-surface-800-200 transition-colors hover:border-primary-500/50 hover:text-primary-700-300"
+                        aria-label={`View translator profile for ${item.translator}`}
+                        title={`View translator profile for ${item.translator}`}
+                        onclick={(event) =>
+                          onOpenContributorModal?.(
+                            "translator",
+                            item.translator ?? "",
+                            event.currentTarget,
+                          )}
+                      >Translated by {item.translator}</button>
+                    {:else}
+                      {#if item.narrator}<span aria-hidden="true"> · </span>{/if}
+                      <span>Translated by {item.translator}</span>
+                    {/if}
+                  {/if}
+                </div>
               {/if}
               {#if item.original_language || item.country}
                 <p class="text-reflow mt-0.5 text-xs text-surface-700-300" data-read-world-origin={item.id}>

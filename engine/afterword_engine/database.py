@@ -220,6 +220,7 @@ LLM_PAIRWISE_CACHE_MIGRATION_VERSION = 96
 PREDICTION_POLICY_CACHE_MIGRATION_VERSION = 97
 LIBRARR_DELIVERY_MIGRATION_VERSION = 98
 OPENLIBRARY_AVAILABILITY_CACHE_MIGRATION_VERSION = 99
+CONTRIBUTOR_ENTITY_NOTES_MIGRATION_VERSION = 100
 CALIBRE_DB_EPUB_SHELF_SOURCES_MIGRATION_MARKER = (
     "-- DYNAMIC_CALIBRE_DB_EPUB_SHELF_SOURCES_V94"
 )
@@ -3601,6 +3602,31 @@ MIGRATIONS = [
         );
         CREATE INDEX IF NOT EXISTS idx_openlibrary_availability_cache_expiry
             ON openlibrary_availability_cache(expires_at);
+        """,
+    ),
+    (
+        CONTRIBUTOR_ENTITY_NOTES_MIGRATION_VERSION,
+        """
+        CREATE TABLE entity_notes_v96 (
+            id INTEGER PRIMARY KEY,
+            entity_type TEXT NOT NULL CHECK (entity_type IN ('author', 'series', 'narrator', 'translator')),
+            entity_key TEXT NOT NULL,
+            display_name TEXT NOT NULL DEFAULT '',
+            note TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE(entity_type, entity_key)
+        );
+        INSERT INTO entity_notes_v96 (
+            id, entity_type, entity_key, display_name, note, created_at, updated_at
+        )
+        SELECT
+            id, entity_type, entity_key, display_name, note, created_at, updated_at
+        FROM entity_notes;
+        DROP TABLE entity_notes;
+        ALTER TABLE entity_notes_v96 RENAME TO entity_notes;
+        CREATE INDEX IF NOT EXISTS idx_entity_notes_type_key
+            ON entity_notes(entity_type, entity_key);
         """,
     ),
 ]

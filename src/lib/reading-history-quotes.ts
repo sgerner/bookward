@@ -77,7 +77,7 @@ export const QUOTE_TAGS_TYPE_MESSAGE =
 export const QUOTE_TAGS_COUNT_MESSAGE = `Use ${MAX_BOOK_QUOTE_TAGS} theme tags or fewer per quote.`;
 export const QUOTE_TAG_LENGTH_MESSAGE = `Each theme tag must be ${MAX_BOOK_QUOTE_TAG_LENGTH} characters or fewer.`;
 export const ENTITY_NOTE_TYPE_MESSAGE =
-  "Entity type must be 'author' or 'series'.";
+  "Entity type must be 'author', 'series', 'narrator', or 'translator'.";
 export const ENTITY_NOTE_TEXT_TYPE_MESSAGE =
   "Note must be a string or null.";
 export const ENTITY_NOTE_LENGTH_MESSAGE =
@@ -287,7 +287,7 @@ export function parseBookQuoteTagInput(
   return parseBookQuoteTags(parts);
 }
 
-export type EntityNoteType = "author" | "series";
+export type EntityNoteType = "author" | "series" | "narrator" | "translator";
 
 export function parseEntityNoteType(
   value: unknown,
@@ -296,7 +296,12 @@ export function parseEntityNoteType(
     return { ok: false, message: ENTITY_NOTE_TYPE_MESSAGE };
   }
   const cleaned = value.trim().toLowerCase();
-  if (cleaned === "author" || cleaned === "series") {
+  if (
+    cleaned === "author" ||
+    cleaned === "series" ||
+    cleaned === "narrator" ||
+    cleaned === "translator"
+  ) {
     return { ok: true, value: cleaned };
   }
   return { ok: false, message: ENTITY_NOTE_TYPE_MESSAGE };
