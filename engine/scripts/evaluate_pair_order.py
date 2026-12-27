@@ -101,7 +101,7 @@ def registration(profiles: int, data: Mapping[str, str], model_sha: str,
         "randomization": {"seed": SEED, "pair_seed_offset": PAIR_SEED_OFFSET,
                           "reader_counterbalanced_arm_order": True,
                           "randomized_split_request_order": True},
-        "model": {"id": MODEL_ID, "manifest_sha256": MODEL_MANIFEST_SHA256,
+        "model": {"id": MODEL_ID, "original_manifest_sha256": MODEL_MANIFEST_SHA256,
                   "file_sha256": model_sha},
         "service": {"transport": "local Unix socket", "runtime": "llama.cpp",
                     "server_file_sha256": server_sha, "device": "cpu",
@@ -292,13 +292,11 @@ def _call(client: Any, messages: Sequence[Mapping[str, str]],
     try:
         response = client.post("/v1/chat/completions", json=request, timeout=600)
     except httpx.HTTPError as error:
-        stats["elapsed_ms"] = (time.perf_counter() - started) * 1000
-        stats["failure"] = "transport_" + type(error).__name__
-        return [], stats, {stats["failure"]: 1}
+        # Never lock a dead server into the study as a reader preference.
+        raise RuntimeError(f"Local inference interrupted ({type(error).__name__})") from None
     stats["elapsed_ms"] = (time.perf_counter() - started) * 1000
     if response.status_code != 200:
-        stats["failure"] = "http_" + str(int(response.status_code))
-        return [], stats, {stats["failure"]: 1}
+        raise RuntimeError(f"Local inference interrupted (HTTP {int(response.status_code)})")
     try:
         body = response.json()
     except (TypeError, ValueError):

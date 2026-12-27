@@ -135,7 +135,8 @@ uv run --project "$PRIVATE/engine" --locked python \
   --server-file "$SERVER" --server-file-sha256 "$SERVER_SHA"
 ```
 
-The runner verifies the given files and local service alias. The operator
+The runner verifies the GGUF and server files and local service alias.
+The original manifest hash is provided for provenance. The operator
 must ensure the running server actually uses those files and settings.
 A different server binary has a different fingerprint. The client uses
 only the Unix socket, schema-constrained replies, temperature zero and a
@@ -143,8 +144,11 @@ only the Unix socket, schema-constrained replies, temperature zero and a
 separate checkpoint. Only a complete registered sample can pass.
 
 The checkpoint contains per-reader counts, timings, error categories,
-sample positions and a run fingerprint. Keep its companion manifest and
-directory private. Reuse the same paths and inputs to resume. The portable
+sample positions and a run fingerprint. Transport and HTTP errors stop
+the run before checkpointing the affected reader. Resume with the same
+paths and inputs after restoring the service. The reader restarts with
+both arms. Truncated or unusable model answers retain base order. Keep
+the companion manifest and directory private. The portable
 runner has its own fingerprint and cannot append to the original study.
 Remove the scratch directory when finished after saving any reports needed.
 

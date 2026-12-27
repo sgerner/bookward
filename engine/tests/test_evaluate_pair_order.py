@@ -7,6 +7,7 @@ from pathlib import Path
 import sys
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
@@ -347,6 +348,43 @@ def test_damaged_checkpoint_fails_before_model_calls(tmp_path):
     path.chmod(0o600)
     with pytest.raises(ValueError, match="Malformed"):
         study._load(path, "pinned")
+
+
+@pytest.mark.parametrize("failure", ["timeout", "unavailable"])
+def test_service_interruption_restarts_only_the_incomplete_reader(tmp_path, failure):
+    checkpoint = tmp_path / "metrics.jsonl"
+    books = [{"id": i, "title": f"Book {i}", "author": f"Author {i}", "score": 91 - i}
+             for i in range(1, 25)]
+    cases = [{
+        "sample_index": i, "ordered": books, "base": books,
+        "outcomes": {book["id"]: 1 + book["id"] % 5 for book in books},
+        "rated": [{"title": "Earlier", "author": "Writer", "rating": 4}],
+        "vectors": {},
+    } for i in (432, 433)]
+    seeds = []
+
+    def respond(request):
+        payload = json.loads(request.content)
+        seeds.append(payload["seed"])
+        if len(seeds) == 5:
+            if failure == "timeout":
+                raise httpx.ReadTimeout("sensitive transport detail")
+            return httpx.Response(503)
+        return httpx.Response(200, json={"choices": [{"finish_reason": "length"}]})
+
+    options = {"checkpoint": checkpoint, "run_id": "same", "inputs": {}, "profiles": 2}
+    with httpx.Client(transport=httpx.MockTransport(respond), base_url="http://localhost") as client:
+        with pytest.raises(RuntimeError, match="Local inference interrupted"):
+            study._execute(client, cases, **options)
+        assert list(study._load(checkpoint, "same")) == [432]
+        summary = study._execute(client, cases, **options)
+    first_seed = study.SEED + study.PAIR_SEED_OFFSET + 432
+    assert seeds == [first_seed] * 3 + [first_seed + 1] * 5
+    assert list(study._load(checkpoint, "same")) == [432, 433]
+    assert summary["cost_latency"]["paired"]["failures"] == {"truncated": 2}
+    assert summary["cost_latency"]["split"]["failures"] == {"truncated": 4}
+    assert summary["pair_diagnostics"]["split"]["missing"] == 8
+    assert summary["larger_split_study_gate"]["eligible_to_consider"] is False
 
 
 def test_accuracy_estimand_is_pooled_ratio_and_summary_gate_is_conservative():
