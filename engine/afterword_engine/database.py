@@ -219,6 +219,7 @@ DATED_SNOOZE_MIGRATION_VERSION = 95
 LLM_PAIRWISE_CACHE_MIGRATION_VERSION = 96
 PREDICTION_POLICY_CACHE_MIGRATION_VERSION = 97
 LIBRARR_DELIVERY_MIGRATION_VERSION = 98
+OPENLIBRARY_AVAILABILITY_CACHE_MIGRATION_VERSION = 99
 CALIBRE_DB_EPUB_SHELF_SOURCES_MIGRATION_MARKER = (
     "-- DYNAMIC_CALIBRE_DB_EPUB_SHELF_SOURCES_V94"
 )
@@ -3586,6 +3587,20 @@ MIGRATIONS = [
         CREATE INDEX IF NOT EXISTS idx_librarr_imports_unresolved_delivery
             ON librarr_imports(sent_at)
             WHERE delivery_status IN ('waiting','failed','missing');
+        """,
+    ),
+    (
+        OPENLIBRARY_AVAILABILITY_CACHE_MIGRATION_VERSION,
+        """
+        CREATE TABLE IF NOT EXISTS openlibrary_availability_cache (
+            isbn TEXT PRIMARY KEY,
+            status TEXT NOT NULL,
+            item_url TEXT NOT NULL DEFAULT '',
+            fetched_at TEXT NOT NULL,
+            expires_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_openlibrary_availability_cache_expiry
+            ON openlibrary_availability_cache(expires_at);
         """,
     ),
 ]
@@ -10307,6 +10322,7 @@ _LEGACY_PERSONAL_TABLES = (
     "association_runs",
     "association_requests",
     "association_cache",
+    "openlibrary_availability_cache",
     "read_metadata",
     "candidate_quality",
     "metadata_field_provenance",
