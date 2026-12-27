@@ -66,6 +66,36 @@ def test_goodbooks_pool_drop_is_seeded_position_independent_and_order_preserving
     assert reduced.pool == [key for key in trial.pool if key in set(reduced.pool)]
 
 
+def test_kindle25_masks_but_still_excludes_older_history_and_is_stable_with_skip(monkeypatch, tmp_path):
+    # Each reader has seen another reader's target more than 25 works ago.
+    trials = []
+    catalog = {}
+    for user in range(3):
+        targets = [(1_000 + i, f"work-{user}-{i}", 5) for i in range(24)]
+        older = [(1, f"work-{(user+1) % 3}-0", 2)]
+        history = older + [(50 + i, f"prior-{user}-{i}", 4) for i in range(25)]
+        trials.append(Trial(history, targets, targets_keys(targets)))
+        for _, key, _ in history + targets:
+            catalog[key] = {"title": key, "author": f"Author {key}"}
+
+    def prepared(directory, phases):
+        assert phases == ("validation",)
+        return {"validation": trials}, catalog, {}
+
+    monkeypatch.setattr(transfer, "prepare_judged_trials", prepared)
+    kwargs = {"dataset": "kindle25", "phase": "validation", "seed": 42}
+    selected, _ = transfer.load_trials(tmp_path, profiles=2, skip=0, **kwargs)
+    second, _ = transfer.load_trials(tmp_path, profiles=1, skip=1, **kwargs)
+    assert second == selected[1:]
+    assert selected[0].history == trials[0].history[-25:]
+    assert len(set(selected[0].pool)) == 40
+    assert "work-1-0" not in selected[0].pool
+    assert set(trials[0].pool) <= set(selected[0].pool)
+    assert len(selected[0].target) == 24
+    with pytest.raises(ValueError, match="development and validation"):
+        transfer.load_trials(tmp_path, dataset="kindle25", phase="test", profiles=2, skip=0, seed=42)
+
+
 def test_loaders_use_fixed_histories_and_default_validation_skip(monkeypatch, tmp_path):
     trial = _goodbooks_trial()
     calls = []

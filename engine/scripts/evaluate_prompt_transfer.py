@@ -4,8 +4,9 @@
 The experiment is offline except for the pinned local Ollama model used by the
 reused prompt runner. Checkpoints contain aggregate metrics and prompt telemetry,
 never prompts, responses, or book data. Goodbooks source pools are trimmed from
-120 to 100 candidates (24 judged targets plus 76 seeded distractors); Books and
-Kindle pools remain 40 candidates (8 judged targets plus 32 distractors). The
+120 to 100 candidates (24 judged targets plus 76 seeded distractors). Books and
+Kindle pools have 40 candidates with 8 targets in the short-history test and
+24 targets in the separate Kindle comparison with 25 prior ratings. The
 public benchmark candidates intentionally omit release dates to avoid feeding
 possibly post-cutoff publication metadata to the prompt.
 """
@@ -19,7 +20,7 @@ import math
 from pathlib import Path
 import random
 import sys
-from typing import Any, Mapping, Sequence
+from typing import Any, Mapping, NamedTuple, Sequence
 
 import numpy as np
 from threadpoolctl import threadpool_limits
@@ -68,14 +69,16 @@ from evaluate_reader_prompts import (
     read_checkpoint,
     run_prediction_arm,
 )
-from evaluate_reader_ranking import _vectors, summarize
+from evaluate_judged_transfer import prepare as prepare_judged_trials
+from evaluate_reader_ranking import _mixed_pool, _vectors, summarize
 from goodbooks_data import FILE_DIGESTS
 from reader_model_data import REVIEW_DIGESTS, Trial, goodbooks_trials, review_trials
 
 
-SCRIPT_POLICY = 2
+SCRIPT_POLICY = 3
 POOL_POLICY = "goodbooks-first-24-plus-76-seeded-unjudged-v1"
 REVIEW_POOL_POLICY = "reviews-first-8-plus-32-seeded-precutoff-inventory-v1"
+KINDLE_HISTORY_POLICY = "kindle-last-25-first-24-plus-16-peer-choices-v1"
 DEFAULT_SEED = 2612
 DEFAULT_PROFILES = 2
 DEFAULT_BOOTSTRAP = 2000
@@ -84,6 +87,23 @@ GOODBOOKS_SOURCE_POOL = 120
 GOODBOOKS_POOL = 100
 REVIEW_POOL = 40
 PREDICTION_ARMS = ("full_history", "taste_v2", "shuffled_taste_v2")
+
+
+class _Pool(NamedTuple):
+    history: int
+    targets: int
+    size: int
+    source_size: int
+    policy: str
+
+
+_REVIEW = _Pool(10, 8, REVIEW_POOL, REVIEW_POOL, REVIEW_POOL_POLICY)
+POOLS = {
+    "goodbooks": _Pool(25, GOODBOOKS_TARGETS, GOODBOOKS_POOL, GOODBOOKS_SOURCE_POOL, POOL_POLICY),
+    "books": _REVIEW,
+    "kindle": _REVIEW,
+    "kindle25": _Pool(25, 24, REVIEW_POOL, REVIEW_POOL, KINDLE_HISTORY_POLICY),
+}
 
 
 def _trim_goodbooks_trial(trial: Trial, seed: int) -> Trial:
@@ -120,8 +140,8 @@ def load_trials(
     skip: int,
     seed: int,
 ) -> tuple[list[Trial], dict[str, dict[str, Any]]]:
-    if dataset not in {"goodbooks", "books", "kindle"}:
-        raise ValueError("dataset must be goodbooks, books or kindle")
+    if dataset not in POOLS:
+        raise ValueError("Unknown transfer dataset")
     if phase not in {"development", "validation"}:
         raise ValueError("Only development and validation phases are allowed")
     if profiles < 1 or skip < 0:
@@ -135,6 +155,20 @@ def load_trials(
             _trim_goodbooks_trial(trial, seed + skip + index + 1)
             for index, trial in enumerate(selected)
         ]
+    elif dataset == "kindle25":
+        spec = POOLS[dataset]
+        groups, catalog, _ = prepare_judged_trials(data_dir, (phase,))
+        eligible = [t for t in groups[phase] if len(t.target) == spec.targets]
+        population = [k for t in eligible for _, k, _ in t.target]
+        selected = []
+        for index, t in enumerate(eligible[skip:skip + profiles], start=skip + 1):
+            # Exclude every prior work from the pool before masking older
+            # history. Sampling does not use target ratings or the run limit.
+            pool = _mixed_pool(
+                t.history, t.target, catalog, population, random.Random(seed + index),
+                extra=spec.size - spec.targets,
+            )
+            selected.append(Trial(t.history[-spec.history:], t.target, pool))
     else:
         splits, catalog = review_trials(
             data_dir,
@@ -483,6 +517,7 @@ def _fingerprint(
     selected_inputs_digest: str,
 ) -> str:
     files = FILE_DIGESTS if dataset == "goodbooks" else REVIEW_DIGESTS
+    spec = POOLS[dataset]
     prompt_digest = sha256(
         (INSTRUCTIONS + "\n\0\n" + TASTE_INSTRUCTIONS).encode()
     ).hexdigest()
@@ -499,18 +534,13 @@ def _fingerprint(
         "seed": seed,
         "bootstrap": bootstrap,
         "prediction_arms": list(arms),
-        "goodbooks_pool_policy": POOL_POLICY,
-        "review_pool_policy": REVIEW_POOL_POLICY,
-        "history_size": 25 if dataset == "goodbooks" else 10,
-        "source_pool_size": (
-            GOODBOOKS_SOURCE_POOL if dataset == "goodbooks" else REVIEW_POOL
-        ),
-        "pool_size": GOODBOOKS_POOL if dataset == "goodbooks" else REVIEW_POOL,
+        "pool_policy": spec.policy,
+        "history_size": spec.history,
+        "source_pool_size": spec.source_size,
+        "pool_size": spec.size,
         "batch_count_per_arm": 1,
         "context_size": LARGE_CONTEXT_SIZE,
-        "output_schema": prediction_output_schema(
-            GOODBOOKS_POOL if dataset == "goodbooks" else REVIEW_POOL
-        ),
+        "output_schema": prediction_output_schema(spec.size),
         "output_max_per_item": MAX_ITEM_OUTPUT_TOKENS,
         "output_margin": OUTPUT_TOKEN_MARGIN,
         "prediction_model": PREDICTION_PROMPT_MODEL,
@@ -787,8 +817,8 @@ def run_experiment(
     reader_model: Any = None,
     open_catalog: Any = None,
 ) -> dict[str, Any]:
-    if dataset not in {"goodbooks", "books", "kindle"}:
-        raise ValueError("dataset must be goodbooks, books or kindle")
+    if dataset not in POOLS:
+        raise ValueError("Unknown transfer dataset")
     if not trials or not arms or len(set(arms)) != len(arms):
         raise ValueError("At least one trial and unique prediction arms are required")
     if set(arms) - set(PREDICTION_ARMS):
@@ -797,9 +827,8 @@ def run_experiment(
         raise ValueError("Invalid phase, bootstrap or skip")
     if ollama.context_size != LARGE_CONTEXT_SIZE:
         raise ValueError("Prompt transfer requires the explicit 32768 context")
-    expected_history = 25 if dataset == "goodbooks" else 10
-    expected_pool = GOODBOOKS_POOL if dataset == "goodbooks" else REVIEW_POOL
-    expected_targets = GOODBOOKS_TARGETS if dataset == "goodbooks" else 8
+    spec = POOLS[dataset]
+    expected_history, expected_pool, expected_targets = spec.history, spec.size, spec.targets
     if any(
         len(trial.history) != expected_history
         or len(trial.pool) != expected_pool
@@ -879,12 +908,10 @@ def run_experiment(
         {
             "dataset": dataset,
             "model": model,
-            "history_size": 25 if dataset == "goodbooks" else 10,
-            "pool_size": GOODBOOKS_POOL if dataset == "goodbooks" else REVIEW_POOL,
-            "source_pool_size": (
-                GOODBOOKS_SOURCE_POOL if dataset == "goodbooks" else REVIEW_POOL
-            ),
-            "pool_policy": POOL_POLICY if dataset == "goodbooks" else REVIEW_POOL_POLICY,
+            "history_size": spec.history,
+            "pool_size": spec.size,
+            "source_pool_size": spec.source_size,
+            "pool_policy": spec.policy,
             "judged_target_count": expected_targets,
             "sampled_unjudged_count": expected_pool - expected_targets,
             "prediction_arms": list(arms),
@@ -907,7 +934,7 @@ def run_experiment(
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-dir", type=Path, required=True)
-    parser.add_argument("--dataset", choices=("goodbooks", "books", "kindle"), default="goodbooks")
+    parser.add_argument("--dataset", choices=tuple(POOLS), default="goodbooks")
     parser.add_argument("--phase", choices=("development", "validation"), default="development")
     parser.add_argument("--profiles", type=int, default=DEFAULT_PROFILES)
     parser.add_argument("--skip", type=int)
