@@ -483,6 +483,24 @@ def _short_word_confirmation(
     return max(-5.0, min(5.0, 1.5 * author + 4 * signed / support))
 
 
+def _first_rating_confidence(text: float, identity: float, points: float) -> float:
+    """Recover part of the metadata discount on at most six points of direct evidence."""
+    gap = max(0.0, identity - text)
+    recovered = min(gap, 0.5 * gap + 0.125 * identity)
+    return text + recovered * 6.0 / max(6.0, abs(points))
+
+
+def _first_reference_points(points: float, identity: float, has_work: bool) -> float:
+    """Keep the existing work and author caps, including at full identity confidence."""
+    limit = 22.0 if has_work else 6.0
+    # Calibration currently requires five work matches. Do not pull a
+    # stronger archived estimate back toward this short-history ceiling.
+    if abs(points) >= limit:
+        return points
+    target = min(limit, max(-limit, 1.4 * points))
+    return points + identity * min(2.0, max(-3.0, target - points))
+
+
 _UNSET = object()
 
 
@@ -727,6 +745,7 @@ def rank_candidates_with_profile(
     short_semantic_history: bool = False,
     short_local_history: bool = False,
     short_local_history_through: int | None = None,
+    first_local_history: Literal["word", "personal", "full"] | None = None,
     exclude_store_labels: bool = False,
     replay_reference_signals: bool = False,
     skip_missing_vectors: bool = False,
@@ -1109,6 +1128,16 @@ def rank_candidates_with_profile(
                 kernel_rating = global_mean
                 recent_rating = global_mean
 
+            first_local = (
+                first_local_history is not None and words is not None and read_profile.uses_local_topics
+                and read_profile.preferences is not None and 1 <= n_eff <= 3
+            )
+            if first_local and neighbors is not None:
+                # A single shared word can give the nearest book's rating
+                # full weight even as its cosine tends to zero. Use the
+                # closest remaining neighbor after all identity exclusions.
+                support = min(1.0, 5.0 * float(row_all[neighbors[0]]))
+                local_rating = 3.0 + support * (local_rating - 3.0)
             score = (
                 42
                 + 48 * positive_top
@@ -1222,6 +1251,12 @@ def rank_candidates_with_profile(
                     score += fade * identity * _short_word_confirmation(
                         row_all, rating_values, excluded_indices, author_ratings,
                     )
+            if first_local and first_local_history in ("personal", "full") and not has_work:
+                direct = preference_points + float((interest_signal or {}).get("points", 0.0))
+                preference_confidence = _first_rating_confidence(
+                    metadata_confidence, _catalog_identity_confidence(candidate) or 0.0, direct,
+                )
+                score += (preference_confidence - metadata_confidence) * direct
             reference_points = 0.0
             if reference_signal is not None:
                 # For an exact title and author match, a short synopsis does
@@ -1230,6 +1265,10 @@ def rank_candidates_with_profile(
                 if has_work:
                     confidence = max(confidence, _catalog_identity_confidence(candidate) or 0.0)
                 reference_points = float(reference_signal["points"]) * confidence
+                if first_local and first_local_history == "full":
+                    reference_points = _first_reference_points(
+                        reference_points, _catalog_identity_confidence(candidate) or 0.0, has_work,
+                    )
                 score += reference_points
             if (
                 short_semantic_history and read_profile.semantic_interests and words is None
