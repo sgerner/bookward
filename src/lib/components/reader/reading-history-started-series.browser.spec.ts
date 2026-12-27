@@ -137,6 +137,37 @@ describe("ReadingHistoryPanel started series section in Chromium", () => {
               author: "Tamsyn Muir",
               read_volumes: ["1", "3"],
               latest_volume: "3",
+              missing_volumes: ["2"],
+              entries: [
+                {
+                  title: "Prequel Tale (The Locked Tomb, #0.5)",
+                  volume: "0.5",
+                  role: "novella",
+                  status: "read",
+                  first_publication_year: 2023,
+                },
+                {
+                  title: "Gideon the Ninth (The Locked Tomb, #1)",
+                  volume: "1",
+                  role: "core",
+                  status: "read",
+                  first_publication_year: 2019,
+                },
+                {
+                  title: "Nona the Ninth (The Locked Tomb, #3)",
+                  volume: "3",
+                  role: "core",
+                  status: "read",
+                  first_publication_year: 2022,
+                },
+                {
+                  title: "Alecto the Ninth (The Locked Tomb, #4)",
+                  volume: "4",
+                  role: "core",
+                  status: "candidate",
+                  first_publication_year: null,
+                },
+              ],
               read_count: 2,
               discover_count: 1,
               shortlist_count: 0,
@@ -148,8 +179,25 @@ describe("ReadingHistoryPanel started series section in Chromium", () => {
               series_key: "wayfarers",
               display_name: "Wayfarers",
               author: "Becky Chambers",
-              read_volumes: ["2"],
-              latest_volume: "2",
+              read_volumes: ["1-3"],
+              latest_volume: "1-3",
+              missing_volumes: [],
+              entries: [
+                {
+                  title: "Wayfarers Omnibus (Wayfarers, #1-3)",
+                  volume: "1-3",
+                  role: "omnibus",
+                  status: "read",
+                  first_publication_year: 2018,
+                },
+                {
+                  title: "The Galaxy, and the Ground Within (Wayfarers, #4)",
+                  volume: "4",
+                  role: "core",
+                  status: "candidate",
+                  first_publication_year: 2021,
+                },
+              ],
               read_count: 1,
               discover_count: 1,
               shortlist_count: 1,
@@ -429,5 +477,92 @@ describe("ReadingHistoryPanel started series section in Chromium", () => {
     expect(networkErrorResult.alertText).toContain("Started series could not be loaded.");
     expect(networkErrorResult.hasRetryButton).toBe(true);
     expect(networkErrorResult.recoveredRows).toEqual(["the locked tomb", "wayfarers"]);
+  });
+
+  it("renders missing-volume gap badges, role labels, and toggles volume vs publication order without extra fetches", async () => {
+    const result = await session.evaluate<{
+      lockedGapText: string;
+      wayfarersHasGap: boolean;
+      lockedRoles: Array<string | undefined>;
+      wayfarersRoles: Array<string | undefined>;
+      initialOrder: Array<string | undefined>;
+      publicationOrder: Array<string | undefined>;
+      restoredVolumeOrder: Array<string | undefined>;
+      pubPressed: string | null;
+      volPressedAfterRestore: string | null;
+      fetchCountDelta: number;
+    }>(`(async () => {
+      const toggle = document.getElementById('reading-history-started-series-toggle');
+      if (toggle && toggle.getAttribute('aria-expanded') === 'false') {
+        toggle.click();
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      const lockedGapText =
+        document.querySelector('[data-started-series-gap-badge="the locked tomb"]')?.textContent?.trim() ?? '';
+      const wayfarersHasGap = Boolean(
+        document.querySelector('[data-started-series-gap-badge="wayfarers"]'),
+      );
+      const readTitles = (key) =>
+        Array.from(
+          document.querySelectorAll(\`[data-started-series-entry="\${key}"] [data-started-series-entry-title]\`),
+        ).map((el) => el.textContent?.trim());
+      const readRoles = (key) =>
+        Array.from(
+          document.querySelectorAll(\`[data-started-series-entry="\${key}"] [data-started-series-entry-role]\`),
+        ).map((el) => el.textContent?.trim());
+
+      const lockedRoles = readRoles('the locked tomb');
+      const wayfarersRoles = readRoles('wayfarers');
+      const initialOrder = readTitles('the locked tomb');
+
+      const fetchesBefore = (window.__startedSeriesRequests ?? []).length;
+      const pubBtn = document.querySelector('[data-started-series-sort-publication="the locked tomb"]');
+      pubBtn?.click();
+      await new Promise((r) => setTimeout(r, 25));
+      const publicationOrder = readTitles('the locked tomb');
+      const pubPressed = pubBtn?.getAttribute('aria-pressed') ?? null;
+
+      const volBtn = document.querySelector('[data-started-series-sort-volume="the locked tomb"]');
+      volBtn?.click();
+      await new Promise((r) => setTimeout(r, 25));
+      const restoredVolumeOrder = readTitles('the locked tomb');
+      const volPressedAfterRestore = volBtn?.getAttribute('aria-pressed') ?? null;
+      const fetchesAfter = (window.__startedSeriesRequests ?? []).length;
+
+      return {
+        lockedGapText,
+        wayfarersHasGap,
+        lockedRoles,
+        wayfarersRoles,
+        initialOrder,
+        publicationOrder,
+        restoredVolumeOrder,
+        pubPressed,
+        volPressedAfterRestore,
+        fetchCountDelta: fetchesAfter - fetchesBefore,
+      };
+    })()`);
+
+    expect(result.lockedGapText).toBe("Missing #2");
+    expect(result.wayfarersHasGap).toBe(false);
+    expect(result.lockedRoles).toEqual(["Novella", "Core", "Core", "Core"]);
+    expect(result.wayfarersRoles).toEqual(["Omnibus", "Core"]);
+    expect(result.initialOrder).toEqual([
+      "Prequel Tale (The Locked Tomb, #0.5)",
+      "Gideon the Ninth (The Locked Tomb, #1)",
+      "Nona the Ninth (The Locked Tomb, #3)",
+      "Alecto the Ninth (The Locked Tomb, #4)",
+    ]);
+    // Publication order: 2019 (#1), 2022 (#3), 2023 (#0.5), undated (#4) at the end
+    expect(result.publicationOrder).toEqual([
+      "Gideon the Ninth (The Locked Tomb, #1)",
+      "Nona the Ninth (The Locked Tomb, #3)",
+      "Prequel Tale (The Locked Tomb, #0.5)",
+      "Alecto the Ninth (The Locked Tomb, #4)",
+    ]);
+    expect(result.pubPressed).toBe("true");
+    expect(result.restoredVolumeOrder).toEqual(result.initialOrder);
+    expect(result.volPressedAfterRestore).toBe("true");
+    expect(result.fetchCountDelta).toBe(0);
   });
 });

@@ -117,7 +117,13 @@ from .custom_lists import (
     validate_positive_int,
 )
 from .calendar_export import (
+    build_reading_calendar_ics,
     build_upcoming_releases_ics,
+    fetch_active_hold_pickup_rows,
+    fetch_active_loan_due_rows,
+    fetch_pending_deferral_rows,
+    parse_reading_calendar_categories,
+    reading_calendar_filename,
     upcoming_calendar_filename,
 )
 from .library_export import (
@@ -352,6 +358,7 @@ from .database import (
     verify_restore_fence,
 )
 from .book_quotes import (
+    ALLOWED_ENTITY_NOTE_TYPES,
     escape_like_pattern,
     normalize_quote_tag,
     validate_entity_note,
@@ -455,6 +462,7 @@ from .covers import (
     validate_google_books_api_key,
     validate_user_cover_url,
 )
+from .openlibrary_availability import lookup_openlibrary_availability
 from . import ingestion
 from .ingestion import (
     ExistingReadReconciler,
@@ -547,11 +555,14 @@ from .secrets import (
     migrate_auth_registry_key,
     validate_startup_secret_key,
 )
+from . import librarr_deliveries
 from .librarr import (
+    LibrarrRejectedError,
     StreamingUnsupportedError,
     canonical_librarr_url,
     download as librarr_download,
     download_idempotency_key,
+    fetch_delivery_state,
     librarr_result_identity,
     librarr_result_title,
     normalize_media_type,
@@ -717,6 +728,7 @@ from .identity import (
     WorkIdentityIndex,
     _folded_author_match_key,
     _isbn_match_keys,
+    _series_entry_volume_sort_key,
     _series_volume_sort_key,
     book_author_display_map,
     book_author_identity_key,
@@ -727,9 +739,11 @@ from .identity import (
     book_row_exact_and_prefix_match_keys,
     candidate_quality_identity_projection,
     canonical_series_key,
+    classify_series_volume,
     derive_series_label,
     derive_series_metadata,
     derive_series_metadata_from_label,
+    expand_series_volume_core_numbers,
     is_series_key_muted,
     match_candidates_by_read_id,
     read_metadata_identity_hash,
@@ -1594,9 +1608,60 @@ def _poll_source_schedule_for_profile(
             enqueue_job("sync_due", dedupe=True)
         if check_enrichment_retries:
             _queue_due_enrichment_retries()
+            _queue_librarr_delivery_check()
         queue_due_llm_scoring_retry()
 
     _run_with_profile_scheduler_fence(profile_id, _poll)
+
+
+def _queue_librarr_delivery_check() -> None:
+    with connect() as con:
+        waiting = bool(librarr_deliveries.open_handoffs(con))
+    if waiting:
+        enqueue_job("librarr_deliveries", dedupe=True)
+
+
+async def check_librarr_deliveries(config: Mapping[str, Any]) -> dict[str, Any]:
+    """Update sent books from Librarr. An unreachable Librarr changes nothing."""
+
+    def _load() -> list[dict[str, Any]]:
+        with connect() as con:
+            return librarr_deliveries.open_handoffs(con)
+
+    handoffs = await asyncio.to_thread(_load)
+    if not handoffs:
+        return {"checked": 0, "updated": 0}
+    try:
+        downloads, events = await fetch_delivery_state(
+            {**config, "librarr_allowed_hosts": settings.librarr_allowed_hosts}
+        )
+    except (httpx.HTTPError, ValueError) as exc:
+        api_key = str(config.get("librarr_api_key") or "")
+        LOGGER.warning(
+            "Could not check Librarr downloads: %s",
+            sanitize_librarr_error(exc, api_key=api_key),
+        )
+        return {"skipped": "unavailable"}
+    now = datetime.now(UTC)
+
+    def _save() -> int:
+        updated = 0
+        with transaction() as con:
+            for handoff in handoffs:
+                status, reason = librarr_deliveries.resolve_delivery(
+                    handoff, downloads, events, now=now
+                )
+                if reason:
+                    reason = sanitize_librarr_error(
+                        reason, api_key=str(config.get("librarr_api_key") or ""), limit=300
+                    )
+                if (status, reason) == (handoff["delivery_status"], handoff["delivery_error"]):
+                    continue
+                updated += librarr_deliveries.save_delivery(con, handoff, status, reason)
+        return updated
+
+    updated = await run_fenced_write_stage(_save)
+    return {"checked": len(handoffs), "updated": updated}
 
 
 async def source_scheduler_loop(stop):
@@ -2303,6 +2368,8 @@ async def handle_job(kind: str):
             bool(result["remaining"]),
         )
         return {**result, "score_job_id": score_job_id}
+    if kind == "librarr_deliveries":
+        return await check_librarr_deliveries(config)
     if kind == "digest":
         return await send_digest(config, automatic=True)
     if kind == "goodreads_rss":
@@ -4694,6 +4761,8 @@ class DigestSettingsIn(BaseModel):
     maximum_books: int = Field(default=5, ge=1, le=20)
     only_new: bool = True
     include_quote_resurface: bool = False
+    include_deadlines: bool = False
+    deadline_lookahead_days: int = Field(default=14, ge=1, le=90)
     filter_preset_id: str | None = Field(default=None, max_length=MAX_FILTER_PRESET_ID_LENGTH)
     app_url: str | None = None
     # Optional secrets preserve the existing value when omitted and clear it
@@ -11353,25 +11422,6 @@ def reading_history_started_series():
         if not started_series.entries:
             return []
 
-        read_counts: dict[str, int] = {}
-        author_counts: dict[str, dict[str, int]] = {}
-        for raw in raw_reads:
-            meta = derive_series_metadata(raw.get("title"))
-            if not meta.series_name:
-                continue
-            series_key = canonical_series_key(
-                meta.series_name, series_label=meta.series_label
-            )
-            if not series_key or series_key not in started_series.entries:
-                continue
-            read_counts[series_key] = read_counts.get(series_key, 0) + 1
-            author_text = str(raw.get("author") or "").strip()
-            if author_text:
-                counts_for_series = author_counts.setdefault(series_key, {})
-                counts_for_series[author_text] = (
-                    counts_for_series.get(author_text, 0) + 1
-                )
-
         discover_rows = _recommendation_rows(
             connection,
             statuses=("recommended",),
@@ -11389,6 +11439,42 @@ def reading_history_started_series():
                 all_candidates,
                 connection=connection,
                 started_series=started_series,
+            )
+        attach_publication_years(connection, raw_reads, all_candidates)
+
+        read_counts: dict[str, int] = {}
+        author_counts: dict[str, dict[str, int]] = {}
+        series_entries_by_key: dict[str, list[dict[str, Any]]] = {}
+        for raw in raw_reads:
+            meta = derive_series_metadata(raw.get("title"))
+            if not meta.series_name:
+                continue
+            series_key = canonical_series_key(
+                meta.series_name, series_label=meta.series_label
+            )
+            if not series_key or series_key not in started_series.entries:
+                continue
+            read_counts[series_key] = read_counts.get(series_key, 0) + 1
+            author_text = str(raw.get("author") or "").strip()
+            if author_text:
+                counts_for_series = author_counts.setdefault(series_key, {})
+                counts_for_series[author_text] = (
+                    counts_for_series.get(author_text, 0) + 1
+                )
+            raw_pub_year = raw.get("first_publication_year")
+            pub_year = (
+                int(raw_pub_year)
+                if isinstance(raw_pub_year, int) and not isinstance(raw_pub_year, bool)
+                else None
+            )
+            series_entries_by_key.setdefault(series_key, []).append(
+                {
+                    "title": str(raw.get("title") or "").strip(),
+                    "volume": meta.series_volume,
+                    "role": meta.series_role,
+                    "status": "read",
+                    "first_publication_year": pub_year,
+                }
             )
 
         discover_counts: dict[str, int] = {}
@@ -11426,12 +11512,46 @@ def reading_history_started_series():
                 series_candidates.setdefault(cand_key, []).append(
                     (bucket_rank, candidate)
                 )
+                raw_cand_vol = candidate.get("series_volume")
+                cand_vol = (
+                    str(raw_cand_vol).strip() or None
+                    if raw_cand_vol is not None
+                    else None
+                )
+                raw_cand_year = candidate.get("first_publication_year")
+                cand_pub_year = (
+                    int(raw_cand_year)
+                    if isinstance(raw_cand_year, int) and not isinstance(raw_cand_year, bool)
+                    else None
+                )
+                series_entries_by_key.setdefault(cand_key, []).append(
+                    {
+                        "title": str(candidate.get("title") or "").strip(),
+                        "volume": cand_vol,
+                        "role": classify_series_volume(cand_vol),
+                        "status": "candidate",
+                        "first_publication_year": cand_pub_year,
+                    }
+                )
 
         series_notes_map = fetch_entity_notes_map(
             connection,
             "series",
             started_series.entries.keys(),
         )
+
+        # Reads excluded from recommendations were still read, so they are not gaps.
+        excluded_volumes: dict[str, set[int]] = {}
+        for excluded_read in connection.execute(
+            "SELECT title FROM reads WHERE exclude_from_recommendations = 1"
+        ):
+            meta = derive_series_metadata(excluded_read["title"])
+            series_key = canonical_series_key(
+                meta.series_name, series_label=meta.series_label
+            )
+            excluded_volumes.setdefault(series_key, set()).update(
+                expand_series_volume_core_numbers(meta.series_volume)
+            )
 
         results: list[dict[str, Any]] = []
         for series_key, entry in started_series.entries.items():
@@ -11469,7 +11589,15 @@ def reading_history_started_series():
                                 (vol_key, bucket_rank, cand)
                             )
                 if higher_volume_candidates:
-                    higher_volume_candidates.sort(key=lambda item: (item[0], item[1]))
+                    # At the same end volume, suggest the single book over an omnibus.
+                    higher_volume_candidates.sort(
+                        key=lambda item: (
+                            item[0][:2],
+                            classify_series_volume(item[2].get("series_volume"))
+                            == "omnibus",
+                            item[1],
+                        )
+                    )
                     chosen = higher_volume_candidates[0][2]
                 elif any_volume_candidates:
                     any_volume_candidates.sort(key=lambda item: (item[0], item[1]))
@@ -11487,6 +11615,14 @@ def reading_history_started_series():
                 )
 
             series_note_entry = series_notes_map.get(series_key)
+            ordered_entries = sorted(
+                series_entries_by_key.get(series_key, []),
+                key=lambda item: (
+                    _series_entry_volume_sort_key(item.get("volume")),
+                    0 if item.get("status") == "read" else 1,
+                    str(item.get("title") or "").casefold(),
+                ),
+            )
             results.append(
                 {
                     "series_key": series_key,
@@ -11494,6 +11630,12 @@ def reading_history_started_series():
                     "author": primary_author,
                     "read_volumes": sorted_volumes,
                     "latest_volume": latest_volume,
+                    "missing_volumes": [
+                        volume
+                        for volume in entry.missing_volumes
+                        if int(volume) not in excluded_volumes.get(series_key, ())
+                    ],
+                    "entries": ordered_entries,
                     "read_count": read_counts.get(series_key, 0),
                     "discover_count": discover_counts.get(series_key, 0),
                     "shortlist_count": shortlist_counts.get(series_key, 0),
@@ -11561,14 +11703,24 @@ def _author_candidate_sort_key(
 def author_summary(
     author: str | None = None,
     key: str | None = None,
+    role: str = "author",
 ):
-    """Return a read-only cross-bucket summary for a single canonical author."""
+    """Return a read-only cross-bucket summary for one author, narrator, or translator.
+
+    ``author`` is the person's name in every role. Follow and mute state apply to
+    authors only.
+    """
+    role = role.strip().lower()
+    if role not in ("author", "narrator", "translator"):
+        raise HTTPException(400, "Role must be 'author', 'narrator', or 'translator'.")
+    is_author = role == "author"
+    noun = role.capitalize()
     raw_author = (author or "").strip()
     raw_key = (key or "").strip()
     if not raw_author and not raw_key:
-        raise HTTPException(400, "Author name or key is required.")
+        raise HTTPException(400, f"{noun} name or key is required.")
     if len(raw_author) > 256 or len(raw_key) > 256:
-        raise HTTPException(400, "Author query is too long.")
+        raise HTTPException(400, f"{noun} query is too long.")
 
     normalized_entry = normalize_muted_author_entry(raw_author, key=raw_key)
     canonical_key = normalized_entry["key"] if normalized_entry else ""
@@ -11599,11 +11751,11 @@ def author_summary(
                     canonical_key = folded_raw_key
 
     if not canonical_key or not match_keys:
-        raise HTTPException(400, "Valid author name or key is required.")
+        raise HTTPException(400, f"Valid {role} name or key is required.")
 
     with connect() as connection:
-        followed_entries = followed_authors_list(connection=connection)
-        muted_entries = muted_authors_list(connection=connection)
+        followed_entries = followed_authors_list(connection=connection) if is_author else []
+        muted_entries = muted_authors_list(connection=connection) if is_author else []
         matched_followed = next(
             (item for item in followed_entries if item["key"] in match_keys),
             None,
@@ -11618,7 +11770,7 @@ def author_summary(
             for item in connection.execute(
                 "SELECT id,title,author,rating,read_at,isbn,source,created_at,"
                 "openlibrary_work_id,additional_authors,review,"
-                "exclude_from_recommendations,tags FROM reads "
+                "exclude_from_recommendations,tags,narrator,translator FROM reads "
                 f"ORDER BY {READS_RECENT_ORDER_SQL}"
             ).fetchall()
         ]
@@ -11636,24 +11788,40 @@ def author_summary(
 
         display_name_counts: dict[str, int] = {}
 
-        def _record_display_candidates(author_text: object, additional_text: object = None) -> None:
-            for source_text in (author_text, additional_text):
-                raw_text = str(source_text or "").strip()
+        def _match_and_record(row: Mapping[str, Any]) -> bool:
+            """Count the row's matching display names when it credits this person."""
+            if is_author:
+                if not ReadIdentityIndex.matches_author_keys(row, match_keys):
+                    return False
+                credits = [row.get("author"), row.get("additional_authors")]
+            else:
+                credits = [row.get(role)]
+            matched = False
+            for credit in credits:
+                raw_text = str(credit or "").strip()
                 if not raw_text:
                     continue
-                for k, label in book_author_display_map(raw_text).items():
+                # Everyone named counts, including role-tagged co-credits. A credit
+                # that names no person ("Various") still matches as a whole.
+                names = book_author_display_map(raw_text, include_secondary=True) or {
+                    raw_text: raw_text
+                }
+                for k, label in names.items():
                     folded = _folded_author_match_key(k) or k
-                    if (folded in match_keys or k in match_keys) and label:
-                        display_name_counts[label] = display_name_counts.get(label, 0) + 1
+                    if folded in match_keys or k in match_keys:
+                        matched = True
+                        if label:
+                            display_name_counts[label] = (
+                                display_name_counts.get(label, 0) + 1
+                            )
+            # Author matching is decided above; names are only counted for display.
+            return is_author or matched
 
         read_items: list[dict[str, Any]] = []
         ratings: list[float] = []
         for raw_read in all_reads:
-            if not ReadIdentityIndex.matches_author_keys(raw_read, match_keys):
+            if not _match_and_record(raw_read):
                 continue
-            _record_display_candidates(
-                raw_read.get("author"), raw_read.get("additional_authors")
-            )
             meta = derive_series_metadata(raw_read.get("title"))
             raw_rating = raw_read.get("rating")
             rating = (
@@ -11714,10 +11882,9 @@ def author_summary(
                 cand_id = int(candidate["id"])
                 if cand_id in seen_candidate_ids:
                     continue
-                if not ReadIdentityIndex.matches_author_keys(candidate, match_keys):
+                if not _match_and_record(candidate):
                     continue
                 seen_candidate_ids.add(cand_id)
-                _record_display_candidates(candidate.get("author"))
                 matched_by_bucket[bucket_name].append(candidate)
 
         all_matched_candidates = [
@@ -11780,12 +11947,13 @@ def author_summary(
         )
         author_note_entry = fetch_entity_note(
             connection,
-            "author",
+            role,
             match_keys,
             preferred_key=canonical_key,
         )
 
         return {
+            "role": role,
             "display_name": resolved_display_name,
             "canonical_key": canonical_key,
             "followed": matched_followed is not None,
@@ -13780,7 +13948,7 @@ def _resolve_canonical_entity_key(
     if not key_text and not display_text:
         raise ValueError("Entity key is required.")
 
-    if entity_type == "author":
+    if entity_type in ("author", "narrator", "translator"):
         normalized_entry = normalize_muted_author_entry(
             display_text or key_text,
             key=key_text or None,
@@ -13853,8 +14021,9 @@ def get_entity_notes(
             notes = list(fetch_entity_notes_map(con, resolved_type).values())
         else:
             notes = [
-                *fetch_entity_notes_map(con, "author").values(),
-                *fetch_entity_notes_map(con, "series").values(),
+                note
+                for note_type in ALLOWED_ENTITY_NOTE_TYPES
+                for note in fetch_entity_notes_map(con, note_type).values()
             ]
     return {"notes": notes, "total": len(notes)}
 
@@ -17469,6 +17638,16 @@ def _candidate_quality_setting_projection(con=None) -> str:
     )
 
 
+def _undelivered_librarr_handoffs(
+    con, items: Sequence[Mapping[str, Any]]
+) -> dict[int, dict[str, Any]]:
+    """Return Librarr delivery problems for the shortlisted books in ``items``."""
+    return librarr_deliveries.fetch_undelivered_by_candidate_ids(
+        con,
+        [int(item["id"]) for item in items if item.get("status") in {"saved", "imported"}],
+    )
+
+
 def _saved_at_projection_sql(
     candidate_alias: str = "c",
     *,
@@ -17882,6 +18061,7 @@ def _eligible_recommendation_rows(
                 components_by_cid = fetch_components_by_candidate_ids(
                     connection, visible_ids
                 )
+                undelivered_by_cid = _undelivered_librarr_handoffs(connection, visible)
             else:
                 with connect() as pub_con:
                     attach_publication_years(pub_con, [], visible)
@@ -17897,10 +18077,14 @@ def _eligible_recommendation_rows(
                     components_by_cid = fetch_components_by_candidate_ids(
                         pub_con, visible_ids
                     )
+                    undelivered_by_cid = _undelivered_librarr_handoffs(pub_con, visible)
             for item in visible:
                 cid = int(item["id"]) if item.get("id") is not None else None
                 item["active_loan"] = (
                     active_loans_by_cid.get(cid) if cid is not None else None
+                )
+                item["librarr_problem"] = (
+                    undelivered_by_cid.get(cid) if cid is not None else None
                 )
                 item["awards"] = awards_by_cid.get(cid, []) if cid is not None else []
                 item_copies = copies_by_cid.get(cid, []) if cid is not None else []
@@ -22597,9 +22781,10 @@ def _recover_orphaned_librarr_imports() -> int:
     with transaction() as con:
         cursor = con.execute(
             "UPDATE librarr_imports "
-            "SET status=?, error=?, updated_at=CURRENT_TIMESTAMP "
+            f"SET status={librarr_deliveries.FAILED_ATTEMPT_STATUS_SQL}, error=?, "
+            "updated_at=CURRENT_TIMESTAMP "
             f"WHERE {expired_pending}",
-            ("failed", "Librarr wishlist import expired before engine startup", *pending_args),
+            ("Librarr wishlist import expired before engine startup", *pending_args),
         )
         return int(cursor.rowcount or 0)
 
@@ -23091,7 +23276,7 @@ async def download_librarr(payload: LibrarrDownloadIn):
     if candidate is None:
         try:
             result = await librarr_download(config, payload.result, media, key)
-        except (httpx.HTTPError, ResponseBoundsError) as exc:
+        except (httpx.HTTPError, ResponseBoundsError, LibrarrRejectedError) as exc:
             raise HTTPException(502, f"Librarr download failed: {safe_error_message(exc)}") from exc
         except ValueError as exc:
             raise HTTPException(400, safe_error_message(exc)) from exc
@@ -23117,12 +23302,17 @@ async def download_librarr(payload: LibrarrDownloadIn):
         }:
             raise HTTPException(409, "Shortlist this book before downloading it")
         attempt = con.execute(
-            "SELECT id,candidate_id,media_type,handoff_kind,result_identity,result_title,remote_id,created_at,updated_at,status,"
+            "SELECT id,candidate_id,media_type,handoff_kind,result_identity,result_title,remote_id,created_at,updated_at,status,delivery_status,delivery_error,"
             "CASE WHEN status='pending' AND datetime(updated_at) > datetime('now', ?) THEN 1 ELSE 0 END AS pending_active "
             "FROM librarr_imports WHERE idempotency_key=?",
             (_librarr_pending_window_modifier(), key),
         ).fetchone()
-        if attempt and attempt["status"] == "complete":
+        # A download that never arrived may be sent again.
+        if (
+            attempt
+            and attempt["status"] == "complete"
+            and attempt["delivery_status"] not in librarr_deliveries.UNRESOLVED
+        ):
             current_status = claimed_status
             if current_status in {DORMANT_CHECK_STATUS, "recommended", "saved", "imported"}:
                 if current_status != "imported":
@@ -23154,6 +23344,8 @@ async def download_librarr(payload: LibrarrDownloadIn):
                 "remote_id": attempt["remote_id"],
                 "created_at": attempt["created_at"],
                 "updated_at": attempt["updated_at"],
+                "delivery_status": attempt["delivery_status"],
+                "delivery_error": attempt["delivery_error"],
             }
             return {
                 "ok": True,
@@ -23181,7 +23373,10 @@ async def download_librarr(payload: LibrarrDownloadIn):
 
     try:
         result = await librarr_download(config, payload.result, media, key)
-        remote_id = str(result.get("id", "downloaded")) if isinstance(result, dict) else "downloaded"
+        remote_id = str(
+            result.get("id") or result.get("job_id") or result.get("nzo_id") or "downloaded"
+        )
+        tracking_id = librarr_deliveries.tracking_id(result, payload.result)
         if claimed_status == DORMANT_CHECK_STATUS:
             eligible_completion_statuses: tuple[str, ...] = (
                 DORMANT_CHECK_STATUS,
@@ -23196,17 +23391,21 @@ async def download_librarr(payload: LibrarrDownloadIn):
             eligible_completion_statuses = ()
         with transaction() as con:
             con.execute(
-                "INSERT INTO librarr_imports(candidate_id,idempotency_key,status,remote_id,media_type,handoff_kind,result_identity,result_title,error) "
-                "VALUES(?,?,'complete',?,?,'download',?,?,NULL) "
+                "INSERT INTO librarr_imports(candidate_id,idempotency_key,status,remote_id,media_type,handoff_kind,result_identity,result_title,error,"
+                "tracking_id,sent_at,delivery_status) "
+                "VALUES(?,?,'complete',?,?,'download',?,?,NULL,?,CURRENT_TIMESTAMP,'waiting') "
                 "ON CONFLICT(idempotency_key) DO UPDATE SET "
                 "candidate_id=excluded.candidate_id,status='complete',remote_id=excluded.remote_id,"
                 "media_type=excluded.media_type,handoff_kind='download',"
                 "result_identity=excluded.result_identity,result_title=excluded.result_title,"
+                "tracking_id=excluded.tracking_id,sent_at=excluded.sent_at,"
+                "delivery_status='waiting',delivery_error=NULL,"
                 "error=NULL,updated_at=CASE WHEN librarr_imports.status='complete' THEN librarr_imports.updated_at ELSE CURRENT_TIMESTAMP END",
-                (candidate_id, key, remote_id, media, result_identity, result_title),
+                (candidate_id, key, remote_id, media, result_identity, result_title, tracking_id),
             )
             handoff_row = con.execute(
-                "SELECT id,candidate_id,media_type,handoff_kind,result_identity,result_title,remote_id,created_at,updated_at "
+                "SELECT id,candidate_id,media_type,handoff_kind,result_identity,result_title,remote_id,created_at,updated_at,"
+                "delivery_status,delivery_error "
                 "FROM librarr_imports WHERE idempotency_key=?",
                 (key,),
             ).fetchone()
@@ -23244,11 +23443,12 @@ async def download_librarr(payload: LibrarrDownloadIn):
         if handoff_row:
             response["handoff"] = dict(handoff_row)
         return response
-    except (httpx.HTTPError, ResponseBoundsError) as exc:
+    except (httpx.HTTPError, ResponseBoundsError, LibrarrRejectedError) as exc:
         message = safe_error_message(exc, limit=1000)
         with transaction() as con:
             con.execute(
-                "UPDATE librarr_imports SET status='failed',error=?,updated_at=CURRENT_TIMESTAMP "
+                f"UPDATE librarr_imports SET status={librarr_deliveries.FAILED_ATTEMPT_STATUS_SQL},"
+                "error=?,updated_at=CURRENT_TIMESTAMP "
                 "WHERE idempotency_key=? AND status='pending'",
                 (message, key),
             )
@@ -23257,7 +23457,8 @@ async def download_librarr(payload: LibrarrDownloadIn):
         message = safe_error_message(exc, limit=1000)
         with transaction() as con:
             con.execute(
-                "UPDATE librarr_imports SET status='failed',error=?,updated_at=CURRENT_TIMESTAMP "
+                f"UPDATE librarr_imports SET status={librarr_deliveries.FAILED_ATTEMPT_STATUS_SQL},"
+                "error=?,updated_at=CURRENT_TIMESTAMP "
                 "WHERE idempotency_key=? AND status='pending'",
                 (message, key),
             )
@@ -23271,7 +23472,8 @@ async def download_librarr(payload: LibrarrDownloadIn):
         try:
             with transaction() as con:
                 con.execute(
-                    "UPDATE librarr_imports SET status='failed',error=?,updated_at=CURRENT_TIMESTAMP "
+                    f"UPDATE librarr_imports SET status={librarr_deliveries.FAILED_ATTEMPT_STATUS_SQL},"
+                    "error=?,updated_at=CURRENT_TIMESTAMP "
                     "WHERE idempotency_key=? AND status='pending'",
                     (message, key),
                 )
@@ -23290,7 +23492,8 @@ def list_librarr_handoffs(candidate_id: Annotated[int | None, Query(gt=0)] = Non
         handoffs: list[dict[str, Any]] = []
         if candidate_id is not None:
             candidate_rows = con.execute(
-                "SELECT id,candidate_id,media_type,handoff_kind,result_identity,result_title,remote_id,created_at,updated_at "
+                "SELECT id,candidate_id,media_type,handoff_kind,result_identity,result_title,remote_id,created_at,updated_at,"
+                "delivery_status,delivery_error "
                 "FROM librarr_imports "
                 "WHERE candidate_id=? AND status='complete' "
                 "ORDER BY updated_at DESC, id DESC "
@@ -23302,6 +23505,7 @@ def list_librarr_handoffs(candidate_id: Annotated[int | None, Query(gt=0)] = Non
             "SELECT DISTINCT result_identity "
             "FROM librarr_imports "
             "WHERE status='complete' AND result_identity != '' "
+            "AND delivery_status NOT IN ('failed','missing') "
             "ORDER BY updated_at DESC, id DESC "
             "LIMIT 500"
         ).fetchall()
@@ -23511,11 +23715,9 @@ def export_library(format: Annotated[str, Query()] = "csv") -> Response:
     )
 
 
-@app.get("/api/export/upcoming-releases.ics")
-def export_upcoming_releases_ics(
-    scope: Annotated[str, Query()] = "all",
-    author_familiarity: Annotated[str | None, Query()] = None,
-) -> Response:
+def _parse_release_export_filters(
+    scope: str, author_familiarity: str | None
+) -> tuple[str, str | None]:
     normalized_scope = (scope or "all").strip().lower()
     if normalized_scope not in {"all", "shortlist", "discover"}:
         raise HTTPException(
@@ -23533,7 +23735,12 @@ def export_upcoming_releases_ics(
             400,
             "Unsupported author_familiarity filter. Use 'all', 'followed_authors', 'read_authors', or 'new_authors'.",
         )
+    return normalized_scope, clean_author_familiarity
 
+
+def _release_export_items(
+    normalized_scope: str, clean_author_familiarity: str | None
+) -> list[dict[str, Any]]:
     if normalized_scope == "shortlist":
         items, _, _ = tracked_recommendations_page(
             status="saved",
@@ -23591,9 +23798,70 @@ def export_upcoming_releases_ics(
             merged.append(entry)
         merged.sort(key=release_date_sort_key)
         items = merged
+    return items
+
+
+@app.get("/api/export/upcoming-releases.ics")
+def export_upcoming_releases_ics(
+    scope: Annotated[str, Query()] = "all",
+    author_familiarity: Annotated[str | None, Query()] = None,
+) -> Response:
+    normalized_scope, clean_author_familiarity = _parse_release_export_filters(
+        scope, author_familiarity
+    )
+    items = _release_export_items(normalized_scope, clean_author_familiarity)
 
     payload = build_upcoming_releases_ics(items, scope=normalized_scope)
     filename = upcoming_calendar_filename(normalized_scope)
+    return Response(
+        content=payload,
+        media_type="text/calendar; charset=utf-8",
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Cache-Control": "private, no-store",
+        },
+    )
+
+
+@app.get("/api/export/reading-calendar.ics")
+def export_reading_calendar_ics(
+    include: Annotated[str | None, Query()] = None,
+    scope: Annotated[str, Query()] = "all",
+    author_familiarity: Annotated[str | None, Query()] = None,
+) -> Response:
+    try:
+        categories = parse_reading_calendar_categories(include)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+    normalized_scope, clean_author_familiarity = _parse_release_export_filters(
+        scope, author_familiarity
+    )
+    releases = (
+        _release_export_items(normalized_scope, clean_author_familiarity)
+        if "releases" in categories
+        else []
+    )
+
+    loans: list[dict[str, Any]] = []
+    holds: list[dict[str, Any]] = []
+    deferrals: list[dict[str, Any]] = []
+    if any(cat in categories for cat in ("loans", "holds", "deferrals")):
+        with connect() as con:
+            if "loans" in categories:
+                loans = fetch_active_loan_due_rows(con)
+            if "holds" in categories:
+                holds = fetch_active_hold_pickup_rows(con)
+            if "deferrals" in categories:
+                deferrals = fetch_pending_deferral_rows(con)
+
+    payload = build_reading_calendar_ics(
+        releases=releases,
+        loans=loans,
+        holds=holds,
+        deferrals=deferrals,
+    )
+    filename = reading_calendar_filename()
     return Response(
         content=payload,
         media_type="text/calendar; charset=utf-8",
@@ -24034,6 +24302,20 @@ async def search_covers(
         "query": cleaned_query or cleaned_isbn or " ".join(part for part in (cleaned_title, cleaned_author) if part).strip(),
         "results": results,
     }
+
+
+@app.get("/api/books/openlibrary-availability")
+async def get_openlibrary_availability(
+    isbn: Annotated[str, Query(max_length=32)] = "",
+    isbns: Annotated[str, Query(max_length=512)] = "",
+):
+    """Look up cached Open Library Read API availability for one or more ISBNs."""
+    raw_list: list[str] = []
+    if isbn.strip():
+        raw_list.append(isbn.strip())
+    if isbns.strip():
+        raw_list.extend(part.strip() for part in isbns.split(",") if part.strip())
+    return await lookup_openlibrary_availability(raw_list)
 
 
 @app.post("/api/check-book")
@@ -26401,6 +26683,12 @@ def _save_digest_settings(updates: dict):
         "digest_only_new": "1" if merged["only_new"] else "0",
         "digest_include_quote_resurface": (
             "1" if merged.get("include_quote_resurface") else "0"
+        ),
+        "digest_include_deadlines": (
+            "1" if merged.get("include_deadlines") else "0"
+        ),
+        "digest_deadline_lookahead_days": str(
+            merged.get("deadline_lookahead_days", 14)
         ),
         "digest_filter_preset_id": str(merged.get("filter_preset_id") or "").strip(),
         "digest_app_url": next_app_url,

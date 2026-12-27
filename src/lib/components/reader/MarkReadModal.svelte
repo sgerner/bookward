@@ -279,7 +279,7 @@
       method="POST"
       action="?/markRead"
       aria-describedby={!readAtError && !reviewError && error ? "mark-read-error" : undefined}
-      use:enhance={submitMarkRead(book.id)}
+      {@attach enhance(submitMarkRead(book.id))}
       class="min-w-0 [@media(min-height:28rem)]:flex [@media(min-height:28rem)]:min-h-0 [@media(min-height:28rem)]:flex-1 [@media(min-height:28rem)]:flex-col"
     >
       <div

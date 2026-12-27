@@ -330,7 +330,7 @@
           method="POST"
           action="?/createReadingChallenge"
           novalidate
-          use:enhance={createSubmitEnhance("create-challenge", () => {
+          {@attach enhance(createSubmitEnhance("create-challenge", () => {
             createFormOpen = false;
             newTitle = "";
             newYear = "";
@@ -339,7 +339,7 @@
             newLayoutMode = "list";
             newGridSize = 5;
             newFreeCenter = true;
-          })}
+          }))}
           data-create-challenge-form
           class="space-y-3 rounded-container bg-surface-500/10 p-3"
         >
@@ -527,24 +527,24 @@
       {:else}
         <div class="space-y-3">
           {#each visibleChallenges as challenge (challenge.id)}
-            {@const shownPrompts = filteredPrompts(challenge)}
-            {@const isBingo = challenge.layout_mode === "bingo" && challenge.grid_size !== null}
-            {@const viewMode = getChallengeViewMode(challenge)}
-            {@const editingGridPrompt =
-              isBingo && viewMode === "grid" && editingPromptId !== null
+            {const shownPrompts = $derived(filteredPrompts(challenge))}
+            {const isBingo = $derived(challenge.layout_mode === "bingo" && challenge.grid_size !== null)}
+            {const viewMode = $derived(getChallengeViewMode(challenge))}
+            {const editingGridPrompt =
+              $derived(isBingo && viewMode === "grid" && editingPromptId !== null
                 ? challenge.prompts.find((p) => p.id === editingPromptId) ?? null
-                : null}
-            {@const assigningGridPrompt =
-              isBingo && viewMode === "grid" && assigningPromptId !== null
+                : null)}
+            {const assigningGridPrompt =
+              $derived(isBingo && viewMode === "grid" && assigningPromptId !== null
                 ? challenge.prompts.find((p) => p.id === assigningPromptId) ?? null
-                : null}
-            {@const percent =
-              challenge.total_prompts > 0
+                : null)}
+            {const percent =
+              $derived(challenge.total_prompts > 0
                 ? Math.min(
                     100,
                     (challenge.completed_prompts / challenge.total_prompts) * 100,
                   )
-                : 0}
+                : 0)}
             <div
               data-reading-challenge-card={challenge.id}
               class="space-y-2.5 rounded-container bg-surface-500/10 p-3"
@@ -554,9 +554,9 @@
                   method="POST"
                   action="?/updateReadingChallenge"
                   novalidate
-                  use:enhance={createSubmitEnhance(`edit-challenge-${challenge.id}`, () => {
+                  {@attach enhance(createSubmitEnhance(`edit-challenge-${challenge.id}`, () => {
                     editingChallengeId = null;
-                  })}
+                  }))}
                   class="space-y-2"
                 >
                   <ProfileField {profileId} view={activeView} />
@@ -692,7 +692,7 @@
                     <form
                       method="POST"
                       action="?/updateReadingChallenge"
-                      use:enhance={createSubmitEnhance(`archive-challenge-${challenge.id}`)}
+                      {@attach enhance(createSubmitEnhance(`archive-challenge-${challenge.id}`))}
                     >
                       <ProfileField {profileId} view={activeView} />
                       <input type="hidden" name="challenge_id" value={challenge.id} />
@@ -721,7 +721,7 @@
                     <form
                       method="POST"
                       action="?/deleteReadingChallenge"
-                      use:enhance={createSubmitEnhance(`delete-challenge-${challenge.id}`)}
+                      {@attach enhance(createSubmitEnhance(`delete-challenge-${challenge.id}`))}
                     >
                       <ProfileField {profileId} view={activeView} />
                       <input type="hidden" name="challenge_id" value={challenge.id} />
@@ -794,8 +794,8 @@
                       style={`grid-template-columns: repeat(${challenge.grid_size}, minmax(6.75rem, 1fr));`}
                     >
                       {#each challenge.prompts as prompt (prompt.id)}
-                        {@const inBingoLine = isPromptInCompletedBingoLine(prompt, challenge.bingo)}
-                        {@const dimmed = incompleteOnly && prompt.completed}
+                        {const inBingoLine = $derived(isPromptInCompletedBingoLine(prompt, challenge.bingo))}
+                        {const dimmed = $derived(incompleteOnly && prompt.completed)}
                         <div
                           data-bingo-cell={prompt.id}
                           data-prompt-status={prompt.status}
@@ -915,9 +915,9 @@
                       method="POST"
                       action="?/updateChallengePrompt"
                       novalidate
-                      use:enhance={createSubmitEnhance(`edit-prompt-${editingGridPrompt.id}`, () => {
+                      {@attach enhance(createSubmitEnhance(`edit-prompt-${editingGridPrompt.id}`, () => {
                         editingPromptId = null;
-                      })}
+                      }))}
                       class="flex flex-wrap items-center gap-2 rounded-container bg-surface-500/10 p-2.5"
                     >
                       <ProfileField {profileId} view={activeView} />
@@ -956,18 +956,18 @@
                   {/if}
 
                   {#if assigningGridPrompt}
-                    {@const duplicateSelection = wouldDuplicateInChallenge(
+                    {const duplicateSelection = $derived(wouldDuplicateInChallenge(
                       challenge,
                       assigningGridPrompt.id,
                       assignShortlistId,
                       assignReadId,
-                    )}
+                    ))}
                     <form
                       method="POST"
                       action="?/updateChallengePrompt"
-                      use:enhance={createSubmitEnhance(`assign-books-${assigningGridPrompt.id}`, () => {
+                      {@attach enhance(createSubmitEnhance(`assign-books-${assigningGridPrompt.id}`, () => {
                         assigningPromptId = null;
-                      })}
+                      }))}
                       data-prompt-assign-form={assigningGridPrompt.id}
                       class="grid grid-cols-1 gap-2 rounded-container bg-surface-500/10 p-2.5 sm:grid-cols-2"
                     >
@@ -1063,8 +1063,8 @@
               {:else}
                 <ul class="space-y-1.5" data-challenge-prompts-list={challenge.id}>
                   {#each shownPrompts as prompt (prompt.id)}
-                    {@const fullIndex = challenge.prompts.findIndex((p) => p.id === prompt.id)}
-                    {@const inBingoLine = isPromptInCompletedBingoLine(prompt, challenge.bingo)}
+                    {const fullIndex = $derived(challenge.prompts.findIndex((p) => p.id === prompt.id))}
+                    {const inBingoLine = $derived(isPromptInCompletedBingoLine(prompt, challenge.bingo))}
                     <li
                       data-challenge-prompt-row={prompt.id}
                       data-prompt-status={prompt.status}
@@ -1080,9 +1080,9 @@
                           method="POST"
                           action="?/updateChallengePrompt"
                           novalidate
-                          use:enhance={createSubmitEnhance(`edit-prompt-${prompt.id}`, () => {
+                          {@attach enhance(createSubmitEnhance(`edit-prompt-${prompt.id}`, () => {
                             editingPromptId = null;
-                          })}
+                          }))}
                           class="flex flex-wrap items-center gap-2"
                         >
                           <ProfileField {profileId} view={activeView} />
@@ -1162,7 +1162,7 @@
                                 <form
                                   method="POST"
                                   action="?/updateChallengePrompt"
-                                  use:enhance={createSubmitEnhance(`clear-read-${prompt.id}`)}
+                                  {@attach enhance(createSubmitEnhance(`clear-read-${prompt.id}`))}
                                   class="inline"
                                 >
                                   <ProfileField {profileId} view={activeView} />
@@ -1192,7 +1192,7 @@
                                 <form
                                   method="POST"
                                   action="?/updateChallengePrompt"
-                                  use:enhance={createSubmitEnhance(`clear-candidate-${prompt.id}`)}
+                                  {@attach enhance(createSubmitEnhance(`clear-candidate-${prompt.id}`))}
                                   class="inline"
                                 >
                                   <ProfileField {profileId} view={activeView} />
@@ -1227,7 +1227,7 @@
                               <form
                                 method="POST"
                                 action="?/reorderChallengePrompts"
-                                use:enhance={createSubmitEnhance(`move-up-${prompt.id}`)}
+                                {@attach enhance(createSubmitEnhance(`move-up-${prompt.id}`))}
                               >
                                 <ProfileField {profileId} view={activeView} />
                                 <input type="hidden" name="challenge_id" value={challenge.id} />
@@ -1251,7 +1251,7 @@
                               <form
                                 method="POST"
                                 action="?/reorderChallengePrompts"
-                                use:enhance={createSubmitEnhance(`move-down-${prompt.id}`)}
+                                {@attach enhance(createSubmitEnhance(`move-down-${prompt.id}`))}
                               >
                                 <ProfileField {profileId} view={activeView} />
                                 <input type="hidden" name="challenge_id" value={challenge.id} />
@@ -1283,7 +1283,7 @@
                             <form
                               method="POST"
                               action="?/deleteChallengePrompt"
-                              use:enhance={createSubmitEnhance(`delete-prompt-${prompt.id}`)}
+                              {@attach enhance(createSubmitEnhance(`delete-prompt-${prompt.id}`))}
                             >
                               <ProfileField {profileId} view={activeView} />
                               <input type="hidden" name="challenge_id" value={challenge.id} />
@@ -1306,9 +1306,9 @@
                         <form
                           method="POST"
                           action="?/updateChallengePrompt"
-                          use:enhance={createSubmitEnhance(`assign-books-${prompt.id}`, () => {
+                          {@attach enhance(createSubmitEnhance(`assign-books-${prompt.id}`, () => {
                             assigningPromptId = null;
-                          })}
+                          }))}
                           data-prompt-assign-form={prompt.id}
                           class="grid grid-cols-1 gap-2 border-t border-surface-300-700/40 pt-2 sm:grid-cols-2"
                         >
@@ -1386,9 +1386,9 @@
                   method="POST"
                   action="?/addChallengePrompt"
                   novalidate
-                  use:enhance={createSubmitEnhance(`add-prompt-${challenge.id}`, () => {
+                  {@attach enhance(createSubmitEnhance(`add-prompt-${challenge.id}`, () => {
                     newPromptDrafts = { ...newPromptDrafts, [challenge.id]: "" };
-                  })}
+                  }))}
                   class="flex flex-wrap items-center gap-2 pt-1"
                 >
                   <ProfileField {profileId} view={activeView} />

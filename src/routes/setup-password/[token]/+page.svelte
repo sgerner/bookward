@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { fromAction } from 'svelte/attachments';
 	import type { ActionData, PageData } from './$types';
 	import type { SetupLinkErrorStatus } from './+page.server';
 	import { ArrowRight, KeyRound, RefreshCw, ShieldAlert, TriangleAlert } from '@lucide/svelte';
@@ -183,7 +184,7 @@
 				<form
 					class="mt-6 grid gap-5"
 					method="POST"
-					use:enhanceValidatedForm={setupEnhanceOptions}
+					{@attach fromAction(enhanceValidatedForm, () => setupEnhanceOptions)}
 					aria-describedby="setup-link-description"
 				>
 					<input type="hidden" name="target_username" value={data.username} />
@@ -230,7 +231,7 @@
 					</FormField>
 
 					{#if hasDifferentActiveSession}
-						{@const switchError = fieldError(form, 'setupPassword', 'confirm_session_switch')}
+						{const switchError = $derived(fieldError(form, 'setupPassword', 'confirm_session_switch'))}
 						<div class="grid gap-1.5">
 							<label
 								for="setup-link-confirm-session-switch"

@@ -91,6 +91,28 @@ describe("digest settings dirty guard and action controls", () => {
     expect(hasUnsavedDigestChanges(savedEnabled, draft)).toBe(false);
   });
 
+  it("tracks includeDeadlines and deadlineLookaheadDays in hasUnsavedDigestChanges", () => {
+    const saved = baseSaved();
+    const draft = {
+      ...draftFromSaved(saved),
+      includeDeadlines: false,
+      deadlineLookaheadDays: "14",
+    };
+    expect(hasUnsavedDigestChanges(saved, draft)).toBe(false);
+
+    draft.includeDeadlines = true;
+    expect(hasUnsavedDigestChanges(saved, draft)).toBe(true);
+
+    const savedEnabled = { ...saved, include_deadlines: true };
+    expect(hasUnsavedDigestChanges(savedEnabled, draft)).toBe(false);
+
+    draft.deadlineLookaheadDays = "21";
+    expect(hasUnsavedDigestChanges(savedEnabled, draft)).toBe(true);
+
+    const savedWith21 = { ...savedEnabled, deadline_lookahead_days: 21 };
+    expect(hasUnsavedDigestChanges(savedWith21, draft)).toBe(false);
+  });
+
   it("enables channel test and manual run once channel is saved even when schedule stays off", () => {
     const saved: SavedDigestSettings = {
       ...baseSaved(),

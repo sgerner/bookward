@@ -16,6 +16,7 @@
 </script>
 
 <script lang="ts" generics="Item">
+	import { fromAction } from 'svelte/attachments';
 	import { Check } from '@lucide/svelte';
 	import type { Snippet } from 'svelte';
 	import { fade, scale } from 'svelte/transition';
@@ -209,7 +210,7 @@
 	aria-busy={busy}
 	aria-disabled={ariaDisabled || undefined}
 	class={className}
-	use:rovingFocus={{
+	{@attach fromAction(rovingFocus, () => ({
 		columns,
 		selectedIndex: enabledSelectedPos,
 		onActiveIndexChange: (enabledPos) => {
@@ -224,12 +225,12 @@
 		onClear: clearable
 			? clearSelection
 			: undefined,
-	}}
+	}))}
 >
 	{#each items as entry, index (getValue(entry))}
-		{@const checked = selectedIndex === index}
-		{@const itemDisabled = disabled || isItemDisabled(entry)}
-		{@const itemTabIndex: 0 | -1 = !itemDisabled && activeIndex === index ? 0 : -1}
+		{const checked = $derived(selectedIndex === index)}
+		{const itemDisabled = $derived(disabled || isItemDisabled(entry))}
+		{const itemTabIndex: 0 | -1 = $derived(!itemDisabled && activeIndex === index ? 0 : -1)}
 		{#if renderItem}
 			{@render renderItem(
 				entry,

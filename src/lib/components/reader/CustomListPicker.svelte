@@ -326,8 +326,8 @@
       {:else}
         <ul class="mb-2 grid gap-1.5">
           {#each lists as list (list.id)}
-            {@const member = findMemberInList(list, target)}
-            {@const noteOpen = editingNoteListId === list.id}
+            {const member = $derived(findMemberInList(list, target))}
+            {const noteOpen = $derived(editingNoteListId === list.id)}
             <li
               data-picker-list-row={list.id}
               class="rounded-container bg-surface-500/10 p-2"

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { fromAction } from "svelte/attachments";
   import { applyAction, deserialize, enhance, type SubmitFunction } from "$app/forms";
   import { fallbackBackupStatus } from "#lib/backup-status.js";
   import { goto, refreshAll } from "$app/navigation";
@@ -61,6 +62,12 @@
   import LogoutMenuForm from "#lib/components/LogoutMenuForm.svelte";
   import PopoverDialog from "#lib/components/PopoverDialog.svelte";
   import ExternalLookupControl from "#lib/components/reader/ExternalLookupControl.svelte";
+  import {
+    getOpenLibraryAvailabilityBadge,
+    resolveBookCanonicalIsbn,
+    type OpenLibraryAvailabilityItem,
+    type OpenLibraryAvailabilityResponse,
+  } from "#lib/openlibrary-availability.js";
   import CopyCitationControl from "#lib/components/reader/CopyCitationControl.svelte";
   import ExportReferencesControl from "#lib/components/reader/ExportReferencesControl.svelte";
   import BookRelationshipsControl from "#lib/components/reader/BookRelationshipsControl.svelte";
@@ -226,6 +233,7 @@
     type ShelfAcquisitionMetadata,
   } from "#lib/shelf-acquisition.js";
   import {
+    splitContributorCredit,
     buildFollowedAuthorKeySet,
     buildMutedAuthorKeySet,
     extractPrimaryFollowedAuthor,
@@ -249,6 +257,7 @@
     type DiscoverSort,
     type ShortlistSort,
   } from "#lib/shortlist-picker.js";
+  import { librarrProblemLabel, librarrProblemsFirst } from "#lib/librarr.js";
   import {
     normalizeSavedFilterPresets,
     type SavedFilterPreset,
@@ -499,6 +508,7 @@
     RemoveReadBookItem,
   } from "#lib/components/reader/types.js";
   import type AuthorBacklistModalType from "#lib/components/reader/AuthorBacklistModal.svelte";
+  import type { ProfileRole } from "./api/authors/summary/+server.js";
   import type LibrarrModalType from "#lib/components/reader/LibrarrModal.svelte";
   import type MarkReadModalType from "#lib/components/reader/MarkReadModal.svelte";
   import type ReadingHistoryPanelType from "#lib/components/reader/ReadingHistoryPanel.svelte";
@@ -723,7 +733,7 @@
   let AuthorBacklistModalComponent = $state<typeof AuthorBacklistModalType | null>(null);
   let LibrarrModalComponent = $state<typeof LibrarrModalType | null>(null);
   let RemoveReadModalComponent = $state<typeof RemoveReadModalType | null>(null);
-  type AuthorModalTarget = { author: string; key?: string | null };
+  type AuthorModalTarget = { author: string; key?: string | null; role: ProfileRole };
   let authorModalTarget = $state<AuthorModalTarget | null>(null);
   let authorModalOpener = $state<Element | null>(null);
   let authorModalChunkError = $state("");
@@ -848,6 +858,7 @@
     authorName: string,
     opener?: Element | null,
     key?: string | null,
+    role: ProfileRole = "author",
   ) {
     const cleanedAuthor = authorName.trim();
     const cleanedKey = key?.trim() ?? "";
@@ -855,6 +866,7 @@
     const target: AuthorModalTarget = {
       author: cleanedAuthor,
       key: cleanedKey || null,
+      role,
     };
     const resolvedOpener =
       opener ?? (typeof document !== "undefined" ? document.activeElement : null);
@@ -884,7 +896,10 @@
         authorModalOpener = null;
         authorModalChunkErrorTarget = target;
         authorModalChunkErrorOpener = resolvedOpener;
-        authorModalChunkError = "Author backlist could not be loaded.";
+        authorModalChunkError =
+          target.role === "author"
+            ? "Author backlist could not be loaded."
+            : "Contributor profile could not be loaded.";
         announceActionError(authorModalChunkError);
         await tick();
         if (requestId !== authorModalOpenRequestId) return;
@@ -898,13 +913,28 @@
     const savedOpener = isFocusableTarget(authorModalChunkErrorOpener)
       ? authorModalChunkErrorOpener
       : null;
-    openAuthorBacklistModal(target.author, savedOpener, target.key);
+    openAuthorBacklistModal(target.author, savedOpener, target.key, target.role);
   }
 
   function closeAuthorBacklistModal() {
     authorModalOpenRequestId += 1;
     authorModalTarget = null;
     authorModalOpener = null;
+  }
+
+  function openContributorProfile(
+    role: ProfileRole,
+    name: string,
+    opener?: Element | null,
+  ) {
+    openAuthorBacklistModal(name, opener, null, role);
+  }
+
+  // Close the profile before Book Details, so focus steps back through both
+  // openers instead of being lost with the chip that opened the profile.
+  function leaveProfile(next: () => void) {
+    flushSync(closeAuthorBacklistModal);
+    leaveBookDetails(next);
   }
 
   function filterAuthorInView(
@@ -5279,19 +5309,25 @@
       ),
     );
   });
+  // Custom order is the reader's own; its position controls need it unchanged.
+  const orderedShortlistBooks = $derived(
+    shortlistSort === "custom"
+      ? matchingShortlistBooks
+      : librarrProblemsFirst(matchingShortlistBooks),
+  );
   // An edit can stop a book matching the filters. Keep it in place until its
   // details close, so the dialog does not vanish mid-edit.
   const shortlistBooks = $derived.by(() => {
     if (
       detailsBookId === null ||
-      matchingShortlistBooks.some((book) => book.id === detailsBookId)
+      orderedShortlistBooks.some((book) => book.id === detailsBookId)
     ) {
-      return matchingShortlistBooks;
+      return orderedShortlistBooks;
     }
     const open = savedBooks.find((book) => book.id === detailsBookId);
     return open
-      ? matchingShortlistBooks.toSpliced(detailsBookIndex, 0, open)
-      : matchingShortlistBooks;
+      ? orderedShortlistBooks.toSpliced(detailsBookIndex, 0, open)
+      : orderedShortlistBooks;
   });
   const shortlistFiltersHideItems = $derived(
     shortlistBooks.length < savedBooks.length,
@@ -8741,6 +8777,40 @@
   $effect(() => {
     if (detailsBooks.length > 0) void loadBookDetailsModal().catch(() => {});
   });
+  // Open Library is asked only about the book whose details are open. Results
+  // are kept by ISBN, so a late answer never shows on a different book.
+  let openLibraryAvailabilityByIsbn = $state<
+    Record<string, OpenLibraryAvailabilityItem>
+  >({});
+  const requestedOpenLibraryIsbns = new Set<string>();
+  const detailsIsbn = $derived.by(() => {
+    const book = detailsBooks.find((item) => item.id === detailsBookId);
+    return book ? resolveBookCanonicalIsbn(book) : "";
+  });
+
+  $effect(() => {
+    const isbn = detailsIsbn;
+    if (!isbn || requestedOpenLibraryIsbns.has(isbn)) return;
+    requestedOpenLibraryIsbns.add(isbn);
+    const headers = profileHeaders;
+    void (async () => {
+      try {
+        const response = await fetch(
+          `/api/books/openlibrary-availability?isbn=${isbn}`,
+          { headers },
+        );
+        if (!response.ok) throw new Error();
+        const payload = (await response.json()) as OpenLibraryAvailabilityResponse;
+        openLibraryAvailabilityByIsbn = {
+          ...openLibraryAvailabilityByIsbn,
+          ...payload.items,
+        };
+      } catch {
+        // The link is optional; reopening the details tries again.
+        requestedOpenLibraryIsbns.delete(isbn);
+      }
+    })();
+  });
   // The opener leaves with its card, so move on to the card that took its place.
   function focusAfterBookLeft() {
     const view = activeView;
@@ -11365,6 +11435,8 @@
           : undefined,
         { focusSnapshot: librarrFocusSnapshot },
       );
+      // Reload so a book that was sent again stops showing its old problem.
+      if (existingBook?.librarr_problem) librarrNeedsInvalidate = true;
     } else if (reconciliation.shouldInvalidate) {
       librarrNeedsInvalidate = true;
     }
@@ -15321,11 +15393,11 @@
 
 <div
   data-sticky-shell
-  use:stickyShell={{
+  {@attach fromAction(stickyShell, () => ({
     toastActive: Boolean(undoBanner || transientNotice),
     toastKey: `${undoBanner?.key ?? ""}:${transientNotice?.id ?? ""}`,
     viewKey: activeView,
-  }}
+  }))}
   class="relative isolate flex min-h-screen flex-col overflow-x-clip text-surface-900-100 before:pointer-events-none before:fixed before:inset-0 before:-z-10 before:content-[''] before:bg-[radial-gradient(circle_at_14%_2%,_color-mix(in_oklab,_var(--glow-primary)_72%,_transparent)_0%,_transparent_36%),radial-gradient(circle_at_86%_8%,_color-mix(in_oklab,_var(--glow-secondary)_60%,_transparent)_0%,_transparent_32%),radial-gradient(circle_at_52%_100%,_color-mix(in_oklab,_var(--glow-tertiary)_64%,_transparent)_0%,_transparent_44%)] before:opacity-70 after:pointer-events-none after:fixed after:inset-0 after:-z-10 after:content-[''] after:bg-[linear-gradient(118deg,_transparent_0%,_color-mix(in_oklab,_var(--glow-primary)_22%,_transparent)_42%,_transparent_68%),linear-gradient(180deg,_transparent_50%,_color-mix(in_oklab,_var(--glow-secondary)_18%,_transparent)_100%)] after:opacity-90 dark:before:opacity-90 dark:after:opacity-100"
 >
   <header
@@ -15349,7 +15421,7 @@
         class="hidden min-w-0 flex-1 basis-[15rem] flex-wrap items-center gap-1.5 py-1 md:flex"
         aria-label="Primary navigation"
       >
-        {#each navItems as item}{@const Icon = item.icon}<button
+        {#each navItems as item}{const Icon = $derived(item.icon)}<button
             type="button"
             class={`btn btn-sm min-h-11 disabled:pointer-events-none disabled:opacity-45 ${activeView === item.id ? "preset-filled-secondary-500" : "text-surface-800-200 hover:bg-surface-500/20"}`}
             aria-current={activeView === item.id ? "page" : undefined}
@@ -15362,7 +15434,7 @@
         {#if !restoreFenced && (activeView === "discover" || activeView === "saved" || activeView === "sources")}<form
             method="POST"
             action="?/runSync"
-            use:enhance={setPending("sync")}
+            {@attach enhance(setPending("sync"))}
             in:fade={{ duration: motionDuration(180) }}
             out:fade={{ duration: motionDuration(120) }}
           >
@@ -15445,7 +15517,7 @@
       {#if undoBanners.length > 0 || transientNotice}
         <div
           data-sticky-toast-stack
-          use:stickyShellToast
+          {@attach fromAction(stickyShellToast)}
           inert={Boolean(
             (markReadBook && MarkReadModalComponent) ||
               (authorModalTarget && AuthorBacklistModalComponent) ||
@@ -15459,7 +15531,7 @@
             class="pointer-events-auto flex max-h-[calc(100dvh-env(safe-area-inset-top)-5.25rem)] w-full max-w-md flex-col gap-2.5 overflow-x-hidden overflow-y-auto overscroll-contain"
           >
             {#each undoBanners as banner (banner.key)}
-              {@const bannerTitle = undoBannerBookTitle(banner)}
+              {const bannerTitle = $derived(undoBannerBookTitle(banner))}
               <div
                 in:fly={{ x: 24, y: -8, duration: motionDuration(240) }}
                 out:fly={{ x: 16, duration: motionDuration(170) }}
@@ -15493,15 +15565,15 @@
                       {banner.message}
                     </p>
                     {#if banner.mutedAuthor}
-                      {@const mutedAuthor = banner.mutedAuthor}
+                      {const mutedAuthor = $derived(banner.mutedAuthor)}
                       <form
                         method="POST"
                         action="?/unmuteAuthor"
                         class="mt-3"
-                        use:enhance={setPending(
+                        {@attach enhance(setPending(
                           banner.key,
                           optimisticUnmuteAuthor(mutedAuthor.key, banner.key),
-                        )}
+                        ))}
                       >
                         <ProfileField profileId={banner.profileId ?? data.user?.profile_id} view={activeView} />
                         <input type="hidden" name="key" value={mutedAuthor.key} />
@@ -15519,16 +15591,16 @@
                         </button>
                       </form>
                     {:else if banner.followedAuthor}
-                      {@const followedAuthor = banner.followedAuthor}
+                      {const followedAuthor = $derived(banner.followedAuthor)}
                       {#if followedAuthor.action === "follow"}
                         <form
                           method="POST"
                           action="?/unfollowAuthor"
                           class="mt-3"
-                          use:enhance={setPending(
+                          {@attach enhance(setPending(
                             banner.key,
                             optimisticUnfollowAuthor(followedAuthor.key, undefined, banner.key),
-                          )}
+                          ))}
                         >
                           <ProfileField profileId={banner.profileId ?? data.user?.profile_id} view={activeView} />
                           <input type="hidden" name="key" value={followedAuthor.key} />
@@ -15550,10 +15622,10 @@
                           method="POST"
                           action="?/followAuthor"
                           class="mt-3"
-                          use:enhance={setPending(
+                          {@attach enhance(setPending(
                             banner.key,
                             optimisticFollowAuthor(followedAuthor.name, undefined, banner.key),
-                          )}
+                          ))}
                         >
                           <ProfileField profileId={banner.profileId ?? data.user?.profile_id} view={activeView} />
                           <input type="hidden" name="author" value={followedAuthor.name} />
@@ -15571,15 +15643,15 @@
                         </form>
                       {/if}
                     {:else if banner.mutedSeries}
-                      {@const mutedSeries = banner.mutedSeries}
+                      {const mutedSeries = $derived(banner.mutedSeries)}
                       <form
                         method="POST"
                         action="?/unmuteSeries"
                         class="mt-3"
-                        use:enhance={setPending(
+                        {@attach enhance(setPending(
                           banner.key,
                           optimisticUnmuteSeries(mutedSeries.key, banner.key),
-                        )}
+                        ))}
                       >
                         <ProfileField profileId={banner.profileId ?? data.user?.profile_id} view={activeView} />
                         <input type="hidden" name="key" value={mutedSeries.key} />
@@ -15597,15 +15669,15 @@
                         </button>
                       </form>
                     {:else if banner.mutedGenre}
-                      {@const mutedGenre = banner.mutedGenre}
+                      {const mutedGenre = $derived(banner.mutedGenre)}
                       <form
                         method="POST"
                         action="?/unmuteGenre"
                         class="mt-3"
-                        use:enhance={setPending(
+                        {@attach enhance(setPending(
                           banner.key,
                           optimisticUnmuteGenre(mutedGenre.key, banner.key),
-                        )}
+                        ))}
                       >
                         <ProfileField profileId={banner.profileId ?? data.user?.profile_id} view={activeView} />
                         <input type="hidden" name="key" value={mutedGenre.key} />
@@ -15627,7 +15699,7 @@
                         method="POST"
                         action="?/undoDecision"
                         class="mt-3"
-                        use:enhance={submitUndoDecision(banner.key)}
+                        {@attach enhance(submitUndoDecision(banner.key))}
                       >
                         <ProfileField profileId={banner.profileId ?? data.user?.profile_id} view={activeView} />
                         {#each banner.decisions as item (`${item.id}-${item.decision_id}`)}
@@ -15725,124 +15797,124 @@
       {/if}
 
       {#snippet recommendationView(view: "discover" | "saved" | "decisions")}
-        {@const viewSearch = searchForView(view)}
-        {@const viewGenre = genreForView(view)}
-        {@const viewGenres = genresForView(view)}
-        {@const viewGenreOptions =
-          !viewGenre || viewGenres.some((genre) => genre.toLowerCase() === viewGenre.toLowerCase())
+        {const viewSearch = $derived(searchForView(view))}
+        {const viewGenre = $derived(genreForView(view))}
+        {const viewGenres = $derived(genresForView(view))}
+        {const viewGenreOptions =
+          $derived(!viewGenre || viewGenres.some((genre) => genre.toLowerCase() === viewGenre.toLowerCase())
             ? viewGenres
-            : [viewGenre, ...viewGenres]}
-        {@const viewSupportsGenreExclusion =
-          (view === "discover" && !digestVisible) || view === "saved"}
-        {@const viewSupportsYearFilter =
-          (view === "discover" && !digestVisible) || view === "saved"}
-        {@const viewPublishedAfterInput =
-          view === "saved"
+            : [viewGenre, ...viewGenres])}
+        {const viewSupportsGenreExclusion =
+          $derived((view === "discover" && !digestVisible) || view === "saved")}
+        {const viewSupportsYearFilter =
+          $derived((view === "discover" && !digestVisible) || view === "saved")}
+        {const viewPublishedAfterInput =
+          $derived(view === "saved"
             ? savedPublishedAfterInput
             : view === "discover"
               ? discoverPublishedAfterInput
-              : ""}
-        {@const viewPublishedBeforeInput =
-          view === "saved"
+              : "")}
+        {const viewPublishedBeforeInput =
+          $derived(view === "saved"
             ? savedPublishedBeforeInput
             : view === "discover"
               ? discoverPublishedBeforeInput
-              : ""}
-        {@const viewPublicationYearRange = viewSupportsYearFilter
+              : "")}
+        {const viewPublicationYearRange = $derived(viewSupportsYearFilter
           ? view === "saved"
             ? savedPublicationYearRange
             : discoverPublicationYearRange
-          : { publishedAfter: null, publishedBefore: null, error: "" }}
-        {@const viewHasYearFilter =
-          viewPublicationYearRange.publishedAfter !== null ||
-          viewPublicationYearRange.publishedBefore !== null}
-        {@const viewYearSummaryText = formatPublicationYearRangeSummary(
+          : { publishedAfter: null, publishedBefore: null, error: "" })}
+        {const viewHasYearFilter =
+          $derived(viewPublicationYearRange.publishedAfter !== null ||
+          viewPublicationYearRange.publishedBefore !== null)}
+        {const viewYearSummaryText = $derived(formatPublicationYearRangeSummary(
           viewPublicationYearRange.publishedAfter,
           viewPublicationYearRange.publishedBefore,
-        )}
-        {@const viewExcludedGenres = viewSupportsGenreExclusion
+        ))}
+        {const viewExcludedGenres = $derived(viewSupportsGenreExclusion
           ? excludedGenresForView(view)
-          : []}
-        {@const viewAvailableExcludeGenres = viewSupportsGenreExclusion
+          : [])}
+        {const viewAvailableExcludeGenres = $derived(viewSupportsGenreExclusion
           ? viewGenres.filter(
               (genre) =>
                 !viewExcludedGenres.some(
                   (excluded) => excluded.trim().toLowerCase() === genre.toLowerCase(),
                 ),
             )
-          : []}
-        {@const viewSupportsLengthFilter =
-          (view === "discover" && !digestVisible) || view === "saved"}
-        {@const viewLength = viewSupportsLengthFilter ? lengthForView(view) : ""}
-        {@const viewSupportsSeriesFilter =
-          (view === "discover" && !digestVisible) || view === "saved"}
-        {@const viewSeriesMode = viewSupportsSeriesFilter
+          : [])}
+        {const viewSupportsLengthFilter =
+          $derived((view === "discover" && !digestVisible) || view === "saved")}
+        {const viewLength = $derived(viewSupportsLengthFilter ? lengthForView(view) : "")}
+        {const viewSupportsSeriesFilter =
+          $derived((view === "discover" && !digestVisible) || view === "saved")}
+        {const viewSeriesMode = $derived(viewSupportsSeriesFilter
           ? seriesModeForView(view)
-          : "all"}
-        {@const viewAuthorFamiliarity = viewSupportsSeriesFilter
+          : "all")}
+        {const viewAuthorFamiliarity = $derived(viewSupportsSeriesFilter
           ? authorFamiliarityForView(view)
-          : "all"}
-        {@const viewSupportsReleaseFilter =
-          (view === "discover" && !digestVisible) || view === "saved"}
-        {@const viewReleaseStatus = viewSupportsReleaseFilter
+          : "all")}
+        {const viewSupportsReleaseFilter =
+          $derived((view === "discover" && !digestVisible) || view === "saved")}
+        {const viewReleaseStatus = $derived(viewSupportsReleaseFilter
           ? releaseStatusForView(view)
-          : "all"}
-        {@const viewAward = viewSupportsReleaseFilter ? awardForView(view) : ""}
-        {@const viewHonorLevel = viewSupportsReleaseFilter
+          : "all")}
+        {const viewAward = $derived(viewSupportsReleaseFilter ? awardForView(view) : "")}
+        {const viewHonorLevel = $derived(viewSupportsReleaseFilter
           ? honorLevelForView(view)
-          : ""}
-        {@const viewHasFilter = hasActiveFilterForView(view)}
-        {@const viewSliceHydrated =
-          view === "discover"
+          : "")}
+        {const viewHasFilter = $derived(hasActiveFilterForView(view))}
+        {const viewSliceHydrated =
+          $derived(view === "discover"
             ? digestRequested || hydratedSlices.discover
             : view === "saved"
               ? hydratedSlices.saved
-              : decisionFilter === "read" || hydratedSlices.decisions}
-        {@const viewHydrationTarget =
-          view === "discover"
+              : decisionFilter === "read" || hydratedSlices.decisions)}
+        {const viewHydrationTarget =
+          $derived(view === "discover"
             ? ("discover" as const)
             : view === "saved"
               ? ("saved" as const)
-              : ("decisions" as const)}
-        {@const viewHydrationError = !viewSliceHydrated
+              : ("decisions" as const))}
+        {const viewHydrationError = $derived(!viewSliceHydrated
           ? sliceHydrationErrors[viewHydrationTarget]
-          : ""}
-        {@const viewUnhydratedLoading = !viewSliceHydrated && !viewHydrationError}
-        {@const rawViewBooks =
-          view === "discover"
+          : "")}
+        {const viewUnhydratedLoading = $derived(!viewSliceHydrated && !viewHydrationError)}
+        {const rawViewBooks =
+          $derived(view === "discover"
             ? discoverViewBooks
             : view === "saved"
               ? shortlistBooks
-              : decisionBooks}
-        {@const viewBooks = viewSliceHydrated ? rawViewBooks : []}
-        {@const viewVisibleBooks =
-          !viewSliceHydrated
+              : decisionBooks)}
+        {const viewBooks = $derived(viewSliceHydrated ? rawViewBooks : [])}
+        {const viewVisibleBooks =
+          $derived(!viewSliceHydrated
             ? []
             : view === "discover"
               ? discoverViewVisibleBooks
-              : viewBooks}
-        {@const viewHasMoreDiscoverBooks =
-          view === "discover" &&
+              : viewBooks)}
+        {const viewHasMoreDiscoverBooks =
+          $derived(view === "discover" &&
           !digestVisible &&
           viewSliceHydrated &&
-          (viewVisibleBooks.length < viewBooks.length || effectiveDiscoverHasMore)}
-        {@const viewHasMoreDecisions =
-          view === "decisions" &&
+          (viewVisibleBooks.length < viewBooks.length || effectiveDiscoverHasMore))}
+        {const viewHasMoreDecisions =
+          $derived(view === "decisions" &&
           decisionFilter !== "read" &&
           viewSliceHydrated &&
-          decisionsHasMore}
-        {@const viewHasMoreSavedSemantic =
-          view === "saved" &&
+          decisionsHasMore)}
+        {const viewHasMoreSavedSemantic =
+          $derived(view === "saved" &&
           viewSliceHydrated &&
           activeSavedSemanticKey !== "" &&
           savedSemanticLoadedKey === activeSavedSemanticKey &&
-          savedSemanticHasMore}
-        {@const viewHasMoreBooks =
-          viewHasMoreDiscoverBooks ||
+          savedSemanticHasMore)}
+        {const viewHasMoreBooks =
+          $derived(viewHasMoreDiscoverBooks ||
           viewHasMoreDecisions ||
-          viewHasMoreSavedSemantic}
-        {@const viewPaginationError =
-          !viewSliceHydrated
+          viewHasMoreSavedSemantic)}
+        {const viewPaginationError =
+          $derived(!viewSliceHydrated
             ? ""
             : view === "discover"
               ? discoverLoadError
@@ -15850,9 +15922,9 @@
                 ? decisionsLoadError
                 : view === "saved" && activeSavedSemanticKey !== ""
                   ? savedSemanticError
-                  : ""}
-        {@const viewEmptyRefillLoading =
-          viewSliceHydrated &&
+                  : "")}
+        {const viewEmptyRefillLoading =
+          $derived(viewSliceHydrated &&
           viewVisibleBooks.length === 0 &&
           ((view === "discover" &&
             !digestVisible &&
@@ -15866,9 +15938,9 @@
               (decisionsLoading ||
                 (decisionsHasMore &&
                   hasUncommittedBookStatusOverrides &&
-                  !decisionsLoadError))))}
-        {@const viewInitialLoading =
-          viewSliceHydrated &&
+                  !decisionsLoadError)))))}
+        {const viewInitialLoading =
+          $derived(viewSliceHydrated &&
           ((view === "discover" &&
             hasActiveDiscoverFilter &&
             (filteredDiscoverPending ||
@@ -15888,9 +15960,9 @@
                   savedSemanticLoadedKey !== activeSavedSemanticKey) ||
                 (savedSemanticLoadedKey !== activeSavedSemanticKey &&
                   !savedSemanticError))) ||
-            viewEmptyRefillLoading)}
-        {@const viewEmptyError =
-          !viewSliceHydrated
+            viewEmptyRefillLoading))}
+        {const viewEmptyError =
+          $derived(!viewSliceHydrated
             ? ""
             : view === "discover"
               ? discoverLoadError
@@ -15898,15 +15970,15 @@
                 ? decisionsLoadError
                 : view === "saved" && activeSavedSemanticKey !== ""
                   ? savedSemanticError
-                  : ""}
-        {@const viewShowDiscoverFooter =
-          !digestVisible && viewHasMoreDiscoverBooks && !viewEmptyRefillLoading}
-        {@const viewShowDecisionFooter =
-          viewHasMoreDecisions && !viewEmptyRefillLoading}
-        {@const viewShowSavedSemanticFooter =
-          viewHasMoreSavedSemantic && !viewEmptyRefillLoading}
-        {@const totalDecisionBooks = unfilteredDecisionBooks.length}
-        {@const recommendationStatusMessage = formatRecommendationStatus({
+                  : "")}
+        {const viewShowDiscoverFooter =
+          $derived(!digestVisible && viewHasMoreDiscoverBooks && !viewEmptyRefillLoading)}
+        {const viewShowDecisionFooter =
+          $derived(viewHasMoreDecisions && !viewEmptyRefillLoading)}
+        {const viewShowSavedSemanticFooter =
+          $derived(viewHasMoreSavedSemantic && !viewEmptyRefillLoading)}
+        {const totalDecisionBooks = $derived(unfilteredDecisionBooks.length)}
+        {const recommendationStatusMessage = $derived(formatRecommendationStatus({
           view,
           visibleCount: viewVisibleBooks.length,
           matchedCount: viewBooks.length,
@@ -15925,7 +15997,7 @@
           importedDnfCount: filteredImportedDnfItems.length,
           importedDnfLoading,
           importedDnfError: Boolean(importedDnfError),
-        })}
+        }))}
         {#snippet searchBox()}
               <div class="input flex min-h-11 w-full min-w-0 items-center gap-1 px-0! py-0! sm:min-w-44 sm:flex-1">
                 <label class="flex min-h-11 min-w-0 flex-1 cursor-text items-center gap-2 self-stretch pl-3 pr-2">
@@ -15940,7 +16012,7 @@
                 </label>
                 {#if viewSearch}<button type="button" class="btn-icon btn-icon-sm mr-1 min-h-8 min-w-8 shrink-0 preset-tonal-surface" aria-label="Clear book search" onclick={() => setSearchForView(view, "")}><X size={15} /></button>{/if}
                 {#if (view === "discover" && !digestVisible) || view === "saved"}
-                  {@const isSemanticSearch = searchModeForView(view) === "semantic"}
+                  {const isSemanticSearch = $derived(searchModeForView(view) === "semantic")}
                   <button
                     type="button"
                     data-semantic-search-toggle
@@ -16138,7 +16210,7 @@
         {/snippet}
         {#snippet originFilters()}
               {#if (view === "discover" && !digestVisible) || view === "saved"}
-                {@const viewTranslatedOnly = view === "saved" ? savedTranslatedOnly : discoverTranslatedOnly}
+                {const viewTranslatedOnly = $derived(view === "saved" ? savedTranslatedOnly : discoverTranslatedOnly)}
                 <button
                   type="button"
                   data-translated-only-filter
@@ -16213,18 +16285,18 @@
         {/snippet}
         {#snippet settingFilters()}
               {#if (view === "discover" && !digestVisible) || view === "saved"}
-                {@const activeSettingPlace =
-                  view === "saved" ? savedSettingPlace : discoverSettingPlace}
-                {@const activeSettingPeriod =
-                  view === "saved" ? savedSettingPeriod : discoverSettingPeriod}
-                {@const settingPlaceOptions =
-                  view === "saved"
+                {const activeSettingPlace =
+                  $derived(view === "saved" ? savedSettingPlace : discoverSettingPlace)}
+                {const activeSettingPeriod =
+                  $derived(view === "saved" ? savedSettingPeriod : discoverSettingPeriod)}
+                {const settingPlaceOptions =
+                  $derived(view === "saved"
                     ? savedSettingPlaceOptions
-                    : discoverSettingPlaceOptions}
-                {@const settingPeriodOptions =
-                  view === "saved"
+                    : discoverSettingPlaceOptions)}
+                {const settingPeriodOptions =
+                  $derived(view === "saved"
                     ? savedSettingPeriodOptions
-                    : discoverSettingPeriodOptions}
+                    : discoverSettingPeriodOptions)}
                 {#if settingPlaceOptions.length > 0 || activeSettingPlace.trim() !== ""}
                   <div
                     role="group"
@@ -16236,9 +16308,9 @@
                   >
                     <span class="text-xs font-medium text-surface-700-300">Setting:</span>
                     {#each settingPlaceOptions as opt (opt.value)}
-                      {@const active =
-                        activeSettingPlace.trim().toLowerCase() ===
-                        opt.value.toLowerCase()}
+                      {const active =
+                        $derived(activeSettingPlace.trim().toLowerCase() ===
+                        opt.value.toLowerCase())}
                       <button
                         type="button"
                         data-setting-place-pill={opt.value}
@@ -16278,9 +16350,9 @@
                   >
                     <span class="text-xs font-medium text-surface-700-300">Era:</span>
                     {#each settingPeriodOptions as opt (opt.value)}
-                      {@const active =
-                        activeSettingPeriod.trim().toLowerCase() ===
-                        opt.value.toLowerCase()}
+                      {const active =
+                        $derived(activeSettingPeriod.trim().toLowerCase() ===
+                        opt.value.toLowerCase())}
                       <button
                         type="button"
                         data-setting-period-pill={opt.value}
@@ -16329,9 +16401,9 @@
           onChange: (next: MoodStrictness) => void,
           scope: "discover" | "shortlist",
         )}
-          {@const activeOption =
-            MOOD_STRICTNESS_OPTIONS.find((opt) => opt.value === value) ??
-            MOOD_STRICTNESS_OPTIONS[0]}
+          {const activeOption =
+            $derived(MOOD_STRICTNESS_OPTIONS.find((opt) => opt.value === value) ??
+            MOOD_STRICTNESS_OPTIONS[0])}
           <div
             data-mood-strictness-control={scope}
             class="flex flex-col gap-1 text-xs text-surface-700-300 sm:min-w-56"
@@ -16411,8 +16483,8 @@
                   <option value="release_asc">Soonest release</option>
                   <option value="contrast">Outside your comfort zone</option>
                 </LabeledSelect>
-                {@const activeDiscoverMoodPaceCount =
-                  discoverMoods.length + (discoverPace !== "" ? 1 : 0)}
+                {const activeDiscoverMoodPaceCount =
+                  $derived(discoverMoods.length + (discoverPace !== "" ? 1 : 0))}
                 <details
                   data-discover-mood-pace-disclosure
                   class="w-full rounded-container bg-surface-50-950/60 px-3 py-1.5"
@@ -16463,7 +16535,7 @@
                     >
                       <span class="text-xs font-medium text-surface-700-300">Moods:</span>
                       {#each MOOD_OPTIONS as opt (opt.value)}
-                        {@const active = discoverMoods.includes(opt.value)}
+                        {const active = $derived(discoverMoods.includes(opt.value))}
                         <button
                           type="button"
                           data-discover-mood-pill={opt.value}
@@ -16491,7 +16563,7 @@
           </div>
         {/snippet}
         {#snippet panelToggle(panel: ShortlistPanel, Icon: typeof Printer, label: string)}
-          {@const open = shortlistPanel === panel}
+          {const open = $derived(shortlistPanel === panel)}
           <button
             type="button"
             data-shortlist-panel-toggle={panel}
@@ -16686,7 +16758,7 @@
                     <p class="mb-2 text-xs font-medium text-surface-700-300">{group.label}</p>
                     <div class="flex flex-wrap gap-2">
                       {#each group.filters.filter(({ id }) => shortlistFilterAvailable(id)) as filter (filter.id)}
-                        {@const shown = shortlistFilterShown(filter.id)}
+                        {const shown = $derived(shortlistFilterShown(filter.id))}
                         <button
                           type="button"
                           data-shortlist-filter-option={filter.id}
@@ -17030,7 +17102,7 @@
                   >
                     <span class="text-xs font-medium text-surface-800-200">Moods:</span>
                     {#each MOOD_OPTIONS as opt (opt.value)}
-                      {@const active = savedMoods.includes(opt.value)}
+                      {const active = $derived(savedMoods.includes(opt.value))}
                       <button
                         type="button"
                         data-shortlist-mood-pill={opt.value}
@@ -17094,8 +17166,8 @@
                           Any missing ({shortlistCompletenessSummary.incompleteCount})
                         </button>
                         {#each MISSING_METADATA_FIELD_OPTIONS as opt (opt.field)}
-                          {@const active = savedMissingMetadata === opt.field}
-                          {@const count = shortlistCompletenessSummary.counts[opt.field]}
+                          {const active = $derived(savedMissingMetadata === opt.field)}
+                          {const count = $derived(shortlistCompletenessSummary.counts[opt.field])}
                           <button
                             type="button"
                             data-shortlist-missing-pill={opt.field}
@@ -17184,7 +17256,7 @@
             style:grid-template-rows={discoverPanel.current + "fr"}
             style:opacity={discoverPanel.current}
           >
-            <div class="min-h-0 min-w-0" class:overflow-hidden={discoverPanel.current < 1}>
+            <div class={["min-h-0 min-w-0", { "overflow-hidden": discoverPanel.current < 1 }]}>
               <div class="mb-5 rounded-container p-4 sm:p-5 bg-surface-50-950/60">
                 {@render searchControls()}
               </div>
@@ -17306,8 +17378,8 @@
           </div>
         {/if}
         {#if view === "discover" && !digestVisible && discoverGenre && isGenreMuted(discoverGenre, mutedGenreKeys)}
-          {@const activeMutedGenreKey = canonicalGenreKey(discoverGenre)}
-          {@const activeMutedGenreEntry = (workspaceProfile.muted_genres ?? []).find((entry) => entry.key === activeMutedGenreKey)}
+          {const activeMutedGenreKey = $derived(canonicalGenreKey(discoverGenre))}
+          {const activeMutedGenreEntry = $derived((workspaceProfile.muted_genres ?? []).find((entry) => entry.key === activeMutedGenreKey))}
           <InlineAlert
             tone="warning"
             class="mb-6 flex flex-wrap items-center justify-between gap-3"
@@ -17319,10 +17391,10 @@
               <form
                 method="POST"
                 action="?/unmuteGenre"
-                use:enhance={setPending(
+                {@attach enhance(setPending(
                   `unmute-genre-notice-${activeMutedGenreKey}`,
                   optimisticUnmuteGenre(activeMutedGenreKey),
-                )}
+                ))}
               >
                 <ProfileField profileId={data.user?.profile_id} view={activeView} />
                 <input type="hidden" name="key" value={activeMutedGenreKey} />
@@ -17411,17 +17483,17 @@
           </div>
         {/if}
         {#if view === "discover" && !digestVisible && hasActiveDiscoverSimilar}
-          {@const similarTitle = discoverSimilarAnchor?.title?.trim() || ""}
-          {@const similarAuthor = discoverSimilarAnchor?.author?.trim() || ""}
-          {@const isListAnchor = discoverSimilarAnchor?.entity_type === "list"}
-          {@const listSeedCount =
-            isListAnchor && typeof discoverSimilarAnchor?.seed_count === "number"
+          {const similarTitle = $derived(discoverSimilarAnchor?.title?.trim() || "")}
+          {const similarAuthor = $derived(discoverSimilarAnchor?.author?.trim() || "")}
+          {const isListAnchor = $derived(discoverSimilarAnchor?.entity_type === "list")}
+          {const listSeedCount =
+            $derived(isListAnchor && typeof discoverSimilarAnchor?.seed_count === "number"
               ? discoverSimilarAnchor.seed_count
-              : null}
-          {@const listTotalSeedCount =
-            isListAnchor && typeof discoverSimilarAnchor?.total_seed_count === "number"
+              : null)}
+          {const listTotalSeedCount =
+            $derived(isListAnchor && typeof discoverSimilarAnchor?.total_seed_count === "number"
               ? discoverSimilarAnchor.total_seed_count
-              : null}
+              : null)}
           <div
             data-active-similar-strip
             class="mb-6 flex flex-wrap items-center gap-x-3 gap-y-1 px-1 text-sm text-surface-700-300 sm:px-0"
@@ -17450,7 +17522,7 @@
           </div>
         {/if}
         {#if ((view === "discover" && !digestVisible && discoverSearchMode === "semantic" && discoverSearch.trim() !== "" && discoverSemanticSearch?.status === "fallback") || (view === "saved" && savedSearchMode === "semantic" && savedSearch.trim() !== "" && savedSemanticMeta?.status === "fallback"))}
-          {@const activeSemanticFallback = view === "saved" ? savedSemanticMeta : discoverSemanticSearch}
+          {const activeSemanticFallback = $derived(view === "saved" ? savedSemanticMeta : discoverSemanticSearch)}
           <div
             data-semantic-search-notice
             class="mb-6 flex flex-wrap items-center gap-x-3 gap-y-1 px-1 text-sm text-surface-700-300 sm:px-0"
@@ -17565,7 +17637,7 @@
             <div class="flex flex-wrap gap-2 sm:shrink-0">
               <button bind:this={digestSelectAllButtonEl} type="button" class="btn btn-sm btn-reflow min-h-10 preset-tonal-secondary" onclick={() => selectVisibleDigestBooks(viewVisibleBooks)}>Select all visible</button>
               {#if selectedDigestCount > 0}
-                <form method="POST" action="?/shortlistBulk" use:enhance={setPendingDigestBulk()}>
+                <form method="POST" action="?/shortlistBulk" {@attach enhance(setPendingDigestBulk())}>
                   <ProfileField profileId={data.user?.profile_id} view={activeView} />
                   {#each selectedDigestEntries as entry (entry.id)}<input type="hidden" name="ids" value={entry.id} />{#if entry.runId}<input type="hidden" name="run_ids" value={`${entry.id}:${entry.runId}`} />{/if}{/each}
                   <button type="submit" class="btn btn-sm btn-reflow min-h-10 preset-filled-secondary-500" aria-disabled={isPending("shortlist-bulk")} aria-busy={isPending("shortlist-bulk")}>
@@ -17624,11 +17696,11 @@
           </div>
         {/if}
         {#if view === "saved" && spotlightBook}
-          {@const spotlightRelease = formatRelease(spotlightBook.published_on, spotlightBook.published_kind)}
-          {@const spotlightIsUpcoming = isBookUpcomingRelease(spotlightBook.published_on, spotlightBook.published_kind, undefined, spotlightBook.first_publication_year)}
-          {@const spotlightPageCount = typeof spotlightBook.page_count === "number" && spotlightBook.page_count > 0 ? `${spotlightBook.page_count} pages` : null}
-          {@const spotlightWait = formatSavedWaitTime(spotlightBook.saved_at)}
-          {@const spotlightSynopsis = (spotlightBook.synopsis ?? "").trim()}
+          {const spotlightRelease = $derived(formatRelease(spotlightBook.published_on, spotlightBook.published_kind))}
+          {const spotlightIsUpcoming = $derived(isBookUpcomingRelease(spotlightBook.published_on, spotlightBook.published_kind, undefined, spotlightBook.first_publication_year))}
+          {const spotlightPageCount = $derived(typeof spotlightBook.page_count === "number" && spotlightBook.page_count > 0 ? `${spotlightBook.page_count} pages` : null)}
+          {const spotlightWait = $derived(formatSavedWaitTime(spotlightBook.saved_at))}
+          {const spotlightSynopsis = $derived((spotlightBook.synopsis ?? "").trim())}
           <section
             aria-label="Spotlight pick"
             data-shortlist-spotlight
@@ -17743,18 +17815,18 @@
             </div>
           </section>
         {/if}
-        {@const showReleaseMonthGroups =
-          (view === "discover" &&
+        {const showReleaseMonthGroups =
+          $derived((view === "discover" &&
             !digestVisible &&
             discoverReleaseStatus === "upcoming" &&
             discoverSort === "release_asc") ||
           (view === "saved" &&
             savedReleaseStatus === "upcoming" &&
-            shortlistSort === "release_asc")}
-        {@const releaseMonthGroups = showReleaseMonthGroups
+            shortlistSort === "release_asc"))}
+        {const releaseMonthGroups = $derived(showReleaseMonthGroups
           ? groupBooksByReleaseMonth(viewVisibleBooks)
-          : []}
-        {@const releaseMonthHeaderByBookId = showReleaseMonthGroups
+          : [])}
+        {const releaseMonthHeaderByBookId = $derived(showReleaseMonthGroups
           ? new Map(
               releaseMonthGroups.map((group, groupIndex) => [
                 group.books[0]?.id,
@@ -17766,28 +17838,28 @@
                 },
               ]),
             )
-          : null}
+          : null)}
         <section
           data-release-month-groups={showReleaseMonthGroups ? "" : undefined}
           class={`grid min-w-0 gap-3 sm:gap-4 lg:grid-cols-2`}
           aria-busy={viewUnhydratedLoading || (viewInitialLoading && viewVisibleBooks.length === 0) || undefined}
         >
           {#each viewVisibleBooks as book, index (book.id)}
-            {@const groupHeader = releaseMonthHeaderByBookId?.get(book.id)}
-            {@const releaseLabel = formatRelease(book.published_on, book.published_kind)}
-            {@const isUpcomingRelease = isBookUpcomingRelease(book.published_on, book.published_kind, undefined, book.first_publication_year)}
-            {@const pageCountLabel = (view === "discover" || view === "saved") && typeof book.page_count === "number" && book.page_count > 0 ? `${book.page_count} pages` : null}
-            {@const savedWaitLabel = view === "saved" ? formatSavedWaitTime(book.saved_at) : null}
-            {@const decisionLabel = book.series_held || book.status === "maybe_later" ? "Waiting" : book.status === "rejected" ? "Passed" : book.status === "dnf" ? "Did not finish" : "Read"}
-            {@const decisionVariant = book.series_held || book.status === "maybe_later" || book.status === "dnf" ? "preset-tonal-warning" : book.status === "rejected" ? "preset-tonal-error" : "preset-tonal-success"}
-            {@const isPastDecision = book.status === "maybe_later" || book.status === "rejected" || book.status === "dnf"}
-            {@const isContrastCard = view === "discover" && !digestVisible && discoverSort === "contrast" && book.status === "recommended"}
-            {@const contrastChips = isContrastCard ? extractContrastChips(book.explanation) : []}
-            {@const rationaleLabel = book.status === "rejected" ? "Why Bookward showed this" : book.status === "maybe_later" || book.status === "dnf" ? "Why Bookward suggested this" : isContrastCard ? "Why this stretches your taste" : "Why this might be for you"}
-            {@const synopsisText = (book.synopsis ?? "").trim()}
-            {@const matchScore = Math.round(Number(book.score))}
-            {@const isTopPick = view === "discover" && index === 0 && !digestVisible && discoverSort === "score" && !discoverRankedBySimilarity && viewVisibleBooks.length > 1 && book.status === "recommended"}
-            {@const topPickReasons = isTopPick ? ((book.explanation ?? []).length > 0 ? (book.explanation ?? []).slice(0, 3) : book.reason ? [book.reason] : []) : []}
+            {const groupHeader = $derived(releaseMonthHeaderByBookId?.get(book.id))}
+            {const releaseLabel = $derived(formatRelease(book.published_on, book.published_kind))}
+            {const isUpcomingRelease = $derived(isBookUpcomingRelease(book.published_on, book.published_kind, undefined, book.first_publication_year))}
+            {const pageCountLabel = $derived((view === "discover" || view === "saved") && typeof book.page_count === "number" && book.page_count > 0 ? `${book.page_count} pages` : null)}
+            {const savedWaitLabel = $derived(view === "saved" ? formatSavedWaitTime(book.saved_at) : null)}
+            {const decisionLabel = $derived(book.series_held || book.status === "maybe_later" ? "Waiting" : book.status === "rejected" ? "Passed" : book.status === "dnf" ? "Did not finish" : "Read")}
+            {const decisionVariant = $derived(book.series_held || book.status === "maybe_later" || book.status === "dnf" ? "preset-tonal-warning" : book.status === "rejected" ? "preset-tonal-error" : "preset-tonal-success")}
+            {const isPastDecision = $derived(book.status === "maybe_later" || book.status === "rejected" || book.status === "dnf")}
+            {const isContrastCard = $derived(view === "discover" && !digestVisible && discoverSort === "contrast" && book.status === "recommended")}
+            {const contrastChips = $derived(isContrastCard ? extractContrastChips(book.explanation) : [])}
+            {const rationaleLabel = $derived(book.status === "rejected" ? "Why Bookward showed this" : book.status === "maybe_later" || book.status === "dnf" ? "Why Bookward suggested this" : isContrastCard ? "Why this stretches your taste" : "Why this might be for you")}
+            {const synopsisText = $derived((book.synopsis ?? "").trim())}
+            {const matchScore = $derived(Math.round(Number(book.score)))}
+            {const isTopPick = $derived(view === "discover" && index === 0 && !digestVisible && discoverSort === "score" && !discoverRankedBySimilarity && viewVisibleBooks.length > 1 && book.status === "recommended")}
+            {const topPickReasons = $derived(isTopPick ? ((book.explanation ?? []).length > 0 ? (book.explanation ?? []).slice(0, 3) : book.reason ? [book.reason] : []) : [])}
             <div
               animate:flip={{ duration: motionDuration(360) }}
               class={showReleaseMonthGroups
@@ -17813,11 +17885,11 @@
               {/if}
                   <article
                     data-book-card={book.id}
-                    use:trackRecommendation={{
+                    {@attach fromAction(trackRecommendation, () => ({
                       candidateId: book.id,
                       runId: String(book.recommendation_run_id || "").trim(),
                       enabled: view === "discover" && book.status === "recommended",
-                    }}
+                    }))}
                     out:fade={{ duration: motionDuration(160) }}
                     class={`relative isolate card group grid h-full min-w-0 grid-cols-1 bg-surface-50-950/60 shadow-lg shadow-primary-500/5 transition duration-300 hover:-translate-y-1 hover:shadow-2xl hover:shadow-primary-500/10 overflow-hidden ${isTopPick ? "sm:grid-cols-[min(15rem,40%)_minmax(0,1fr)] lg:grid-cols-[min(19rem,40%)_minmax(0,1fr)]" : "sm:grid-cols-[10rem_minmax(0,1fr)]"} ${highlightedShortlistCardId === book.id ? "ring-2 ring-primary-500 ring-offset-2" : ""}`}
                   >
@@ -17861,7 +17933,7 @@
                     </span>
                   {/if}
                   {#if view === "decisions" && book.status === "dnf"}
-                    {@const dnfReasonLabel = formatDnfReasonLabel(book.dnf_reason)}
+                    {const dnfReasonLabel = $derived(formatDnfReasonLabel(book.dnf_reason))}
                     {#if dnfReasonLabel}
                       <span
                         data-dnf-reason-pill={book.dnf_reason}
@@ -17876,7 +17948,7 @@
                       >Revisit later</span>
                     {/if}
                   {/if}
-                  {#if book.status === "imported"}<span class="badge badge-sm preset-tonal-success">Added to Librarr</span>{/if}
+                  {#if view === "saved" && book.librarr_problem}<span class="badge badge-sm preset-tonal-warning" data-librarr-problem-badge>{librarrProblemLabel(book.librarr_problem)}</span>{:else if book.status === "imported"}<span class="badge badge-sm preset-tonal-success">Added to Librarr</span>{/if}
                   {#if isUpcomingRelease}<span class="badge badge-sm preset-tonal-primary" data-upcoming-badge>Upcoming</span>{/if}
                   {#if releaseLabel || pageCountLabel}<span class="inline-flex items-center gap-1.5">{#if releaseLabel}<span>{releaseLabel}</span>{/if}{#if releaseLabel && pageCountLabel}<span aria-hidden="true">•</span>{/if}{#if pageCountLabel}<span data-page-count>{pageCountLabel}</span>{/if}</span>{/if}
                   {#if book.series_continuation && book.series_context}<span
@@ -17890,7 +17962,7 @@
               {/snippet}
               {#snippet bookBadges()}
                   {@render bookStatus()}
-                  {#if book.series_label}{@const seriesSearchTerm = book.series_name?.trim() || book.series_label}<button
+                  {#if book.series_label}{const seriesSearchTerm = $derived(book.series_name?.trim() || book.series_label)}<button
                       type="button"
                       class="badge badge-sm preset-tonal-secondary focus-ring min-h-8 max-w-full cursor-pointer whitespace-normal px-2.5 text-left transition-colors hover:preset-filled-secondary-500"
                       data-series-badge
@@ -17898,11 +17970,11 @@
                       title={`Search for ${seriesSearchTerm}`}
                       onclick={() => leaveBookDetails(() => setSearchForView(view, seriesSearchTerm))}
                     >{book.series_label}</button>{/if}
-                  {#each book.genres.slice(0, 2) as genre (genre)}{@const genrePressed = viewGenre.trim().toLowerCase() === genre.trim().toLowerCase()}<ChipToggle pressed={genrePressed} label={genre} ariaLabel={`${genre} filter`} onToggle={(next) => leaveBookDetails(() => setGenreForView(view, next ? canonicalGenreForView(view, genre) : ""))} />{/each}
+                  {#each book.genres.slice(0, 2) as genre (genre)}{const genrePressed = $derived(viewGenre.trim().toLowerCase() === genre.trim().toLowerCase())}<ChipToggle pressed={genrePressed} label={genre} ariaLabel={`${genre} filter`} onToggle={(next) => leaveBookDetails(() => setGenreForView(view, next ? canonicalGenreForView(view, genre) : ""))} />{/each}
                   {#if savedWaitLabel && !(view === "saved" && shortlistSort === "custom")}<span data-saved-age class="text-xs text-surface-700-300" title={book.saved_at ?? undefined}>{savedWaitLabel}</span>{/if}
                   {#if typeof book.metadata_confidence === "number" && book.metadata_confidence < 0.65}<span class="badge badge-sm preset-tonal-warning" title="Sparse catalog details reduced this recommendation's score">Limited metadata</span>{/if}
                   {#if view === "discover" && !digestVisible && book.source_id != null && book.source_name && discoverSources.some((source) => source.id === book.source_id)}
-                    {@const sourcePressed = effectiveDiscoverSourceId === book.source_id}
+                    {const sourcePressed = $derived(effectiveDiscoverSourceId === book.source_id)}
                     <ChipToggle
                       pressed={sourcePressed}
                       label={book.source_name}
@@ -17924,7 +17996,7 @@
               {/snippet}
               {#snippet bookAuthor()}
                   {#if book.author}
-                    {@const bookAuthorFollowed = isAuthorFollowed(book.author, followedAuthorKeys)}
+                    {const bookAuthorFollowed = $derived(isAuthorFollowed(book.author, followedAuthorKeys))}
                     <div class="flex min-w-0 flex-wrap items-center gap-2 text-base text-surface-700-300">
                       <button
                         type="button"
@@ -17946,25 +18018,19 @@
               {/snippet}
               {#snippet bookFacts()}
                   {#if book.narrator || book.translator}
-                    <div class="mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-surface-700-300" data-book-contributor-credits={book.id}>
-                      {#if book.narrator}
-                        <button
-                          type="button"
-                          data-narrator-search
-                          class="focus-ring inline-flex min-h-7 cursor-pointer items-center gap-1 rounded-sm text-left transition-colors hover:text-primary-700-300"
-                          aria-label={`Search books narrated by ${book.narrator}`}
-                          onclick={() => leaveBookDetails(() => setSearchForView(view, book.narrator ?? ""))}
-                        >Narrated by {book.narrator}</button>
-                      {/if}
-                      {#if book.translator}
-                        <button
-                          type="button"
-                          data-translator-search
-                          class="focus-ring inline-flex min-h-7 cursor-pointer items-center gap-1 rounded-sm text-left transition-colors hover:text-primary-700-300"
-                          aria-label={`Search books translated by ${book.translator}`}
-                          onclick={() => leaveBookDetails(() => setSearchForView(view, book.translator ?? ""))}
-                        >Translated by {book.translator}</button>
-                      {/if}
+                    <div class="mt-1 flex flex-wrap items-center gap-1.5 text-xs text-surface-700-300" data-book-contributor-credits={book.id}>
+                      {#each [["narrator", "Narrated by", book.narrator], ["translator", "Translated by", book.translator]] as const as [role, label, credit] (role)}
+                        {#each credit ? splitContributorCredit(credit) : [] as name (name)}
+                          <button
+                            type="button"
+                            data-contributor-chip={role}
+                            class="focus-ring inline-flex min-h-7 max-w-full cursor-pointer items-center gap-1 rounded-full border border-surface-300-700/60 bg-surface-500/10 px-2.5 py-0.5 text-left text-xs text-surface-800-200 transition-colors hover:border-primary-500/50 hover:text-primary-700-300"
+                            aria-label={`View ${role} profile for ${name}`}
+                            title={`View ${role} profile for ${name}`}
+                            onclick={(event) => openContributorProfile(role, name, event.currentTarget)}
+                          ><span class="text-reflow">{label} {name}</span></button>
+                        {/each}
+                      {/each}
                     </div>
                   {/if}
                   {#if book.original_language || book.country}
@@ -17980,20 +18046,20 @@
                     </div>
                   {/if}
                   {#if normalizeSettingFacets(book.setting_places).length > 0 || normalizeSettingFacets(book.setting_periods).length > 0}
-                    {@const bookSettingPlaces = normalizeSettingFacets(book.setting_places)}
-                    {@const bookSettingPeriods = normalizeSettingFacets(book.setting_periods)}
+                    {const bookSettingPlaces = $derived(normalizeSettingFacets(book.setting_places))}
+                    {const bookSettingPeriods = $derived(normalizeSettingFacets(book.setting_periods))}
                     <div
                       class="mt-1.5 flex flex-wrap items-center gap-1"
                       data-book-setting-facets={book.id}
                     >
                       {#each bookSettingPlaces as place (place)}
-                        {@const placeActive =
-                          (view === "saved"
+                        {const placeActive =
+                          $derived((view === "saved"
                             ? savedSettingPlace
                             : discoverSettingPlace
                           )
                             .trim()
-                            .toLowerCase() === place.toLowerCase()}
+                            .toLowerCase() === place.toLowerCase())}
                         {#if view === "discover" || view === "saved"}
                           <button
                             type="button"
@@ -18020,13 +18086,13 @@
                         {/if}
                       {/each}
                       {#each bookSettingPeriods as period (period)}
-                        {@const periodActive =
-                          (view === "saved"
+                        {const periodActive =
+                          $derived((view === "saved"
                             ? savedSettingPeriod
                             : discoverSettingPeriod
                           )
                             .trim()
-                            .toLowerCase() === period.toLowerCase()}
+                            .toLowerCase() === period.toLowerCase())}
                         {#if view === "discover" || view === "saved"}
                           <button
                             type="button"
@@ -18058,12 +18124,12 @@
               {/snippet}
               {#snippet bookMatchedMoodBadges()}
                 {#if view === "discover" || view === "saved"}
-                  {@const activeMoods = view === "saved" ? savedMoods : discoverMoods}
-                  {@const activePace = view === "saved" ? savedPace : discoverPace}
-                  {@const bookMoods = normalizeMoods(book.moods)}
-                  {@const bookPace = normalizePace(book.pace)}
-                  {@const matchedMoods = activeMoods.filter((m) => bookMoods.includes(m))}
-                  {@const matchedPace = activePace !== "" && bookPace === activePace}
+                  {const activeMoods = $derived(view === "saved" ? savedMoods : discoverMoods)}
+                  {const activePace = $derived(view === "saved" ? savedPace : discoverPace)}
+                  {const bookMoods = $derived(normalizeMoods(book.moods))}
+                  {const bookPace = $derived(normalizePace(book.pace))}
+                  {const matchedMoods = $derived(activeMoods.filter((m) => bookMoods.includes(m)))}
+                  {const matchedPace = $derived(activePace !== "" && bookPace === activePace)}
                   {#if matchedMoods.length > 0 || matchedPace}
                     <div
                       class="mt-1.5 flex flex-wrap items-center gap-1"
@@ -18091,8 +18157,8 @@
               {/snippet}
               {#snippet bookWarnings()}
                 {#if (view === "discover" || view === "saved")}
-                  {@const matchedWarnings = getBookMatchedContentWarnings(book)}
-                  {@const savedContentWarnings = normalizeContentWarningsNote(book.content_warnings)}
+                  {const matchedWarnings = $derived(getBookMatchedContentWarnings(book))}
+                  {const savedContentWarnings = $derived(normalizeContentWarningsNote(book.content_warnings))}
                   {#if matchedWarnings.length > 0 || savedContentWarnings}
                     <details
                       data-content-warning-badge={book.id}
@@ -18194,12 +18260,12 @@
               {/snippet}
               {#snippet bookNote()}
                 {#if book.status === "saved" || book.status === "imported" || book.status === "maybe_later" || book.status === "rejected" || book.status === "dnf"}
-                  {@const savedNote = book.note ?? ""}
-                  {@const noteEditorOpen = openBookNoteIds.has(book.id)}
-                  {@const noteDraft = Object.prototype.hasOwnProperty.call(bookNoteDrafts, book.id) ? bookNoteDrafts[book.id] : savedNote}
-                  {@const notePending = pendingBookNoteIds.has(book.id)}
-                  {@const noteError = bookNoteErrors[book.id]}
-                  {@const noteUnchanged = normalizeCandidateNote(noteDraft) === savedNote}
+                  {const savedNote = $derived(book.note ?? "")}
+                  {const noteEditorOpen = $derived(openBookNoteIds.has(book.id))}
+                  {const noteDraft = $derived(Object.prototype.hasOwnProperty.call(bookNoteDrafts, book.id) ? bookNoteDrafts[book.id] : savedNote)}
+                  {const notePending = $derived(pendingBookNoteIds.has(book.id))}
+                  {const noteError = $derived(bookNoteErrors[book.id])}
+                  {const noteUnchanged = $derived(normalizeCandidateNote(noteDraft) === savedNote)}
                   {#if noteEditorOpen}
                     <form
                       novalidate
@@ -18319,7 +18385,7 @@
                     action="?/decide"
                     data-dnf-reason-form={book.id}
                     class="mt-2 space-y-2.5 rounded-container bg-surface-500/10 p-3"
-                    use:enhance={setPending(`dnf-${book.id}`, optimisticDecision)}
+                    {@attach enhance(setPending(`dnf-${book.id}`, optimisticDecision))}
                   >
                     <ProfileField profileId={data.user?.profile_id} view={activeView} />
                     <input type="hidden" name="id" value={book.id} />
@@ -18369,8 +18435,8 @@
                 {/if}
               {/snippet}
               {#snippet snoozeButton()}
-                {@const snoozeLabel = snoozeLengthLabel(snoozeMonths)}
-                <form method="POST" action="?/decide" use:enhance={setPending(`later-${book.id}`, optimisticDecision)}>
+                {const snoozeLabel = $derived(snoozeLengthLabel(snoozeMonths))}
+                <form method="POST" action="?/decide" {@attach enhance(setPending(`later-${book.id}`, optimisticDecision))}>
                   <ProfileField profileId={data.user?.profile_id} view={activeView} />
                   <input type="hidden" name="id" value={book.id} />
                   <input type="hidden" name="status" value="maybe_later" />
@@ -18409,9 +18475,9 @@
                   </div>
                 {/if}
               {#if view === "saved" && shortlistSort === "custom"}
-                {@const globalShortlistPos = globalShortlistPositionById.get(book.id) ?? index + 1}
-                {@const totalShortlistPositions = allShortlistCustomOrder.length}
-                {@const positionInputValue = book.id in shortlistPositionDrafts ? shortlistPositionDrafts[book.id] : `#${globalShortlistPos}`}
+                {const globalShortlistPos = $derived(globalShortlistPositionById.get(book.id) ?? index + 1)}
+                {const totalShortlistPositions = $derived(allShortlistCustomOrder.length)}
+                {const positionInputValue = $derived(book.id in shortlistPositionDrafts ? shortlistPositionDrafts[book.id] : `#${globalShortlistPos}`)}
                 <div
                   data-shortlist-reorder-bar={book.id}
                   class="flex flex-wrap items-center justify-between gap-2 border-b border-surface-300-700/60 pb-2.5"
@@ -18553,6 +18619,9 @@
                   </ul>
                 {/if}
                 <div class="@container mt-auto">
+                {#if view === "saved" && book.librarr_problem?.reason}
+                  <p class="text-reflow mb-2 line-clamp-2 text-xs text-surface-700-300" data-librarr-problem-reason>{book.librarr_problem.reason}</p>
+                {/if}
                 <div class="flex flex-wrap items-center gap-1.5">
                   {#if view === "saved"}
                     <button
@@ -18565,20 +18634,20 @@
                       onclick={() => openMarkRead(book)}
                     >{#if markReadChunkLoadingBookId === book.id}<RefreshCw size={15} class="animate-spin" />{:else}<Check size={15} class="hidden @min-[19.75rem]:block" />{/if} Mark Read</button>
                     {#if librarrConnected}
-                      <button in:fly={{ y: 8, duration: motionDuration(180) }} type="button" data-card-action="librarr" class="btn btn-sm btn-reflow min-h-10 preset-tonal-secondary" aria-label={`Find: ${book.title} by ${book.author}`} aria-busy={librarrChunkLoadingBookId === book.id || undefined} onclick={() => openLibrarrSearch(book)}>{#if librarrChunkLoadingBookId === book.id}<RefreshCw size={15} class="animate-spin" />{:else}<Search size={15} class="hidden @min-[19.75rem]:block" />{/if} Find</button>
+                      <button in:fly={{ y: 8, duration: motionDuration(180) }} type="button" data-card-action="librarr" class="btn btn-sm btn-reflow min-h-10 preset-tonal-secondary" aria-label={`${book.librarr_problem ? "Search again" : "Find"}: ${book.title} by ${book.author}`} aria-busy={librarrChunkLoadingBookId === book.id || undefined} onclick={() => openLibrarrSearch(book)}>{#if librarrChunkLoadingBookId === book.id}<RefreshCw size={15} class="animate-spin" />{:else}<Search size={15} class="hidden @min-[19.75rem]:block" />{/if} {book.librarr_problem ? "Search again" : "Find"}</button>
                     {/if}
                     {@render snoozeButton()}
-                    <form in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(3, 20) }} method="POST" action="?/decide" use:enhance={setPending(`restore-${book.id}`, optimisticDecision)}>
+                    <form in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(3, 20) }} method="POST" action="?/decide" {@attach enhance(setPending(`restore-${book.id}`, optimisticDecision))}>
                       <ProfileField profileId={data.user?.profile_id} view={activeView} />
                       <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="recommended" /><button type="submit" data-card-action="restore" class="btn btn-sm min-h-10 preset-tonal-surface" aria-label={`Remove ${book.title} from your shortlist`} aria-busy={isPending(`restore-${book.id}`)}>Remove</button>
                     </form>
                   {:else if book.status === "recommended"}
                     {#if librarrConnected}<button in:fly={{ y: 8, duration: motionDuration(180) }} type="button" data-card-action="librarr" class="btn btn-sm btn-reflow min-h-10 preset-filled-secondary-500" aria-label={`Find: ${book.title} by ${book.author}`} aria-busy={librarrChunkLoadingBookId === book.id || undefined} onclick={() => openLibrarrSearch(book)}>{#if librarrChunkLoadingBookId === book.id}<RefreshCw size={15} class="animate-spin" />{:else}<Search size={15} class="hidden @min-[19.75rem]:block" />{/if} Find</button>{/if}
-                    <form in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(1, 20) }} method="POST" action="?/decide" use:enhance={setPending(`save-${book.id}`, optimisticDecision)}>
+                    <form in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(1, 20) }} method="POST" action="?/decide" {@attach enhance(setPending(`save-${book.id}`, optimisticDecision))}>
                       <ProfileField profileId={data.user?.profile_id} view={activeView} />
                       <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="saved" />{#if view === "discover" && book.recommendation_run_id}<input type="hidden" name="run_id" value={book.recommendation_run_id} />{/if}<button type="submit" data-card-action="save" class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500" aria-label={`Shortlist: ${book.title} by ${book.author}`} aria-busy={isPending(`save-${book.id}`)}>{#if isPending(`save-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<Bookmark size={15} class="hidden @min-[19.75rem]:block" />{/if} Shortlist</button>
                     </form>
-                    <form in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(2, 20) }} method="POST" action="?/decide" use:enhance={setPending(`pass-${book.id}`, optimisticDecision)}>
+                    <form in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(2, 20) }} method="POST" action="?/decide" {@attach enhance(setPending(`pass-${book.id}`, optimisticDecision))}>
                       <ProfileField profileId={data.user?.profile_id} view={activeView} />
                       <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="rejected" />{#if view === "discover" && book.recommendation_run_id}<input type="hidden" name="run_id" value={book.recommendation_run_id} />{/if}<button type="submit" data-card-action="pass" class="btn btn-icon btn-sm min-h-10 min-w-10 preset-tonal-surface" aria-label={`Pass on ${book.title}`} title="Pass" aria-busy={isPending(`pass-${book.id}`)}>{#if isPending(`pass-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<ThumbsDown size={16} />{/if}</button>
                     </form>
@@ -18607,7 +18676,7 @@
                         {/if}
                       {/snippet}
                       {#snippet children({ close, panelId })}
-                        <div use:positionReadMenu={{ open: openReadMenuId === book.id, panelId }}>
+                        <div {@attach fromAction(positionReadMenu, () => ({ open: openReadMenuId === book.id, panelId }))}>
                           <p class="text-reflow text-sm font-semibold text-surface-950-50">Already read this?</p>
                           <button
                             type="button"
@@ -18633,10 +18702,10 @@
                               action="?/decide"
                               data-dnf-reason-form={book.id}
                               class="mt-2 space-y-2.5 rounded-container bg-surface-500/10 p-2.5"
-                              use:enhance={setPending(`dnf-${book.id}`, (formData) => {
+                              {@attach enhance(setPending(`dnf-${book.id}`, (formData) => {
                                 close(true);
                                 return optimisticDecision(formData);
-                              })}
+                              }))}
                             >
                               <ProfileField profileId={data.user?.profile_id} view={activeView} />
                               <input type="hidden" name="id" value={book.id} />
@@ -18689,10 +18758,10 @@
                                 <form
                                   method="POST"
                                   action="?/muteSeries"
-                                  use:enhance={setPending(
+                                  {@attach enhance(setPending(
                                     `mute-series-${book.id}`,
                                     optimisticMuteSeries(book.series_name, book.author, () => close(true)),
-                                  )}
+                                  ))}
                                 >
                                   <ProfileField profileId={data.user?.profile_id} view={activeView} />
                                   <input type="hidden" name="series" value={book.series_name} />
@@ -18707,14 +18776,14 @@
                                 </form>
                               {/if}
                               {#each book.genres.slice(0, 2) as genre (genre)}
-                                {@const genreKey = canonicalGenreKey(genre)}
+                                {const genreKey = $derived(canonicalGenreKey(genre))}
                                 <form
                                   method="POST"
                                   action="?/muteGenre"
-                                  use:enhance={setPending(
+                                  {@attach enhance(setPending(
                                     `mute-genre-${book.id}-${genreKey}`,
                                     optimisticMuteGenre(genre, () => close(true)),
-                                  )}
+                                  ))}
                                 >
                                   <ProfileField profileId={data.user?.profile_id} view={activeView} />
                                   <input type="hidden" name="genre" value={genre} />
@@ -18729,23 +18798,23 @@
                                 </form>
                               {/each}
                           {#if book.author.trim()}
-                            {@const primaryBookAuthor = extractPrimaryFollowedAuthor(book.author)}
-                            {@const cardAuthorFollowed = isAuthorFollowed(book.author, followedAuthorKeys)}
-                            {@const matchedCardFollowed = findMatchedFollowedAuthor(book.author, followedAuthors)}
-                            {@const unfollowTargetKey = matchedCardFollowed?.key ?? primaryBookAuthor?.key ?? book.author}
-                            {@const unfollowTargetName = matchedCardFollowed?.name ?? primaryBookAuthor?.name ?? book.author}
+                            {const primaryBookAuthor = $derived(extractPrimaryFollowedAuthor(book.author))}
+                            {const cardAuthorFollowed = $derived(isAuthorFollowed(book.author, followedAuthorKeys))}
+                            {const matchedCardFollowed = $derived(findMatchedFollowedAuthor(book.author, followedAuthors))}
+                            {const unfollowTargetKey = $derived(matchedCardFollowed?.key ?? primaryBookAuthor?.key ?? book.author)}
+                            {const unfollowTargetName = $derived(matchedCardFollowed?.name ?? primaryBookAuthor?.name ?? book.author)}
                             <div class="mt-3 space-y-2 border-t border-surface-200-800 pt-3">
                               {#if cardAuthorFollowed}
                                 <form
                                   method="POST"
                                   action="?/unfollowAuthor"
-                                  use:enhance={setPending(
+                                  {@attach enhance(setPending(
                                     `unfollow-author-${book.id}`,
                                     optimisticUnfollowAuthor(
                                       unfollowTargetKey,
                                       () => close(true),
                                     ),
-                                  )}
+                                  ))}
                                 >
                                   <ProfileField profileId={data.user?.profile_id} view={activeView} />
                                   <input type="hidden" name="key" value={unfollowTargetKey} />
@@ -18762,10 +18831,10 @@
                                 <form
                                   method="POST"
                                   action="?/followAuthor"
-                                  use:enhance={setPending(
+                                  {@attach enhance(setPending(
                                     `follow-author-${book.id}`,
                                     optimisticFollowAuthor(book.author, () => close(true)),
-                                  )}
+                                  ))}
                                 >
                                   <ProfileField profileId={data.user?.profile_id} view={activeView} />
                                   <input type="hidden" name="author" value={book.author} />
@@ -18781,10 +18850,10 @@
                               <form
                                 method="POST"
                                 action="?/muteAuthor"
-                                use:enhance={setPending(
+                                {@attach enhance(setPending(
                                   `mute-author-${book.id}`,
                                   optimisticMuteAuthor(book, () => close(true)),
-                                )}
+                                ))}
                               >
                                 <ProfileField profileId={data.user?.profile_id} view={activeView} />
                                 <input type="hidden" name="author" value={book.author} />
@@ -18803,8 +18872,8 @@
                     </PopoverDialog>
                   {:else}
                     {#if book.series_held && book.series_name}
-                      {@const heldSeriesKey = book.held_series_key ?? canonicalSeriesKey(book.series_name)}
-                      <form method="POST" action="?/releaseSeriesHold" use:enhance={setPending(`release-series-${book.id}`)}>
+                      {const heldSeriesKey = $derived(book.held_series_key ?? canonicalSeriesKey(book.series_name))}
+                      <form method="POST" action="?/releaseSeriesHold" {@attach enhance(setPending(`release-series-${book.id}`))}>
                         <ProfileField profileId={data.user?.profile_id} view={activeView} />
                         <input type="hidden" name="key" value={heldSeriesKey} />
                         <input type="hidden" name="name" value={book.series_name} />
@@ -18818,10 +18887,10 @@
                         >{#if isPending(`release-series-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<ArrowRight size={15} />{/if} Wake now</button>
                       </form>
                     {:else if isPastDecision}
-                    {@const isTimedDeferral = book.status === "maybe_later" && Boolean(book.defer_until)}
-                    {@const returnsToShortlist = isTimedDeferral && (book.defer_return_status === "saved" || book.defer_return_status === "imported")}
+                    {const isTimedDeferral = $derived(book.status === "maybe_later" && Boolean(book.defer_until))}
+                    {const returnsToShortlist = $derived(isTimedDeferral && (book.defer_return_status === "saved" || book.defer_return_status === "imported"))}
                     {#if !returnsToShortlist}
-                    <form in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(1, 20) }} method="POST" action="?/decide" use:enhance={setPending(`save-${book.id}`, optimisticDecision)}>
+                    <form in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(1, 20) }} method="POST" action="?/decide" {@attach enhance(setPending(`save-${book.id}`, optimisticDecision))}>
                       <ProfileField profileId={data.user?.profile_id} view={activeView} />
                       <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="saved" />{#if view === "discover" && book.recommendation_run_id}<input type="hidden" name="run_id" value={book.recommendation_run_id} />{/if}<button type="submit" data-card-action="save" class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500" aria-label={`Shortlist: ${book.title} by ${book.author}`} aria-busy={isPending(`save-${book.id}`)}>{#if isPending(`save-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<Bookmark size={15} class="hidden @min-[19.75rem]:block" />{/if} Shortlist</button>
                     </form>
@@ -18835,7 +18904,7 @@
                       aria-busy={markReadChunkLoadingBookId === book.id || undefined}
                       onclick={() => openMarkRead(book)}
                     >{#if markReadChunkLoadingBookId === book.id}<RefreshCw size={15} class="animate-spin" />{:else}<Check size={15} class="hidden @min-[19.75rem]:block" />{/if} Mark Read</button>
-                    <form in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(2, 20) }} method="POST" action="?/decide" use:enhance={setPending(`restore-${book.id}`, optimisticDecision)}>
+                    <form in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(2, 20) }} method="POST" action="?/decide" {@attach enhance(setPending(`restore-${book.id}`, optimisticDecision))}>
                       <ProfileField profileId={data.user?.profile_id} view={activeView} />
                       <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="recommended" /><button type="submit" data-card-action="restore" class={`btn btn-sm btn-reflow min-h-10 ${isTimedDeferral ? "preset-filled-primary-500" : "preset-tonal-surface"}`} aria-label={isTimedDeferral ? `Wake ${book.title} now` : `Return to Discover: ${book.title}`} title={returnsToShortlist ? "Return to Shortlist now" : isBookRestorable(book) ? "Return to Discover" : disabledRestoreMessage(book)} disabled={!isBookRestorable(book)} aria-disabled={isPending(`restore-${book.id}`)} aria-busy={isPending(`restore-${book.id}`)}>{#if isPending(`restore-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<ArrowRight size={15} />{/if} {isTimedDeferral ? "Wake now" : "Return"}</button>
                     </form>
@@ -18854,13 +18923,13 @@
                 </div>
                 </div>
                 {#if openDeferBookId === book.id}
-                  {@const presets = deferralPresets(book.published_on)}
+                  {const presets = $derived(deferralPresets(book.published_on))}
                   <form
                     method="POST"
                     action="?/decide"
                     data-defer-picker={book.id}
                     class="mt-2 flex flex-col gap-2.5 rounded-container bg-surface-500/10 p-3"
-                    use:enhance={setPending(`later-${book.id}`, optimisticDecision)}
+                    {@attach enhance(setPending(`later-${book.id}`, optimisticDecision))}
                   >
                     <ProfileField profileId={data.user?.profile_id} view={activeView} />
                     <input type="hidden" name="id" value={book.id} />
@@ -18937,7 +19006,10 @@
                   </div>
                 {/if}
                 {#if detailsBookId === book.id && BookDetailsModalComponent}
-                  {@const BookDetailsModal = BookDetailsModalComponent}
+                  {const BookDetailsModal = $derived(BookDetailsModalComponent)}
+                  {const detailsOpenLibraryBadge = $derived(getOpenLibraryAvailabilityBadge(
+                    openLibraryAvailabilityByIsbn[resolveBookCanonicalIsbn(book)],
+                  ))}
                   <BookDetailsModal
                     bookId={book.id}
                     title={book.title}
@@ -18975,7 +19047,7 @@
                     ><Sparkles size={15} aria-hidden="true" /> Find similar</button>
                     {/if}
                     {#if view === "decisions" && (book.status === "maybe_later")}
-                    <form in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(2, 20) }} method="POST" action="?/decide" use:enhance={setPending(`pass-${book.id}`, optimisticDecision)}>
+                    <form in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(2, 20) }} method="POST" action="?/decide" {@attach enhance(setPending(`pass-${book.id}`, optimisticDecision))}>
                       <ProfileField profileId={data.user?.profile_id} view={activeView} />
                       <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="rejected" /><button type="submit" data-card-action="pass" class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface" aria-label={`Pass on ${book.title}`} aria-disabled={isPending(`pass-${book.id}`)} aria-busy={isPending(`pass-${book.id}`)}>{#if isPending(`pass-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<ThumbsDown size={15} />{/if} Pass</button>
                     </form>
@@ -18996,7 +19068,7 @@
                     {#if view === "saved"}
                     {#if librarrConnected}
                       {#if book.status === "saved"}
-                        <form in:fly={{ y: 8, duration: motionDuration(180) }} method="POST" action="?/importLibrar" onsubmit={() => setTimeout(closeBookDetails)} use:enhance={setPending(`import-${book.id}`, optimisticImport)}>
+                        <form in:fly={{ y: 8, duration: motionDuration(180) }} method="POST" action="?/importLibrar" onsubmit={() => setTimeout(closeBookDetails)} {@attach enhance(setPending(`import-${book.id}`, optimisticImport))}>
                           <ProfileField profileId={data.user?.profile_id} view={activeView} />
                           <input type="hidden" name="id" value={book.id} />{#if getBookAttributionRunId(book.id)}<input type="hidden" name="run_id" value={getBookAttributionRunId(book.id)} />{/if}<button type="submit" data-card-action="import" class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500" aria-label={`Add ${configuredLibrarrMediaType === "ebook" ? "ebook" : "audiobook"} to waitlist: ${book.title} by ${book.author}`} aria-disabled={isPending(`import-${book.id}`)} aria-busy={isPending(`import-${book.id}`)}>{#if isPending(`import-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<Library size={15} />{/if} Add {configuredLibrarrMediaType === "ebook" ? "ebook" : "audiobook"} to waitlist</button>
                         </form>
@@ -19015,6 +19087,20 @@
                       onSuccess={announceActionSuccess}
                       onError={announceActionError}
                     />
+                    {/if}
+                    {#if detailsOpenLibraryBadge}
+                      <a
+                        href={detailsOpenLibraryBadge.href}
+                        target="_blank"
+                        rel="noreferrer"
+                        data-openlibrary-availability-detail-link={detailsOpenLibraryBadge.status}
+                        class={`btn btn-sm btn-reflow min-h-10 no-underline ${
+                          detailsOpenLibraryBadge.status === "free_to_read"
+                            ? "preset-tonal-success"
+                            : "preset-tonal-secondary"
+                        }`}
+                        aria-label={`${detailsOpenLibraryBadge.label}: ${book.title}`}
+                      ><BookOpen size={15} aria-hidden="true" /> {detailsOpenLibraryBadge.label} <ExternalLink size={13} aria-hidden="true" /></a>
                     {/if}
                     <ExternalLookupControl
                       book={book}
@@ -19048,23 +19134,23 @@
                 {@render bookCoverPicker()}
                     </section>
                 {:else}
-                  {@const bookOwned = Boolean(book.owned)}
-                  {@const bookFormat = normalizeBookFormat(book.book_format) ?? ""}
-                  {@const bookMetaPending = pendingBookMetadataIds.has(book.id)}
-                  {@const bookMetaError = bookMetadataErrors[book.id] ?? ""}
-                  {@const showBookAudioDuration =
-                    bookFormat === "audiobook" || book.audio_minutes != null}
+                  {const bookOwned = $derived(Boolean(book.owned))}
+                  {const bookFormat = $derived(normalizeBookFormat(book.book_format) ?? "")}
+                  {const bookMetaPending = $derived(pendingBookMetadataIds.has(book.id))}
+                  {const bookMetaError = $derived(bookMetadataErrors[book.id] ?? "")}
+                  {const showBookAudioDuration =
+                    $derived(bookFormat === "audiobook" || book.audio_minutes != null)}
                     <section class="border-t border-surface-300-700/50 pt-4">
                       <h3 class="mb-3 text-sm font-semibold text-surface-950-50">Notes</h3>
                 <div class="flex flex-col gap-3">
                 {@render bookNote()}
                 {#if book.status === "saved" || book.status === "imported"}
-                  {@const savedCwNote = normalizeContentWarningsNote(book.content_warnings) ?? ""}
-                  {@const cwEditorOpen = openBookContentWarningsIds.has(book.id)}
-                  {@const cwDraft = Object.prototype.hasOwnProperty.call(bookContentWarningsDrafts, book.id) ? bookContentWarningsDrafts[book.id] : savedCwNote}
-                  {@const cwPending = pendingBookContentWarningsIds.has(book.id)}
-                  {@const cwError = bookContentWarningsErrors[book.id]}
-                  {@const cwUnchanged = (normalizeContentWarningsNote(cwDraft) ?? "") === savedCwNote}
+                  {const savedCwNote = $derived(normalizeContentWarningsNote(book.content_warnings) ?? "")}
+                  {const cwEditorOpen = $derived(openBookContentWarningsIds.has(book.id))}
+                  {const cwDraft = $derived(Object.prototype.hasOwnProperty.call(bookContentWarningsDrafts, book.id) ? bookContentWarningsDrafts[book.id] : savedCwNote)}
+                  {const cwPending = $derived(pendingBookContentWarningsIds.has(book.id))}
+                  {const cwError = $derived(bookContentWarningsErrors[book.id])}
+                  {const cwUnchanged = $derived((normalizeContentWarningsNote(cwDraft) ?? "") === savedCwNote)}
                   {#if cwEditorOpen}
                     <form
                       novalidate
@@ -19170,11 +19256,11 @@
                       <h3 class="mb-3 text-sm font-semibold text-surface-950-50">Tags and lists</h3>
                 <div class="flex flex-col gap-3">
                 {#if book.status === "saved" || book.status === "imported"}
-                  {@const bookTags = book.tags ?? []}
-                  {@const tagsEditorOpen = openBookTagsIds.has(book.id)}
-                  {@const tagInputValue = bookTagInputs[book.id] ?? ""}
-                  {@const tagsPending = pendingBookTagsIds.has(book.id)}
-                  {@const tagError = bookTagErrors[book.id]}
+                  {const bookTags = $derived(book.tags ?? [])}
+                  {const tagsEditorOpen = $derived(openBookTagsIds.has(book.id))}
+                  {const tagInputValue = $derived(bookTagInputs[book.id] ?? "")}
+                  {const tagsPending = $derived(pendingBookTagsIds.has(book.id))}
+                  {const tagError = $derived(bookTagErrors[book.id])}
                   <div
                     data-book-tags-section={book.id}
                     class="min-w-0"
@@ -19748,7 +19834,7 @@
                         <Compass size={15} /> Manage sources
                       </button>
                       {#if !isPreparingDiscover}
-                        <form method="POST" action="?/runSync" use:enhance={setPending("sync")}>
+                        <form method="POST" action="?/runSync" {@attach enhance(setPending("sync"))}>
                           <ProfileField profileId={data.user?.profile_id} view={activeView} />
                           <button type="submit" class="btn btn-reflow min-h-11 preset-tonal-surface" aria-disabled={isPending("sync")} aria-busy={isPending("sync")}>
                             {#if isPending("sync")}<RefreshCw size={15} class="animate-spin" />{:else}<RefreshCw size={15} />{/if} Scan feeds
@@ -19761,7 +19847,7 @@
                       <Compass size={15} /> View sources
                     </button>
                   {:else}
-                    <form method="POST" action="?/runSync" use:enhance={setPending("sync")}>
+                    <form method="POST" action="?/runSync" {@attach enhance(setPending("sync"))}>
                       <ProfileField profileId={data.user?.profile_id} view={activeView} />
                       <button type="submit" class="btn btn-reflow preset-filled-primary-500" aria-disabled={isPending("sync")} aria-busy={isPending("sync")}>
                         {#if isPending("sync")}<RefreshCw size={15} class="animate-spin" />{:else}<RefreshCw size={15} />{/if} Refresh recommendations
@@ -19874,7 +19960,7 @@
               </div>
               <ul class="card divide-y divide-surface-200-800 border border-surface-300-700/60 preset-filled-surface-50-950 overflow-hidden">
                 {#each filteredImportedDnfItems as shelfItem (shelfItem.id)}
-                  {@const trackerLabel = shelfItem.source_label || formatReadingSourceProvider(shelfItem.source)}
+                  {const trackerLabel = $derived(shelfItem.source_label || formatReadingSourceProvider(shelfItem.source))}
                   <li
                     data-imported-dnf-item={shelfItem.id}
                     class="flex flex-wrap items-center justify-between gap-3 px-5 py-4"
@@ -19893,7 +19979,7 @@
           {/if}
         {/if}
         {:else if ReadingHistoryPanelComponent}
-          {@const ReadingHistoryPanel = ReadingHistoryPanelComponent}
+          {const ReadingHistoryPanel = $derived(ReadingHistoryPanelComponent)}
           {#if authorModalChunkError && authorModalChunkErrorTarget}
             <div class="mb-4 flex flex-wrap items-center justify-between gap-2" data-author-modal-chunk-error>
               <InlineAlert message={authorModalChunkError} />
@@ -19941,6 +20027,7 @@
               })}
             onOpenSeriesInView={openStartedSeriesInView}
             onOpenAuthorModal={openAuthorBacklistModal}
+            onOpenContributorModal={openContributorProfile}
             mutedSeries={workspaceProfile.muted_series ?? []}
             readingGoals={workspaceProfile.reading_goals ?? {}}
             readingChallenges={workspaceReadingChallenges}
@@ -20088,7 +20175,7 @@
             out:fade={{ duration: motionDuration(420) }}
           >
             {#if ResolvedSourcesView}
-              {@const SourcesView = ResolvedSourcesView}
+              {const SourcesView = $derived(ResolvedSourcesView)}
               <SourcesView
                 {data}
                 sources={workspaceSources}
@@ -20159,7 +20246,7 @@
             out:fade={{ duration: motionDuration(420) }}
           >
             {#if ResolvedSettingsView}
-              {@const SettingsView = ResolvedSettingsView}
+              {const SettingsView = $derived(ResolvedSettingsView)}
               <SettingsView
                 {data}
                 profile={workspaceProfile}
@@ -20256,7 +20343,7 @@
     class="sticky inset-x-0 bottom-0 z-40 mt-auto flex flex-wrap bg-surface-50-950/70 text-surface-950-50 backdrop-blur-xl pb-[env(safe-area-inset-bottom)] md:hidden"
     aria-label="Mobile navigation"
   >
-    {#each navItems as item}{@const Icon = item.icon}<button
+    {#each navItems as item}{const Icon = $derived(item.icon)}<button
         type="button"
         class={`relative flex min-h-16 flex-1 flex-col items-center justify-center gap-1 px-1 py-1.5 text-xs disabled:pointer-events-none disabled:opacity-45 sm:px-1.5 ${activeView === item.id ? "font-semibold text-secondary-700-300" : "text-surface-800-200"}`}
         aria-current={activeView === item.id ? "page" : undefined}
@@ -20274,9 +20361,10 @@
       >{/each}
   </nav>
   {#if authorModalTarget && AuthorBacklistModalComponent}
-    {@const AuthorBacklistModal = AuthorBacklistModalComponent}
+    {const AuthorBacklistModal = $derived(AuthorBacklistModalComponent)}
     <AuthorBacklistModal
       open={Boolean(authorModalTarget)}
+      role={authorModalTarget.role}
       author={authorModalTarget.author}
       authorKey={authorModalTarget.key ?? null}
       opener={authorModalOpener}
@@ -20295,23 +20383,24 @@
       {optimisticDecision}
       onFilterCurrentTab={
         activeView === "discover" || activeView === "saved" || activeView === "decisions"
-          ? (authorName) => {
-              if (
-                activeView === "discover" ||
-                activeView === "saved" ||
-                activeView === "decisions"
-              ) {
-                setSearchForView(activeView, authorName);
-              }
-            }
+          ? (authorName) =>
+              leaveProfile(() => {
+                if (
+                  activeView === "discover" ||
+                  activeView === "saved" ||
+                  activeView === "decisions"
+                ) {
+                  setSearchForView(activeView, authorName);
+                }
+              })
           : undefined
       }
-      onFilterInView={filterAuthorInView}
+      onFilterInView={(target, name) => leaveProfile(() => filterAuthorInView(target, name))}
       onClose={closeAuthorBacklistModal}
     />
   {/if}
   {#if markReadBook && MarkReadModalComponent}
-    {@const MarkReadModal = MarkReadModalComponent}
+    {const MarkReadModal = $derived(MarkReadModalComponent)}
     <MarkReadModal
       book={markReadBook}
       initialHistorical={markReadInitialHistorical}
@@ -20337,7 +20426,7 @@
     />
   {/if}
   {#if librarrSearchOpen && LibrarrModalComponent}
-    {@const LibrarrModal = LibrarrModalComponent}
+    {const LibrarrModal = $derived(LibrarrModalComponent)}
     <LibrarrModal
       open={librarrSearchOpen}
       book={librarrSearchBook}
@@ -20369,7 +20458,7 @@
     />
   {/if}
   {#if removeReadItem && RemoveReadModalComponent}
-    {@const RemoveReadModal = RemoveReadModalComponent}
+    {const RemoveReadModal = $derived(RemoveReadModalComponent)}
     <RemoveReadModal
       item={removeReadItem}
       surface={removeReadSurface}

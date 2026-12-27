@@ -1325,7 +1325,7 @@
 </script>
 
 {#snippet sourceRow(source: PageSource, index: number)}
-  {@const sourceHeadingId = `source-heading-${source.id}`}
+  {const sourceHeadingId = $derived(`source-heading-${source.id}`)}
   <article
     aria-labelledby={sourceHeadingId}
     in:fly={{
@@ -1371,7 +1371,7 @@
             method="POST"
             action="?/switchSourceLifecycle"
             aria-labelledby={`source-lifecycle-btn-${source.id} ${sourceHeadingId}`}
-            use:enhance={setPending(`source-lifecycle-${source.id}`)}
+            {@attach enhance(setPending(`source-lifecycle-${source.id}`))}
           >
             <ProfileField profileId={data.user?.profile_id} view={activeView} />
             <input type="hidden" name="id" value={source.id} />
@@ -1418,7 +1418,7 @@
                 method="POST"
                 action="?/editSource"
                 aria-labelledby={`edit-source-summary-${source.id} ${sourceHeadingId}`}
-                use:enhance={enhanceSourceEdit(source.id)}
+                {@attach enhance(enhanceSourceEdit(source.id))}
               >
                 <ProfileField profileId={data.user?.profile_id} view={activeView} />
                 <input type="hidden" name="id" value={source.id} />
@@ -1480,10 +1480,10 @@
             </details>
           {/if}
           {#if source.kind === "pasted"}
-            {@const appendDraft = sourceAppendDraftValue(source.id)}
-            {@const appendLineCount = countNonEmptyLines(appendDraft)}
-            {@const appendPreview = formState?.pastedSourcePreview?.sourceId === source.id ? formState.pastedSourcePreview : null}
-            {@const appendResult = formState?.pastedSourceAppend?.id === source.id ? formState.pastedSourceAppend : null}
+            {const appendDraft = $derived(sourceAppendDraftValue(source.id))}
+            {const appendLineCount = $derived(countNonEmptyLines(appendDraft))}
+            {const appendPreview = $derived(formState?.pastedSourcePreview?.sourceId === source.id ? formState.pastedSourcePreview : null)}
+            {const appendResult = $derived(formState?.pastedSourceAppend?.id === source.id ? formState.pastedSourceAppend : null)}
             <details
               class="w-full max-w-full"
               open={openSourceAppendIds.has(source.id) ||
@@ -1510,7 +1510,7 @@
                 method="POST"
                 action="?/appendPastedSource"
                 aria-labelledby={`append-source-summary-${source.id} ${sourceHeadingId}`}
-                use:enhance={setPending(`append-pasted-${source.id}`)}
+                {@attach enhance(setPending(`append-pasted-${source.id}`))}
               >
                 <ProfileField profileId={data.user?.profile_id} view={activeView} />
                 <input type="hidden" name="id" value={source.id} />
@@ -1654,7 +1654,7 @@
                 method="POST"
                 action="?/configureSourceFilters"
                 aria-labelledby={`source-filters-summary-${source.id} ${sourceHeadingId}`}
-                use:enhance={setPending(`source-filters-${source.id}`, trackSourceFilterDraft(source))}
+                {@attach enhance(setPending(`source-filters-${source.id}`, trackSourceFilterDraft(source)))}
               >
                 <ProfileField profileId={data.user?.profile_id} view={activeView} />
                 <input type="hidden" name="id" value={source.id} />
@@ -1776,7 +1776,7 @@
           method="POST"
           action="?/refreshSource"
           aria-labelledby={`refresh-source-btn-${source.id}`}
-          use:enhance={setPending(`refresh-source-${source.id}`)}
+          {@attach enhance(setPending(`refresh-source-${source.id}`))}
         >
           <ProfileField profileId={data.user?.profile_id} view={activeView} />
           <input type="hidden" name="id" value={source.id} />
@@ -1801,7 +1801,7 @@
         method="POST"
         action="?/toggleSource"
         aria-labelledby={`toggle-source-switch-${source.id}`}
-        use:enhance={setPending(`toggle-source-${source.id}`, optimisticSourceToggle)}
+        {@attach enhance(setPending(`toggle-source-${source.id}`, optimisticSourceToggle))}
       >
         <ProfileField profileId={data.user?.profile_id} view={activeView} />
         <input type="hidden" name="id" value={source.id} />
@@ -1830,7 +1830,7 @@
     </div>
     <div class="ml-auto flex min-w-0 max-w-full flex-wrap items-center gap-2">
       {#if defaultSourceEnabled && profile.default_source_id != null}
-        {@const defaultSourceId = profile.default_source_id}
+        {const defaultSourceId = $derived(profile.default_source_id)}
         <a
           href={`/?source=${defaultSourceId}`}
           data-browse-source={defaultSourceId}
@@ -1846,7 +1846,7 @@
         method="POST"
         action="?/toggleDefault"
         aria-labelledby="toggle-default-source-switch"
-        use:enhance={setPending("toggle-default", () => optimisticDefaultToggle())}
+        {@attach enhance(setPending("toggle-default", () => optimisticDefaultToggle()))}
       >
         <ProfileField profileId={data.user?.profile_id} view={activeView} />
         <SwitchControl
@@ -1879,7 +1879,7 @@
         method="POST"
         action="?/runSync"
         aria-labelledby="sources-view-heading"
-        use:enhance={setPending("sync")}
+        {@attach enhance(setPending("sync"))}
       >
         <ProfileField profileId={data.user?.profile_id} view={activeView} />
         <button
@@ -2041,7 +2041,7 @@
                       method="POST"
                       action="?/pasteSource"
                       aria-labelledby="sources-paste-heading"
-                      use:enhance={setPending("paste-source")}
+                      {@attach enhance(setPending("paste-source"))}
                     >
                     <ProfileField profileId={data.user?.profile_id} view={activeView} />
                     <label class="block text-sm font-medium text-surface-800-200">
@@ -2074,7 +2074,7 @@
                       ></textarea>
                     </label>
                     {#if formState?.pastedSourcePreview && formState.pastedSourcePreview.sourceId == null}
-                      {@const pastePreview = formState.pastedSourcePreview}
+                      {const pastePreview = $derived(formState.pastedSourcePreview)}
                       <div
                         transition:slide={{ duration: motionDuration(180) }}
                         class="space-y-3 text-xs leading-5"
@@ -2128,7 +2128,7 @@
                       </div>
                     {/if}
                     {#if formState?.pastedSourceImport}
-                      {@const pasteImport = formState.pastedSourceImport}
+                      {const pasteImport = $derived(formState.pastedSourceImport)}
                       <div
                         transition:slide={{ duration: motionDuration(180) }}
                         class={`space-y-2 border-l-2 p-3 text-xs leading-5 ${(pasteImport.skipped ?? 0) > 0 ? "border-warning-500 preset-tonal-warning" : "border-success-500 preset-tonal-success"}`}
@@ -2209,7 +2209,7 @@
                         This preview runs on your server.
                       </p>
                     </div>
-                    <form method="POST" action="?/previewRatingPicks" use:enhance={setPending("ratings-preview")}>
+                    <form method="POST" action="?/previewRatingPicks" {@attach enhance(setPending("ratings-preview"))}>
                       <ProfileField profileId={data.user?.profile_id} view={activeView} />
                       <button
                         type="submit"
@@ -2239,14 +2239,14 @@
                       </div>
                     {/if}
                     {#if ratingPicks?.length}
-                      {@const selectionSummary = `${selectedRatingBooks.length} of ${ratingPicks.length} selected`}
+                      {const selectionSummary = $derived(`${selectedRatingBooks.length} of ${ratingPicks.length} selected`)}
                       <StatusRegion message={selectionSummary} paused={activeView !== "sources"} />
                       <form
                         class="space-y-4"
                         method="POST"
                         action="?/pasteSource"
                         aria-label="Import suggestions"
-                        use:enhance={setPending("paste-source")}
+                        {@attach enhance(setPending("paste-source"))}
                       >
                         <ProfileField profileId={data.user?.profile_id} view={activeView} />
                         <input type="hidden" name="fromRatings" value="1" />
@@ -2364,7 +2364,7 @@
                       action="?/searchBook"
                       aria-labelledby="sources-check-book-heading"
                       novalidate
-                      use:enhance={handleBookSearchSubmit}
+                      {@attach enhance(handleBookSearchSubmit)}
                     >
                       <ProfileField profileId={data.user?.profile_id} view={activeView} />
                       <p id="check-book-guidance" class="text-xs text-surface-700-300">
@@ -2429,7 +2429,7 @@
                     </form>
 
                     {#if bookSearchResults.length > 0 || activeBookCheck}
-                      {@const check = activeBookCheck}
+                      {const check = $derived(activeBookCheck)}
                       <div
                         class={`grid min-w-0 gap-4 ${bookSearchResults.length > 0 && check ? "lg:grid-cols-[minmax(0,20rem)_minmax(0,1fr)] lg:items-start" : ""}`}
                       >
@@ -2440,22 +2440,22 @@
                             </p>
                             <ul class="space-y-2">
                               {#each bookSearchResults as match, idx (catalogMatchKey(match) + "-" + idx)}
-                                {@const matchKey = catalogMatchKey(match)}
-                                {@const matchPendingKey = `check-book-${matchKey}`}
-                                {@const isSelected =
-                                  Boolean(
+                                {const matchKey = $derived(catalogMatchKey(match))}
+                                {const matchPendingKey = $derived(`check-book-${matchKey}`)}
+                                {const isSelected =
+                                  $derived(Boolean(
                                     check &&
                                       ((match.candidate_id != null && check.candidate_id === match.candidate_id) ||
                                         (match.isbn13 && check.isbn13 === match.isbn13) ||
                                         (match.title.toLowerCase() === check.title.toLowerCase() &&
                                           match.author.toLowerCase() === check.author.toLowerCase())),
-                                  ) || selectedMatchKey === matchKey}
-                                {@const matchStatus = effectiveLibraryStatus(match.candidate_id, match.library_status)}
+                                  ) || selectedMatchKey === matchKey)}
+                                {const matchStatus = $derived(effectiveLibraryStatus(match.candidate_id, match.library_status))}
                                 <li>
                                   <form
                                     method="POST"
                                     action="?/checkBook"
-                                    use:enhance={handleSelectCatalogMatch(matchKey)}
+                                    {@attach enhance(handleSelectCatalogMatch(matchKey))}
                                   >
                                     <ProfileField profileId={data.user?.profile_id} view={activeView} />
                                     <input type="hidden" name="title" value={match.title} />
@@ -2521,11 +2521,11 @@
                         {/if}
 
                         {#if check}
-                          {@const detailStatus = effectiveLibraryStatus(check.candidate_id, check.library_status)}
-                          {@const isShortlisted = detailStatus === "saved" || detailStatus === "imported"}
-                          {@const isRead = detailStatus === "read"}
-                          {@const historyFilter = historyFilterForLibraryStatus(detailStatus)}
-                          {@const releaseDisplay = formatReleaseDisplay(check.release_date, check.date_kind)}
+                          {const detailStatus = $derived(effectiveLibraryStatus(check.candidate_id, check.library_status))}
+                          {const isShortlisted = $derived(detailStatus === "saved" || detailStatus === "imported")}
+                          {const isRead = $derived(detailStatus === "read")}
+                          {const historyFilter = $derived(historyFilterForLibraryStatus(detailStatus))}
+                          {const releaseDisplay = $derived(formatReleaseDisplay(check.release_date, check.date_kind))}
                           <article
                             transition:slide={{ duration: motionDuration(220) }}
                             aria-label={`Book details for ${check.title}`}
@@ -2625,10 +2625,10 @@
                                   <form
                                     method="POST"
                                     action="?/decide"
-                                    use:enhance={handleCheckedBookShortlist(
+                                    {@attach enhance(handleCheckedBookShortlist(
                                       check,
                                       isShortlisted ? "recommended" : "saved",
-                                    )}
+                                    ))}
                                   >
                                     <ProfileField profileId={data.user?.profile_id} view={activeView} />
                                     <input type="hidden" name="id" value={check.candidate_id} />
@@ -2669,7 +2669,7 @@
                                     <form
                                       method="POST"
                                       action="?/markRead"
-                                      use:enhance={setPending(`check-read-${check.candidate_id}`)}
+                                      {@attach enhance(setPending(`check-read-${check.candidate_id}`))}
                                     >
                                       <ProfileField profileId={data.user?.profile_id} view={activeView} />
                                       <input type="hidden" name="id" value={check.candidate_id} />
@@ -2763,7 +2763,7 @@
                       method="POST"
                       action="?/source"
                       aria-labelledby="sources-add-url-heading"
-                      use:enhance={setPending("source")}
+                      {@attach enhance(setPending("source"))}
                     >
                       <ProfileField profileId={data.user?.profile_id} view={activeView} />
                       <label class="block text-sm font-medium text-surface-800-200">
@@ -2864,7 +2864,7 @@
                       action="?/importOpml"
                       aria-labelledby="sources-opml-heading"
                       enctype="multipart/form-data"
-                      use:enhance={setPending("opml-import")}
+                      {@attach enhance(setPending("opml-import"))}
                     >
                       <ProfileField profileId={data.user?.profile_id} view={activeView} />
                       <label class="block min-w-0 text-sm font-medium text-surface-800-200">
@@ -2989,7 +2989,7 @@
           method="POST"
           action="?/configureSourceSchedule"
           aria-labelledby="sources-schedule-heading"
-          use:enhance={setPending("source-schedule", optimisticSourceSchedule)}
+          {@attach enhance(setPending("source-schedule", optimisticSourceSchedule))}
         >
           <ProfileField profileId={data.user?.profile_id} view={activeView} />
           <label class="min-w-0 flex-1 basis-[12rem] text-xs font-medium text-surface-700-300">
@@ -3039,7 +3039,7 @@
                     method="POST"
                     action="?/bulkToggleSources"
                     aria-labelledby="bulk-pause-shown-btn"
-                    use:enhance={handleBulkToggleEnhance}
+                    {@attach enhance(handleBulkToggleEnhance)}
                   >
                     <ProfileField profileId={data.user?.profile_id} view={activeView} />
                     <input type="hidden" name="enabled" value="0" />
@@ -3070,7 +3070,7 @@
                     method="POST"
                     action="?/bulkToggleSources"
                     aria-labelledby="bulk-resume-shown-btn"
-                    use:enhance={handleBulkToggleEnhance}
+                    {@attach enhance(handleBulkToggleEnhance)}
                   >
                     <ProfileField profileId={data.user?.profile_id} view={activeView} />
                     <input type="hidden" name="enabled" value="1" />

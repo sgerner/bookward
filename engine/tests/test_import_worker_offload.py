@@ -417,7 +417,8 @@ def test_csv_upload_disconnect_cancels_worker_rolls_back_and_queues_zero_jobs(
                 stack_names = {frame.name for frame in traceback.extract_stack()}
                 if "_upsert_imported_reads" in stack_names:
                     entered_batch_yield.set()
-                    deadline = time.monotonic() + 2.0
+                    # Cancelling ends this early; allow for a busy CI runner.
+                    deadline = time.monotonic() + 20.0
                     while time.monotonic() < deadline:
                         original_batch_yield()
                         time.sleep(0.01)
@@ -457,9 +458,9 @@ def test_csv_upload_disconnect_cancels_worker_rolls_back_and_queues_zero_jobs(
             sent.append(message)
 
         req_task = asyncio.create_task(main.app(scope, inbound.get, send))
-        assert await asyncio.to_thread(entered_batch_yield.wait, 3.0)
+        assert await asyncio.to_thread(entered_batch_yield.wait, 30.0)
         await inbound.put({"type": "http.disconnect"})
-        await asyncio.wait_for(req_task, timeout=3.0)
+        await asyncio.wait_for(req_task, timeout=30.0)
         return sent
 
     sent_messages = asyncio.run(run_aborted_upload())

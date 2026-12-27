@@ -2,6 +2,9 @@ import { describe, expect, it } from "vitest";
 import {
   checkLibrarrHostGuidance,
   formatLibrarrHandoffSummary,
+  librarrProblemLabel,
+  librarrProblemsFirst,
+  normalizeLibrarrProblem,
   normalizedLibrarrEndpointKey,
 } from "./librarr.js";
 import { librarrResultIdentity } from "./librarr-stream.js";
@@ -66,5 +69,41 @@ describe("Librarr endpoint normalization and host guidance", () => {
         "ebook",
       ),
     ).toBe("ebook:ed-epub-1");
+  });
+
+  it("labels delivery problems and moves them to the top without reordering the rest", () => {
+    const failed = normalizeLibrarrProblem({
+      status: "failed",
+      reason: " No mirror worked ",
+      media_type: "ebook",
+    });
+    expect(failed).toEqual({
+      status: "failed",
+      reason: "No mirror worked",
+      media_type: "ebook",
+    });
+    expect(normalizeLibrarrProblem({ status: "waiting" })).toBeNull();
+    expect(normalizeLibrarrProblem(null)).toBeNull();
+    expect(librarrProblemLabel(failed!)).toBe("Ebook download failed");
+    expect(
+      librarrProblemLabel({ status: "missing", reason: "", media_type: "audiobook" }),
+    ).toBe("Audiobook hasn't arrived");
+    expect(
+      librarrProblemsFirst([
+        { id: 1 },
+        { id: 2, librarr_problem: failed },
+        { id: 3, librarr_problem: null },
+        { id: 4, librarr_problem: failed },
+      ]).map((book) => book.id),
+    ).toEqual([2, 4, 1, 3]);
+    expect(
+      formatLibrarrHandoffSummary({
+        media_type: "ebook",
+        handoff_kind: "download",
+        result_identity: "ebook:1",
+        result_title: "A Book",
+        delivery_status: "failed",
+      }),
+    ).toBe("Ebook download failed");
   });
 });

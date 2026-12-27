@@ -343,6 +343,8 @@ type DigestSettings = {
   maximum_books: number;
   only_new: boolean;
   include_quote_resurface?: boolean;
+  include_deadlines?: boolean;
+  deadline_lookahead_days?: number;
   filter_preset_id?: string;
   filter_preset_name?: string | null;
   filter_preset_missing?: boolean;
@@ -944,6 +946,8 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
         maximum_books: 5,
         only_new: true,
         include_quote_resurface: false,
+        include_deadlines: false,
+        deadline_lookahead_days: 14,
         app_url: url.origin,
         discord_webhook_set: false,
         email_to: "",
@@ -6921,6 +6925,18 @@ export const actions: Actions = {
       .trim()
       .max(64)
       .safeParse(rawFilterPresetId === null ? "" : String(rawFilterPresetId));
+    const rawDeadlineLookaheadDays = data.get("deadlineLookaheadDays");
+    const deadlineLookaheadDays = z.coerce
+      .number()
+      .int()
+      .min(1)
+      .max(90)
+      .safeParse(
+        rawDeadlineLookaheadDays === null ||
+          String(rawDeadlineLookaheadDays).trim() === ""
+          ? 14
+          : rawDeadlineLookaheadDays,
+      );
     if (
       !day.success ||
       !time.success ||
@@ -6931,7 +6947,8 @@ export const actions: Actions = {
       !smtpPort.success ||
       !smtpSecurity.success ||
       !webhookFormat.success ||
-      !filterPresetId.success
+      !filterPresetId.success ||
+      !deadlineLookaheadDays.success
     )
       return fail(400, { message: "Choose valid digest timing and delivery settings." });
 
@@ -6954,6 +6971,8 @@ export const actions: Actions = {
       maximum_books: maximumBooks.data,
       only_new: data.get("onlyNew") === "on",
       include_quote_resurface: data.get("includeQuoteResurface") === "on",
+      include_deadlines: data.get("includeDeadlines") === "on",
+      deadline_lookahead_days: deadlineLookaheadDays.data,
       filter_preset_id: filterPresetId.data,
       app_url: appUrl.data,
       email_to: emailTo,

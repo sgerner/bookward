@@ -218,6 +218,9 @@ CALIBRE_DB_EPUB_SHELF_SOURCES_MIGRATION_VERSION = 94
 DATED_SNOOZE_MIGRATION_VERSION = 95
 LLM_PAIRWISE_CACHE_MIGRATION_VERSION = 96
 PREDICTION_POLICY_CACHE_MIGRATION_VERSION = 97
+LIBRARR_DELIVERY_MIGRATION_VERSION = 98
+OPENLIBRARY_AVAILABILITY_CACHE_MIGRATION_VERSION = 99
+CONTRIBUTOR_ENTITY_NOTES_MIGRATION_VERSION = 100
 CALIBRE_DB_EPUB_SHELF_SOURCES_MIGRATION_MARKER = (
     "-- DYNAMIC_CALIBRE_DB_EPUB_SHELF_SOURCES_V94"
 )
@@ -3575,6 +3578,55 @@ MIGRATIONS = [
         END;
         """,
     ),
+    (
+        LIBRARR_DELIVERY_MIGRATION_VERSION,
+        """
+        ALTER TABLE librarr_imports ADD COLUMN tracking_id TEXT NOT NULL DEFAULT '';
+        ALTER TABLE librarr_imports ADD COLUMN sent_at TEXT;
+        ALTER TABLE librarr_imports ADD COLUMN delivery_status TEXT NOT NULL DEFAULT '';
+        ALTER TABLE librarr_imports ADD COLUMN delivery_error TEXT;
+        CREATE INDEX IF NOT EXISTS idx_librarr_imports_unresolved_delivery
+            ON librarr_imports(sent_at)
+            WHERE delivery_status IN ('waiting','failed','missing');
+        """,
+    ),
+    (
+        OPENLIBRARY_AVAILABILITY_CACHE_MIGRATION_VERSION,
+        """
+        CREATE TABLE IF NOT EXISTS openlibrary_availability_cache (
+            isbn TEXT PRIMARY KEY,
+            status TEXT NOT NULL,
+            item_url TEXT NOT NULL DEFAULT '',
+            fetched_at TEXT NOT NULL,
+            expires_at TEXT NOT NULL
+        );
+        """,
+    ),
+    (
+        CONTRIBUTOR_ENTITY_NOTES_MIGRATION_VERSION,
+        """
+        CREATE TABLE entity_notes_v100 (
+            id INTEGER PRIMARY KEY,
+            entity_type TEXT NOT NULL CHECK (entity_type IN ('author', 'series', 'narrator', 'translator')),
+            entity_key TEXT NOT NULL,
+            display_name TEXT NOT NULL DEFAULT '',
+            note TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE(entity_type, entity_key)
+        );
+        INSERT INTO entity_notes_v100 (
+            id, entity_type, entity_key, display_name, note, created_at, updated_at
+        )
+        SELECT
+            id, entity_type, entity_key, display_name, note, created_at, updated_at
+        FROM entity_notes;
+        DROP TABLE entity_notes;
+        ALTER TABLE entity_notes_v100 RENAME TO entity_notes;
+        CREATE INDEX IF NOT EXISTS idx_entity_notes_type_key
+            ON entity_notes(entity_type, entity_key);
+        """,
+    ),
 ]
 
 # Digest settings are stored in the same encrypted key/value store as the
@@ -3596,6 +3648,8 @@ DIGEST_SETTING_DEFAULTS = {
     "digest_maximum_books": "5",
     "digest_only_new": "1",
     "digest_include_quote_resurface": "0",
+    "digest_include_deadlines": "0",
+    "digest_deadline_lookahead_days": "14",
     "digest_app_url": "http://localhost:5173",
     "digest_discord_webhook_url": "",
     "digest_email_to": "",
@@ -10294,6 +10348,7 @@ _LEGACY_PERSONAL_TABLES = (
     "association_runs",
     "association_requests",
     "association_cache",
+    "openlibrary_availability_cache",
     "read_metadata",
     "candidate_quality",
     "metadata_field_provenance",

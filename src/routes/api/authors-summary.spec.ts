@@ -58,6 +58,17 @@ describe("authors summary endpoint", () => {
     });
   });
 
+  it("passes a narrator or translator role through to the engine", async () => {
+    engineMock.mockResolvedValue({ role: "narrator" });
+    const url = new URL(
+      "http://localhost/api/authors/summary?role=narrator&author=Moira%20Quirk",
+    );
+    await authorSummaryRoute.GET({ url } as never);
+    expect(engineMock).toHaveBeenCalledWith(
+      "/api/authors/summary?author=Moira+Quirk&role=narrator",
+    );
+  });
+
   it("propagates engine error status codes", async () => {
     engineMock.mockRejectedValue(new EngineError("Engine unavailable", 503));
     const url = new URL("http://localhost/api/authors/summary?author=Tamsyn%20Muir");

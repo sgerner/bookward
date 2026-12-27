@@ -3,6 +3,7 @@
 import hashlib
 import itertools
 import json
+import math
 import re
 import threading
 import time
@@ -11,7 +12,7 @@ from collections import defaultdict
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import lru_cache
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlparse
 
 from .isbn import canonical_isbn, isbn_parts
@@ -28,23 +29,25 @@ _SERIES_WORD_NUMBER = (
     r"first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|"
     r"i{1,3}|iv|vi{0,3}|ix|x)"
 )
-_SERIES_NUMBER = rf"(?:\d+(?:\.\d+)?|{_SERIES_WORD_NUMBER})"
+_SERIES_NUMERIC_TOKEN = r"\d+(?:\.\d+)?(?:\s*[-–—]\s*\d+(?:\.\d+)?)?"
+_SERIES_UNIT = r"books?|vols?\.?|volumes?"
+_SERIES_NUMBER = rf"(?:{_SERIES_NUMERIC_TOKEN}|{_SERIES_WORD_NUMBER})"
 _AUDIO_SERIES = re.compile(
-    rf"^(?P<base>.+?)(?:\s*:\s*|\s+(?:-|–|—)\s+)(?P<series>[^:]+?),\s*(?P<unit>book|vol(?:ume)?\.?)\s+#?\s*(?P<num>{_SERIES_NUMBER})\s*$",
+    rf"^(?P<base>.+?)(?:\s*:\s*|\s+(?:-|–|—)\s+)(?P<series>[^:]+?),\s*(?P<unit>{_SERIES_UNIT})\s+#?\s*(?P<num>{_SERIES_NUMBER})\s*$",
     re.IGNORECASE,
 )
 _COLON_BOOK_OF_SERIES = re.compile(
-    rf"^(?P<base>.+?)(?:\s*:\s*|\s+(?:-|–|—)\s+)(?P<unit>book|vol(?:ume)?\.?)\s+#?\s*(?P<num>{_SERIES_NUMBER})\s+of\s+(?P<series>[^:()]+?)\s*$",
+    rf"^(?P<base>.+?)(?:\s*:\s*|\s+(?:-|–|—)\s+)(?P<unit>{_SERIES_UNIT})\s+#?\s*(?P<num>{_SERIES_NUMBER})\s+of\s+(?P<series>[^:()]+?)\s*$",
     re.IGNORECASE,
 )
 _PARENTHETICAL_SERIES = re.compile(
     rf"^(?P<base>.+?)\s*\(\s*(?:(?P<series>[^()]*?)(?:\s*[,;:\-–—]\s*|\s+))?"
-    rf"(?:#\s*(?P<hash_num>\d+(?:\.\d+)?)|\b(?P<unit>book|vol(?:ume)?\.?)\s+#?\s*(?P<unit_num>{_SERIES_NUMBER}))\s*\)\s*$",
+    rf"(?:#\s*(?P<hash_num>{_SERIES_NUMERIC_TOKEN})|\b(?P<unit>{_SERIES_UNIT})\s+#?\s*(?P<unit_num>{_SERIES_NUMBER}))\s*\)\s*$",
     re.IGNORECASE,
 )
 _BARE_TRAILING_VOLUME = re.compile(
     rf"^(?P<base>.+?)(?:\s*[,;:\-–—]\s*|\s+)"
-    rf"(?:#\s*(?P<hash_num>\d+(?:\.\d+)?)|\b(?P<unit>book|vol(?:ume)?\.?)\s+#?\s*(?P<unit_num>{_SERIES_NUMBER}))\s*$",
+    rf"(?:#\s*(?P<hash_num>{_SERIES_NUMERIC_TOKEN})|\b(?P<unit>{_SERIES_UNIT})\s+#?\s*(?P<unit_num>{_SERIES_NUMBER}))\s*$",
     re.IGNORECASE,
 )
 _TRAILING_PAREN = re.compile(r"^(.*?)\s*\(([^()]+)\)\s*$")
@@ -381,18 +384,95 @@ def _without_trailing_series_noun(text: str) -> str:
     return text
 
 
-def _normalize_series_number(raw: object) -> str | None:
-    text = unicodedata.normalize("NFKC", str(raw or "")).strip().casefold()
-    if not text:
-        return None
+SeriesVolumeRole = Literal["core", "novella", "omnibus"]
+MAX_SERIES_GAP_VOLUME = 100
+
+# Three digits at most, so a trailing year ("Book 3 - 1984") is not a range end.
+_SERIES_RANGE_RE = re.compile(r"^(\d{1,3}(?:\.\d+)?)\s*[-–—]\s*(\d{1,3}(?:\.\d+)?)$")
+
+
+def _normalize_single_series_number(text: str) -> str | None:
     if re.fullmatch(r"\d+", text):
         return str(int(text))
     if re.fullmatch(r"\d+\.\d+", text):
         integer_part, frac_part = text.split(".", 1)
         frac_trimmed = frac_part.rstrip("0")
         return str(int(integer_part)) if not frac_trimmed else f"{int(integer_part)}.{frac_trimmed}"
+    return None
+
+
+def _normalize_series_number(raw: object) -> str | None:
+    text = unicodedata.normalize("NFKC", str(raw or "")).strip().casefold()
+    if not text:
+        return None
+    single = _normalize_single_series_number(text)
+    if single is not None:
+        return single
+    range_match = _SERIES_RANGE_RE.fullmatch(text)
+    if range_match:
+        start_norm = _normalize_single_series_number(range_match.group(1))
+        end_norm = _normalize_single_series_number(range_match.group(2))
+        if start_norm is not None and end_norm is not None:
+            try:
+                if float(start_norm) < float(end_norm):
+                    return f"{start_norm}-{end_norm}"
+            except (TypeError, ValueError):
+                return None
+        return None
     word_key = canonical_part(text)
     return _SERIES_WORD_TO_NUMBER.get(word_key)
+
+
+def classify_series_volume(volume: object) -> SeriesVolumeRole | None:
+    """Classify a parsed series volume token as `core`, `novella`, or `omnibus`."""
+
+    normalized = _normalize_series_number(volume)
+    if not normalized:
+        return None
+    if "-" in normalized:
+        return "omnibus"
+    if "." in normalized:
+        return "novella"
+    try:
+        numeric = int(normalized)
+    except ValueError:
+        return None
+    return "core" if numeric > 0 else "novella"
+
+
+def expand_series_volume_core_numbers(
+    volume: object,
+    *,
+    max_volume: int = MAX_SERIES_GAP_VOLUME,
+) -> tuple[int, ...]:
+    """Expand a parsed volume token into the positive integer core volumes it covers."""
+
+    normalized = _normalize_series_number(volume)
+    if not normalized or max_volume < 1:
+        return ()
+    if "-" in normalized:
+        start_str, end_str = normalized.split("-", 1)
+        try:
+            start_val = float(start_str)
+            end_val = float(end_str)
+        except ValueError:
+            return ()
+        lower = max(1, math.ceil(start_val))
+        if lower > max_volume:
+            return ()
+        upper = min(math.floor(end_val), max_volume)
+        if lower > upper:
+            return ()
+        return tuple(range(lower, upper + 1))
+    if "." in normalized:
+        return ()
+    try:
+        numeric = int(normalized)
+    except ValueError:
+        return ()
+    if 1 <= numeric <= max_volume:
+        return (numeric,)
+    return ()
 
 
 def _base_title_cores(base_raw: str) -> set[str]:
@@ -468,6 +548,14 @@ def _strip_repeated_series_parenthetical(value: str) -> str:
     return value
 
 
+def _identity_volume(match: re.Match[str], raw: str) -> str | None:
+    """Return a single volume number; ranges and plural units stay in the title."""
+
+    volume = _normalize_series_number(raw)
+    unit = (match.group("unit") or "").strip().casefold().rstrip(".")
+    return None if volume and ("-" in volume or unit.endswith("s")) else volume
+
+
 def _strip_parenthetical_series(value: str) -> str:
     match = _PARENTHETICAL_SERIES.match(value)
     if not match:
@@ -475,7 +563,7 @@ def _strip_parenthetical_series(value: str) -> str:
     base_raw = (match.group("base") or "").strip()
     series_raw = (match.group("series") or "").strip()
     num_raw = match.group("hash_num") or match.group("unit_num") or ""
-    volume = _normalize_series_number(num_raw)
+    volume = _identity_volume(match, num_raw)
     if not base_raw or not volume:
         return value
     if volume != "1" and _series_matches_base_title(base_raw, series_raw):
@@ -489,7 +577,7 @@ def _strip_audio_series(value: str) -> str:
         return value
     base_raw = (match.group("base") or "").strip()
     series_raw = (match.group("series") or "").strip()
-    volume = _normalize_series_number(match.group("num"))
+    volume = _identity_volume(match, match.group("num"))
     if not base_raw or not volume:
         return value
     if volume != "1" and _series_matches_base_title(base_raw, series_raw):
@@ -502,7 +590,7 @@ def _strip_colon_book_of_series(value: str) -> str:
     if not match:
         return value
     base_raw = (match.group("base") or "").strip()
-    volume = _normalize_series_number(match.group("num"))
+    volume = _identity_volume(match, match.group("num"))
     series_raw = (match.group("series") or "").strip()
     if not base_raw or not canonical_part(series_raw) or not volume:
         return value
@@ -545,23 +633,28 @@ class SeriesTitleInfo:
     volume: str | None
     volume_unit: str
     base_matches_series: bool
+    volume_role: SeriesVolumeRole | None = None
 
 
-def extract_series_info(title: object) -> SeriesTitleInfo:
-    """Parse explicit series name and volume markers without guessing unnumbered order."""
+def extract_series_info(title: object, *, ranges: bool = False) -> SeriesTitleInfo:
+    """Parse explicit series name and volume markers without guessing unnumbered order.
+
+    ``ranges`` also accepts omnibus volumes such as ``#1-3``. Keep it off for
+    identity and matching: it would give a box set the identity of a single book.
+    """
 
     text = str(title or "")
     if len(text) <= 512:
-        return _cached_series_info(text)
-    return _extract_series_info(text)
+        return _cached_series_info(text, ranges)
+    return _extract_series_info(text, ranges)
 
 
 @lru_cache(maxsize=4096)
-def _cached_series_info(title: str) -> SeriesTitleInfo:
-    return _extract_series_info(title)
+def _cached_series_info(title: str, ranges: bool) -> SeriesTitleInfo:
+    return _extract_series_info(title, ranges)
 
 
-def _extract_series_info(title: str) -> SeriesTitleInfo:
+def _extract_series_info(title: str, ranges: bool) -> SeriesTitleInfo:
     cleaned = unicodedata.normalize("NFKC", title).strip()
     while cleaned:
         next_cleaned = _UNABRIDGED.sub("", cleaned).strip()
@@ -585,10 +678,13 @@ def _extract_series_info(title: str) -> SeriesTitleInfo:
         series_raw = (groups.get("series") or "").strip()
         num_raw = groups.get("hash_num") or groups.get("unit_num") or groups.get("num") or ""
         volume = _normalize_series_number(num_raw)
-        if not base_raw or not volume:
+        if not base_raw or not volume or ("-" in volume and not ranges):
             continue
         raw_unit = (groups.get("unit") or "#").strip().casefold().rstrip(".")
-        unit = "vol" if raw_unit.startswith("vol") else "book" if raw_unit == "book" else "#"
+        # A plural unit only introduces a range: "Best Books 2020" is a title.
+        if raw_unit in {"books", "vols", "volumes"} and "-" not in volume:
+            continue
+        unit = "vol" if raw_unit.startswith("vol") else "book" if raw_unit.startswith("book") else "#"
         series_clean = "" if canonical_part(series_raw) in _GENERIC_SERIES_PLACEHOLDERS else series_raw
         matches_base = _series_matches_base_title(base_raw, series_raw if kind != "bare" else "")
         return SeriesTitleInfo(
@@ -597,6 +693,7 @@ def _extract_series_info(title: str) -> SeriesTitleInfo:
             volume=volume,
             volume_unit=unit,
             base_matches_series=matches_base,
+            volume_role=classify_series_volume(volume),
         )
 
     paren_match = _TRAILING_PAREN.match(cleaned)
@@ -655,19 +752,21 @@ def format_series_name(raw_name: object) -> str:
 
 
 _SERIES_KEY_VOLUME_SUFFIX_RE = re.compile(
-    r"\s*(?:#\s*[0-9]+(?:\.[0-9]+)?|(?:book|vol\.?|volume|part)\s+[0-9ivxlcdm]+(?:\.[0-9]+)?)\s*$",
+    r"\s*(?:#\s*[0-9]+(?:\.[0-9]+)?(?:-[0-9]+(?:\.[0-9]+)?)?|"
+    r"(?:book|vol\.?|volume|part)\s+[0-9ivxlcdm]+(?:\.[0-9]+)?(?:-[0-9]+(?:\.[0-9]+)?)?|"
+    r"(?:books|vols\.?|volumes)\s+[0-9]+(?:\.[0-9]+)?-[0-9]+(?:\.[0-9]+)?)\s*$",
     re.IGNORECASE,
 )
 _GENERIC_VOLUME_ONLY_RE = re.compile(
-    r"^(?:book|vol\.?|volume|part)\s+[0-9ivxlcdm]+(?:\.[0-9]+)?$",
+    r"^(?:books?|vols?\.?|volumes?|part)\s+[0-9ivxlcdm]+(?:\.[0-9]+)?(?:-[0-9]+(?:\.[0-9]+)?)?$",
     re.IGNORECASE,
 )
 _LABEL_GENERIC_VOLUME_RE = re.compile(
-    r"^(?:Book|Vol\.)\s+([0-9ivxlcdm]+(?:\.[0-9]+)?)$",
+    r"^(?:Book|Vol\.)\s+([0-9ivxlcdm]+(?:\.[0-9]+)?(?:-[0-9]+(?:\.[0-9]+)?)?)$",
     re.IGNORECASE,
 )
 _LABEL_NAMED_VOLUME_RE = re.compile(
-    r"^(.+?)\s+#([0-9ivxlcdm]+(?:\.[0-9]+)?)$",
+    r"^(.+?)\s+#([0-9ivxlcdm]+(?:\.[0-9]+)?(?:-[0-9]+(?:\.[0-9]+)?)?)$",
     re.IGNORECASE,
 )
 
@@ -678,6 +777,7 @@ class DerivedSeriesMetadata:
     series_name: str | None
     series_volume: str | None
     is_standalone: bool
+    series_role: SeriesVolumeRole | None = None
 
 
 def derive_series_metadata_from_label(series_label: object) -> DerivedSeriesMetadata:
@@ -690,28 +790,34 @@ def derive_series_metadata_from_label(series_label: object) -> DerivedSeriesMeta
             series_name=None,
             series_volume=None,
             is_standalone=True,
+            series_role=None,
         )
     generic_match = _LABEL_GENERIC_VOLUME_RE.fullmatch(clean)
     if generic_match:
+        volume = generic_match.group(1)
         return DerivedSeriesMetadata(
             series_label=clean,
             series_name=None,
-            series_volume=generic_match.group(1),
+            series_volume=volume,
             is_standalone=False,
+            series_role=classify_series_volume(volume),
         )
     named_match = _LABEL_NAMED_VOLUME_RE.fullmatch(clean)
     if named_match:
+        volume = named_match.group(2)
         return DerivedSeriesMetadata(
             series_label=clean,
             series_name=named_match.group(1).strip() or None,
-            series_volume=named_match.group(2),
+            series_volume=volume,
             is_standalone=False,
+            series_role=classify_series_volume(volume),
         )
     return DerivedSeriesMetadata(
         series_label=clean,
         series_name=clean,
         series_volume=None,
         is_standalone=False,
+        series_role=None,
     )
 
 
@@ -720,12 +826,12 @@ def derive_series_metadata(title: object, raw_subjects: object = None) -> Derive
 
     from .subjects import extract_series_subjects
 
-    info = extract_series_info(title)
+    info = extract_series_info(title, ranges=True)
     tag_series_name = ""
     tag_volume: str | None = None
     for raw_tag in extract_series_subjects(raw_subjects, limit=2):
         tag_body = re.sub(r"^series\s*:\s*", "", raw_tag, flags=re.IGNORECASE).strip()
-        tag_info = extract_series_info(tag_body)
+        tag_info = extract_series_info(tag_body, ranges=True)
         if tag_info.volume and (tag_info.series_name or tag_info.base_title):
             tag_series_name = format_series_name(tag_info.series_name or tag_info.base_title)
             tag_volume = tag_info.volume
@@ -753,6 +859,7 @@ def derive_series_metadata(title: object, raw_subjects: object = None) -> Derive
         series_name=series_name,
         series_volume=series_volume,
         is_standalone=series_name is None and series_volume is None,
+        series_role=classify_series_volume(series_volume),
     )
 
 
@@ -793,11 +900,53 @@ def is_series_starter_volume(series_volume: object) -> bool:
     return value == 1.0
 
 
-def _series_volume_sort_key(volume: str) -> tuple[int, float, str]:
+def _series_volume_bounds(volume: str) -> tuple[float, float] | None:
+    normalized = _normalize_series_number(volume)
+    if not normalized:
+        return None
+    if "-" in normalized:
+        start_str, end_str = normalized.split("-", 1)
+        try:
+            return (float(start_str), float(end_str))
+        except (TypeError, ValueError):
+            return None
     try:
-        return (1, float(volume), volume)
+        numeric = float(normalized)
+        return (numeric, numeric)
     except (TypeError, ValueError):
-        return (0, 0.0, volume)
+        return None
+
+
+def _series_volume_sort_key(volume: str) -> tuple[int, float, str]:
+    bounds = _series_volume_bounds(volume)
+    if bounds is not None:
+        return (1, bounds[1], volume)
+    return (0, 0.0, volume)
+
+
+def _series_entry_volume_sort_key(volume: str | None) -> tuple[int, float, float, str]:
+    if not volume:
+        return (1, 0.0, 0.0, "")
+    bounds = _series_volume_bounds(volume)
+    if bounds is not None:
+        return (0, bounds[0], bounds[1], volume)
+    return (1, 0.0, 0.0, volume)
+
+
+def compute_missing_core_volumes(
+    volumes: Iterable[str],
+    *,
+    max_volume: int = MAX_SERIES_GAP_VOLUME,
+) -> tuple[str, ...]:
+    """Return sorted missing core volume numbers from 1 through the highest covered core volume."""
+
+    covered: set[int] = set()
+    for volume in volumes:
+        covered.update(expand_series_volume_core_numbers(volume, max_volume=max_volume))
+    if not covered:
+        return ()
+    highest = max(covered)
+    return tuple(str(num) for num in range(1, highest + 1) if num not in covered)
 
 
 @dataclass(frozen=True, slots=True)
@@ -811,6 +960,10 @@ class StartedSeriesEntry:
         if not self.volumes:
             return None
         return max(self.volumes, key=_series_volume_sort_key)
+
+    @property
+    def missing_volumes(self) -> tuple[str, ...]:
+        return compute_missing_core_volumes(self.volumes)
 
 
 def is_series_key_muted(
@@ -945,6 +1098,12 @@ class StartedSeriesIndex:
         if muted_series:
             return index.without_muted(muted_series)
         return index
+
+    def missing_volumes(self, series_key: str) -> tuple[str, ...]:
+        entry = self.entries.get(series_key)
+        if entry is None:
+            return ()
+        return entry.missing_volumes
 
     def match_candidate(
         self,

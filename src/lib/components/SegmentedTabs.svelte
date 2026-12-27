@@ -10,6 +10,7 @@
 </script>
 
 <script lang="ts" generics="Value extends string = string">
+	import { fromAction } from 'svelte/attachments';
 	import { rovingFocus } from '#lib/actions/roving-focus.js';
 
 	let {
@@ -118,7 +119,7 @@
 	aria-labelledby={resolvedLabelledBy}
 	aria-describedby={describedBy}
 	class={`segmented-tablist ${className}`.trim()}
-	use:rovingFocus={{
+	{@attach fromAction(rovingFocus, () => ({
 		columns: 1,
 		selectedIndex: enabledSelectedPos,
 		itemSelector: '[role="tab"]:not(:disabled)',
@@ -131,10 +132,10 @@
 					if (targetIndex !== undefined) activateIndex(targetIndex);
 				}
 			: undefined,
-	}}
+	}))}
 >
 	{#each tabs as tab, index (tab.value)}
-		{@const selected = selectedIndex === index}
+		{const selected = $derived(selectedIndex === index)}
 		<button
 			type="button"
 			role="tab"

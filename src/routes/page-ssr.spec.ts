@@ -648,7 +648,7 @@ describe("+page.svelte URL state & Read history initial render", () => {
       "utf8",
     );
 
-    expect(settingsSource).toContain('use:enhance={setPending("restore-backup")}');
+    expect(settingsSource).toContain('{@attach enhance(setPending("restore-backup"))}');
     expect(shouldResetReadingHistoryAfterAction("restore-backup", true)).toBe(true);
     expect(shouldResetReadingHistoryAfterAction("restore-backup", false)).toBe(true);
     expect(pageSource).toMatch(

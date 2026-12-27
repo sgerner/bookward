@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import csv
+import time
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -535,3 +536,438 @@ def test_quotes_import_endpoints_return_400_on_csv_errors(database) -> None:
         assert commit_body["source"] == "kindle_clippings"
         assert commit_body["imported"] == 2
         assert commit_body["updated_read_ids"] == sorted([piranesi_id, quoted_title_id])
+
+
+def _build_kobo_sqlite_bytes(
+    *,
+    books: list[tuple[str, str, str]],
+    chapters: list[tuple[str, str, str]],
+    bookmarks: list[tuple[str, str, str | None, str | None, float | None, str, str]],
+) -> bytes:
+    import sqlite3
+    import tempfile
+
+    with tempfile.TemporaryDirectory(prefix="test-kobo-src-") as tmp_dir:
+        db_path = Path(tmp_dir) / "KoboReader.sqlite"
+        con = sqlite3.connect(db_path)
+        try:
+            con.execute(
+                "CREATE TABLE content ("
+                "ContentID TEXT PRIMARY KEY, "
+                "Title TEXT, "
+                "Attribution TEXT, "
+                "BookTitle TEXT)"
+            )
+            con.execute(
+                "CREATE TABLE Bookmark ("
+                "BookmarkID TEXT PRIMARY KEY, "
+                "VolumeID TEXT, "
+                "ContentID TEXT, "
+                "Text TEXT, "
+                "Annotation TEXT, "
+                "ChapterProgress REAL, "
+                "DateCreated TEXT, "
+                "Hidden TEXT)"
+            )
+            for vol_id, title, author in books:
+                con.execute(
+                    "INSERT INTO content (ContentID, Title, Attribution, BookTitle) "
+                    "VALUES (?, ?, ?, ?)",
+                    (vol_id, title, author, title),
+                )
+            for chap_id, chap_title, book_title in chapters:
+                con.execute(
+                    "INSERT INTO content (ContentID, Title, Attribution, BookTitle) "
+                    "VALUES (?, ?, ?, ?)",
+                    (chap_id, chap_title, "", book_title),
+                )
+            for idx, (vol_id, content_id, text, annotation, progress, date_created, hidden) in enumerate(bookmarks, start=1):
+                con.execute(
+                    "INSERT INTO Bookmark "
+                    "(BookmarkID, VolumeID, ContentID, Text, Annotation, ChapterProgress, DateCreated, Hidden) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (f"bm-{idx}", vol_id, content_id, text, annotation, progress, date_created, hidden),
+                )
+            con.commit()
+        finally:
+            con.close()
+        return db_path.read_bytes()
+
+
+def test_kindle_action_tags_stitching_headings_tags_and_prose_preservation(database) -> None:
+    piranesi_id = _insert_read("Piranesi", "Susanna Clarke")
+
+    clippings = (
+        "Piranesi (Susanna Clarke)\r\n"
+        "- Your Highlight on Location 50-55 | Added on Friday, January 15, 2026 8:00:00 PM\r\n\r\n"
+        "Part I: The Vestibules\r\n"
+        "==========\r\n"
+        "Piranesi (Susanna Clarke)\r\n"
+        "- Your Note on Location 55 | Added on Friday, January 15, 2026 8:00:10 PM\r\n\r\n"
+        ".h1\r\n"
+        "==========\r\n"
+        "Piranesi (Susanna Clarke)\r\n"
+        "- Your Highlight on Location 70-75 | Added on Friday, January 15, 2026 8:01:00 PM\r\n\r\n"
+        "Chapter 2: The Tides\r\n"
+        "==========\r\n"
+        "Piranesi (Susanna Clarke)\r\n"
+        "- Your Note on Location 75 | Added on Friday, January 15, 2026 8:01:10 PM\r\n\r\n"
+        ".h2\r\n"
+        "==========\r\n"
+        "Piranesi (Susanna Clarke)\r\n"
+        "- Your Highlight on Location 100-110 | Added on Friday, January 15, 2026 8:05:00 PM\r\n\r\n"
+        "The Beauty of the House is immeasurable;\r\n"
+        "==========\r\n"
+        "Piranesi (Susanna Clarke)\r\n"
+        "- Your Note on Location 110 | Added on Friday, January 15, 2026 8:05:10 PM\r\n\r\n"
+        ".c1 .Wonder Opening cadence.\r\n"
+        "==========\r\n"
+        "Piranesi (Susanna Clarke)\r\n"
+        "- Your Highlight on page 24 | Location 120-125 | Added on Friday, January 15, 2026 8:06:00 PM\r\n\r\n"
+        "An intervening highlight with an explicit page number.\r\n"
+        "==========\r\n"
+        "Piranesi (Susanna Clarke)\r\n"
+        "- Your Note on page 24 | Location 125 | Added on Friday, January 15, 2026 8:06:10 PM\r\n\r\n"
+        "Dr. Ketterley appears here. See v1.2 notes...\r\n"
+        "==========\r\n"
+        "Piranesi (Susanna Clarke)\r\n"
+        "- Your Highlight on Location 130-140 | Added on Friday, January 15, 2026 8:07:00 PM\r\n\r\n"
+        "its Kindness infinite.\r\n"
+        "==========\r\n"
+        "Piranesi (Susanna Clarke)\r\n"
+        "- Your Note on Location 140 | Added on Friday, January 15, 2026 8:07:10 PM\r\n\r\n"
+        ".c2 .Craft Closing cadence.\r\n"
+        "==========\r\n"
+    ).encode("utf-8")
+
+    preview = preview_quote_import(clippings)
+    assert preview["source"] == "kindle_clippings"
+    assert preview["ready_to_import"] == 2
+    assert len(preview["items"]) == 2
+
+    stitched_item = preview["items"][0]
+    assert stitched_item["quote_text"] == "The Beauty of the House is immeasurable; its Kindness infinite."
+    assert stitched_item["location_type"] == "chapter"
+    assert stitched_item["location_value"] == "Chapter 2: The Tides"
+    assert stitched_item["tags"] == ["wonder", "craft"]
+    assert "Opening cadence." in stitched_item["note"]
+    assert "Closing cadence." in stitched_item["note"]
+    assert ".c1" not in stitched_item["note"]
+    assert ".c2" not in stitched_item["note"]
+    assert ".Wonder" not in stitched_item["note"]
+    assert ".Craft" not in stitched_item["note"]
+
+    intervening_item = preview["items"][1]
+    assert intervening_item["location_type"] == "page"
+    assert intervening_item["location_value"] == "24"
+    assert intervening_item["tags"] == []
+    assert intervening_item["note"] == "Dr. Ketterley appears here. See v1.2 notes..."
+
+    committed = commit_quote_import(clippings)
+    assert committed["imported"] == 2
+
+    with connect() as con:
+        quotes = fetch_book_quotes_map(con, [piranesi_id]).get(piranesi_id, [])
+        assert len(quotes) == 2
+        stitched_db = next(q for q in quotes if "immeasurable" in q["quote_text"])
+        assert stitched_db["tags"] == ["wonder", "craft"]
+        assert stitched_db["location_type"] == "chapter"
+        assert stitched_db["location_value"] == "Chapter 2: The Tides"
+
+
+def test_readwise_csv_tags_column_inline_tags_and_limits(database) -> None:
+    lhod_id = _insert_read("The Left Hand of Darkness", "Ursula K. Le Guin")
+    long_tag = "a" * 55
+    many_tags = ", ".join(f"tag{i}" for i in range(1, 16))
+    payload = (
+        "Highlight,Book Title,Book Author,Note,Tags,Location Type,Location\n"
+        f'"Light is the left hand of darkness.","The Left Hand of Darkness","Ursula K. Le Guin",".Philosophy Core poem.","Wonder, {long_tag}","page","233"\n'
+        f'"To learn which questions are unanswerable.","The Left Hand of Darkness","Ursula K. Le Guin",".h1 Winter Chapter\n.extra Keep this note.","{many_tags}","",""\n'
+    ).encode("utf-8")
+
+    preview = preview_quote_import(payload)
+    assert preview["source"] == "readwise_csv"
+    assert preview["ready_to_import"] == 2
+
+    committed = commit_quote_import(payload)
+    assert committed["imported"] == 2
+
+    with connect() as con:
+        quotes = fetch_book_quotes_map(con, [lhod_id]).get(lhod_id, [])
+        by_text = {q["quote_text"]: q for q in quotes}
+
+        q1 = by_text["Light is the left hand of darkness."]
+        assert q1["note"] == "Core poem."
+        assert q1["tags"] == ["wonder", "a" * 40, "philosophy"]
+
+        q2 = by_text["To learn which questions are unanswerable."]
+        assert q2["location_type"] == "chapter"
+        assert q2["location_value"] == "Winter Chapter"
+        assert q2["note"] == "Keep this note."
+        assert len(q2["tags"]) == 12
+        assert q2["tags"][0] == "tag1"
+        assert q2["tags"][-1] == "tag12"
+
+
+def test_kobo_sqlite_import_preview_commit_and_idempotent_tag_merge(database) -> None:
+    headers = authenticated_headers()
+    piranesi_id = _insert_read("Piranesi", "Susanna Clarke")
+
+    kobo_bytes = _build_kobo_sqlite_bytes(
+        books=[
+            ("vol-1", "Piranesi", "Susanna Clarke"),
+            ("vol-2", "Unmatched Kobo Book", "Someone Else"),
+        ],
+        chapters=[
+            ("vol-1!ch1.xhtml", "The First Northern Hall", "Piranesi"),
+        ],
+        bookmarks=[
+            (
+                "vol-1",
+                "vol-1!ch1.xhtml#kobo.1.1",
+                "The Beauty of the House is immeasurable;",
+                ".c1 .wonder First half.",
+                0.15,
+                "2026-01-10T10:00:00Z",
+                "false",
+            ),
+            (
+                "vol-1",
+                "vol-1!ch1.xhtml#kobo.1.2",
+                "its Kindness infinite.",
+                ".c2 .architecture Second half.",
+                0.16,
+                "2026-01-10T10:01:00Z",
+                "false",
+            ),
+            (
+                "vol-1",
+                "vol-1!ch2.xhtml",
+                "The tides obey a calendar of their own.",
+                ".memory",
+                0.625,
+                "2026-01-10T10:05:00Z",
+                "false",
+            ),
+            (
+                "vol-1",
+                "vol-1!ch2.xhtml",
+                None,
+                "Dogear bookmark without text",
+                0.7,
+                "2026-01-10T10:06:00Z",
+                "false",
+            ),
+            (
+                "vol-2",
+                "vol-2!ch1.xhtml",
+                "Unmatched Kobo highlight.",
+                "",
+                0.2,
+                "2026-01-10T10:10:00Z",
+                "false",
+            ),
+        ],
+    )
+
+    with TestClient(app) as client:
+        preview_res = client.post(
+            "/api/quotes/import/preview",
+            headers=headers,
+            files={"file": ("KoboReader.sqlite", kobo_bytes, "application/x-sqlite3")},
+        )
+        assert preview_res.status_code == 200, preview_res.text
+        preview_body = preview_res.json()
+        assert preview_body["source"] == "kobo_sqlite"
+        assert preview_body["matched_books"] == 1
+        assert preview_body["ready_to_import"] == 2
+        assert preview_body["skipped_bookmarks"] == 1
+        assert preview_body["unmatched_quotes"] == 1
+        assert preview_body["items"][0]["tags"] == ["wonder", "architecture"]
+        assert preview_body["items"][0]["location_type"] == "chapter"
+        assert preview_body["items"][0]["location_value"] == "The First Northern Hall"
+        assert preview_body["items"][1]["location_type"] == "percent"
+        assert preview_body["items"][1]["location_value"] == "62.5"
+        assert preview_body["items"][1]["tags"] == ["memory"]
+
+        commit_res = client.post(
+            "/api/quotes/import",
+            headers=headers,
+            files={"file": ("KoboReader.sqlite", kobo_bytes, "application/x-sqlite3")},
+        )
+        assert commit_res.status_code == 200, commit_res.text
+        assert commit_res.json()["imported"] == 2
+
+    # Re-importing the exact same Kobo SQLite file is idempotent.
+    second_commit = commit_quote_import(kobo_bytes)
+    assert second_commit["imported"] == 0
+    assert second_commit["notes_merged"] == 0
+    assert second_commit["duplicates"] == 2
+
+    # Re-importing with a newly added tag and note merges onto the existing quote.
+    updated_kobo = _build_kobo_sqlite_bytes(
+        books=[("vol-1", "Piranesi", "Susanna Clarke")],
+        chapters=[],
+        bookmarks=[
+            (
+                "vol-1",
+                "vol-1!ch2.xhtml",
+                "The tides obey a calendar of their own.",
+                ".memory .ritual Added reflection.",
+                0.625,
+                "2026-01-12T10:05:00Z",
+                "false",
+            ),
+        ],
+    )
+    merge_preview = preview_quote_import(updated_kobo)
+    assert merge_preview["ready_to_import"] == 0
+    assert merge_preview["notes_merged"] == 1
+    assert merge_preview["items"][0]["action"] == "merge_note"
+    assert merge_preview["items"][0]["tags"] == ["memory", "ritual"]
+
+    merge_commit = commit_quote_import(updated_kobo)
+    assert merge_commit["imported"] == 0
+    assert merge_commit["notes_merged"] == 1
+    assert merge_commit["updated_read_ids"] == [piranesi_id]
+
+    with connect() as con:
+        quotes = fetch_book_quotes_map(con, [piranesi_id]).get(piranesi_id, [])
+        tides = next(q for q in quotes if "tides obey" in q["quote_text"])
+        assert tides["tags"] == ["memory", "ritual"]
+        assert tides["note"] == "Added reflection."
+
+
+def test_corrupt_and_non_kobo_sqlite_return_400_and_clean_temp_dir(
+    database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sqlite3
+
+    headers = authenticated_headers()
+    isolated_tmp = tmp_path / "kobo-temp-check"
+    isolated_tmp.mkdir()
+    monkeypatch.setenv("TMPDIR", str(isolated_tmp))
+
+    # 1. Corrupt SQLite header + garbage bytes
+    corrupt_sqlite = b"SQLite format 3\x00" + b"\xff\x00corrupt-bytes" * 64
+
+    # 2. Valid SQLite file that is NOT a Kobo database
+    non_kobo_path = tmp_path / "other.sqlite"
+    con = sqlite3.connect(non_kobo_path)
+    try:
+        con.execute("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)")
+        con.execute("INSERT INTO notes (body) VALUES ('not kobo')")
+        con.commit()
+    finally:
+        con.close()
+    non_kobo_sqlite = non_kobo_path.read_bytes()
+
+    with TestClient(app) as client:
+        for name, payload in (
+            ("corrupt.sqlite", corrupt_sqlite),
+            ("other.db", non_kobo_sqlite),
+        ):
+            res = client.post(
+                "/api/quotes/import/preview",
+                headers=headers,
+                files={"file": (name, payload, "application/x-sqlite3")},
+            )
+            assert res.status_code == 400, (name, res.text)
+            assert "Kobo" in res.json()["detail"] or "SQLite" in res.json()["detail"]
+
+    # Temporary directory must be clean after errors.
+    assert list(isolated_tmp.iterdir()) == []
+
+
+def test_kobo_text_and_kobo_json_exports(database) -> None:
+    piranesi_id = _insert_read("Piranesi", "Susanna Clarke")
+
+    kobo_text = (
+        "Exported from Kobo\n"
+        "Title: Piranesi\n"
+        "Author: Susanna Clarke\n"
+        "---\n"
+        "Chapter: Hall of Statues\n"
+        "Highlight: Every statue tells a story.\n"
+        "Note: .myth .imagery Favorite image.\n"
+        "---\n"
+        "Progress: 48%\n"
+        "Highlight: The sea rose quietly.\n"
+        "Note: .atmosphere\n"
+    ).encode("utf-8")
+
+    parsed_text = parse_quote_import_bytes(kobo_text)
+    assert parsed_text.source == "kobo_text"
+    assert len(parsed_text.candidates) == 2
+    assert parsed_text.candidates[0].location_type == "chapter"
+    assert parsed_text.candidates[0].location_value == "Hall of Statues"
+    assert parsed_text.candidates[0].tags == ["myth", "imagery"]
+    assert parsed_text.candidates[0].note == "Favorite image."
+    assert parsed_text.candidates[1].location_type == "percent"
+    assert parsed_text.candidates[1].location_value == "48"
+    assert parsed_text.candidates[1].tags == ["atmosphere"]
+
+    text_commit = commit_quote_import(kobo_text)
+    assert text_commit["source"] == "kobo_text"
+    assert text_commit["imported"] == 2
+
+    kobo_json = (
+        '{"books":[{"title":"Piranesi","author":"Susanna Clarke","highlights":['
+        '{"text":"Sunlight moved across the marble floor.","note":".light .craft","chapter":"Upper Halls"},'
+        '{"text":"","note":"Empty bookmark"}'
+        ']}]}'
+    ).encode("utf-8")
+
+    json_preview = preview_quote_import(kobo_json)
+    assert json_preview["source"] == "kobo_json"
+    assert json_preview["ready_to_import"] == 1
+    assert json_preview["skipped_bookmarks"] == 1
+    assert json_preview["items"][0]["tags"] == ["light", "craft"]
+    assert json_preview["items"][0]["location_type"] == "chapter"
+    assert json_preview["items"][0]["location_value"] == "Upper Halls"
+
+    json_commit = commit_quote_import(kobo_json)
+    assert json_commit["source"] == "kobo_json"
+    assert json_commit["imported"] == 1
+    assert json_commit["updated_read_ids"] == [piranesi_id]
+
+
+
+def test_kindle_title_starting_with_bracket_is_not_parsed_as_json() -> None:
+    parsed = parse_quote_import_bytes(
+        b"[Trilogy] Dune (Frank Herbert)\n"
+        b"- Your Highlight on page 3 | Added on Friday\n\nFear.\n==========\n"
+    )
+    assert parsed.source == "kindle_clippings"
+    assert [c.quote_text for c in parsed.candidates] == ["Fear."]
+
+
+@pytest.mark.parametrize(
+    "note", ["Check the .env file first", "We moved to .NET, then back"]
+)
+def test_mid_sentence_dot_words_stay_in_the_note(note: str) -> None:
+    payload = f'Highlight,Book Title,Note\nA line.,A Book,"{note}"\n'.encode()
+    [candidate] = parse_quote_import_bytes(payload).candidates
+    assert (candidate.note, candidate.tags) == (note, [])
+
+
+def test_oversized_stitch_keeps_the_parts_separate() -> None:
+    rows = "".join(f"{'w' * 3000},A Book,.c{index}\n" for index in (1, 2, 3))
+    parsed = parse_quote_import_bytes(f"Highlight,Book Title,Note\n{rows}".encode())
+    assert [len(c.quote_text) for c in parsed.candidates] == [3000, 3000, 3000]
+
+
+def test_hostile_json_is_rejected_without_crashing() -> None:
+    with pytest.raises(ValueError):
+        parse_quote_import_bytes(b"[" * 200_000)
+    huge = b'[{"text":"a","title":"b","progress":1' + b"0" * 400 + b"}]"
+    assert parse_quote_import_bytes(huge).candidates[0].location_type is None
+
+
+def test_long_whitespace_runs_parse_in_linear_time() -> None:
+    blank_lines = b"Kobo highlights\n" + b"\n" * 200_000 + b"x"
+    heading = b"Highlight,Book Title,Note\nA,B,.h1 a" + b" " * 100_000 + b"b\n"
+    started = time.monotonic()
+    parse_quote_import_bytes(blank_lines)
+    parse_quote_import_bytes(heading)
+    assert time.monotonic() - started < 5

@@ -357,7 +357,13 @@
         }
       }
       for (const item of nextHandoffs) {
-        if (typeof item.result_identity === "string" && item.result_identity.trim()) {
+        const undelivered =
+          item.delivery_status === "failed" || item.delivery_status === "missing";
+        if (
+          !undelivered &&
+          typeof item.result_identity === "string" &&
+          item.result_identity.trim()
+        ) {
           nextIdentities.add(item.result_identity.trim().toLocaleLowerCase());
         }
       }
@@ -1069,7 +1075,7 @@
                 action="?/importLibrar"
                 aria-describedby={librarrWaitlistError ? "librarr-waitlist-error" : undefined}
                 class="mt-4 flex min-w-0 max-w-full justify-center"
-                use:enhance={buildWaitlistSubmit(book.id)}
+                {@attach enhance(buildWaitlistSubmit(book.id))}
               >
                 <ProfileField {profileId} {view} />
                 <input type="hidden" name="id" value={book.id} />
@@ -1105,7 +1111,7 @@
               action="?/importLibrar"
               aria-describedby={librarrWaitlistError ? "librarr-waitlist-error" : undefined}
               class="min-w-0 max-w-full"
-              use:enhance={buildWaitlistSubmit(book.id)}
+              {@attach enhance(buildWaitlistSubmit(book.id))}
             >
               <ProfileField {profileId} {view} />
               <input type="hidden" name="id" value={book.id} />
@@ -1127,7 +1133,7 @@
           </div>{/if}
         <div class="mt-5 space-y-3">
           {#each librarrResults as result, index (resultKey(result, index))}
-            {@const cover = resultCover(result)}
+            {const cover = $derived(resultCover(result))}
             <article
               in:fly={{
                 y: 10,

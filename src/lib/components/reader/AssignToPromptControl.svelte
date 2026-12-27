@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { fromAction } from "svelte/attachments";
   import { enhance, type SubmitFunction } from "$app/forms";
   import { AlertTriangle, Check, ListChecks, RefreshCw, X } from "@lucide/svelte";
   import PopoverDialog from "#lib/components/PopoverDialog.svelte";
@@ -268,7 +269,7 @@
       <div
         class="space-y-2.5"
         data-assign-to-prompt-panel
-        use:positionPromptMenu={{ open, panelId }}
+        {@attach fromAction(positionPromptMenu, () => ({ open, panelId }))}
       >
         <div class="flex items-start justify-between gap-2 border-b border-surface-300-700/40 pb-2">
           <div class="min-w-0">
@@ -291,8 +292,8 @@
 
         <div class="max-h-72 space-y-3 overflow-y-auto pr-0.5">
           {#each activeChallenges as challenge (challenge.id)}
-            {@const isBingo = challenge.layout_mode === "bingo"}
-            {@const bookDuplicatedHere = isBingo && isBookDuplicatedInChallenge(challenge)}
+            {const isBingo = $derived(challenge.layout_mode === "bingo")}
+            {const bookDuplicatedHere = $derived(isBingo && isBookDuplicatedInChallenge(challenge))}
             <div class="space-y-1.5">
               <div class="flex items-center justify-between gap-2">
                 <p class="truncate text-xs font-semibold text-surface-800-200">
@@ -313,11 +314,11 @@
               {/if}
               <ul class="space-y-1">
                 {#each challenge.prompts as prompt (prompt.id)}
-                  {@const assigned = isAssignedToPrompt(prompt)}
-                  {@const busy = pendingPromptId === prompt.id}
-                  {@const wouldDuplicate =
-                    isBingo && !assigned && hasOtherAssignmentInChallenge(challenge, prompt.id)}
-                  {@const isDuplicateHere = isBingo && assigned && bookDuplicatedHere}
+                  {const assigned = $derived(isAssignedToPrompt(prompt))}
+                  {const busy = $derived(pendingPromptId === prompt.id)}
+                  {const wouldDuplicate =
+                    $derived(isBingo && !assigned && hasOtherAssignmentInChallenge(challenge, prompt.id))}
+                  {const isDuplicateHere = $derived(isBingo && assigned && bookDuplicatedHere)}
                   <li class="flex items-center justify-between gap-2 rounded-container bg-surface-500/10 px-2 py-1.5">
                     <div class="min-w-0 flex-1">
                       <p class="truncate text-xs font-medium text-surface-950-50" title={prompt.title}>
@@ -356,7 +357,7 @@
                     <form
                       method="POST"
                       action="?/updateChallengePrompt"
-                      use:enhance={handleAssignEnhance(prompt.id)}
+                      {@attach enhance(handleAssignEnhance(prompt.id))}
                     >
                       <ProfileField {profileId} view={activeView} />
                       <input type="hidden" name="challenge_id" value={challenge.id} />

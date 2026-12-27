@@ -407,23 +407,31 @@
     return `${parts[0]}, ${parts[1]}, and ${parts[2]}`;
   }
 
-  let libraryExportFormat = $state<"csv" | "json" | "markdown_zip" | "ics" | null>(null);
+  let libraryExportFormat = $state<
+    "csv" | "json" | "markdown_zip" | "ics" | "reading_calendar" | null
+  >(null);
   let libraryExportError = $state("");
 
-  async function downloadLibraryExport(format: "csv" | "json" | "markdown_zip" | "ics") {
+  async function downloadLibraryExport(
+    format: "csv" | "json" | "markdown_zip" | "ics" | "reading_calendar",
+  ) {
     if (typeof window === "undefined" || libraryExportFormat !== null) return;
     libraryExportFormat = format;
     libraryExportError = "";
     const endpoint =
-      format === "ics"
-        ? "/api/export/upcoming-releases?scope=all"
-        : `/api/export/library?format=${format}`;
+      format === "reading_calendar"
+        ? "/api/export/reading-calendar"
+        : format === "ics"
+          ? "/api/export/upcoming-releases?scope=all"
+          : `/api/export/library?format=${format}`;
     const fallbackErrorMessage =
-      format === "ics"
-        ? "Could not export upcoming releases as an iCalendar (.ics) file. Please try again in a moment."
-        : format === "markdown_zip"
-          ? "Could not export your library as a Markdown vault (.zip). Please try again in a moment."
-          : `Could not export your library as ${format.toUpperCase()}. Please try again in a moment.`;
+      format === "reading_calendar"
+        ? "Could not export your reading calendar as an iCalendar (.ics) file. Please try again in a moment."
+        : format === "ics"
+          ? "Could not export upcoming releases as an iCalendar (.ics) file. Please try again in a moment."
+          : format === "markdown_zip"
+            ? "Could not export your library as a Markdown vault (.zip). Please try again in a moment."
+            : `Could not export your library as ${format.toUpperCase()}. Please try again in a moment.`;
     try {
       const response = await fetch(endpoint, {
         headers: { ...profileHeaders },
@@ -440,11 +448,13 @@
       const filenameMatch = /filename="?([^";]+)"?/i.exec(disposition);
       const fallbackDate = new Date().toISOString().slice(0, 10);
       const fallbackFilename =
-        format === "ics"
-          ? `bookward-upcoming-releases-${fallbackDate}.ics`
-          : format === "markdown_zip"
-            ? `bookward-library-${fallbackDate}.zip`
-            : `bookward-library-${fallbackDate}.${format}`;
+        format === "reading_calendar"
+          ? `bookward-reading-calendar-${fallbackDate}.ics`
+          : format === "ics"
+            ? `bookward-upcoming-releases-${fallbackDate}.ics`
+            : format === "markdown_zip"
+              ? `bookward-library-${fallbackDate}.zip`
+              : `bookward-library-${fallbackDate}.${format}`;
       const filename = filenameMatch?.[1]?.trim() || fallbackFilename;
       if (typeof URL !== "undefined" && typeof URL.createObjectURL === "function") {
         const objectUrl = URL.createObjectURL(blob);
@@ -1982,6 +1992,8 @@
   let digestEnabledOverride = $state<boolean | null>(null);
   let digestOnlyNewOverride = $state<boolean | null>(null);
   let digestIncludeQuoteResurfaceOverride = $state<boolean | null>(null);
+  let digestIncludeDeadlinesOverride = $state<boolean | null>(null);
+  let digestDeadlineLookaheadDaysOverride = $state<string | null>(null);
   let digestDiscordOverride = $state<boolean | null>(null);
   let digestEmailOverride = $state<boolean | null>(null);
   let digestDayOverride = $state<number | null>(null);
@@ -2028,6 +2040,18 @@
     location_value: string | null;
     note: string;
   };
+  type DigestPreviewDeadline = {
+    kind: "loan_due" | "hold_pickup" | "deferral_wakeup";
+    id: number;
+    title: string;
+    author: string;
+    date: string;
+    days_until: number;
+    overdue: boolean;
+    counterparty: string | null;
+    direction: "lent" | "borrowed" | "hold" | null;
+    hold_status: "waiting" | "ready" | "suspended" | null;
+  };
   type DigestPreviewData = {
     period: string;
     items: DigestPreviewBook[];
@@ -2039,7 +2063,20 @@
     filter_preset_missing: boolean;
     include_quote_resurface: boolean;
     resurfaced_quote: DigestPreviewResurfacedQuote | null;
+    include_deadlines: boolean;
+    deadline_lookahead_days: number;
+    upcoming_deadlines: DigestPreviewDeadline[];
   };
+
+  function digestDeadlineKindLabel(deadline: DigestPreviewDeadline): string {
+    if (deadline.kind === "loan_due") {
+      return deadline.direction === "lent" ? "Lent book due" : "Loan due";
+    }
+    if (deadline.kind === "hold_pickup") {
+      return "Hold pickup expires";
+    }
+    return "Snoozed book wakes";
+  }
   let digestDiscordExpanded = $state(false);
   let digestEmailExpanded = $state(false);
   let digestWebhookExpanded = $state(false);
@@ -2196,6 +2233,14 @@
     digestIncludeQuoteResurfaceOverride ??
       Boolean(digestSettings.include_quote_resurface),
   );
+  const digestIncludeDeadlines = $derived(
+    digestIncludeDeadlinesOverride ??
+      Boolean(digestSettings.include_deadlines),
+  );
+  const digestDeadlineLookaheadDays = $derived(
+    digestDeadlineLookaheadDaysOverride ??
+      String(digestSettings.deadline_lookahead_days ?? 14),
+  );
   const digestDiscord = $derived(
     digestDiscordOverride ?? digestSettings.channels.includes("discord"),
   );
@@ -2247,6 +2292,8 @@
     maximumBooks: digestMaximumBooks,
     onlyNew: digestOnlyNew,
     includeQuoteResurface: digestIncludeQuoteResurface,
+    includeDeadlines: digestIncludeDeadlines,
+    deadlineLookaheadDays: digestDeadlineLookaheadDays,
     filterPresetId: digestFilterPresetId,
     appUrl: digestAppUrl,
     discordWebhook: digestDiscordWebhook,
@@ -2378,6 +2425,49 @@
                 note: String(body.resurfaced_quote.note ?? ""),
               }
             : null,
+        include_deadlines: Boolean(body?.include_deadlines),
+        deadline_lookahead_days:
+          typeof body?.deadline_lookahead_days === "number"
+            ? body.deadline_lookahead_days
+            : (digestSettings.deadline_lookahead_days ?? 14),
+        upcoming_deadlines: Array.isArray(body?.upcoming_deadlines)
+          ? (body.upcoming_deadlines as unknown[])
+              .filter(
+                (entry): entry is Record<string, unknown> =>
+                  Boolean(entry) && typeof entry === "object",
+              )
+              .map((entry) => ({
+                kind:
+                  entry.kind === "loan_due" ||
+                  entry.kind === "hold_pickup" ||
+                  entry.kind === "deferral_wakeup"
+                    ? entry.kind
+                    : ("loan_due" as const),
+                id: Number(entry.id ?? 0),
+                title: String(entry.title ?? ""),
+                author: String(entry.author ?? ""),
+                date: String(entry.date ?? ""),
+                days_until: Number(entry.days_until ?? 0),
+                overdue: Boolean(entry.overdue),
+                counterparty:
+                  typeof entry.counterparty === "string" &&
+                  entry.counterparty.trim()
+                    ? entry.counterparty.trim()
+                    : null,
+                direction:
+                  entry.direction === "lent" ||
+                  entry.direction === "borrowed" ||
+                  entry.direction === "hold"
+                    ? entry.direction
+                    : null,
+                hold_status:
+                  entry.hold_status === "waiting" ||
+                  entry.hold_status === "ready" ||
+                  entry.hold_status === "suspended"
+                    ? entry.hold_status
+                    : null,
+              }))
+          : [],
       };
     } catch (error) {
       if (controller.signal.aborted) return;
@@ -2487,6 +2577,8 @@
       enabled: digestEnabledOverride,
       onlyNew: digestOnlyNewOverride,
       includeQuoteResurface: digestIncludeQuoteResurfaceOverride,
+      includeDeadlines: digestIncludeDeadlinesOverride,
+      deadlineLookaheadDays: digestDeadlineLookaheadDaysOverride,
       discord: digestDiscordOverride,
       email: digestEmailOverride,
       webhook: digestWebhookOverride,
@@ -2508,6 +2600,12 @@
     const nextOnlyNew = formData.get("onlyNew") === "on";
     const nextIncludeQuoteResurface =
       formData.get("includeQuoteResurface") === "on";
+    const nextIncludeDeadlines = formData.get("includeDeadlines") === "on";
+    const rawDeadlineLookahead = formData.get("deadlineLookaheadDays");
+    const nextDeadlineLookaheadDays =
+      rawDeadlineLookahead !== null && String(rawDeadlineLookahead).trim() !== ""
+        ? String(rawDeadlineLookahead).trim()
+        : digestDeadlineLookaheadDays;
     const nextFilterPresetId = String(formData.get("filterPresetId") ?? "").trim();
     const channels = formData.getAll("channels");
     const nextDiscord = channels.includes("discord");
@@ -2516,6 +2614,8 @@
     digestEnabledOverride = nextEnabled;
     digestOnlyNewOverride = nextOnlyNew;
     digestIncludeQuoteResurfaceOverride = nextIncludeQuoteResurface;
+    digestIncludeDeadlinesOverride = nextIncludeDeadlines;
+    digestDeadlineLookaheadDaysOverride = nextDeadlineLookaheadDays;
     digestFilterPresetIdOverride = nextFilterPresetId;
     digestDiscordOverride = nextDiscord;
     digestEmailOverride = nextEmail;
@@ -2525,6 +2625,8 @@
         digestEnabledOverride = null;
         digestOnlyNewOverride = null;
         digestIncludeQuoteResurfaceOverride = null;
+        digestIncludeDeadlinesOverride = null;
+        digestDeadlineLookaheadDaysOverride = null;
         digestDiscordOverride = null;
         digestEmailOverride = null;
         digestWebhookOverride = null;
@@ -2560,6 +2662,9 @@
         digestOnlyNewOverride = previousOverrides.onlyNew;
         digestIncludeQuoteResurfaceOverride =
           previousOverrides.includeQuoteResurface;
+        digestIncludeDeadlinesOverride = previousOverrides.includeDeadlines;
+        digestDeadlineLookaheadDaysOverride =
+          previousOverrides.deadlineLookaheadDays;
         digestDiscordOverride = previousOverrides.discord;
         digestEmailOverride = previousOverrides.email;
         digestWebhookOverride = previousOverrides.webhook;
@@ -2837,7 +2942,7 @@
           <TriangleAlert size={18} class="mt-0.5 shrink-0" />
           <div class="min-w-0 flex-1">
             {#if backupStatus.recovery_hold_at}
-              {@const releaseHoldProfileId = data.user?.profile_id?.trim() || "legacy"}
+              {const releaseHoldProfileId = $derived(data.user?.profile_id?.trim() || "legacy")}
               <p class="font-semibold text-surface-950-50">Recovery hold active — scheduled backups are paused</p>
 {#if backupStatus.backups.length === 0 && backupStatus.last_error}
                 <p class="mt-1 text-surface-800-200">
@@ -2892,7 +2997,7 @@
                     class="shrink-0"
                     method="POST"
                     action="?/clearNytKey"
-                    use:enhance={setPending("clear-nyt-key")}
+                    {@attach enhance(setPending("clear-nyt-key"))}
                   >
                     <ProfileField profileId={data.user?.profile_id} view={activeView} />
                     <button
@@ -2918,7 +3023,7 @@
                     class="shrink-0"
                     method="POST"
                     action="?/clearLibraryThingKey"
-                    use:enhance={setPending("clear-librarything-key")}
+                    {@attach enhance(setPending("clear-librarything-key"))}
                   >
                     <ProfileField profileId={data.user?.profile_id} view={activeView} />
                     <button
@@ -3006,7 +3111,7 @@
             {/if}
           </p>
         </div>
-        <form method="POST" action="?/setEvidenceRotation" aria-labelledby="settings-evidence-quota-heading" use:enhance={setPending("toggle-evidence-rotation")}>
+        <form method="POST" action="?/setEvidenceRotation" aria-labelledby="settings-evidence-quota-heading" {@attach enhance(setPending("toggle-evidence-rotation"))}>
           <ProfileField profileId={data.user?.profile_id} view={activeView} />
           <input type="hidden" name="enabled" value={backupStatus.evidence_rotation_enabled ? "0" : "1"} />
           <button class="btn btn-reflow min-h-11 w-full preset-tonal-surface text-xs" type="submit" disabled={restoreFenced} aria-disabled={isPending("toggle-evidence-rotation")} aria-busy={isPending("toggle-evidence-rotation")}>
@@ -3028,13 +3133,13 @@
           </p>
         </div>
         <div class="grid min-w-0 gap-2">
-          <form method="POST" action="?/compactStorage" aria-labelledby="settings-compact-storage-button" use:enhance={setPending("compact-storage")}>
+          <form method="POST" action="?/compactStorage" aria-labelledby="settings-compact-storage-button" {@attach enhance(setPending("compact-storage"))}>
             <ProfileField profileId={data.user?.profile_id} view={activeView} />
             <button id="settings-compact-storage-button" class="btn btn-reflow min-h-11 w-full preset-tonal-primary" type="submit" disabled={restoreFenced} aria-disabled={isPending("compact-storage")} aria-busy={isPending("compact-storage")}>
               <RefreshCw size={16} class={isPending("compact-storage") ? "animate-spin" : ""} /> Compact storage
             </button>
           </form>
-          <form method="POST" action="?/setStorageRetention" aria-labelledby="settings-storage-retention-button" use:enhance={setPending("toggle-retention")}>
+          <form method="POST" action="?/setStorageRetention" aria-labelledby="settings-storage-retention-button" {@attach enhance(setPending("toggle-retention"))}>
             <ProfileField profileId={data.user?.profile_id} view={activeView} />
             <input type="hidden" name="enabled" value={backupStatus.retention_enabled ? "0" : "1"} />
             <button id="settings-storage-retention-button" class="btn btn-reflow min-h-11 w-full preset-tonal-surface text-xs" type="submit" disabled={restoreFenced} aria-disabled={isPending("toggle-retention")} aria-busy={isPending("toggle-retention")}>
@@ -3047,7 +3152,7 @@
 
     <div class="grid min-w-0 gap-5 lg:grid-cols-2">
       <div class="min-w-0">
-        <form method="POST" action="?/createBackup" aria-labelledby="settings-create-backup-button" use:enhance={setPending("create-backup")}>
+        <form method="POST" action="?/createBackup" aria-labelledby="settings-create-backup-button" {@attach enhance(setPending("create-backup"))}>
           <ProfileField profileId={data.user?.profile_id} view={activeView} />
           {#if backupStatus.recovery_hold}
             <label class="mb-3 flex min-h-10 cursor-pointer items-center gap-3 text-xs leading-5 text-surface-800-200">
@@ -3063,7 +3168,7 @@
         <div class="mt-4 space-y-2">
           {#if backupStatus.backups.length}
             {#each backupStatus.backups as backup (backup.id)}
-              {@const summaryCounts = formatBackupCounts(backup)}
+              {const summaryCounts = $derived(formatBackupCounts(backup))}
               <div class="min-w-0 border-b border-surface-200-800 py-2.5 text-sm last:border-0">
                 <div class="flex flex-wrap items-center justify-between gap-2">
                   <span class="min-w-0 font-medium text-surface-800-200">
@@ -3098,11 +3203,11 @@
           <p class="mt-1 text-sm leading-6 text-surface-700-300">The recovery hold remains active until an operator releases it via the recovery CLI.</p>
         {/if}
         {#if backupStatus.backups.length}
-          <form class="mt-4 space-y-3" method="POST" action="?/restoreBackup" aria-labelledby="settings-restore-backup-heading" use:enhance={setPending("restore-backup")}>
+          <form class="mt-4 space-y-3" method="POST" action="?/restoreBackup" aria-labelledby="settings-restore-backup-heading" {@attach enhance(setPending("restore-backup"))}>
             <ProfileField profileId={data.user?.profile_id} view={activeView} />
             <label class="block min-w-0 text-sm font-medium text-surface-800-200">Backup<select class="select mt-2 w-full" name="backupId" required>
               {#each backupStatus.backups as backup (backup.id)}
-                {@const optionCounts = formatBackupCounts(backup)}
+                {const optionCounts = $derived(formatBackupCounts(backup))}
                 <option value={backup.id}>{formatBackupTime(backup.created_at)} · {backupOriginLabel(backup.trigger)}{optionCounts ? ` · ${optionCounts}` : ""} · {formatBackupSize(backup.size_bytes)}</option>
               {/each}
             </select></label>
@@ -3171,7 +3276,7 @@
             </h2>
           </div>
           <p class="mt-1 text-sm leading-6 text-surface-700-300">
-            Download your reading history, shortlist, and past decisions. CSV is for spreadsheets and re-imports reading history only. JSON keeps everything, including rereads, tags, and notes. The Markdown vault has one note per book for Obsidian, and the calendar file (.ics) lists upcoming releases.
+            Download your reading history, shortlist, and past decisions. CSV is for spreadsheets and re-imports reading history only. JSON keeps everything, including rereads, tags, and notes. The Markdown vault has one note per book for Obsidian. Calendar files (.ics) export upcoming releases alone or your unified reading calendar (releases, loan due dates, hold expirations, and snoozed books).
           </p>
         </div>
       </div>
@@ -3230,6 +3335,20 @@
             <Download size={16} /> Upcoming releases (.ics)
           {/if}
         </button>
+        <button
+          class="btn btn-reflow min-h-11 preset-tonal-surface"
+          type="button"
+          data-settings-export-reading-calendar
+          onclick={() => downloadLibraryExport("reading_calendar")}
+          disabled={libraryExportFormat !== null}
+          aria-busy={libraryExportFormat === "reading_calendar"}
+        >
+          {#if libraryExportFormat === "reading_calendar"}
+            <RefreshCw size={16} class="animate-spin" /> Exporting reading calendar…
+          {:else}
+            <Download size={16} /> Reading calendar (.ics)
+          {/if}
+        </button>
         {#if onOpenFindDuplicates}
           <button
             class="btn btn-reflow min-h-11 preset-tonal-surface"
@@ -3262,7 +3381,7 @@
     class="card bg-surface-50-950/60 p-5 sm:p-6"
     method="POST"
     action="?/connectGoodreads"
-    use:enhance={setPending("goodreads-rss")}
+    {@attach enhance(setPending("goodreads-rss"))}
   >
     <ProfileField profileId={data.user?.profile_id} view={activeView} />
     <div class="mb-5 flex flex-wrap items-center justify-between gap-3">
@@ -3349,7 +3468,7 @@
     action="?/importCsv"
     enctype="multipart/form-data"
     onreset={handleCsvFormReset}
-    use:enhance={submitLibraryImport}
+    {@attach enhance(submitLibraryImport)}
   >
     <ProfileField profileId={data.user?.profile_id} view={activeView} />
     <div class="mb-5 flex flex-wrap items-center justify-between gap-3">
@@ -3444,12 +3563,12 @@
       {/if}
     </div>
     {#if activeCsvPreview}
-      {@const previewIssues = combineCsvIssueRows(
+      {const previewIssues = $derived(combineCsvIssueRows(
         activeCsvPreview.skipReasons,
         activeCsvPreview.invalidRatingRows,
-      )}
-      {@const previewIssueCount =
-        activeCsvPreview.skipped + activeCsvPreview.invalidRatings}
+      ))}
+      {const previewIssueCount =
+        $derived(activeCsvPreview.skipped + activeCsvPreview.invalidRatings)}
       <div
         transition:slide={{ duration: motionDuration(180) }}
         class="mt-4 space-y-3 text-xs leading-5"
@@ -3574,14 +3693,14 @@
         {/if}
       </div>
     {:else if activeCsvImport}
-      {@const importIssues = combineCsvIssueRows(
+      {const importIssues = $derived(combineCsvIssueRows(
         activeCsvImport.skipReasons,
         activeCsvImport.invalidRatingRows,
-      )}
-      {@const importIssueCount =
-        importIssues.length > 0
+      ))}
+      {const importIssueCount =
+        $derived(importIssues.length > 0
           ? Math.max(activeCsvImport.skipped, importIssues.length)
-          : activeCsvImport.skipped + activeCsvImport.invalidRatings}
+          : activeCsvImport.skipped + activeCsvImport.invalidRatings)}
       <div
         transition:slide={{ duration: motionDuration(180) }}
         class="mt-4 space-y-3 text-xs leading-5"
@@ -3694,7 +3813,7 @@
     class="card scroll-mt-4 bg-surface-50-950/60 p-5 sm:p-6"
     method="POST"
     action="?/configureLibrar"
-    use:enhance={setPending("librarr", optimisticLibrarr)}
+    {@attach enhance(setPending("librarr", optimisticLibrarr))}
   >
     <ProfileField profileId={data.user?.profile_id} view={activeView} />
     <div class="mb-5 flex flex-wrap items-center justify-between gap-3">
@@ -3879,7 +3998,7 @@
                 method="POST"
                 action="?/configureExternalLinks"
                 aria-label={`${link.enabled ? "Disable" : "Enable"} ${link.label}`}
-                use:enhance={setPending(`external-links-toggle-${link.id}`)}
+                {@attach enhance(setPending(`external-links-toggle-${link.id}`))}
               >
                 <ProfileField
                   profileId={data.user?.profile_id}
@@ -3908,7 +4027,7 @@
                 method="POST"
                 action="?/configureExternalLinks"
                 aria-label={`Delete ${link.label}`}
-                use:enhance={setPending(`external-links-delete-${link.id}`)}
+                {@attach enhance(setPending(`external-links-delete-${link.id}`))}
               >
                 <ProfileField
                   profileId={data.user?.profile_id}
@@ -3957,7 +4076,7 @@
       aria-label="Add external library link"
       novalidate
       class="mt-5 border-t border-surface-300-700/40 pt-4"
-      use:enhance={submitAddExternalLink}
+      {@attach enhance(submitAddExternalLink)}
     >
       <ProfileField profileId={data.user?.profile_id} view={activeView} />
       <input type="hidden" name="operation" value="add" />
@@ -4057,7 +4176,7 @@
       class="space-y-4"
       method="POST"
       action="?/configureEmbeddings"
-      use:enhance={setPending("embeddings", optimisticEmbeddings)}
+      {@attach enhance(setPending("embeddings", optimisticEmbeddings))}
     >
       <ProfileField profileId={data.user?.profile_id} view={activeView} />
       <StatusRegion
@@ -4314,7 +4433,7 @@
         method="POST"
         action="?/rebuildEmbeddings"
         aria-labelledby="settings-rebuild-embeddings-heading"
-        use:enhance={setPending("rebuild-embeddings")}
+        {@attach enhance(setPending("rebuild-embeddings"))}
         class="w-full"
       >
         <ProfileField profileId={data.user?.profile_id} view={activeView} />
@@ -4390,7 +4509,7 @@
       method="POST"
       action="?/configureGoogleBooks"
       aria-labelledby="settings-google-books-heading"
-      use:enhance={setPending("google-books")}
+      {@attach enhance(setPending("google-books"))}
     >
       <ProfileField profileId={data.user?.profile_id} view={activeView} />
       <label class="block text-sm font-medium text-surface-800-200"
@@ -4427,7 +4546,7 @@
         method="POST"
         action="?/configureInstallGoogleBooks"
         aria-labelledby="settings-google-books-install-heading"
-        use:enhance={setPending("install-google-books")}
+        {@attach enhance(setPending("install-google-books"))}
       >
         <ProfileField profileId={data.user?.profile_id} view={activeView} />
         <h3 id="settings-google-books-install-heading" class="font-semibold text-surface-950-50">
@@ -4600,7 +4719,7 @@
           method="POST"
           action="?/retryCatalogAudit"
           aria-labelledby="settings-catalog-audit-retry-heading"
-          use:enhance={setPending("catalog-audit-retry")}
+          {@attach enhance(setPending("catalog-audit-retry"))}
         >
           <ProfileField profileId={data.user?.profile_id} view={activeView} />
           <button
@@ -4637,7 +4756,7 @@
           method="POST"
           action="?/retryCatalogAudit"
           aria-label="Retry quarantined catalog books"
-          use:enhance={setPending("catalog-audit-quarantine")}
+          {@attach enhance(setPending("catalog-audit-quarantine"))}
         >
           <ProfileField profileId={data.user?.profile_id} view={activeView} />
           <input type="hidden" name="retryQuarantined" value="true" />
@@ -4662,7 +4781,7 @@
         method="POST"
         action="?/auditCatalog"
         aria-labelledby="settings-audit-due-button"
-        use:enhance={setPending("catalog-audit-incremental")}
+        {@attach enhance(setPending("catalog-audit-incremental"))}
       >
         <ProfileField profileId={data.user?.profile_id} view={activeView} />
         <input type="hidden" name="mode" value="incremental" />
@@ -4684,7 +4803,7 @@
         method="POST"
         action="?/auditCatalog"
         aria-labelledby="settings-audit-full-button"
-        use:enhance={setPending("catalog-audit-full")}
+        {@attach enhance(setPending("catalog-audit-full"))}
       >
         <ProfileField profileId={data.user?.profile_id} view={activeView} />
         <input type="hidden" name="mode" value="full" />
@@ -4708,7 +4827,7 @@
       method="POST"
       action="?/retryCatalogAudit"
       aria-label="Retry catalog audit"
-      use:enhance={setPending("catalog-audit-retry")}
+      {@attach enhance(setPending("catalog-audit-retry"))}
     >
       <ProfileField profileId={data.user?.profile_id} view={activeView} />
       <button
@@ -4811,7 +4930,7 @@
       method="POST"
       action="?/configureLlmRerank"
       aria-labelledby="settings-llm-reranker-heading"
-      use:enhance={setPending("llm-rerank", optimisticLlmRerank)}
+      {@attach enhance(setPending("llm-rerank", optimisticLlmRerank))}
     >
       <ProfileField profileId={data.user?.profile_id} view={activeView} />
       <input type="hidden" name="provider" value={llmProvider} />
@@ -5197,7 +5316,7 @@
       <InlineAlert message={apiTokenCopyStatus.message} size="sm" class="mb-3" />
     {/if}
 
-    <form method="POST" action="?/createApiToken" aria-labelledby="settings-api-access-heading" use:enhance={setPending("create-api-token")} class="grid min-w-0 gap-3 sm:grid-cols-2">
+    <form method="POST" action="?/createApiToken" aria-labelledby="settings-api-access-heading" {@attach enhance(setPending("create-api-token"))} class="grid min-w-0 gap-3 sm:grid-cols-2">
       <ProfileField profileId={data.user?.profile_id} view={activeView} />
       <label class="block min-w-0 text-sm font-medium text-surface-800-200 sm:col-span-2">
         Token name
@@ -5265,7 +5384,7 @@
               {:else}
                 <details>
                   <summary id={`settings-revoke-token-heading-${token.id}`} class="btn btn-sm btn-reflow min-h-9 cursor-pointer preset-tonal-error" aria-label={`Revoke API token ${token.name}`}><Trash size={14} /> Revoke</summary>
-                  <form method="POST" action="?/revokeApiToken" aria-labelledby={`settings-revoke-token-heading-${token.id}`} use:enhance={setPending(`revoke-api-token-${token.id}`, optimisticRevokeToken)} class="mt-2 grid max-w-xs justify-items-start gap-2">
+                  <form method="POST" action="?/revokeApiToken" aria-labelledby={`settings-revoke-token-heading-${token.id}`} {@attach enhance(setPending(`revoke-api-token-${token.id}`, optimisticRevokeToken))} class="mt-2 grid max-w-xs justify-items-start gap-2">
                     <ProfileField profileId={data.user?.profile_id} view={activeView} />
                     <input type="hidden" name="id" value={token.id} />
                     <p class="text-xs text-surface-700-300">Apps using this token will lose access to Bookward.</p>
@@ -5303,9 +5422,9 @@
     </div>
 
     {#if revealedFeedToken}
-      {@const opdsCatalogUrl = `${page.url.origin}/feeds/${revealedFeedToken}/opds`}
-      {@const discoverFeedUrl = `${page.url.origin}/feeds/${revealedFeedToken}/discover.atom`}
-      {@const shortlistFeedUrl = `${page.url.origin}/feeds/${revealedFeedToken}/shortlist.atom`}
+      {const opdsCatalogUrl = $derived(`${page.url.origin}/feeds/${revealedFeedToken}/opds`)}
+      {const discoverFeedUrl = $derived(`${page.url.origin}/feeds/${revealedFeedToken}/discover.atom`)}
+      {const shortlistFeedUrl = $derived(`${page.url.origin}/feeds/${revealedFeedToken}/shortlist.atom`)}
       <div class="mb-5 border-l-2 border-success-500 preset-tonal-success p-4">
         <div class="flex items-start gap-3">
           <Check size={18} class="mt-0.5 shrink-0" aria-hidden="true" />
@@ -5355,7 +5474,7 @@
                 ><Copy size={14} /> Copy</button>
               </li>
               {#each feedSupportedSavedViews as preset (preset.id)}
-                {@const viewFeedUrl = `${page.url.origin}/feeds/${revealedFeedToken}/views/${encodeURIComponent(preset.id)}.atom`}
+                {const viewFeedUrl = $derived(`${page.url.origin}/feeds/${revealedFeedToken}/views/${encodeURIComponent(preset.id)}.atom`)}
                 <li class="flex flex-wrap items-center gap-2 rounded bg-surface-950-50/10 p-2">
                   <div class="min-w-0 flex-1 basis-[10rem]">
                     <span class="block text-xs font-semibold">{preset.name} ({preset.view === "saved" ? "Shortlist" : "Discover"})</span>
@@ -5385,7 +5504,7 @@
       <InlineAlert message={feedTokenCopyStatus.message} size="sm" class="mb-3" />
     {/if}
 
-    <form method="POST" action="?/createFeedToken" aria-labelledby="settings-atom-feeds-heading" use:enhance={setPending("create-feed-token")} class="grid min-w-0 gap-3 sm:grid-cols-2">
+    <form method="POST" action="?/createFeedToken" aria-labelledby="settings-atom-feeds-heading" {@attach enhance(setPending("create-feed-token"))} class="grid min-w-0 gap-3 sm:grid-cols-2">
       <ProfileField profileId={data.user?.profile_id} view={activeView} />
       <label class="block min-w-0 text-sm font-medium text-surface-800-200">
         Feed token name
@@ -5446,7 +5565,7 @@
               {:else}
                 <details>
                   <summary id={`settings-revoke-feed-token-heading-${token.id}`} class="btn btn-sm btn-reflow min-h-9 cursor-pointer preset-tonal-error" aria-label={`Revoke feed token ${token.name}`}><Trash size={14} /> Revoke</summary>
-                  <form method="POST" action="?/revokeFeedToken" aria-labelledby={`settings-revoke-feed-token-heading-${token.id}`} use:enhance={setPending(`revoke-feed-token-${token.id}`, optimisticRevokeFeedToken)} class="mt-2 grid max-w-xs justify-items-start gap-2">
+                  <form method="POST" action="?/revokeFeedToken" aria-labelledby={`settings-revoke-feed-token-heading-${token.id}`} {@attach enhance(setPending(`revoke-feed-token-${token.id}`, optimisticRevokeFeedToken))} class="mt-2 grid max-w-xs justify-items-start gap-2">
                     <ProfileField profileId={data.user?.profile_id} view={activeView} />
                     <input type="hidden" name="id" value={token.id} />
                     <p class="text-xs text-surface-700-300">Feed readers subscribed with this token will stop receiving updates.</p>
@@ -5540,7 +5659,7 @@
     }}
     class="card bg-surface-50-950/60 p-5 sm:p-6 lg:col-span-2"
   >
-    <form method="POST" action="?/configureDigest" aria-labelledby="settings-weekly-digest-heading" use:enhance={setPending("digest-settings", optimisticDigestSettings)}>
+    <form method="POST" action="?/configureDigest" aria-labelledby="settings-weekly-digest-heading" {@attach enhance(setPending("digest-settings", optimisticDigestSettings))}>
       <ProfileField profileId={data.user?.profile_id} view={activeView} />
       <div class="relative flex min-w-0 flex-wrap items-center gap-4">
         <span class="grid size-11 shrink-0 place-items-center preset-tonal-secondary" aria-hidden="true"><Bell size={20} /></span>
@@ -5672,6 +5791,50 @@
                   (next) => (digestIncludeQuoteResurfaceOverride = next)
                 }
               />
+            </div>
+            <div class="mt-4 border-t border-surface-300-700/40 pt-4">
+              <div class="relative flex min-w-0 items-center justify-between gap-4 text-sm font-medium text-surface-800-200">
+                <div class="min-w-0 flex-1">
+                  <label id="digest-include-deadlines-label" for="digest-include-deadlines" class="block cursor-pointer text-surface-950-50 after:absolute after:inset-0 after:z-10 after:content-['']">Include upcoming deadlines</label>
+                  <p id="digest-include-deadlines-description" class="mt-1 text-xs font-normal text-surface-700-300">Include active loan due dates, ready library hold expirations, and snoozed books waking soon (plus any overdue items). Turning this on sends the names of people and libraries books are loaned to or from in every enabled digest channel.</p>
+                </div>
+                <SwitchControl
+                  id="digest-include-deadlines"
+                  name="includeDeadlines"
+                  ariaLabelledBy="digest-include-deadlines-label"
+                  ariaDescribedBy="digest-include-deadlines-description"
+                  class="z-20"
+                  bind:checked={
+                    () => digestIncludeDeadlines,
+                    (next) => (digestIncludeDeadlinesOverride = next)
+                  }
+                />
+              </div>
+              {#if digestIncludeDeadlines}
+                <label class="mt-3 block min-w-0 max-w-xs text-sm font-medium text-surface-800-200">
+                  Deadline lookahead (days)
+                  <input
+                    class="input mt-2"
+                    name="deadlineLookaheadDays"
+                    type="number"
+                    min="1"
+                    max="90"
+                    step="1"
+                    value={digestDeadlineLookaheadDays}
+                    oninput={(event) =>
+                      (digestDeadlineLookaheadDaysOverride = (
+                        event.currentTarget as HTMLInputElement
+                      ).value)}
+                    required
+                  />
+                </label>
+              {:else}
+                <input
+                  type="hidden"
+                  name="deadlineLookaheadDays"
+                  value={digestDeadlineLookaheadDays}
+                />
+              {/if}
             </div>
           </section>
 
@@ -5837,13 +6000,13 @@
         Preview matching books
       </button>
       {#each ["discord", "email", "webhook"] as const as channel}
-        {#if shouldShowDigestTestButton(digestSettings, digestDraft, channel)}<form method="POST" action="?/sendDigestTest" aria-labelledby={`settings-digest-test-${channel}-button`} use:enhance={setPending(`digest-test-${channel}`)}>
+        {#if shouldShowDigestTestButton(digestSettings, digestDraft, channel)}<form method="POST" action="?/sendDigestTest" aria-labelledby={`settings-digest-test-${channel}-button`} {@attach enhance(setPending(`digest-test-${channel}`))}>
           <ProfileField profileId={data.user?.profile_id} view={activeView} />
           <input type="hidden" name="channel" value={channel} />
           <button id={`settings-digest-test-${channel}-button`} class="btn btn-sm btn-reflow min-h-10 preset-tonal-secondary" type="submit" disabled={!canTestDigestChannel(digestSettings, digestDraft, channel)} aria-disabled={isPending(`digest-test-${channel}`)} aria-busy={isPending(`digest-test-${channel}`)}>{#if isPending(`digest-test-${channel}`)}<RefreshCw size={15} class="animate-spin" />{:else if channel === "discord"}<MessageCircle size={15} />{:else if channel === "webhook"}<Link2 size={15} />{:else}<Mail size={15} />{/if} Send {channel} test</button>
         </form>{/if}
       {/each}
-      <form method="POST" action="?/runDigest" aria-labelledby="settings-run-digest-button" use:enhance={setPending("digest-run")} class="sm:ml-auto">
+      <form method="POST" action="?/runDigest" aria-labelledby="settings-run-digest-button" {@attach enhance(setPending("digest-run"))} class="sm:ml-auto">
         <ProfileField profileId={data.user?.profile_id} view={activeView} />
         <button id="settings-run-digest-button" class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500" type="submit" disabled={!canRunDigestNow(digestSettings, digestDraft)} aria-disabled={isPending("digest-run")} aria-busy={isPending("digest-run")}>{#if isPending("digest-run")}<RefreshCw size={15} class="animate-spin" />{:else}<Send size={15} />{/if} Run digest now</button>
       </form>
@@ -5903,6 +6066,37 @@
             {/if}
           </p>
         {/if}
+        {#if digestPreview.include_deadlines}
+          <div
+            data-digest-preview-deadlines
+            class="border-t border-surface-300-700/40 pt-3"
+          >
+            <p class="text-xs font-medium text-surface-700-300">
+              Upcoming deadlines (next {digestPreview.deadline_lookahead_days} {digestPreview.deadline_lookahead_days === 1 ? "day" : "days"})
+            </p>
+            {#if digestPreview.upcoming_deadlines.length > 0}
+              <ul class="mt-2 space-y-2">
+                {#each digestPreview.upcoming_deadlines as deadline (`${deadline.kind}-${deadline.id}-${deadline.date}`)}
+                  <li class="flex min-w-0 flex-wrap items-baseline justify-between gap-x-3 gap-y-1 text-surface-800-200">
+                    <span class="min-w-0 break-words">
+                      {#if deadline.overdue}
+                        <span class="badge badge-sm mr-1.5 preset-tonal-warning font-semibold">Overdue</span>
+                      {/if}
+                      <strong class="font-medium text-surface-950-50">{deadline.title}</strong>{#if deadline.author}{" — "}{deadline.author}{/if}
+                    </span>
+                    <span class="min-w-0 break-words text-xs text-surface-700-300 tabular-nums">
+                      {digestDeadlineKindLabel(deadline)} · {deadline.date}{#if deadline.counterparty}{` · ${deadline.counterparty}`}{/if}
+                    </span>
+                  </li>
+                {/each}
+              </ul>
+            {:else}
+              <p class="mt-1 text-xs text-surface-700-300">
+                No loan due dates, hold expirations, or snoozed books due in the next {digestPreview.deadline_lookahead_days} {digestPreview.deadline_lookahead_days === 1 ? "day" : "days"}.
+              </p>
+            {/if}
+          </div>
+        {/if}
         {#if digestPreview.include_quote_resurface}
           <div
             data-digest-preview-quote
@@ -5912,11 +6106,11 @@
               From your saved quotes
             </p>
             {#if digestPreview.resurfaced_quote}
-              {@const previewQuote = digestPreview.resurfaced_quote}
-              {@const previewQuoteLocation = formatQuoteLocationBadge(
+              {const previewQuote = $derived(digestPreview.resurfaced_quote)}
+              {const previewQuoteLocation = $derived(formatQuoteLocationBadge(
                 previewQuote.location_type,
                 previewQuote.location_value,
-              )}
+              ))}
               <blockquote class="mt-1.5 border-l-2 border-primary-500/60 pl-2.5 text-sm leading-5 text-surface-950-50 break-words">
                 “{previewQuote.quote_text}”
               </blockquote>
@@ -5954,11 +6148,11 @@
     {#if channelDigestDeliveries.length > 0}
       <div class="mt-4 space-y-2">
         {#each channelDigestDeliveries as delivery (delivery.channel)}
-          {@const channelLabel = delivery.channel === "discord" ? "Discord" : delivery.channel === "webhook" ? "Webhook" : "Email"}
+          {const channelLabel = $derived(delivery.channel === "discord" ? "Discord" : delivery.channel === "webhook" ? "Webhook" : "Email")}
           <div class={`flex min-w-0 flex-wrap items-center gap-3 border-l-2 p-3 text-sm ${delivery.status === "failed" ? "border-error-500 preset-tonal-error" : delivery.status === "sent" ? "border-success-500 preset-tonal-success" : "border-secondary-500 preset-tonal-secondary"}`}>
             {#if delivery.status === "sent"}<Check size={16} class="shrink-0" />{:else if delivery.status === "failed"}<TriangleAlert size={16} class="shrink-0" />{:else}<Clock size={16} class="shrink-0" aria-hidden="true" />{/if}
             <span class="min-w-0 flex-1 break-words">{channelLabel} weekly delivery{#if delivery.period_key}{` (${delivery.period_key})`}{/if}: <strong>{delivery.status}</strong>{#if delivery.sent_at}{` · ${formatDeliveryDate(delivery.sent_at)}`}{:else if delivery.updated_at}{` · ${formatDeliveryDate(delivery.updated_at)}`}{/if}{#if delivery.error}<span class="mt-1 block text-xs">{delivery.error}</span>{/if}</span>
-            {#if delivery.status === "failed"}<form method="POST" action="?/retryDigest" aria-labelledby={`settings-digest-retry-${delivery.channel}-button`} use:enhance={setPending(`digest-retry-${delivery.channel}`)}>
+            {#if delivery.status === "failed"}<form method="POST" action="?/retryDigest" aria-labelledby={`settings-digest-retry-${delivery.channel}-button`} {@attach enhance(setPending(`digest-retry-${delivery.channel}`))}>
               <ProfileField profileId={data.user?.profile_id} view={activeView} /><input type="hidden" name="id" value={delivery.id} /><button id={`settings-digest-retry-${delivery.channel}-button`} class="btn btn-sm btn-reflow min-h-9 preset-tonal-secondary" type="submit" aria-label={`Retry ${delivery.channel} delivery`} aria-disabled={isPending(`digest-retry-${delivery.channel}`)} aria-busy={isPending(`digest-retry-${delivery.channel}`)}><RefreshCw size={14} class={isPending(`digest-retry-${delivery.channel}`) ? "animate-spin" : ""} /> Retry</button></form>{/if}
           </div>
         {/each}
@@ -6051,7 +6245,7 @@
       <div
         class="grid min-w-0 gap-2 sm:grid-cols-2 lg:grid-cols-3"
       >
-        {#each recentReads as item (item.id)}{@const contributors = formatReadContributors(item.author, item.additional_authors)}<div
+        {#each recentReads as item (item.id)}{const contributors = $derived(formatReadContributors(item.author, item.additional_authors))}<div
             in:fly={{
               y: 8,
               duration: motionDuration(220),
@@ -6233,11 +6427,11 @@
           data-personal-tags-list
         >
           {#each filteredPersonalTags as entry (entry.tag.toLowerCase())}
-            {@const entryKey = entry.tag.toLowerCase()}
-            {@const isEditing = editingTagKey === entryKey}
-            {@const isDeleting = deletingTagKey === entryKey}
+            {const entryKey = $derived(entry.tag.toLowerCase())}
+            {const isEditing = $derived(editingTagKey === entryKey)}
+            {const isDeleting = $derived(deletingTagKey === entryKey)}
             {#if isEditing}
-              {@const mergeTarget = findMergeTarget(entry.tag, renameTagDraft)}
+              {const mergeTarget = $derived(findMergeTarget(entry.tag, renameTagDraft))}
               <li
                 class="border-l-2 border-primary-500 bg-surface-100-900/70 px-4 py-3.5"
                 data-personal-tag-row={entry.tag}
@@ -6444,7 +6638,7 @@
       action="?/setSnoozeLength"
       aria-label="Set snooze length"
       class="flex flex-wrap items-center gap-3"
-      use:enhance={setPending("snooze-length")}
+      {@attach enhance(setPending("snooze-length"))}
     >
       <ProfileField profileId={data.user?.profile_id} view={activeView} />
       <span class="grid size-10 shrink-0 place-items-center preset-tonal-primary" aria-hidden="true">
@@ -6505,7 +6699,7 @@
               method="POST"
               action="?/unfollowAuthor"
               class="inline-flex"
-              use:enhance={setPending(`unfollow-author-${author.key}`)}
+              {@attach enhance(setPending(`unfollow-author-${author.key}`))}
             >
               <ProfileField profileId={data.user?.profile_id} view={activeView} />
               <input type="hidden" name="key" value={author.key} />
@@ -6567,7 +6761,7 @@
               method="POST"
               action="?/unmuteAuthor"
               class="inline-flex"
-              use:enhance={setPending(`unmute-author-${author.key}`)}
+              {@attach enhance(setPending(`unmute-author-${author.key}`))}
             >
               <ProfileField profileId={data.user?.profile_id} view={activeView} />
               <input type="hidden" name="key" value={author.key} />
@@ -6629,10 +6823,10 @@
               method="POST"
               action="?/unmuteSeries"
               class="inline-flex"
-              use:enhance={setPending(
+              {@attach enhance(setPending(
                 `unmute-series-${series.key}`,
                 onOptimisticUnmuteSeries?.(series.key),
-              )}
+              ))}
             >
               <ProfileField profileId={data.user?.profile_id} view={activeView} />
               <input type="hidden" name="key" value={series.key} />
@@ -6691,12 +6885,12 @@
       action="?/muteGenre"
       aria-label="Mute a genre or subject"
       class="mb-4 flex flex-wrap items-end gap-2"
-      use:enhance={setPending(
+      {@attach enhance(setPending(
         "mute-genre-settings",
         onOptimisticMuteGenre?.(muteGenreInput, () => {
           muteGenreInput = "";
         }),
-      )}
+      ))}
     >
       <ProfileField profileId={data.user?.profile_id} view={activeView} />
       <div class="min-w-0 flex-1 sm:max-w-sm">
@@ -6742,10 +6936,10 @@
               action="?/unmuteGenre"
               aria-label={`Unmute ${genre.name}`}
               class="inline-flex"
-              use:enhance={setPending(
+              {@attach enhance(setPending(
                 `unmute-genre-${genre.key}`,
                 onOptimisticUnmuteGenre?.(genre.key),
-              )}
+              ))}
             >
               <ProfileField profileId={data.user?.profile_id} view={activeView} />
               <input type="hidden" name="key" value={genre.key} />
@@ -6815,10 +7009,10 @@
         action="?/setContentWarningMode"
         aria-label="Set content warning mode to flag"
         class="inline-flex"
-        use:enhance={setPending(
+        {@attach enhance(setPending(
           "content-warning-mode-flag",
           onOptimisticSetContentWarningMode?.("flag"),
-        )}
+        ))}
       >
         <ProfileField profileId={data.user?.profile_id} view={activeView} />
         <input type="hidden" name="mode" value="flag" />
@@ -6845,10 +7039,10 @@
         action="?/setContentWarningMode"
         aria-label="Set content warning mode to hide"
         class="inline-flex"
-        use:enhance={setPending(
+        {@attach enhance(setPending(
           "content-warning-mode-hide",
           onOptimisticSetContentWarningMode?.("hide"),
-        )}
+        ))}
       >
         <ProfileField profileId={data.user?.profile_id} view={activeView} />
         <input type="hidden" name="mode" value="hide" />
@@ -6876,12 +7070,12 @@
       action="?/addContentWarning"
       aria-label="Add a personal content warning term"
       class="mb-4 flex flex-wrap items-end gap-2"
-      use:enhance={setPending(
+      {@attach enhance(setPending(
         "add-content-warning-settings",
         onOptimisticAddContentWarning?.(contentWarningInput, () => {
           contentWarningInput = "";
         }),
-      )}
+      ))}
     >
       <ProfileField profileId={data.user?.profile_id} view={activeView} />
       <div class="min-w-0 flex-1 sm:max-w-sm">
@@ -6927,10 +7121,10 @@
               action="?/removeContentWarning"
               aria-label={`Remove ${term.name}`}
               class="inline-flex"
-              use:enhance={setPending(
+              {@attach enhance(setPending(
                 `remove-content-warning-${term.key}`,
                 onOptimisticRemoveContentWarning?.(term.key),
-              )}
+              ))}
             >
               <ProfileField profileId={data.user?.profile_id} view={activeView} />
               <input type="hidden" name="key" value={term.key} />

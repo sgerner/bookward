@@ -280,6 +280,41 @@ describe("ReadingHistoryPanel per-book quotes drawer and cross-library search in
             }
 
             if (url === '/api/quotes/import/preview' && method === 'POST') {
+              const formFile =
+                init?.body instanceof FormData ? init.body.get('file') : null;
+              const uploadedName =
+                formFile && typeof formFile === 'object' && 'name' in formFile
+                  ? String((formFile as File).name)
+                  : '';
+              if (uploadedName.endsWith('.sqlite') || uploadedName.endsWith('.db')) {
+                return jsonResponse({
+                  source: 'kobo_sqlite',
+                  total_entries: 2,
+                  matched_books: 1,
+                  ready_to_import: 1,
+                  duplicates: 0,
+                  notes_merged: 0,
+                  skipped_bookmarks: 1,
+                  skipped_invalid: 0,
+                  unmatched_quotes: 0,
+                  unmatched_books: [],
+                  truncated_unmatched_books: 0,
+                  items: [
+                    {
+                      read_id: 2,
+                      book_title: 'The Left Hand of Darkness',
+                      book_author: 'Ursula K. Le Guin',
+                      quote_text: 'Truth is a matter of the imagination.',
+                      location_type: 'chapter',
+                      location_value: 'Chapter 1',
+                      note: 'Opening reflection',
+                      tags: ['imagination', 'craft'],
+                      action: 'import',
+                    },
+                  ],
+                  truncated_items: 0,
+                });
+              }
               return jsonResponse({
                 source: 'kindle_clippings',
                 total_entries: 4,
@@ -303,6 +338,7 @@ describe("ReadingHistoryPanel per-book quotes drawer and cross-library search in
                     location_type: null,
                     location_value: null,
                     note: 'Kindle loc. 512-516',
+                    tags: ['journey'],
                     action: 'import',
                   },
                 ],
@@ -934,5 +970,54 @@ describe("ReadingHistoryPanel per-book quotes drawer and cross-library search in
     await waitForExpr(
       `document.activeElement?.matches('[data-quotes-review-state-chip="archived"]')`,
     );
+  }, 60_000);
+
+  it("accepts Kobo file extensions and displays Kobo source badge and parsed theme tags in import preview", async () => {
+    // Ensure the Import highlights panel is open
+    await session.evaluate(`(() => {
+      if (!document.querySelector("[data-quotes-import-panel]")) {
+        document.querySelector("[data-reading-history-quotes-import-toggle]")?.click();
+      }
+    })()`);
+    await waitForExpr(`Boolean(document.querySelector("[data-quotes-import-file]"))`);
+
+    const acceptAttr = await session.evaluate<string | null>(
+      `document.querySelector("[data-quotes-import-file]")?.getAttribute("accept")`,
+    );
+    expect(acceptAttr).toContain(".txt");
+    expect(acceptAttr).toContain(".csv");
+    expect(acceptAttr).toContain(".sqlite");
+    expect(acceptAttr).toContain(".db");
+    expect(acceptAttr).toContain(".json");
+
+    await session.evaluate(`(() => {
+      const input = document.querySelector("[data-quotes-import-file]");
+      const dt = new DataTransfer();
+      dt.items.add(new File(
+        ["SQLite format 3\\u0000"],
+        "KoboReader.sqlite",
+        { type: "application/x-sqlite3" },
+      ));
+      input.files = dt.files;
+      input.dispatchEvent(new Event("change", { bubbles: true }));
+    })()`);
+
+    await waitForExpr(
+      `document.querySelector("[data-quotes-import-source]")?.textContent?.trim() === "Kobo SQLite"`,
+    );
+
+    const koboPreview = await session.evaluate<{
+      source: string | undefined;
+      tags: string | undefined;
+      sample: string | undefined;
+    }>(`(() => ({
+      source: document.querySelector("[data-quotes-import-source]")?.textContent?.trim(),
+      tags: document.querySelector("[data-quotes-import-item-tags]")?.textContent?.trim(),
+      sample: document.querySelector("[data-quotes-import-sample]")?.textContent?.trim(),
+    }))()`);
+    expect(koboPreview.source).toBe("Kobo SQLite");
+    expect(koboPreview.tags).toContain("#imagination");
+    expect(koboPreview.tags).toContain("#craft");
+    expect(koboPreview.sample).toContain("Ch. Chapter 1");
   }, 60_000);
 });
