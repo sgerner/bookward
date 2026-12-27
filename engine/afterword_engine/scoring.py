@@ -1025,6 +1025,7 @@ def _rank_scoring_candidates_stage(
         reader_model=model,
         open_catalog=catalog,
         reader_interests=True,
+        calibrated_topics=read_profile.uses_local_topics,
     )
     time.sleep(_WORKER_YIELD_SECONDS)
     candidate_inputs_by_id = {int(item["id"]): item for item in candidates}
@@ -2378,6 +2379,7 @@ async def score_single_book(
                 reader_model=await asyncio.to_thread(configured_reader_model),
                 open_catalog=await asyncio.to_thread(configured_open_catalog),
                 reader_interests=True,
+                calibrated_topics=read_profile.uses_local_topics,
             )
             scored = ranked[0] if ranked else scoring_item
             to_read_rows = library_ctx.get("to_read_rows")

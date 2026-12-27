@@ -6,7 +6,12 @@ that is 627 additional highly rated books. There were six fewer one- or
 two-star books, a difference small enough to be explained by chance.
 The gain also reached unfamiliar authors.
 
-This supports using v6 as Discover's default base scorer. The [locked comparison](reader-model-study.md#locked-confirmation-plan)
+The current scorer keeps the v6 reader model. It adds a
+[v7 refinement for longer histories](topic-transfer.md) with the default
+local text matcher. The Goodbooks high and low counts were unchanged
+in a v7 regression check. The results here refer to the original v6 study.
+
+The [locked comparison](reader-model-study.md#locked-confirmation-plan)
 passed its primary and transfer criteria. It used only public data, the
 existing local text matcher and the [bundled references](reader-ranking.md#how-v6-uses-this-reference).
 It did not change the embedding model or use LLM predictions. Results

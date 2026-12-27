@@ -1,4 +1,4 @@
-"""Compare the v6 base scorer with the frozen Discover first page."""
+"""Compare the v7 base scorer with the frozen Discover first page."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import json
 
 import numpy as np
 
-from afterword_engine import main, scoring
+from afterword_engine import ingestion, main, scoring
 from afterword_engine.book_reference import load_book_reference
 from afterword_engine.config import settings
 from afterword_engine.database import connect, initialize, transaction
@@ -17,7 +17,9 @@ from afterword_engine.embeddings import LocalHashingEmbedder
 from afterword_engine.open_catalog import catalog_key, load_open_catalog
 from afterword_engine.ranking import rank_candidates
 from afterword_engine.reader_model import load_reader_model
-from afterword_engine.scoring_evidence import load_scoring_batch
+from afterword_engine.scoring_evidence import (
+    V6_SCORING_POLICY_VERSION, V7_SCORING_POLICY_VERSION, load_scoring_batch, replay_scoring_batch,
+)
 
 
 def _reference_books_with_topic(topic: str) -> list:
@@ -121,7 +123,7 @@ def _seed_local_fixture() -> list[dict]:
     return candidates
 
 
-def test_v6_base_scores_match_discover_first_eight_with_filter_and_ties(monkeypatch):
+def test_v7_base_scores_match_discover_first_eight_with_filter_and_ties(monkeypatch):
     monkeypatch.setattr(settings, "community_ratings_enabled", True)
     monkeypatch.setattr(settings, "impression_fatigue_enabled", False)
     monkeypatch.setattr(settings, "exploration_enabled", False)
@@ -168,6 +170,7 @@ def test_v6_base_scores_match_discover_first_eight_with_filter_and_ties(monkeypa
         reader_model=load_reader_model(),
         open_catalog=load_open_catalog(),
         reader_interests=True,
+        calibrated_topics=True,
     )
     direct = {int(row["id"]): row for row in ranked}
     assert len(direct) == len(candidates)
@@ -219,3 +222,69 @@ def test_v6_base_scores_match_discover_first_eight_with_filter_and_ties(monkeypa
     assert run_id == ""
     assert [row["id"] for row in served[:8]] == [row["id"] for row in expected[:8]]
 
+
+
+def test_local_topic_policy_replays_with_and_without_the_joint_rule(monkeypatch):
+    """Use a real scoring batch with identical direct subjects and no public matches."""
+    initialize(seed_demo=False)
+    monkeypatch.setattr(settings, "community_ratings_enabled", False)
+
+    def subjects(_con, reads):
+        for read in reads:
+            read["catalog_subjects"] = ["Mystery"]
+
+    monkeypatch.setattr(ingestion, "attach_verified_read_subjects", subjects)
+    with transaction() as con:
+        con.execute("DELETE FROM candidates")
+        con.execute("DELETE FROM reads")
+        con.executemany(
+            "INSERT INTO reads(title,author,rating,source) VALUES(?,?,4,'test')",
+            [("Silent Harbor" if i == 0 else f"Riverside Orchard {i}", f"Author {i}") for i in range(40)],
+        )
+        source = con.execute("SELECT id FROM sources WHERE url='builtin://upcoming'").fetchone()[0]
+        cid = con.execute(
+            "INSERT INTO candidates(title,author,genres,description,status,normalized_key,source_id) "
+            "VALUES('Silent Marsh','New Writer',?,'A boat goes missing.','new','marsh',?)",
+            (json.dumps(["Mystery"]), source),
+        ).lastrowid
+        con.execute("UPDATE candidate_quality SET quality_status='accepted',quality_score=1")
+    assert asyncio.run(scoring.score_all(embedder=LocalHashingEmbedder())) == 1
+    with connect() as con:
+        batch_id = con.execute("SELECT score_batch_id FROM candidates WHERE id=?", (cid,)).fetchone()[0]
+        batch = load_scoring_batch(con, batch_id)
+    decision = batch["decision"]
+    policy = decision["policy"]
+    assert policy["version"] == V7_SCORING_POLICY_VERSION and policy["exact_word_similarity"]
+    assert len(decision["rated_read_inputs"]) == 40
+    assert all(r["catalog_subjects"] == ["Mystery"] for r in decision["rated_read_inputs"])
+    replay = replay_scoring_batch(batch, compare_v6=True)
+    assert replay["verification"]["matches_archived"]
+    current = replay["candidate_outputs"][0]
+    assert any("title and topic" in text for text in current["explanation"])
+
+    vectors = {
+        (v["entity_type"], v["entity_id"]): np.frombuffer(v["vector_bytes"], dtype="<f4")
+        for v in decision["vectors"]
+    }
+    prior = rank_candidates(
+        decision["rated_read_inputs"],
+        [vectors["read", item["id"]] for item in decision["rated_read_inputs"]],
+        decision["candidate_inputs"], [vectors["candidate", cid]],
+        exact_words=True, reader_interests=True,
+    )[0]
+    assert prior["score"] != current["base_score"]
+    assert replay["v6_base_scores"] == {cid: prior["score"]}
+    v6 = {
+        **decision,
+        "policy": {**policy, "version": V6_SCORING_POLICY_VERSION},
+        "candidate_outputs": [{
+            **decision["candidate_outputs"][0], "base_score": prior["score"], "score": prior["score"],
+            "explanation": prior["explanation"],
+        }],
+    }
+    previous = replay_scoring_batch(v6, compare_v6=True)
+    assert previous["verification"]["matches_archived"]
+    assert "v6_base_scores" not in previous
+    mislabeled = replay_scoring_batch({**v6, "policy": policy}, compare_v6=True)
+    assert not mislabeled["verification"]["matches_archived"]
+    assert "v6_base_scores" not in mislabeled

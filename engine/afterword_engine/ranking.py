@@ -1359,6 +1359,7 @@ def rank_candidates(
     reader_model: ReaderModel | None = None,
     open_catalog: OpenCatalog | None = None,
     reader_interests: bool = False,
+    calibrated_topics: bool = False,
     read_profile: ReadProfile | None = None,
     exact_words: bool | None = None,
     semantic_interests: bool | None = None,
@@ -1452,6 +1453,7 @@ def rank_candidates(
         reader_model=reader_model,
         open_catalog=open_catalog,
         reader_interests=reader_interests,
+        calibrated_topics=calibrated_topics,
         skip_missing_vectors=skip_missing_vectors,
         era_fit=era_fit,
     )

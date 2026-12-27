@@ -672,8 +672,9 @@ def _current_scoring_context(snapshot: Mapping[str, Any], backend: str, model: s
     known_policies = {
         "v5": "v5", "rank-candidates-rating-preferences-v5": "v5",
         "v6": "v6", "rank-candidates-reader-model-v6": "v6",
+        "v7": "v7", "rank-candidates-topic-calibration-v7": "v7",
     }
-    policy = known_policies.get(raw_policy, "v6") if isinstance(raw_policy, str) else "v6"
+    policy = known_policies.get(raw_policy, "v7") if isinstance(raw_policy, str) else "v7"
     policy_source = "snapshot_runtime" if isinstance(raw_policy, str) and raw_policy in known_policies else "current_policy_assumed"
     enabled = runtime.get("community_ratings_enabled")
     if not isinstance(enabled, bool):
@@ -682,15 +683,16 @@ def _current_scoring_context(snapshot: Mapping[str, Any], backend: str, model: s
     else:
         community_source = "snapshot_runtime"
     reference = load_book_reference() if enabled else None
-    reader_model = load_reader_model() if enabled and policy == "v6" else None
-    catalog = load_open_catalog() if enabled and policy == "v6" else None
+    interests = policy in {"v6", "v7"}
+    reader_model = load_reader_model() if enabled and interests else None
+    catalog = load_open_catalog() if enabled and interests else None
     return {
         "book_reference": reference, "reader_model": reader_model, "open_catalog": catalog,
         "exact_words": uses_local_words(backend, model),
         "semantic_interests": uses_semantic_model(backend, model),
         "community_source": community_source,
         "community_enabled": enabled,
-        "policy": policy, "policy_source": policy_source, "reader_interests": policy == "v6",
+        "policy": policy, "policy_source": policy_source, "reader_interests": interests,
         "available": {"book_reference": reference is not None, "reader_model": reader_model is not None,
                       "open_catalog": catalog is not None},
         "local_bundle_sha256": {
@@ -774,6 +776,9 @@ def _rank_recomputed(
         exact_words=context["exact_words"], semantic_interests=context["semantic_interests"],
         book_reference=context["book_reference"], reader_model=context["reader_model"],
         open_catalog=context["open_catalog"], reader_interests=context["reader_interests"],
+        calibrated_topics=(
+            context.get("policy") == "v7" and context["exact_words"] and not context["semantic_interests"]
+        ),
     )
 
 

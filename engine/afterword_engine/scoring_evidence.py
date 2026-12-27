@@ -48,8 +48,10 @@ from .tenancy import ProfileDeletedError
 LOGGER = logging.getLogger(__name__)
 V5_SCORING_POLICY_VERSION = "rank-candidates-rating-preferences-v5"
 V6_SCORING_POLICY_VERSION = "rank-candidates-reader-model-v6"
-SCORING_POLICY_VERSION = V6_SCORING_POLICY_VERSION
-_RATING_PREFERENCE_POLICIES = frozenset({V5_SCORING_POLICY_VERSION, V6_SCORING_POLICY_VERSION})
+V7_SCORING_POLICY_VERSION = "rank-candidates-topic-calibration-v7"
+SCORING_POLICY_VERSION = V7_SCORING_POLICY_VERSION
+_READER_POLICIES = frozenset({V6_SCORING_POLICY_VERSION, V7_SCORING_POLICY_VERSION})
+_RATING_PREFERENCE_POLICIES = _READER_POLICIES | {V5_SCORING_POLICY_VERSION}
 _LEGACY_AUTHOR_KEY_SCORING_POLICY_VERSIONS = frozenset(
     {
         "",
@@ -1786,8 +1788,9 @@ def load_scoring_batch(connection, batch_id: str) -> dict[str, Any] | None:
 
 def replay_scoring_batch(
     record_or_decision: Mapping[str, Any], *, compare_v4: bool = False, compare_v5: bool = False,
+    compare_v6: bool = False,
 ) -> dict[str, Any]:
-    """Replay a scoring batch, optionally comparing v4 on the same verified v5 inputs."""
+    """Reproduce a scoring batch and optionally compare older policies on the verified inputs."""
 
     from .ranking import rank_candidates_with_profile
     from .read_profile import prepare_read_profile
@@ -1948,7 +1951,8 @@ def replay_scoring_batch(
         candidate_inputs,
         candidate_vectors,
         rating_preferences=policy_version in _RATING_PREFERENCE_POLICIES,
-        reader_interests=policy_version == V6_SCORING_POLICY_VERSION,
+        reader_interests=policy_version in _READER_POLICIES,
+        calibrated_topics=policy_version == V7_SCORING_POLICY_VERSION and read_profile.uses_local_topics,
         replay_reference_signals=True,
     )
     replayed_outputs: list[dict[str, Any]] = []
@@ -2050,7 +2054,15 @@ def replay_scoring_batch(
             read_profile, candidate_inputs, candidate_vectors, rating_preferences=False,
         )
         result["v4_base_scores"] = {int(row["id"]): float(row["score"]) for row in previous}
-    if compare_v5 and policy_version == V6_SCORING_POLICY_VERSION and verification["matches_archived"]:
+    if compare_v6 and policy_version == V7_SCORING_POLICY_VERSION and verification["matches_archived"]:
+        # The only difference from v6 is how the recorded history supports
+        # direct topics and authors. Both use exactly the same frozen lookups.
+        previous = rank_candidates_with_profile(
+            read_profile, candidate_inputs, candidate_vectors, reader_interests=True,
+            replay_reference_signals=True,
+        )
+        result["v6_base_scores"] = {int(row["id"]): float(row["score"]) for row in previous}
+    if compare_v5 and policy_version in _READER_POLICIES and verification["matches_archived"]:
         # Restore the original book estimate and omit the new context term.
         # Recompute before clipping and rounding, against the same inventory.
         previous_inputs = []

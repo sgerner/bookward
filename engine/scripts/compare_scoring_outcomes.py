@@ -27,10 +27,12 @@ from afterword_engine import evaluation
 from afterword_engine.decision_evidence import load_decision_evidence
 from afterword_engine.run_metadata import is_discovery_exposure_snapshot
 from afterword_engine.scoring_evidence import (
-    V5_SCORING_POLICY_VERSION, V6_SCORING_POLICY_VERSION, load_scoring_batch, replay_scoring_batch,
+    V5_SCORING_POLICY_VERSION, V6_SCORING_POLICY_VERSION, V7_SCORING_POLICY_VERSION,
+    load_scoring_batch, replay_scoring_batch,
 )
 
 
+PREVIOUS_POLICY = {"v5": "v4", "v6": "v5", "v7": "v6"}
 FACETS = {
     "rating_4plus": evaluation.RATING_KINDS,
     "save_vs_pass": frozenset({"save", "reject", "explicit_feedback"}),
@@ -117,7 +119,10 @@ def _batch_scores(con, batch_id):
     if batch.get("capture_status") != "complete":
         return {}, "missing_batch"
     version = decision.get("policy", {}).get("version")
-    if version == V6_SCORING_POLICY_VERSION:
+    if version == V7_SCORING_POLICY_VERSION:
+        old, current = "v6", "v7"
+        replay = replay_scoring_batch(batch, compare_v6=True)
+    elif version == V6_SCORING_POLICY_VERSION:
         old, current = "v5", "v6"
         replay = replay_scoring_batch(batch, compare_v5=True)
     elif version == V5_SCORING_POLICY_VERSION:
@@ -201,7 +206,7 @@ def extract_observations(con, rows, policy="v5"):
 
     Returned rows contain identifiers and must not be published or persisted in reports.
     """
-    if policy not in ("v5", "v6"):
+    if policy not in PREVIOUS_POLICY:
         raise ValueError("Unknown scoring policy")
     observations = defaultdict(list)
     excluded = {facet: Counter() for facet in FACETS}
@@ -242,8 +247,8 @@ def extract_observations(con, rows, policy="v5"):
                 excluded[facet][reason] += 1
                 continue
             if isinstance(pair, dict):
-                expected = {"v5", "v6"} if policy == "v6" else {"v4", "v5"}
-                versions = {key for key in ("v4", "v5", "v6") if key in pair}
+                expected = {policy, PREVIOUS_POLICY[policy]}
+                versions = {key for key in pair if key.startswith("v") and key[1:].isdigit()}
                 if versions != expected:
                     excluded[facet]["other_policy"] += 1
                     continue
@@ -312,7 +317,7 @@ def _prediction_diagnostics(rows, facet):
 
 
 def _facet_summary(rows, excluded, facet, policy="v5"):
-    summary = _summary(rows, excluded, "v5" if policy == "v6" else "v4", policy)
+    summary = _summary(rows, excluded, PREVIOUS_POLICY[policy], policy)
     summary["propensity_floor_count"] = sum(r["propensity"] < evaluation.DEFAULT_MIN_PROPENSITY for r in rows)
     summary["prediction_ablation"] = {
         "rating": _prediction_comparison(rows, ("rating",), "neither", "rating_only"),
@@ -333,7 +338,7 @@ def compare(con, rows, policy="v5"):
     return {
         "scope": f"Observed outcomes on served {policy} books only. No estimate of unshown books or causal effect.",
         "compared_policy": policy,
-        "comparator_policy": "v5" if policy == "v6" else "v4",
+        "comparator_policy": PREVIOUS_POLICY[policy],
         "minimums": dict(evaluation.DEFAULT_MINIMUMS),
         "discovery_impressions": len(rows),
         "coverage_scope": "Snapshot-wide pre-verification counts across all scoring policies; not performance estimates.",
@@ -368,7 +373,7 @@ def report(path, policy="v5"):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("snapshot", type=Path, help="SQLite backup for one profile")
-    parser.add_argument("--policy", choices=("v5", "v6"), default="v5", help="Policy used when books were scored")
+    parser.add_argument("--policy", choices=tuple(PREVIOUS_POLICY), default="v5", help="Policy used when books were scored")
     args = parser.parse_args()
     try:
         result = report(args.snapshot, args.policy)

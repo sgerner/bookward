@@ -29,23 +29,24 @@ def test_date_only_times_must_prove_order():
     assert audit._ordered("2026-01-01T12:00:00Z", "2026-01-01T12:00:00Z", inclusive=True)
 
 
-def test_v5_and_v6_observations_are_never_pooled(monkeypatch):
+def test_different_policy_observations_are_never_pooled(monkeypatch):
     rows = [{"run_id": "run", "candidate_id": i, "impression_id": i, "score": 50, "rank": i,
              "presented_at": "2026-01-01T12:00:00Z", "propensity": 1,
              "observed_outcomes": [{"label_kind": "explicit_feedback", "label": i % 2,
-                                    "attributed_at": "2026-01-03T00:00:00Z"}]} for i in (1, 2, 3)]
+                                    "attributed_at": "2026-01-03T00:00:00Z"}]} for i in (1, 2, 3, 4)]
     monkeypatch.setattr(audit, "_linked_batches", lambda con, obs, excluded: {
         "batch": [(facet, row, str(row["candidate_id"])) for items in obs.values() for facet, row in items]})
     scores = {(1, "1"): {"v4": 10, "v5": 11, "scoring_captured_at": "2026-01-01T10:00:00Z"},
               (2, "2"): {"v5": 20, "v6": 21, "scoring_captured_at": "2026-01-01T10:00:00Z"},
-              (3, "3"): {"v4": 30, "v5": 31, "v6": 32, "scoring_captured_at": "2026-01-01T10:00:00Z"}}
+              (3, "3"): {"v4": 30, "v5": 31, "v6": 32, "scoring_captured_at": "2026-01-01T10:00:00Z"},
+              (4, "4"): {"v6": 40, "v7": 41, "scoring_captured_at": "2026-01-01T10:00:00Z"}}
     monkeypatch.setattr(audit, "_batch_scores", lambda *_: (scores, "missing"))
-    for policy in ("v5", "v6"):
+    for policy, old in (("v5", "v4"), ("v6", "v5"), ("v7", "v6")):
         result = audit.compare(None, rows, policy)
         assert result["save_vs_pass"]["labeled_impressions"] == 1
-        assert result["save_vs_pass"]["excluded"] == {"other_policy": 2}
+        assert result["save_vs_pass"]["excluded"] == {"other_policy": 3}
         assert result["compared_policy"] == policy
-        assert result["comparator_policy"] == ("v4" if policy == "v5" else "v5")
+        assert result["comparator_policy"] == old
         assert "snapshot-wide" in result["coverage_scope"].lower()
 
 

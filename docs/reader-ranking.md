@@ -48,7 +48,7 @@ and language model settings still govern what those providers receive.
 
 ## What changes a score
 
-The [v6 base scorer](../engine/afterword_engine/ranking.py) uses distinct
+The [v7 base scorer](../engine/afterword_engine/ranking.py) uses distinct
 rated works and removes the target's own evidence in historical scoring.
 It leaves community and preference adjustments off when no usable rating
 remains. Bookward still weighs source quality, shrinks uncertain text matches
@@ -140,6 +140,13 @@ reader liked a book. The [interest scorer](../engine/afterword_engine/reader_int
 looks for supporting or conflicting ratings in the reader's own history.
 It excludes broad store labels such as Kindle Store from topic preferences.
 
+V7 retains the v6 reader model. With the local exact-word matcher and
+more than ten ratings, it reduces the weight of broad topic support.
+A match in both title and subject on the same earlier book carries more
+weight. So do your ratings for that author relative to your average.
+These changes fade in very large libraries. A community work match and
+optional semantic embeddings retain their v6 behavior.
+
 See the [v6 results](reader-model-results.md) for the comparison with v5,
 the [factor study](factor-comparison.md) for alternative algorithms, and
 the [retrieval study](rating-pick-retrieval-study.md) for why **From ratings**
@@ -148,6 +155,13 @@ and local [pairwise comparisons](pairwise-reranking.md) are separate opt-in
 experiments.
 
 ## Evaluation on held-out readers
+
+On two additional samples with history subjects, [v7](topic-transfer.md)
+recovered 679 more high-rated books in the first eight across 8,832 Kindle
+readers and 177 more across 4,512 Books readers than v6. It also recovered
+20 more low-rated books on Kindle and nine fewer on Books. The benefit
+was uncertain with missing history subjects and there was little change
+in how well v7 distinguished favorites among books people actually rated.
 
 With 25 prior ratings on 2,332 new Goodbooks readers, v6 found **3.31
 books rated four or five stars** in the first eight, up from 3.04 with
@@ -828,8 +842,9 @@ platforms may change quantization or tie order.
 
 ## Checking outcomes on one installation
 
-For current v6 batches, see [outcome analysis](outcome-analysis.md) and
-use `--policy v6`. The procedure below covers earlier v5 batches.
+For current batches, see [outcome analysis](outcome-analysis.md) and
+use `--policy v7`. Use `--policy v6` for older v6 batches. The procedure
+below covers earlier v5 batches.
 
 After running v5, the optional [outcome comparison](../engine/scripts/compare_scoring_outcomes.py)
 can measure how the two base scorers would have ordered the same books.

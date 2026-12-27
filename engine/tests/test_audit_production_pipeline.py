@@ -122,12 +122,17 @@ def test_current_rank_uses_embedding_provenance_and_optional_references(monkeypa
     context = audit._current_scoring_context({}, "local", "hashing-768")
     audit._rank_recomputed("current", reads=[], read_vectors=[], candidate_rows=[], candidate_vectors=[], context=context)
     assert seen["exact_words"] is True and seen["semantic_interests"] is False
+    assert seen["calibrated_topics"] is True
     assert seen["book_reference"] is marker and seen["reader_model"] is marker
     assert seen["open_catalog"] is marker and seen["reader_interests"] is True
     context = audit._current_scoring_context({"runtime": {"community_ratings_enabled": False}}, "ollama", "qwen")
     audit._rank_recomputed("current", reads=[], read_vectors=[], candidate_rows=[], candidate_vectors=[], context=context)
     assert seen["semantic_interests"] is True and seen["exact_words"] is False
+    assert seen["calibrated_topics"] is False
     assert seen["book_reference"] is None and seen["reader_model"] is None
+    context = audit._current_scoring_context({"runtime": {"scoring_policy": "v6"}}, "local", "hashing-768")
+    audit._rank_recomputed("current", reads=[], read_vectors=[], candidate_rows=[], candidate_vectors=[], context=context)
+    assert seen["reader_interests"] is True and seen["calibrated_topics"] is False
     context = audit._current_scoring_context({"runtime": {"scoring_policy": "v5"}}, "local", "hashing-768")
     audit._rank_recomputed("current", reads=[], read_vectors=[], candidate_rows=[], candidate_vectors=[], context=context)
     assert seen["book_reference"] is marker and seen["reader_model"] is None

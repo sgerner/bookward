@@ -10,13 +10,16 @@ sensitive and should stay private; do not commit them.
 
 ```bash
 UV_PYTHON=3.12 uv run --project engine --locked python engine/scripts/compare_scoring_outcomes.py "$SNAPSHOT"
-# To compare v5 and v6, use only impressions scored with v6:
+# Compare v5 and v6 on verified v6 impressions.
 UV_PYTHON=3.12 uv run --project engine --locked python engine/scripts/compare_scoring_outcomes.py "$SNAPSHOT" --policy v6
+# Compare v6 and v7 on verified v7 impressions.
+UV_PYTHON=3.12 uv run --project engine --locked python engine/scripts/compare_scoring_outcomes.py "$SNAPSHOT" --policy v7
 ```
 
 The report checks the archived recommendation exposure, identity, score, input
 freshness and scoring batch. The default compares v4 and v5 on v5-scored
-impressions; `--policy v6` compares v5 and v6 on v6-scored impressions.
+impressions. Select `--policy v6` or `--policy v7` to compare a later
+version with its immediate predecessor on that version's impressions.
 It never pools those scored versions in the outcome metrics. It requires a complete
 batch of the selected version whose unchanged replay matches the archive, a scoring capture no later than the impression,
 and a reconstructable outcome strictly later than the impression. Missing,
@@ -42,7 +45,9 @@ Three outcomes are distinct:
   only among books the reader chose to rate.
 
 Each reports the selected policy and its predecessor's base-score ordering on
-the same verified books. The v6 comparison removes its archived reader-interest
+the same verified books. The v7 comparison retains the archived community
+signals and replays v6 with its earlier topic and author scoring rule.
+The v6 comparison removes its archived reader-interest
 adjustment and restores archived v5 reference points before replaying v5.
 It evaluates ordering among shown, subsequently labeled books, not the outcome
 of deploying a different ranker or the books that ranker would have shown.

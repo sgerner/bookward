@@ -30,7 +30,14 @@ candidate's serving-time embedding document still matches the original scorer
 input. A later description or genre edit can make inputs stale while the archived
 batch still reproduces the historical score.
 
-The current base policy `rank-candidates-reader-model-v6` retains the v5
+The current policy `rank-candidates-topic-calibration-v7` uses
+[joint title and topic evidence](topic-transfer.md) with the local text
+matcher. The version and the archived exact-word and semantic switches
+determine whether to apply the rule. Replay recomputes it from the
+archived reads, subjects and candidates. Use `--policy v7` to compare
+with v6 on the same verified inputs. Semantic scoring remains unchanged.
+
+The earlier policy `rank-candidates-reader-model-v6` retains the v5
 fields described below. A calibrated work estimate preserves its previous
 `v5_points`. An interest adjustment records its points, explanation category,
 catalog contribution and any inferred subject evidence. The policy identifies

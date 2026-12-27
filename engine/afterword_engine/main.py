@@ -16052,6 +16052,7 @@ def _rank_and_format_reading_history_scores(
         reader_model=configured_reader_model(),
         open_catalog=configured_open_catalog(),
         reader_interests=True,
+        calibrated_topics=read_profile.uses_local_topics,
     )
     ranked_by_id = {int(item["id"]): item for item in ranked}
     return [
