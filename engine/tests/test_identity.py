@@ -4353,13 +4353,13 @@ def test_series_volume_classification_and_range_expansion():
     assert zero_vol.volume_role == "novella"
     assert expand_series_volume_core_numbers("0") == ()
 
-    omnibus = extract_series_info("Mistborn Trilogy (Mistborn, #1-3)")
+    omnibus = extract_series_info("Mistborn Trilogy (Mistborn, #1-3)", ranges=True)
     assert omnibus.volume == "1-3"
     assert omnibus.volume_role == "omnibus"
     assert classify_series_volume("1-3") == "omnibus"
     assert expand_series_volume_core_numbers("1-3") == (1, 2, 3)
 
-    omnibus_books = extract_series_info("Mistborn Trilogy (Mistborn, Books 1–3)")
+    omnibus_books = extract_series_info("Mistborn Trilogy (Mistborn, Books 1–3)", ranges=True)
     assert omnibus_books.volume == "1-3"
     assert omnibus_books.volume_role == "omnibus"
 
@@ -4376,7 +4376,7 @@ def test_series_volume_classification_and_range_expansion():
     assert roundtrip.series_role == "omnibus"
 
     # Inverted ranges are ignored rather than misclassified as omnibuses
-    inverted = extract_series_info("Strange Edition (Mistborn, #3-1)")
+    inverted = extract_series_info("Strange Edition (Mistborn, #3-1)", ranges=True)
     assert inverted.volume is None
     assert inverted.volume_role is None
 
@@ -4430,3 +4430,13 @@ def test_years_and_plural_titles_are_not_series_volumes(title: str) -> None:
     from afterword_engine.identity import derive_series_metadata
 
     assert derive_series_metadata(title).series_volume is None
+
+
+def test_volume_ranges_do_not_change_book_identity():
+    from afterword_engine.identity import derive_series_metadata, extract_series_info
+
+    omnibus = "Magician (The Riftwar Saga, #1-2)"
+
+    assert derive_series_metadata(omnibus).series_volume == "1-2"
+    assert book_identity(omnibus, "Raymond E. Feist") != book_identity("Magician", "Raymond E. Feist")
+    assert extract_series_info(omnibus).volume is None

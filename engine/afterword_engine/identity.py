@@ -548,6 +548,14 @@ def _strip_repeated_series_parenthetical(value: str) -> str:
     return value
 
 
+def _identity_volume(match: re.Match[str], raw: str) -> str | None:
+    """Return a single volume number; ranges and plural units stay in the title."""
+
+    volume = _normalize_series_number(raw)
+    unit = (match.group("unit") or "").strip().casefold().rstrip(".")
+    return None if volume and ("-" in volume or unit.endswith("s")) else volume
+
+
 def _strip_parenthetical_series(value: str) -> str:
     match = _PARENTHETICAL_SERIES.match(value)
     if not match:
@@ -555,7 +563,7 @@ def _strip_parenthetical_series(value: str) -> str:
     base_raw = (match.group("base") or "").strip()
     series_raw = (match.group("series") or "").strip()
     num_raw = match.group("hash_num") or match.group("unit_num") or ""
-    volume = _normalize_series_number(num_raw)
+    volume = _identity_volume(match, num_raw)
     if not base_raw or not volume:
         return value
     if volume != "1" and _series_matches_base_title(base_raw, series_raw):
@@ -569,7 +577,7 @@ def _strip_audio_series(value: str) -> str:
         return value
     base_raw = (match.group("base") or "").strip()
     series_raw = (match.group("series") or "").strip()
-    volume = _normalize_series_number(match.group("num"))
+    volume = _identity_volume(match, match.group("num"))
     if not base_raw or not volume:
         return value
     if volume != "1" and _series_matches_base_title(base_raw, series_raw):
@@ -582,7 +590,7 @@ def _strip_colon_book_of_series(value: str) -> str:
     if not match:
         return value
     base_raw = (match.group("base") or "").strip()
-    volume = _normalize_series_number(match.group("num"))
+    volume = _identity_volume(match, match.group("num"))
     series_raw = (match.group("series") or "").strip()
     if not base_raw or not canonical_part(series_raw) or not volume:
         return value
@@ -628,21 +636,25 @@ class SeriesTitleInfo:
     volume_role: SeriesVolumeRole | None = None
 
 
-def extract_series_info(title: object) -> SeriesTitleInfo:
-    """Parse explicit series name and volume markers without guessing unnumbered order."""
+def extract_series_info(title: object, *, ranges: bool = False) -> SeriesTitleInfo:
+    """Parse explicit series name and volume markers without guessing unnumbered order.
+
+    ``ranges`` also accepts omnibus volumes such as ``#1-3``. Keep it off for
+    identity and matching: it would give a box set the identity of a single book.
+    """
 
     text = str(title or "")
     if len(text) <= 512:
-        return _cached_series_info(text)
-    return _extract_series_info(text)
+        return _cached_series_info(text, ranges)
+    return _extract_series_info(text, ranges)
 
 
 @lru_cache(maxsize=4096)
-def _cached_series_info(title: str) -> SeriesTitleInfo:
-    return _extract_series_info(title)
+def _cached_series_info(title: str, ranges: bool) -> SeriesTitleInfo:
+    return _extract_series_info(title, ranges)
 
 
-def _extract_series_info(title: str) -> SeriesTitleInfo:
+def _extract_series_info(title: str, ranges: bool) -> SeriesTitleInfo:
     cleaned = unicodedata.normalize("NFKC", title).strip()
     while cleaned:
         next_cleaned = _UNABRIDGED.sub("", cleaned).strip()
@@ -666,7 +678,7 @@ def _extract_series_info(title: str) -> SeriesTitleInfo:
         series_raw = (groups.get("series") or "").strip()
         num_raw = groups.get("hash_num") or groups.get("unit_num") or groups.get("num") or ""
         volume = _normalize_series_number(num_raw)
-        if not base_raw or not volume:
+        if not base_raw or not volume or ("-" in volume and not ranges):
             continue
         raw_unit = (groups.get("unit") or "#").strip().casefold().rstrip(".")
         # A plural unit only introduces a range: "Best Books 2020" is a title.
@@ -814,12 +826,12 @@ def derive_series_metadata(title: object, raw_subjects: object = None) -> Derive
 
     from .subjects import extract_series_subjects
 
-    info = extract_series_info(title)
+    info = extract_series_info(title, ranges=True)
     tag_series_name = ""
     tag_volume: str | None = None
     for raw_tag in extract_series_subjects(raw_subjects, limit=2):
         tag_body = re.sub(r"^series\s*:\s*", "", raw_tag, flags=re.IGNORECASE).strip()
-        tag_info = extract_series_info(tag_body)
+        tag_info = extract_series_info(tag_body, ranges=True)
         if tag_info.volume and (tag_info.series_name or tag_info.base_title):
             tag_series_name = format_series_name(tag_info.series_name or tag_info.base_title)
             tag_volume = tag_info.volume
