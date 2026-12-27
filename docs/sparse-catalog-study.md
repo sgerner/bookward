@@ -144,7 +144,11 @@ cannot pass. Never promote on a diagnostic.
 
 ## Reproduction and limitations
 
-Run from the revision that registers this protocol. Replace the group
+Run from `2afa33f8` for Amazon and `e7b4e5f1` for Book-Crossing.
+The first Book-Crossing invocation stopped before scoring because its
+loader omitted the catalog from the return value. The repair returns
+the catalog alongside the same trials and counts. It changes no reader,
+pool, score or decision rule. Replace the group
 with `kindle`, `long`, `cold-books` or `cold-kindle`. Repeat with phase
 `test` only after validation passes. Use the Book-Crossing directory for
 `--group crossing --phase test`.
@@ -167,3 +171,35 @@ observed reviews are positive. A missing review says nothing about
 enjoyment. The same title can recur in different groups. Intervals do
 not account for that dependence or multiple comparisons. A result here
 does not establish the effect on a live feed or on semantic embeddings.
+
+## Validation and proposed rollout
+
+This section records a deployment decision after validation and before
+examining any test result. The registered challenger, including its
+one- and three-rating comparisons, stays fixed. Every safety comparison
+still has veto power.
+
+All required comparisons passed validation. Both primary samples gained
+high and low hits. Among judged books the high and avoid-low AUC changes
+were small and their intervals included zero.
+
+| Earlier ratings | Catalog | Readers | Extra high in first eight | Extra low | Extra high by unfamiliar authors |
+| --- | --- | ---: | ---: | ---: | ---: |
+| At least 10 | Books | 6,912 | 518 | 29 | 353 |
+| At least 10 | Kindle | 17,120 | 2,391 | 78 | 756 |
+| At least 25, long group | Kindle | 2,160 | 260 | 3 | −25 |
+| Three | Books | 10,800 | 45 | 2 | 36 |
+| Three | Kindle | 20,180 | 163 | 6 | 122 |
+
+For Books with three earlier ratings, high AUC fell by 0.00386
+[−0.00675, −0.00105] and avoid-low AUC by 0.00451 [−0.00869, −0.00061].
+Both losses were within the safety threshold, but the discovery gain
+was only 0.00417 high per page. The study has no direct comparison at
+four to nine earlier ratings.
+
+If the test passes, use the change only in the local exact-word scorer
+when **at least ten distinct usable ratings remain** after excluding the
+candidate. That is the minimum for both primary samples. Keep v7 behavior
+for shorter histories. This restriction leaves the evaluated primary,
+long and external comparisons intact. The cold results measure what
+would have happened had the change been extended to shorter histories.
