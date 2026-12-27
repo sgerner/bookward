@@ -216,6 +216,7 @@ BOOK_QUOTES_SPACED_REPETITION_MIGRATION_VERSION = 92
 DEFERRAL_DATES_MIGRATION_VERSION = 93
 CALIBRE_DB_EPUB_SHELF_SOURCES_MIGRATION_VERSION = 94
 DATED_SNOOZE_MIGRATION_VERSION = 95
+OPENLIBRARY_AVAILABILITY_CACHE_MIGRATION_VERSION = 96
 CALIBRE_DB_EPUB_SHELF_SOURCES_MIGRATION_MARKER = (
     "-- DYNAMIC_CALIBRE_DB_EPUB_SHELF_SOURCES_V94"
 )
@@ -3465,6 +3466,20 @@ MIGRATIONS = [
         SET previous_defer_until=date('now', '+3 months'), previous_defer_reason='date',
             previous_defer_return_status='recommended'
         WHERE previous_status='maybe_later' AND previous_defer_until IS NULL;
+        """,
+    ),
+    (
+        OPENLIBRARY_AVAILABILITY_CACHE_MIGRATION_VERSION,
+        """
+        CREATE TABLE IF NOT EXISTS openlibrary_availability_cache (
+            isbn TEXT PRIMARY KEY,
+            status TEXT NOT NULL,
+            item_url TEXT NOT NULL DEFAULT '',
+            fetched_at TEXT NOT NULL,
+            expires_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_openlibrary_availability_cache_expiry
+            ON openlibrary_availability_cache(expires_at);
         """,
     ),
 ]
@@ -10186,6 +10201,7 @@ _LEGACY_PERSONAL_TABLES = (
     "association_runs",
     "association_requests",
     "association_cache",
+    "openlibrary_availability_cache",
     "read_metadata",
     "candidate_quality",
     "metadata_field_provenance",

@@ -451,6 +451,7 @@ from .covers import (
     validate_google_books_api_key,
     validate_user_cover_url,
 )
+from .openlibrary_availability import lookup_openlibrary_availability
 from . import ingestion
 from .ingestion import (
     ExistingReadReconciler,
@@ -23990,6 +23991,20 @@ async def search_covers(
         "query": cleaned_query or cleaned_isbn or " ".join(part for part in (cleaned_title, cleaned_author) if part).strip(),
         "results": results,
     }
+
+
+@app.get("/api/books/openlibrary-availability")
+async def get_openlibrary_availability(
+    isbn: Annotated[str, Query(max_length=32)] = "",
+    isbns: Annotated[str, Query(max_length=512)] = "",
+):
+    """Look up cached Open Library Read API availability for one or more ISBNs."""
+    raw_list: list[str] = []
+    if isbn.strip():
+        raw_list.append(isbn.strip())
+    if isbns.strip():
+        raw_list.extend(part.strip() for part in isbns.split(",") if part.strip())
+    return await lookup_openlibrary_availability(raw_list)
 
 
 @app.post("/api/check-book")
