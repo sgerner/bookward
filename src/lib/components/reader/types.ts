@@ -449,7 +449,12 @@ export type BookQuoteSearchResult = BookQuote & {
   book_author: string;
 };
 
-export type QuoteImportSource = "kindle_clippings" | "readwise_csv";
+export type QuoteImportSource =
+  | "kindle_clippings"
+  | "readwise_csv"
+  | "kobo_sqlite"
+  | "kobo_text"
+  | "kobo_json";
 
 export type QuoteImportUnmatchedBook = {
   title: string;
@@ -465,6 +470,7 @@ export type QuoteImportPreviewItem = {
   location_type: BookQuoteLocationType | null;
   location_value: string | null;
   note: string;
+  tags?: string[];
   action: "import" | "merge_note" | "duplicate";
 };
 
