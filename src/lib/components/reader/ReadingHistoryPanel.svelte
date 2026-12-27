@@ -431,7 +431,9 @@
     ReadCompletion,
     RemoveReadBookItem,
     SetPendingFn,
+    StartedSeriesChecklistEntry,
     StartedSeriesSummaryItem,
+    StartedSeriesVolumeRole,
   } from "./types.js";
 
   let {
@@ -852,8 +854,10 @@
     buildFollowedAuthorKeySet(followedAuthors),
   );
   const noopSubmit: SubmitFunction = () => {};
+  type StartedSeriesOrderMode = "volume" | "publication";
   let startedSeriesOpen = $state(true);
   let startedSeries = $state<StartedSeriesSummaryItem[]>([]);
+  let startedSeriesSortByKey = $state<Record<string, StartedSeriesOrderMode>>({});
   let editingSeriesNoteKey = $state<string | null>(null);
   let seriesNoteDraft = $state("");
   let seriesNoteSavingKey = $state<string | null>(null);
@@ -863,6 +867,66 @@
   );
   let startedSeriesError = $state("");
   let startedSeriesGeneration = 0;
+
+  function formatMissingVolumesLabel(missingVolumes: readonly string[]): string {
+    if (missingVolumes.length === 0) return "";
+    if (missingVolumes.length <= 3) {
+      return `Missing ${missingVolumes.map((vol) => `#${vol}`).join(", ")}`;
+    }
+    const preview = missingVolumes
+      .slice(0, 3)
+      .map((vol) => `#${vol}`)
+      .join(", ");
+    return `Missing ${preview} +${missingVolumes.length - 3} more`;
+  }
+
+  function seriesRoleLabel(role: StartedSeriesVolumeRole | null): string {
+    if (role === "core") return "Core";
+    if (role === "novella") return "Novella";
+    if (role === "omnibus") return "Omnibus";
+    return "";
+  }
+
+  function seriesRoleBadgeClass(role: StartedSeriesVolumeRole | null): string {
+    if (role === "novella") return "preset-tonal-tertiary";
+    if (role === "omnibus") return "preset-tonal-secondary";
+    return "preset-tonal-surface";
+  }
+
+  function sortStartedSeriesEntries(
+    entries: readonly StartedSeriesChecklistEntry[],
+    mode: StartedSeriesOrderMode,
+  ): StartedSeriesChecklistEntry[] {
+    if (mode !== "publication") {
+      return [...entries];
+    }
+    return entries
+      .map((entry, index) => ({ entry, index }))
+      .sort((left, right) => {
+        const leftYear = left.entry.first_publication_year;
+        const rightYear = right.entry.first_publication_year;
+        const leftHasYear = typeof leftYear === "number" && Number.isFinite(leftYear);
+        const rightHasYear = typeof rightYear === "number" && Number.isFinite(rightYear);
+        if (leftHasYear && rightHasYear && leftYear !== rightYear) {
+          return leftYear - rightYear;
+        }
+        if (leftHasYear !== rightHasYear) {
+          return leftHasYear ? -1 : 1;
+        }
+        return left.index - right.index;
+      })
+      .map((item) => item.entry);
+  }
+
+  function setStartedSeriesSortMode(
+    seriesKey: string,
+    mode: StartedSeriesOrderMode,
+  ): void {
+    startedSeriesSortByKey = {
+      ...startedSeriesSortByKey,
+      [seriesKey]: mode,
+    };
+  }
   const mutedSeriesMap = $derived(buildMutedSeriesMap(mutedSeries));
   const visibleStartedSeries = $derived(
     startedSeries.filter((entry) => !isStartedSeriesItemMuted(entry, mutedSeriesMap)),
@@ -6593,6 +6657,7 @@
       readingHistoryGeneration += 1;
       startedSeriesGeneration += 1;
       startedSeries = [];
+      startedSeriesSortByKey = {};
       startedSeriesState = "idle";
       startedSeriesError = "";
       const entry = getOrCreateReadingHistoryCacheEntry(nextCacheKey);
@@ -7718,6 +7783,10 @@
                 {@const holdPending = isPending ? isPending(holdPendingKey) : false}
                 {@const isEditingSeriesNote = editingSeriesNoteKey === series.series_key}
                 {@const isSavingSeriesNote = seriesNoteSavingKey === series.series_key}
+                {@const missingVolumes = series.missing_volumes ?? []}
+                {@const rawEntries = series.entries ?? []}
+                {@const seriesSortMode = startedSeriesSortByKey[series.series_key] ?? "volume"}
+                {@const orderedEntries = sortStartedSeriesEntries(rawEntries, seriesSortMode)}
                 <div
                   data-started-series-row={series.series_key}
                   class={`flex flex-col gap-2.5 py-3 ${active ? "-mx-2 rounded-lg bg-primary-500/10 px-2" : ""}`}
@@ -7749,6 +7818,14 @@
                       {/if}
                       {#if series.upcoming_count > 0}
                         <span class="badge badge-sm preset-tonal-tertiary tabular-nums">{series.upcoming_count} Upcoming</span>
+                      {/if}
+                      {#if missingVolumes.length > 0}
+                        <span
+                          data-started-series-gap-badge={series.series_key}
+                          class="badge badge-sm preset-tonal-warning tabular-nums"
+                        >
+                          {formatMissingVolumesLabel(missingVolumes)}
+                        </span>
                       {/if}
                       {#if series.is_held}
                         <span
@@ -7906,6 +7983,99 @@
                     {/if}
                   </div>
                   </div>
+                  {#if orderedEntries.length > 0}
+                    <div
+                      data-started-series-checklist={series.series_key}
+                      class="rounded-container border border-surface-300-700/40 bg-surface-100-900/40 p-2.5"
+                    >
+                      <div class="mb-2 flex flex-wrap items-center justify-between gap-2">
+                        <span class="text-xs font-medium text-surface-700-300 tabular-nums">
+                          Series entries ({orderedEntries.length})
+                        </span>
+                        <div
+                          role="group"
+                          aria-label={`Order ${series.display_name} entries`}
+                          class="inline-flex flex-wrap items-center gap-1"
+                        >
+                          <button
+                            type="button"
+                            data-started-series-sort-volume={series.series_key}
+                            aria-pressed={seriesSortMode === "volume"}
+                            aria-label={`Volume order for ${series.display_name}`}
+                            class={`btn btn-xs btn-reflow min-h-10 ${seriesSortMode === "volume" ? "preset-tonal-primary font-semibold" : "preset-tonal-surface"}`}
+                            onclick={() => setStartedSeriesSortMode(series.series_key, "volume")}
+                          >
+                            Volume order
+                          </button>
+                          <button
+                            type="button"
+                            data-started-series-sort-publication={series.series_key}
+                            aria-pressed={seriesSortMode === "publication"}
+                            aria-label={`Publication year for ${series.display_name}`}
+                            class={`btn btn-xs btn-reflow min-h-10 ${seriesSortMode === "publication" ? "preset-tonal-primary font-semibold" : "preset-tonal-surface"}`}
+                            onclick={() => setStartedSeriesSortMode(series.series_key, "publication")}
+                          >
+                            Publication year
+                          </button>
+                        </div>
+                      </div>
+                      <ol
+                        data-started-series-entry-list={series.series_key}
+                        class="space-y-1.5"
+                      >
+                        {#each orderedEntries as entry, entryIndex (`${series.series_key}-${entry.status}-${entry.volume ?? "unnumbered"}-${entry.title}-${entryIndex}`)}
+                          {@const roleText = seriesRoleLabel(entry.role)}
+                          <li
+                            data-started-series-entry={series.series_key}
+                            data-entry-role={entry.role ?? ""}
+                            data-entry-status={entry.status}
+                            class="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 rounded px-2 py-1 text-xs odd:bg-surface-500/5"
+                          >
+                            <span class="flex min-w-0 flex-1 flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                              {#if entry.volume}
+                                <span
+                                  data-started-series-entry-volume
+                                  class="shrink-0 font-semibold text-surface-800-200 tabular-nums"
+                                >
+                                  #{entry.volume}
+                                </span>
+                              {/if}
+                              <span
+                                data-started-series-entry-title
+                                class="text-reflow font-medium text-surface-950-50"
+                              >
+                                {entry.title}
+                              </span>
+                            </span>
+                            <span class="flex shrink-0 flex-wrap items-center gap-1.5">
+                              {#if roleText}
+                                <span
+                                  data-started-series-entry-role={entry.role ?? ""}
+                                  class={`badge badge-sm ${seriesRoleBadgeClass(entry.role)}`}
+                                >
+                                  {roleText}
+                                </span>
+                              {/if}
+                              <span
+                                data-started-series-entry-status={entry.status}
+                                class={`badge badge-sm ${entry.status === "read" ? "preset-tonal-success" : "preset-tonal-surface"}`}
+                              >
+                                {entry.status === "read" ? "Read" : "Unread"}
+                              </span>
+                              {#if entry.first_publication_year !== null}
+                                <span
+                                  data-started-series-entry-year
+                                  class="text-xs text-surface-700-300 tabular-nums"
+                                >
+                                  {entry.first_publication_year}
+                                </span>
+                              {/if}
+                            </span>
+                          </li>
+                        {/each}
+                      </ol>
+                    </div>
+                  {/if}
                   {#if isEditingSeriesNote}
                     <form
                       novalidate
