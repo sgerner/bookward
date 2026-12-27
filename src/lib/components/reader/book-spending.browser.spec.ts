@@ -276,16 +276,112 @@ describe("ReadingHistoryPanel spending & acquisition analytics in Chromium", () 
   it("renders the unloaded shortlist notice when shortlistLoaded is false and shortlistCount > 0", async () => {
     const notice = await session.evaluate<{
       noteText: string;
+      utilizationUnloadedNote: string;
     }>(`(async () => {
       window.__setShortlistState(false, 4);
       await new Promise((r) => setTimeout(r, 50));
       return {
         noteText: (document.querySelector('[data-spending-unloaded-shortlist-note]')?.textContent ?? '').replace(/\\s+/g, ' ').trim(),
+        utilizationUnloadedNote: (document.querySelector('[data-shelf-utilization-unloaded-note]')?.textContent ?? '').replace(/\\s+/g, ' ').trim(),
       };
     })()`);
 
     expect(notice.noteText).toContain("4 saved books are not loaded yet");
     expect(notice.noteText).toContain("Shortlist");
+    expect(notice.utilizationUnloadedNote).toContain("Open Shortlist");
+  });
+
+  it("renders library savings, owned-shelf utilization, unread age, and cost per finished owned book, and updates savings live when default format prices change", async () => {
+    const metrics = await session.evaluate<{
+      savingsUsd: string;
+      savingsBreakdown: string;
+      savingsNote: string;
+      utilizationRate: string;
+      utilizationCounts: string;
+      unreadAgeText: string;
+      costPerFinishedUsd: string;
+      costPerFinishedEur: string;
+    }>(`(async () => {
+      window.__setShortlistState(true, 3);
+      await new Promise((r) => setTimeout(r, 50));
+      return {
+        savingsUsd: document.querySelector('[data-library-savings-currency="USD"]')?.textContent?.trim() ?? '',
+        savingsBreakdown: (document.querySelector('[data-library-savings-breakdown]')?.textContent ?? '').replace(/\\s+/g, ' ').trim(),
+        savingsNote: (document.querySelector('[data-library-savings-note]')?.textContent ?? '').replace(/\\s+/g, ' ').trim(),
+        utilizationRate: (document.querySelector('[data-shelf-utilization-rate]')?.textContent ?? '').replace(/\\s+/g, ' ').trim(),
+        utilizationCounts: (document.querySelector('[data-shelf-utilization-counts]')?.textContent ?? '').replace(/\\s+/g, ' ').trim(),
+        unreadAgeText: (document.querySelector('[data-unread-shelf-age]')?.textContent ?? '').replace(/\\s+/g, ' ').trim(),
+        costPerFinishedUsd: document.querySelector('[data-cost-per-finished-currency="USD"]')?.textContent?.trim() ?? '',
+        costPerFinishedEur: document.querySelector('[data-cost-per-finished-currency="EUR"]')?.textContent?.trim() ?? '',
+      };
+    })()`);
+
+    // Exhalation is owned: false, book_format: "print", acquisition_source: "Library" -> $18.00 default
+    expect(metrics.savingsUsd).toBe("$18.00");
+    expect(metrics.savingsBreakdown).toContain("1 borrowed book");
+    expect(metrics.savingsNote).toContain("active borrowed loans");
+
+    // 3 owned finished (ids 1, 2, 4) + 2 owned unread (ids 501, 502) = 5 total -> 60% finished
+    expect(metrics.utilizationRate).toContain("60%");
+    expect(metrics.utilizationCounts).toContain("3 of 5 active owned");
+    expect(metrics.utilizationCounts).toContain("2 unread");
+    expect(metrics.unreadAgeText).toContain("Median unread age:");
+    expect(metrics.unreadAgeText).toContain("The Dispossessed");
+
+    // Cost per finished owned: USD $18.50 (1 priced), EUR €12.00 (1 priced)
+    expect(metrics.costPerFinishedUsd).toBe("$18.50");
+    expect(metrics.costPerFinishedEur).toBe("€12.00");
+
+    // Expand default values editor, change Print to $24, verify live update and reset
+    const updated = await session.evaluate<{
+      settingsVisible: boolean;
+      updatedSavingsUsd: string;
+      resetSavingsUsd: string;
+      fallbackUpdatedUsd: string;
+    }>(`(async () => {
+      const settingsToggle = document.querySelector('[data-library-savings-settings-toggle]');
+      settingsToggle?.click();
+      await new Promise((r) => setTimeout(r, 50));
+      const settings = document.querySelector('[data-library-savings-settings]');
+      const printInput = document.querySelector('[data-library-savings-input="print"]');
+      if (printInput instanceof HTMLInputElement) {
+        printInput.value = '24';
+        printInput.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+      await new Promise((r) => setTimeout(r, 50));
+      const updatedSavingsUsd = document.querySelector('[data-library-savings-currency="USD"]')?.textContent?.trim() ?? '';
+
+      const resetBtn = document.querySelector('[data-library-savings-reset]');
+      resetBtn?.click();
+      await new Promise((r) => setTimeout(r, 50));
+      const resetSavingsUsd = document.querySelector('[data-library-savings-currency="USD"]')?.textContent?.trim() ?? '';
+
+      // Simulate throwing localStorage.setItem and verify UI still updates live
+      const originalSetItem = Storage.prototype.setItem;
+      Storage.prototype.setItem = () => { throw new Error('QuotaExceededError'); };
+      try {
+        if (printInput instanceof HTMLInputElement) {
+          printInput.value = '21.5';
+          printInput.dispatchEvent(new Event('input', { bubbles: true }));
+        }
+        await new Promise((r) => setTimeout(r, 50));
+      } finally {
+        Storage.prototype.setItem = originalSetItem;
+      }
+      const fallbackUpdatedUsd = document.querySelector('[data-library-savings-currency="USD"]')?.textContent?.trim() ?? '';
+
+      return {
+        settingsVisible: Boolean(settings),
+        updatedSavingsUsd,
+        resetSavingsUsd,
+        fallbackUpdatedUsd,
+      };
+    })()`);
+
+    expect(updated.settingsVisible).toBe(true);
+    expect(updated.updatedSavingsUsd).toBe("$24.00");
+    expect(updated.resetSavingsUsd).toBe("$18.00");
+    expect(updated.fallbackUpdatedUsd).toBe("$21.50");
   });
 
   it("renders the compact spending and sources card inside ReadingWrapUpSection for 2026", async () => {
