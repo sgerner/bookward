@@ -689,8 +689,10 @@ from .quality import (
 from . import llm_reranker
 from .llm_scoring import (
     JOB_KIND as LLM_SCORING_JOB_KIND,
+    queue_due_llm_scoring_retry,
     queue_llm_scoring_if_needed,
     refresh_llm_scores,
+    safe_llm_scoring_settings,
 )
 from .llm_reranker import (
     apply_llm_rerank_adjustments,
@@ -1587,6 +1589,7 @@ def _poll_source_schedule_for_profile(
             enqueue_job("sync_due", dedupe=True)
         if check_enrichment_retries:
             _queue_due_enrichment_retries()
+        queue_due_llm_scoring_retry()
 
     _run_with_profile_scheduler_fence(profile_id, _poll)
 
@@ -2371,6 +2374,7 @@ async def handle_job(kind: str):
                 "skipped": "superseded_embedding_target",
                 "followup_job_id": followup_job_id,
             }
+        await run_fenced_write_stage(queue_llm_scoring_if_needed)
         return {"embeddings": rebuild_result["embeddings"], "scored": rebuild_result["scored"]}
     if kind == "score":
         try:
@@ -2452,6 +2456,8 @@ async def handle_job(kind: str):
                 score_job_id = await run_fenced_write_stage(
                     ensure_superseded_job_followup, "score"
                 )
+            elif not superseded:
+                await run_fenced_write_stage(queue_llm_scoring_if_needed)
         else:
             scored = 0
         summary = await asyncio.to_thread(quality_summary)
@@ -2600,6 +2606,8 @@ async def handle_job(kind: str):
             if score_superseded
             else await run_fenced_write_stage(queue_digest_if_due)
         )
+        if not score_superseded:
+            await run_fenced_write_stage(queue_llm_scoring_if_needed)
         updated_source = await asyncio.to_thread(row, "SELECT * FROM sources WHERE id=?", (source_id,))
         metadata_job_id = post_audit["metadata_job_id"] or metadata_job_id_before
         quality_job_id = post_audit["quality_job_id"]
@@ -2736,6 +2744,8 @@ async def handle_job(kind: str):
             if score_superseded
             else await run_fenced_write_stage(queue_digest_if_due)
         )
+        if not score_superseded:
+            await run_fenced_write_stage(queue_llm_scoring_if_needed)
         updated_sources = await asyncio.to_thread(
             rows,
             "SELECT * FROM sources WHERE is_default=0 AND kind!=? ORDER BY id ASC",
@@ -26924,6 +26934,7 @@ def safe_settings(
         "digest": digest,
         "associations": safe_association_settings(connection, private),
         "llm_rerank": safe_llm_rerank_settings(connection, private),
+        "llm_scoring": safe_llm_scoring_settings(connection, private),
         "muted_authors": muted_authors_list(connection=connection, private=private),
         "followed_authors": followed_authors_list(connection=connection, private=private),
         "muted_series": muted_series_list(connection=connection, private=private),
