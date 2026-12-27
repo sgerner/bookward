@@ -8925,7 +8925,6 @@
     );
     if (pending.length === 0) return;
 
-    const controller = new AbortController();
     const headers = profileHeaders;
     const params = new URLSearchParams();
     if (pending.length === 1) {
@@ -8937,48 +8936,29 @@
       inFlightOpenLibraryIsbns.add(isbn);
     }
 
+    // Not aborted when the visible books change: the engine would keep looking
+    // these up and a retry would query Open Library for them a second time.
     void (async () => {
       try {
         const response = await fetch(
           `/api/books/openlibrary-availability?${params.toString()}`,
-          {
-            headers,
-            signal: controller.signal,
-          },
+          { headers },
         );
-        if (controller.signal.aborted) return;
-        for (const isbn of pending) {
-          attemptedOpenLibraryIsbns.add(isbn);
-        }
         if (!response.ok) return;
-        const payload = (await response.json().catch(() => null)) as
-          | OpenLibraryAvailabilityResponse
-          | null;
-        if (controller.signal.aborted || !payload || !payload.items) return;
-        if (Object.keys(payload.items).length === 0) return;
+        const payload = (await response.json()) as OpenLibraryAvailabilityResponse;
         openLibraryAvailabilityByIsbn = {
           ...openLibraryAvailabilityByIsbn,
           ...payload.items,
         };
       } catch {
-        if (!controller.signal.aborted) {
-          for (const isbn of pending) {
-            attemptedOpenLibraryIsbns.add(isbn);
-          }
-        }
+        // Badges are optional.
       } finally {
         for (const isbn of pending) {
+          attemptedOpenLibraryIsbns.add(isbn);
           inFlightOpenLibraryIsbns.delete(isbn);
         }
       }
     })();
-
-    return () => {
-      controller.abort();
-      for (const isbn of pending) {
-        inFlightOpenLibraryIsbns.delete(isbn);
-      }
-    };
   });
   // The opener leaves with its card, so move on to the card that took its place.
   function focusAfterBookLeft() {

@@ -44,8 +44,9 @@ def test_validate_openlibrary_item_url_accepts_only_https_openlibrary_and_archiv
     rejected = [
         "",
         None,
-        "http://openlibrary.org/books/OL1M",
-        "http://archive.org/details/sample",
+        "ftp://openlibrary.org/books/OL1M",
+        "http://openlibrary.org:8080/books/OL1M",
+        "http://www.evil.com/books/OL1M",
         "https://openlibrary.org.evil.com/books/OL1M",
         "https://evil.archive.org/details/sample",
         "https://example.com/https://openlibrary.org/books/OL1M",
@@ -56,6 +57,16 @@ def test_validate_openlibrary_item_url_accepts_only_https_openlibrary_and_archiv
     ]
     for candidate in rejected:
         assert ol_avail.validate_openlibrary_item_url(candidate) == "", candidate
+
+
+def test_read_api_item_urls_are_upgraded_to_https():
+    # The live Read API returns http and www links.
+    assert ol_avail.parse_openlibrary_read_response(
+        {"items": [{"status": "full access", "itemURL": "http://www.archive.org/stream/sample"}]}
+    ) == (ol_avail.STATUS_FREE_TO_READ, "https://archive.org/stream/sample")
+    assert ol_avail.parse_openlibrary_read_response(
+        {"items": [{"status": "lendable", "itemURL": "http://openlibrary.org/books/OL1M/X/borrow"}]}
+    ) == (ol_avail.STATUS_BORROWABLE, "https://openlibrary.org/books/OL1M/X/borrow")
 
 
 def test_parse_openlibrary_read_response_maps_statuses_and_prefers_full_access():

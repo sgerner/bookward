@@ -123,12 +123,17 @@ describe("+page.svelte Open Library Read API badges and links in Chromium", () =
           ];
 
           const availabilityRequests: string[] = [];
+          let releaseAvailability = () => {};
+          const availabilityGate = new Promise<void>((resolve) => {
+            releaseAvailability = resolve;
+          });
           const originalFetch = window.fetch.bind(window);
           window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
             const urlStr = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
             const parsed = new URL(urlStr, window.location.origin);
             if (parsed.pathname === "/api/books/openlibrary-availability") {
               availabilityRequests.push(parsed.pathname + parsed.search);
+              await availabilityGate;
               return new Response(
                 JSON.stringify({
                   items: {
@@ -285,6 +290,7 @@ describe("+page.svelte Open Library Read API badges and links in Chromium", () =
           flushSync();
           (window as unknown as Record<string, unknown>).__olHarness = {
             availabilityRequests,
+            releaseAvailability: () => releaseAvailability(),
           };
         `,
       },
@@ -295,6 +301,24 @@ describe("+page.svelte Open Library Read API badges and links in Chromium", () =
 
   afterAll(async () => {
     await session?.close();
+  });
+
+  it("does not ask again for ISBNs still being looked up", async () => {
+    const requestCount = await session.evaluate<number>(`
+      (async () => {
+        const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+        while (window.__olHarness.availabilityRequests.length === 0) await pause(20);
+        // Opening a book moves its ISBN to the front of the lookup list.
+        document.querySelector('[data-book-card="102"] [data-card-action="details"]').click();
+        await pause(300);
+        document.querySelector('[role="dialog"] button[aria-label^="Close"]').click();
+        await pause(300);
+        const count = window.__olHarness.availabilityRequests.length;
+        window.__olHarness.releaseAvailability();
+        return count;
+      })()
+    `);
+    expect(requestCount).toBe(1);
   });
 
   it("renders Free to read and Borrow on Open Library badges on Discover cards and Book Details modal", async () => {
