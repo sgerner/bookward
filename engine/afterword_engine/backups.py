@@ -4693,7 +4693,7 @@ def _run_scheduled_profile_backup(
             if isinstance(profile_hold, str):
                 LOGGER.warning(
                     "Scheduled Bookward backup skipped for profile %s while recovery hold is active; "
-                    "new profile data is not backed up until the recovery hold is released",
+                    "its maintenance and new backups are paused until the recovery hold is released",
                     profile_id,
                 )
                 return None

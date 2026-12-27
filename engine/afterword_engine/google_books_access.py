@@ -32,7 +32,6 @@ PAUSED_RETRY_STATUS = "google_books_paused"
 SHORT_PAUSED_STATUS = "rate_limit_paused"
 SHORT_PAUSED_RETRY_STATUS = "google_books_rate_limited"
 PAUSED_STATUSES = frozenset({PAUSED_STATUS, SHORT_PAUSED_STATUS})
-PAUSED_RETRY_STATUSES = frozenset({PAUSED_RETRY_STATUS, SHORT_PAUSED_RETRY_STATUS})
 SHORT_PAUSE_RETRY_MINUTES = 15
 _QUOTA_TIMEZONE = ZoneInfo("America/Los_Angeles")
 _SHORT_PAUSE_SECONDS = 60
@@ -212,17 +211,10 @@ def note_quota_response(api_key: str, response) -> bool:
             "quota" if is_daily else "rate limit",
             datetime.fromtimestamp(until, UTC).isoformat(timespec="seconds"),
         )
-    if (
-        not was_paused
-        or until >= previous_until
-        or (is_daily and _paused_status.get(api_key) != PAUSED_STATUS)
-    ):
+    # A short limit must not extend or relabel a pause that ends at the daily reset.
+    if is_daily or pause_status(api_key) != PAUSED_STATUS:
         _paused_until[api_key] = max(until, previous_until)
-        _paused_status[api_key] = (
-            PAUSED_STATUS
-            if (is_daily or (was_paused and _paused_status.get(api_key) == PAUSED_STATUS))
-            else status_label
-        )
+        _paused_status[api_key] = status_label
     return True
 
 

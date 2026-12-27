@@ -339,6 +339,22 @@ def test_short_burst_429_records_short_pause_status_and_skips_isbn_fallback(data
     assert access.pause_status("own-key") == access.PAUSED_STATUS
 
 
+def test_short_limit_does_not_extend_a_daily_pause():
+    access.reset_pauses()
+    try:
+        assert access.note_quota_response("own-key", httpx.Response(429, json=DAILY))
+        # Nearly midnight Pacific: a one-hour burst limit would outlast the daily pause.
+        reset_at = datetime.now(UTC).timestamp() + 60
+        access._paused_until["own-key"] = reset_at
+        assert access.note_quota_response(
+            "own-key", httpx.Response(429, headers={"retry-after": "3600"}, json={"error": {}})
+        )
+        assert access._paused_until["own-key"] == reset_at
+        assert access.pause_status("own-key") == access.PAUSED_STATUS
+    finally:
+        access.reset_pauses()
+
+
 def test_short_burst_candidate_retry_gates_release_after_short_cooldown(database):
     # Pick a timestamp safely after midnight Pacific so +16 minutes is still the same quota day.
     base = datetime(2026, 6, 15, 16, 0, 0, tzinfo=UTC)
