@@ -19339,6 +19339,14 @@ def _mark_candidate_read_in_connection(
     )
     candidate_country = normalize_country(candidate_dict.get("country"))
     candidate_audio_minutes = normalize_audio_minutes(candidate_dict.get("audio_minutes"))
+    candidate_page_count = parse_page_count(candidate_dict.get("page_count"))
+    candidate_page_isbn = isbn_parts(
+        candidate_dict.get("isbn13"), candidate_dict.get("isbn10")
+    )[0]
+    # Backfill can resolve a candidate using a verified catalog-only ISBN.
+    # Never override an explicit source edition with another work's ISBN.
+    if not candidate_page_isbn and candidate_dict.get("quality_isbn_verified"):
+        candidate_page_isbn = isbn13
     candidate_content_warnings = _normalize_content_warnings_note(
         candidate_dict.get("content_warnings")
     )
@@ -19414,10 +19422,10 @@ def _mark_candidate_read_in_connection(
         )
         cursor = con.execute(
             "INSERT INTO reads(title,author,rating,read_at,isbn,source,"
-            "openlibrary_work_id,openlibrary_lookup_attempted_at,review,review_dimensions,tags,owned,book_format,narrator,translator,original_language,country,audio_minutes,content_warnings,"
+            "openlibrary_work_id,openlibrary_lookup_attempted_at,review,review_dimensions,tags,owned,book_format,narrator,translator,original_language,country,audio_minutes,page_count,content_warnings,"
             "shelf_location,acquisition_source,acquired_at,purchase_price,recommended_by,copy_condition,inventory_status,last_verified_at,moods,pace,custom_cover_url) "
             "VALUES(?,?,?,?,?,?,?,"
-            "CASE WHEN ?!='' THEN CURRENT_TIMESTAMP ELSE NULL END,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "CASE WHEN ?!='' THEN CURRENT_TIMESTAMP ELSE NULL END,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 candidate["title"],
                 candidate["author"],
@@ -19439,6 +19447,7 @@ def _mark_candidate_read_in_connection(
                 target_original_language,
                 target_country,
                 target_audio_minutes,
+                candidate_page_count if candidate_page_isbn == isbn13 else None,
                 candidate_content_warnings,
                 candidate_shelf_location,
                 candidate_acquisition_source,
@@ -19546,6 +19555,15 @@ def _mark_candidate_read_in_connection(
             if audio_minutes_provided
             else (existing_audio_minutes or candidate_audio_minutes)
         )
+        target_page_count = existing.get("page_count")
+        if (
+            parse_page_count(target_page_count) is None
+            and candidate_page_count is not None
+            and candidate_page_isbn
+            and canonical_isbn(existing.get("isbn")) == candidate_page_isbn
+            and canonical_isbn(target_isbn) == candidate_page_isbn
+        ):
+            target_page_count = candidate_page_count
         existing_content_warnings = _normalize_content_warnings_note(
             existing.get("content_warnings")
         )
@@ -19592,7 +19610,7 @@ def _mark_candidate_read_in_connection(
         )
         target_custom_cover_url = existing_custom_cover_url or candidate_custom_cover_url
         con.execute(
-            "UPDATE reads SET rating=?, read_at=?, isbn=?, source=?, review=?, review_dimensions=?, tags=?, owned=?, book_format=?, narrator=?, translator=?, original_language=?, country=?, audio_minutes=?, content_warnings=?, "
+            "UPDATE reads SET rating=?, read_at=?, isbn=?, source=?, review=?, review_dimensions=?, tags=?, owned=?, book_format=?, narrator=?, translator=?, original_language=?, country=?, audio_minutes=?, page_count=?, content_warnings=?, "
             "shelf_location=?, acquisition_source=?, acquired_at=?, purchase_price=?, recommended_by=?, copy_condition=?, inventory_status=?, last_verified_at=?, moods=?, pace=?, custom_cover_url=? WHERE id=?",
             (
                 target_rating,
@@ -19609,6 +19627,7 @@ def _mark_candidate_read_in_connection(
                 target_original_language,
                 target_country,
                 target_audio_minutes,
+                target_page_count,
                 target_content_warnings,
                 target_shelf_location,
                 target_acquisition_source,
@@ -22271,7 +22290,7 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
             con, exclude_quarantined=True
         )
         candidate = con.execute(
-            f"SELECT c.id,c.status,c.defer_return_status,c.title,c.author,c.cover_url,c.source_url,c.isbn13,c.isbn10,c.tags,c.owned,c.book_format,c.narrator,c.translator,c.original_language,c.country,c.audio_minutes,c.content_warnings,"
+            f"SELECT c.id,c.status,c.defer_return_status,c.title,c.author,c.cover_url,c.source_url,c.isbn13,c.isbn10,c.tags,c.owned,c.book_format,c.narrator,c.translator,c.original_language,c.country,c.audio_minutes,c.page_count,c.content_warnings,"
             f"c.shelf_location,c.acquisition_source,c.acquired_at,c.purchase_price,c.recommended_by,"
             f"c.copy_condition,c.inventory_status,c.last_verified_at,c.moods,c.pace,{quality_projection} "
             "FROM candidates c LEFT JOIN candidate_quality q ON q.candidate_id=c.id "

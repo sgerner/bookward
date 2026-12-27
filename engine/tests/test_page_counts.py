@@ -394,3 +394,297 @@ def test_recommendations_api_length_filter_boundaries_composition_and_400():
 
         invalid_resp = client.get("/api/recommendations?status=recommended&length=novella")
         assert invalid_resp.status_code == 400
+
+
+@pytest.mark.parametrize(
+    ("existing_isbn", "existing_pages", "candidate_pages", "expected"),
+    [
+        (None, None, 320, 320),  # A newly created read belongs to the candidate.
+        ("9780307474278", None, 320, 320),
+        ("9780307474278", 0, 320, 320),
+        ("9780307474278", 280, 320, 280),
+        ("9780061120084", None, 320, None),
+        ("", None, 320, None),
+        ("9780307474278", None, 0, None),
+    ],
+)
+def test_mark_read_transfers_pages_only_for_matching_editions(
+    existing_isbn, existing_pages, candidate_pages, expected
+):
+    initialize(seed_demo=False)
+    with transaction() as con:
+        cid = con.execute(
+            "INSERT INTO candidates(title,author,status,isbn13,page_count,normalized_key) "
+            "VALUES('Synthetic Book','Synthetic Author','saved','9780307474278',?,'synthetic book')",
+            (candidate_pages,),
+        ).lastrowid
+        if existing_isbn is not None:
+            con.execute(
+                "INSERT INTO reads(title,author,isbn,page_count,source) VALUES(?,?,?,?,?)",
+                ("Synthetic Book", "Synthetic Author", existing_isbn, existing_pages, "manual"),
+            )
+    client = TestClient(app)
+    response = client.post(
+        f"/api/recommendations/{cid}/read", json={}, headers=authenticated_headers()
+    )
+    assert response.status_code == 200, response.text
+    with connect() as con:
+        assert con.execute("SELECT page_count FROM reads WHERE title='Synthetic Book'").fetchone()[0] == expected
+
+
+@pytest.mark.parametrize(
+    ("old_isbn", "new_isbn", "target_isbn", "old_pages", "new_pages", "expected"),
+    [
+        ("9780307474278", "9780061120084", "9780061120084", 310, None, None),
+        ("9780307474278", "9780061120084", "9780061120084", 310, 280, 280),
+        ("9780307474278", "9780061120084", "9780307474278", 310, 280, 310),
+        ("9780307474278", "0307474275", "9780307474278", 0, 280, 280),
+        ("9780307474278", "9780307474278", "9780307474278", 310, None, 310),
+    ],
+)
+def test_import_page_counts_follow_the_retained_edition(
+    old_isbn, new_isbn, target_isbn, old_pages, new_pages, expected
+):
+    assert ingestion._merge_edition_page_count(
+        old_pages, new_pages, old_isbn, new_isbn, target_isbn, prefer_incoming=True
+    ) == expected
+
+
+@pytest.mark.parametrize("other", [
+    {"isbn13": "9780061120084"},
+    {"source_url": "https://www.amazon.com/dp/0061120081"},
+])
+def test_scan_repairs_invalid_pages_without_overwriting_valid_or_conflicting_edition(other):
+    initialize(seed_demo=False)
+    with transaction() as con:
+        sid = con.execute(
+            "INSERT INTO sources(name,url,kind,enabled,weight,lifecycle) VALUES(?,?,?,?,?,?)",
+            ("Synthetic", "pasted://synthetic", "pasted", 1, 1.0, "one_time"),
+        ).lastrowid
+        source = dict(con.execute("SELECT * FROM sources WHERE id=?", (sid,)).fetchone())
+        for title, pages in (("Invalid", 0), ("Known", 260), ("Other Edition", 0)):
+            ingestion._persist_scanned_candidate_items(con, source, [{
+                "title": title, "author": "Synthetic Author", "isbn13": "9780307474278",
+                "page_count": pages,
+            }])
+        con.execute("UPDATE candidates SET page_count=0 WHERE title IN ('Invalid','Other Edition')")
+        for title in ("Invalid", "Known", "Other Edition"):
+            ingestion._persist_scanned_candidate_items(con, source, [{
+                "title": title, "author": "Synthetic Author",
+                **(other if title == "Other Edition" else {"isbn13": "9780307474278"}),
+                "page_count": 320,
+            }])
+        stored = {r["title"]: r["page_count"] for r in con.execute("SELECT title,page_count FROM candidates")}
+    assert stored == {"Invalid": 320, "Known": 260, "Other Edition": 0}
+
+
+def test_candidate_refresh_repairs_invalid_page_count_without_clobbering_concurrent_change():
+    from datetime import UTC, datetime
+
+    initialize(seed_demo=False)
+    with transaction() as con:
+        ids = []
+        for title in ("Invalid", "Known", "Concurrent"):
+            ids.append(con.execute(
+                "INSERT INTO candidates(title,author,page_count,normalized_key) VALUES(?,?,?,?)",
+                (title, "Synthetic Author", 260 if title == "Known" else 0, title.lower()),
+            ).lastrowid)
+    with connect() as con:
+        previous = [dict(con.execute("SELECT * FROM candidates WHERE id=?", (cid,)).fetchone()) for cid in ids]
+    enriched = [{**item, "page_count": 320} for item in previous]
+    with transaction() as con:
+        con.execute("UPDATE candidates SET page_count=290 WHERE id=?", (ids[2],))
+    ingestion._persist_missing_candidate_metadata(previous, enriched, datetime.now(UTC))
+    with connect() as con:
+        pages = [con.execute("SELECT page_count FROM candidates WHERE id=?", (cid,)).fetchone()[0] for cid in ids]
+    assert pages == [320, 260, 290]
+
+
+@pytest.mark.parametrize("new_pages,expected", [(None, None), (285, 285)])
+def test_import_replacement_isbn_never_keeps_old_edition_pages(new_pages, expected):
+    initialize(seed_demo=False)
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO reads(title,author,isbn,page_count,source) VALUES(?,?,?,?,?)",
+            ("Synthetic Book", "Synthetic Author", "9780307474278", 320, "manual"),
+        )
+        ingestion.ExistingReadReconciler(con).upsert_import_batch([(
+            "Synthetic Book", "Synthetic Author", "", None, None, "9780061120084",
+            "goodreads_rss", True, "", "", new_pages, None, None, 0, None, None, None,
+        )])
+        stored = con.execute("SELECT isbn,page_count FROM reads").fetchone()
+    assert tuple(stored) == ("9780061120084", expected)
+
+
+def test_candidate_refresh_does_not_apply_pages_after_isbn_changes():
+    from datetime import UTC, datetime
+
+    initialize(seed_demo=False)
+    with transaction() as con:
+        cid = con.execute(
+            "INSERT INTO candidates(title,author,isbn13,page_count,normalized_key) VALUES(?,?,?,?,?)",
+            ("Synthetic Book", "Synthetic Author", "9780307474278", 0, "synthetic book"),
+        ).lastrowid
+    with connect() as con:
+        previous = dict(con.execute("SELECT * FROM candidates WHERE id=?", (cid,)).fetchone())
+    with transaction() as con:
+        con.execute("UPDATE candidates SET isbn13='9780061120084' WHERE id=?", (cid,))
+    ingestion._persist_missing_candidate_metadata(
+        [previous], [{**previous, "page_count": 320}], datetime.now(UTC)
+    )
+    with connect() as con:
+        assert con.execute("SELECT page_count FROM candidates WHERE id=?", (cid,)).fetchone()[0] == 0
+
+
+@pytest.mark.parametrize(("listing", "verified", "expected"), [
+    ("", 1, 318),
+    ("", 0, None),
+    ("9780061120084", 1, None),
+])
+def test_mark_read_uses_verified_catalog_only_isbn_without_overriding_listing(listing, verified, expected):
+    from afterword_engine.quality import QUALITY_VERSION
+
+    initialize(seed_demo=False)
+    with transaction() as con:
+        cid = con.execute(
+            "INSERT INTO candidates(title,author,status,isbn13,page_count,normalized_key) "
+            "VALUES('Synthetic Book','Synthetic Author','saved',?,318,'synthetic book')",
+            (listing,),
+        ).lastrowid
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='accepted',quality_score=1,"
+            "isbn13='9780307474278',isbn_verified=?,audit_version=? WHERE candidate_id=?",
+            (verified, QUALITY_VERSION, cid),
+        )
+    response = TestClient(app).post(
+        f"/api/recommendations/{cid}/read", json={}, headers=authenticated_headers()
+    )
+    assert response.status_code == 200, response.text
+    with connect() as con:
+        assert con.execute("SELECT page_count FROM reads WHERE title='Synthetic Book'").fetchone()[0] == expected
+
+
+@pytest.mark.parametrize(("incoming", "expected"), [
+    ({"isbn13": "9780061120084"}, None),
+    ({"isbn10": "0061120081"}, None),
+    ({"source_url": "https://www.amazon.com/dp/0061120081"}, None),
+    ({"isbn13": "9780307474278", "isbn10": "0061120081"}, None),
+    ({}, None),
+    ({"isbn10": "0307474275"}, 420),
+])
+def test_scan_drops_another_edition_count_before_restoring_stored_isbn(monkeypatch, incoming, expected):
+    initialize(seed_demo=False)
+    work = {"title": "Synthetic Book", "author": "Synthetic Author"}
+    with transaction() as con:
+        sid = con.execute(
+            "INSERT INTO sources(name,url,kind,enabled,weight) VALUES(?,?,'rss',1,1.0)",
+            ("Synthetic source", "https://example.test/books.xml"),
+        ).lastrowid
+        source = dict(con.execute("SELECT * FROM sources WHERE id=?", (sid,)).fetchone())
+        ingestion._persist_scanned_candidate_items(con, source, [{**work, "isbn13": "9780307474278"}])
+
+    async def fetch(url):
+        return "application/json", [{**work, **incoming, "page_count": 420}]
+
+    async def no_enrichment(items):
+        return items
+
+    monkeypatch.setattr(ingestion, "_fetch_and_parse_source", fetch)
+    monkeypatch.setattr(ingestion, "enrich_book_metadata", no_enrichment)
+    assert asyncio.run(ingestion.scan_source(source)) == 1
+    with connect() as con:
+        saved = con.execute(
+            "SELECT c.isbn13,c.page_count,c.isbn10,q.isbn10 FROM candidates c "
+            "JOIN candidate_quality q ON c.id=q.candidate_id WHERE c.title='Synthetic Book'"
+        ).fetchone()
+        isbn10 = "0307474275" if expected else ""
+        assert tuple(saved) == ("9780307474278", expected, isbn10, isbn10)
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_page_refresh_rechecks_catalog_only_isbn(changed):
+    from datetime import UTC, datetime
+
+    initialize(seed_demo=False)
+    with transaction() as con:
+        cid = con.execute(
+            "INSERT INTO candidates(title,author,normalized_key) VALUES('Story','Writer','story')"
+        ).lastrowid
+        con.execute(
+            "UPDATE candidate_quality SET isbn13='9780307474278',isbn_verified=1 WHERE candidate_id=?", (cid,)
+        )
+        previous = dict(con.execute("SELECT * FROM candidates WHERE id=?", (cid,)).fetchone())
+        previous.update(_candidate_isbn13="", _candidate_isbn10="", isbn13="9780307474278")
+        if changed:
+            con.execute("UPDATE candidate_quality SET isbn13='9780061120084' WHERE candidate_id=?", (cid,))
+    ingestion._persist_missing_candidate_metadata(
+        [previous], [{**previous, "page_count": 298}], datetime.now(UTC)
+    )
+    with connect() as con:
+        assert con.execute("SELECT page_count FROM candidates WHERE id=?", (cid,)).fetchone()[0] == (
+            None if changed else 298
+        )
+
+
+@pytest.mark.parametrize(("edit", "expected"), [
+    (None, 285), ("page_count=210", 210), ("isbn13='9780061120084'", None), ("title='Changed'", None),
+])
+def test_quality_rechecks_page_count_after_lookup(edit, expected):
+    from afterword_engine.quality import _store_result
+
+    initialize(seed_demo=False)
+    with transaction() as con:
+        cid = con.execute(
+            "INSERT INTO candidates(title,author,isbn13,normalized_key) "
+            "VALUES('Synthetic Book','Synthetic Author','9780307474278','synthetic book')",
+        ).lastrowid
+        previous = dict(con.execute("SELECT * FROM candidates WHERE id=?", (cid,)).fetchone())
+        if edit:
+            con.execute(f"UPDATE candidates SET {edit} WHERE id=?", (cid,))
+        result = {
+            "quality_status": "accepted", "quality_score": 1.0, "title_match": 1.0, "author_match": 1.0,
+            "flags": [], "provider": "google_books", "provider_id": "synthetic-edition",
+            "isbn13": "9780307474278", "isbn_verified": 1, "page_count": 285,
+        }
+        _store_result(con, previous, result)
+        assert con.execute("SELECT page_count FROM candidates WHERE id=?", (cid,)).fetchone()[0] == expected
+
+
+def test_first_isbn_on_read_prefers_edition_length_but_preserves_imported_count():
+    assert ingestion._merge_edition_page_count(
+        310, 290, "", "9780307474278", "9780307474278", prefer_incoming=False,
+    ) == 290
+    assert ingestion._merge_edition_page_count(
+        310, None, "", "9780307474278", "9780307474278", prefer_incoming=True,
+    ) == 310
+    assert ingestion._merge_edition_page_count(
+        310, 290, "9780307474278", "", "9780307474278", prefer_incoming=True,
+    ) == 310
+
+
+@pytest.mark.parametrize(("verified", "new_pages", "expected"), [
+    ("", 290, 290),
+    ("", None, None),
+    ("9780307474278", None, 310),
+    ("9780061120084", None, None),
+    ("9780061120084", 290, 290),
+])
+def test_first_listing_isbn_replaces_unidentified_candidate_estimate(verified, new_pages, expected):
+    initialize(seed_demo=False)
+    with transaction() as con:
+        sid = con.execute(
+            "INSERT INTO sources(name,url,kind,enabled,weight) VALUES(?,?,'rss',1,1.0)",
+            ("Synthetic source", "https://example.test/books.xml"),
+        ).lastrowid
+        source = dict(con.execute("SELECT * FROM sources WHERE id=?", (sid,)).fetchone())
+        work = {"title": "Synthetic Book", "author": "Synthetic Author", "page_count": 310}
+        ingestion._persist_scanned_candidate_items(con, source, [work])
+        if verified:
+            con.execute("UPDATE candidate_quality SET isbn13=?,isbn_verified=1", (verified,))
+        ingestion._persist_scanned_candidate_items(
+            con, source, [{**work, "page_count": new_pages, "isbn10": "0307474275"}]
+        )
+        saved = con.execute("SELECT isbn13,page_count FROM candidates WHERE title='Synthetic Book'").fetchone()
+        assert tuple(saved) == ("9780307474278", expected)
+        if verified == "9780061120084":
+            assert tuple(con.execute("SELECT isbn13,isbn10 FROM candidate_quality").fetchone()) == (verified, "")

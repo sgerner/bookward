@@ -3033,6 +3033,34 @@ def _combine_csv_review_and_notes(review_raw: str, private_notes_raw: str) -> st
     return normalize_read_review(combined, truncate=True)
 
 
+def _merge_edition_page_count(
+    existing_pages: object, incoming_pages: object, old_isbn: object,
+    incoming_isbn: object, target_isbn: object, *, prefer_incoming: bool,
+) -> int | None:
+    """Keep pages with their ISBN when two known editions disagree."""
+    old_pages = parse_page_count(existing_pages)
+    new_pages = parse_page_count(incoming_pages)
+    old_id = canonical_isbn(old_isbn)
+    new_id = canonical_isbn(incoming_isbn)
+    target_id = canonical_isbn(target_isbn)
+    # A title-only import cannot correct an identified edition. If an
+    # existing read gains its first ISBN, keep any user-supplied length
+    # unless the import also supplies the new edition's length.
+    if old_id and not new_id:
+        return old_pages
+    if not old_id and new_id and new_pages is not None:
+        return new_pages
+    if old_id and new_id and old_id != new_id:
+        if target_id == old_id:
+            return old_pages
+        if target_id == new_id:
+            return new_pages
+        return None
+    if new_pages is not None and (old_pages is None or prefer_incoming):
+        return new_pages
+    return old_pages
+
+
 def _merge_csv_read_entry(existing: dict, incoming: dict) -> None:
     existing_day = read_day(existing.get("read_at"))
     incoming_day = read_day(incoming.get("read_at"))
@@ -3083,16 +3111,20 @@ def _merge_csv_read_entry(existing: dict, incoming: dict) -> None:
     existing["rating"] = merged_rating
     existing["read_at"] = merged_read_at
     existing["review"] = merged_review
-    incoming_page_count = parse_page_count(incoming.get("page_count"))
-    existing_page_count = parse_page_count(existing.get("page_count"))
-    if incoming_page_count is not None and (
-        existing_page_count is None
-        or (existing_day is not None and incoming_day is not None and incoming_day >= existing_day)
-        or (incoming_day is not None and existing_day is None)
-    ):
-        existing["page_count"] = incoming_page_count
-    else:
-        existing["page_count"] = existing_page_count
+    old_isbn = existing.get("isbn")
+    incoming_isbn = incoming.get("isbn")
+    target_isbn = (
+        incoming_isbn if incoming.get("allow_isbn_update") and incoming_isbn
+        else old_isbn or incoming_isbn
+    )
+    existing["page_count"] = _merge_edition_page_count(
+        existing.get("page_count"), incoming.get("page_count"),
+        old_isbn, incoming_isbn, target_isbn,
+        prefer_incoming=(
+            (existing_day is not None and incoming_day is not None and incoming_day >= existing_day)
+            or (incoming_day is not None and existing_day is None)
+        ),
+    )
     if incoming.get("additional_authors"):
         existing["additional_authors"] = incoming["additional_authors"]
     if incoming.get("allow_isbn_update") and incoming.get("isbn"):
@@ -6952,15 +6984,10 @@ class ExistingReadReconciler:
             else:
                 target_review = review
 
-            existing_page_count = parse_page_count(matched.get("page_count"))
-            if page_count is None:
-                target_page_count = existing_page_count
-            elif existing_page_count is None:
-                target_page_count = page_count
-            elif older_than_prior_batch or older_dated_variant:
-                target_page_count = existing_page_count
-            else:
-                target_page_count = page_count
+            target_page_count = _merge_edition_page_count(
+                matched.get("page_count"), page_count, old_isbn, isbn, target_isbn,
+                prefer_incoming=not (older_than_prior_batch or older_dated_variant),
+            )
 
             existing_tags = parse_stored_personal_tags(matched.get("tags"))
             target_tags = normalize_personal_tags([*existing_tags, *incoming_tags])
@@ -13908,8 +13935,9 @@ def _prepare_missing_candidate_metadata_inputs(
     )
 
     candidates = rows(
-        "SELECT c.id,c.title,c.author,c.description,c.cover_url,c.source_url,c.release_date,c.date_kind,c.genres,"
+        "SELECT c.id,c.title,c.author,c.description,c.cover_url,c.source_url,c.release_date,c.date_kind,c.genres,c.page_count,"
         "COALESCE(s.url,'') AS _feed_url,"
+        "c.isbn13 AS _candidate_isbn13,c.isbn10 AS _candidate_isbn10,"
         "COALESCE(NULLIF(c.isbn13,''),NULLIF(q.isbn13,''),'') AS isbn13,"
         "COALESCE(NULLIF(c.isbn10,''),NULLIF(q.isbn10,''),'') AS isbn10,"
         "q.provider AS _expected_provider,q.provider_id AS _expected_provider_id,"
@@ -14121,7 +14149,13 @@ def _persist_missing_candidate_metadata(
                 release_date=COALESCE(release_date, ?),
                 date_kind=CASE WHEN release_date IS NULL AND ? IS NOT NULL THEN ? ELSE date_kind END,
                 genres=CASE WHEN ?!='[]' THEN ? ELSE genres END,
-                page_count=CASE WHEN ?=1 THEN COALESCE(page_count, ?) ELSE page_count END,
+                page_count=CASE WHEN ?=1 AND page_count IS ? AND title IS ? AND author IS ?
+                    AND isbn13 IS ? AND isbn10 IS ?
+                    AND COALESCE(NULLIF(isbn13,''),(SELECT q.isbn13 FROM candidate_quality q
+                        WHERE q.candidate_id=candidates.id),'') IS ?
+                    AND COALESCE(NULLIF(isbn10,''),(SELECT q.isbn10 FROM candidate_quality q
+                        WHERE q.candidate_id=candidates.id),'') IS ?
+                    THEN ? ELSE page_count END,
                 updated_at=CURRENT_TIMESTAMP WHERE id=?""",
                 (
                     description,
@@ -14135,6 +14169,13 @@ def _persist_missing_candidate_metadata(
                     genres_json,
                     genres_json,
                     int(page_count_changed),
+                    previous.get("page_count"),
+                    previous["title"],
+                    previous["author"],
+                    previous.get("_candidate_isbn13", previous.get("isbn13")),
+                    previous.get("_candidate_isbn10", previous.get("isbn10")),
+                    previous.get("isbn13") or "",
+                    previous.get("isbn10") or "",
                     incoming_page_count,
                     item["id"],
                 ),
@@ -14370,8 +14411,10 @@ def _persist_scanned_candidate_items(con, source, batch_items, *, checked_at: st
         key = normalize_key(item["title"], item.get("author", "Unknown author"))
         incoming_source_url = str(item.get("source_url", default_source_url) or "")
         existing = con.execute(
-            "SELECT id,source_id,source_url,isbn13,isbn10,description,cover_url,release_date,date_kind,genres "
-            "FROM candidates WHERE normalized_key=?",
+            "SELECT c.id,c.source_id,c.source_url,c.isbn13,c.isbn10,c.description,c.cover_url,"
+            "c.release_date,c.date_kind,c.genres,c.page_count,"
+            "q.isbn13 AS quality_isbn13,q.isbn10 AS quality_isbn10,q.isbn_verified "
+            "FROM candidates c LEFT JOIN candidate_quality q ON q.candidate_id=c.id WHERE c.normalized_key=?",
             (key,),
         ).fetchone()
         enabled_source_urls = [
@@ -14535,6 +14578,31 @@ def _persist_scanned_candidate_items(con, source, batch_items, *, checked_at: st
             )
         )
         incoming_page_count = parse_page_count(item.get("page_count"))
+        # Only this listing can identify the edition its count describes.
+        # Other feeds may have supplied a fallback ISBN for the same title.
+        incoming_page_isbn, incoming_isbn10 = isbn_parts_from_source(
+            [item.get("isbn13"), item.get("isbn10"), item.get("isbn")], incoming_source_url
+        )
+        if incoming_isbn10 and canonical_isbn(incoming_isbn10) != incoming_page_isbn:
+            incoming_page_count = None
+            isbn10 = ""
+        listed = isbn_parts(existing["isbn13"], existing["isbn10"])[0] if existing else ""
+        if listed and isbn13 and listed != isbn13:
+            # Do not fill a missing ISBN-10 from a different edition.
+            isbn13, isbn10 = listed, ""
+        quality_isbn = isbn_parts(existing["quality_isbn13"], existing["quality_isbn10"])[0] if existing else ""
+        existing_page_isbn = listed or (quality_isbn if existing and existing["isbn_verified"] else "")
+        target_page_isbn = isbn13 or existing_page_isbn
+        if incoming_page_isbn != target_page_isbn:
+            incoming_page_count = None
+        # Unlike the reader's imported counts, unverified estimates from
+        # previous feeds must not block backfill for a newly identified edition.
+        allow_page_update = bool(
+            existing is not None and (
+                target_page_isbn != existing_page_isbn
+                or (incoming_page_count is not None and parse_page_count(existing["page_count"]) is None)
+            )
+        )
         con.execute(
             """INSERT INTO candidates(title,author,description,cover_url,source_url,source_id,release_date,date_kind,genres,isbn13,isbn10,page_count,normalized_key)
             VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(normalized_key) DO UPDATE SET
@@ -14552,7 +14620,7 @@ def _persist_scanned_candidate_items(con, source, batch_items, *, checked_at: st
             genres=CASE WHEN excluded.genres!='[]' THEN excluded.genres ELSE genres END,
             isbn13=CASE WHEN isbn13='' AND excluded.isbn13!='' THEN excluded.isbn13 ELSE isbn13 END,
             isbn10=CASE WHEN isbn10='' AND excluded.isbn10!='' THEN excluded.isbn10 ELSE isbn10 END,
-            page_count=COALESCE(page_count, excluded.page_count),
+            page_count=CASE WHEN ?=1 THEN excluded.page_count ELSE page_count END,
             status=CASE WHEN ?=1 AND status='checked' THEN 'new' ELSE status END,
             score=CASE WHEN ?=1 AND status='checked' THEN 0 ELSE score END,
             explanation=CASE WHEN ?=1 AND status='checked' THEN '[]' ELSE explanation END,
@@ -14576,6 +14644,7 @@ def _persist_scanned_candidate_items(con, source, batch_items, *, checked_at: st
                 int(allow_cover_update),
                 int(allow_release_update),
                 int(allow_release_update),
+                int(allow_page_update),
                 int(promote_checked),
                 int(promote_checked),
                 int(promote_checked),
@@ -14696,6 +14765,8 @@ def _persist_scanned_candidate_items(con, source, batch_items, *, checked_at: st
                     item,
                 )
         if candidate and (openlibrary_work_id or isbn13 or isbn10):
+            # Never complete one edition's identifier pair with another's.
+            same_edition = not quality_isbn or quality_isbn == isbn13
             con.execute(
                 """UPDATE candidate_quality SET
                     openlibrary_work_id=CASE WHEN openlibrary_work_id='' AND ?!='' THEN ? ELSE openlibrary_work_id END,
@@ -14706,9 +14777,9 @@ def _persist_scanned_candidate_items(con, source, batch_items, *, checked_at: st
                 (
                     openlibrary_work_id,
                     openlibrary_work_id,
+                    isbn13 if same_edition else "",
                     isbn13,
-                    isbn13,
-                    isbn10,
+                    isbn10 if same_edition else "",
                     isbn10,
                     candidate["id"],
                 ),
@@ -15290,6 +15361,14 @@ async def scan_source(source):
             [item.get("isbn13"), item.get("isbn10"), item.get("isbn")],
             item.get("source_url", source["url"]),
         )
+        if source_isbn10 and canonical_isbn(source_isbn10) != source_isbn13:
+            item.pop("page_count", None)
+            item.pop("isbn10", None)
+            item.pop("isbn", None)
+            source_isbn10 = ""
+        if known_isbn13 and not source_isbn13:
+            # Don't stamp a title-only listing's count with a stored ISBN.
+            item.pop("page_count", None)
         has_new_source_isbn = bool(
             (source_isbn13 or source_isbn10) and not (known_isbn13 or known_isbn10)
         )
@@ -15303,7 +15382,11 @@ async def scan_source(source):
         ):
             # Candidate rows are keyed by title and author, so a source can
             # occasionally expose another edition ISBN for the same book.
-            # Keep the stored candidate's identifier as the cover identity.
+            # Keep the stored edition and drop the incoming edition's length
+            # before the catalog lookup can fill it using the retained ISBN.
+            item.pop("page_count", None)
+            item.pop("isbn10", None)
+            item.pop("isbn", None)
             isbn13, isbn10 = known_isbn13, known_isbn10
         else:
             isbn13, isbn10 = _extract_isbn_parts_from_urls(
