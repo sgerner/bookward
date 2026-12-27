@@ -41,6 +41,7 @@ from .subjects import normalize_subjects, resolve_subject_label, subject_display
 
 
 __all__ = [
+    "LOCAL_CONFIDENCE_MIN_RATINGS",
     "NEGATIVE_EXPLANATION_PREFIX",
     "NEGATIVE_EXPLANATION_SEPARATOR",
     "POSITIVE_EXPLANATION_PREFIX",
@@ -65,6 +66,9 @@ __all__ = [
 ]
 
 
+# The sparse-catalog study found mixed results for short histories.
+# Count only distinct usable works left after candidate exclusions.
+LOCAL_CONFIDENCE_MIN_RATINGS = 10
 _BATCH_SIZE = 64
 _KERNEL_NEIGHBORS = 40
 _KERNEL_POWER = 8
@@ -416,6 +420,27 @@ def _metadata_confidence(candidate: Mapping[str, Any]) -> float:
     )
 
 
+def _personal_confidence(
+    text_confidence: float,
+    identity_confidence: float | None,
+    points: float,
+    rated: int,
+    known_author: bool,
+    *,
+    positive_share: float = 0.5,
+) -> float:
+    """Recover some direct preference evidence when only the text is sparse."""
+    gap = max(0.0, (identity_confidence or 0.0) - text_confidence)
+    support = min(1.0, rated / 10)
+    if points > 0:
+        # A page of weak positive matches should not crowd out alternatives.
+        # The neighborhood also rewards familiar authors in a large library.
+        support *= positive_share
+        if known_author:
+            support *= max(0.5, 1.0 - rated / _KERNEL_FULL_HISTORY)
+    return text_confidence + support * gap
+
+
 _UNSET = object()
 
 
@@ -656,6 +681,8 @@ def rank_candidates_with_profile(
     open_catalog: OpenCatalog | None = None,
     reader_interests: bool = False,
     calibrated_topics: bool = False,
+    min_personal_ratings: int | None = None,
+    short_semantic_history: bool = False,
     exclude_store_labels: bool = False,
     replay_reference_signals: bool = False,
     skip_missing_vectors: bool = False,
@@ -1124,6 +1151,16 @@ def rank_candidates_with_profile(
             # ranking signal toward a neutral score instead of letting a
             # title-only match dominate the top of discovery.
             score = 50 + metadata_confidence * (score - 50)
+            preference_confidence = metadata_confidence
+            if use_interests and min_personal_ratings is not None and n_eff >= min_personal_ratings:
+                # Ratings, author, title and subject matches need no synopsis.
+                # Keep full text shrinkage for neighbors and source weights.
+                direct = preference_points + float((interest_signal or {}).get("points", 0.0))
+                preference_confidence = _personal_confidence(
+                    metadata_confidence, _catalog_identity_confidence(candidate),
+                    direct, n_eff, bool(author_indices),
+                )
+                score += (preference_confidence - metadata_confidence) * direct
             reference_points = 0.0
             if reference_signal is not None:
                 # For an exact title and author match, a short synopsis does
@@ -1133,6 +1170,30 @@ def rank_candidates_with_profile(
                     confidence = max(confidence, _catalog_identity_confidence(candidate) or 0.0)
                 reference_points = float(reference_signal["points"]) * confidence
                 score += reference_points
+            if (
+                short_semantic_history and read_profile.semantic_interests and words is None
+                and not has_work and rating_preferences and read_profile.preferences is not None
+                and 6 <= n_eff < 25
+            ):
+                # Preserve the effect of a well-identified book on a short history.
+                # Fade out by 25 ratings as familiar authors become more common.
+                identity = _catalog_identity_confidence(candidate) or 0.0
+                fade = min(1.0, (25 - n_eff) / 10)
+                direct = preference_points + float((interest_signal or {}).get("points", 0.0))
+                recovered = _personal_confidence(
+                    metadata_confidence, identity, direct, n_eff, bool(author_indices), positive_share=0.75,
+                )
+                preference_confidence = metadata_confidence + fade * (recovered - metadata_confidence)
+                score += (preference_confidence - metadata_confidence) * direct
+                confirmation = read_profile.preferences.semantic_confirmation(
+                    candidate.get("title"), rating_values, author_indices, excluded_indices,
+                    stronger_dislike=negative_max > actual_positive_max,
+                )
+                # Only the author fallback can be present. Preserve its six-point ceiling.
+                prior = min(6.0, max(-6.0, 1.5 * reference_points)) - reference_points
+                support = identity * min(1.0, n_eff / 10) * fade
+                score += support * min(4.0, max(-4.0, confirmation + prior))
+                reference_points += support * prior
             # Do not count a second population average for a work that
             # already has its own community estimate.
             catalog_points, catalog_reason = 0.0, ""
@@ -1175,13 +1236,13 @@ def rank_candidates_with_profile(
                     else "Reduced: you rated books by this author poorly"
                 )
 
-            if preference_reason and abs(metadata_confidence * preference_points) >= 0.5:
+            if preference_reason and abs(preference_confidence * preference_points) >= 0.5:
                 if preference_points > 0:
                     positive_reasons.append(preference_reason)
                 else:
                     caveat_reasons.append(preference_reason)
 
-            if interest_signal and abs(metadata_confidence * interest_signal["points"]) >= 1:
+            if interest_signal and abs(preference_confidence * interest_signal["points"]) >= 1:
                 reasons = positive_reasons if interest_signal["points"] > 0 else caveat_reasons
                 reasons.append(interest_explanation(interest_signal))
 
@@ -1360,6 +1421,8 @@ def rank_candidates(
     open_catalog: OpenCatalog | None = None,
     reader_interests: bool = False,
     calibrated_topics: bool = False,
+    min_personal_ratings: int | None = None,
+    short_semantic_history: bool = False,
     read_profile: ReadProfile | None = None,
     exact_words: bool | None = None,
     semantic_interests: bool | None = None,
@@ -1454,6 +1517,8 @@ def rank_candidates(
         open_catalog=open_catalog,
         reader_interests=reader_interests,
         calibrated_topics=calibrated_topics,
+        min_personal_ratings=min_personal_ratings,
+        short_semantic_history=short_semantic_history,
         skip_missing_vectors=skip_missing_vectors,
         era_fit=era_fit,
     )

@@ -12,7 +12,7 @@ POLICY = "model-example|taste-v1"
 
 def _rows(signal="save", prefix="train", scored="2026-01-01T00:00:00Z",
           shown="2026-01-02T00:00:00Z", observed="2026-01-03T00:00:00Z",
-          scoring_policy_version=reliability.V7_SCORING_POLICY_VERSION):
+          scoring_policy_version=reliability.SCORING_POLICY_VERSION):
     result = []
     for run in range(20):
         for i in range(10):
@@ -129,7 +129,8 @@ def test_forward_holdout_is_frozen_temporal_and_distinct():
         reliability.evaluate_forward(train, train, POLICY)
 
 
-@pytest.mark.parametrize("version", [reliability.V6_SCORING_POLICY_VERSION, reliability.V7_SCORING_POLICY_VERSION])
+@pytest.mark.parametrize("version", [reliability.V6_SCORING_POLICY_VERSION, reliability.V7_SCORING_POLICY_VERSION,
+                                   reliability.V8_SCORING_POLICY_VERSION, reliability.V9_SCORING_POLICY_VERSION])
 def test_adapter_replays_exact_identity_and_excludes_ambiguous_rounding(monkeypatch, version):
     import sys
     from pathlib import Path
@@ -159,10 +160,10 @@ def test_adapter_replays_exact_identity_and_excludes_ambiguous_rounding(monkeypa
                                       for i in record["candidate_inputs"]]}
 
     monkeypatch.setattr(adapter, "replay_scoring_batch", replay)
-    other = reliability.V6_SCORING_POLICY_VERSION if version == reliability.V7_SCORING_POLICY_VERSION else reliability.V7_SCORING_POLICY_VERSION
-    assert adapter._batch_arms(None, "batch", other) == ({}, "other_policy")
+    for other in reliability.SCORING_POLICIES - {version}:
+        assert adapter._batch_arms(None, "batch", other) == ({}, "other_policy")
     scores, _ = adapter._batch_arms(None, "batch", version)
-    if version == reliability.V7_SCORING_POLICY_VERSION:
+    if version == reliability.SCORING_POLICY_VERSION:
         assert adapter._batch_arms(None, "batch")[0] == scores
     else:
         assert adapter._batch_arms(None, "batch") == ({}, "other_policy")
@@ -177,7 +178,8 @@ def test_adapter_replays_exact_identity_and_excludes_ambiguous_rounding(monkeypa
     assert adapter._batch_arms(None, "batch", version) == ({}, "replay_mismatch")
 
 
-@pytest.mark.parametrize("version", [reliability.V6_SCORING_POLICY_VERSION, reliability.V7_SCORING_POLICY_VERSION])
+@pytest.mark.parametrize("version", [reliability.V6_SCORING_POLICY_VERSION, reliability.V7_SCORING_POLICY_VERSION,
+                                   reliability.V8_SCORING_POLICY_VERSION, reliability.V9_SCORING_POLICY_VERSION])
 def test_full_evidence_reproducibly_fits_each_supported_version(version):
     policy, report = reliability.fit_policy(_snapshot(_rows(scoring_policy_version=version)), POLICY,
                                             scoring_policy_version=version)
@@ -186,34 +188,60 @@ def test_full_evidence_reproducibly_fits_each_supported_version(version):
     assert report["save"]["half"]["delta"] == pytest.approx(.4)
 
 
-@pytest.mark.parametrize("version", [reliability.V6_SCORING_POLICY_VERSION, reliability.V7_SCORING_POLICY_VERSION])
+@pytest.mark.parametrize("version", [reliability.V6_SCORING_POLICY_VERSION, reliability.V7_SCORING_POLICY_VERSION,
+                                   reliability.V8_SCORING_POLICY_VERSION, reliability.V9_SCORING_POLICY_VERSION])
 def test_versions_are_selected_separately_for_training_and_holdout(version):
-    other = reliability.V6_SCORING_POLICY_VERSION if version == reliability.V7_SCORING_POLICY_VERSION else reliability.V7_SCORING_POLICY_VERSION
-    rows = _rows(scoring_policy_version=version)[:100] + _rows(prefix="other", scoring_policy_version=other)[:100]
+    others = sorted(reliability.SCORING_POLICIES - {version})
+    rows = _rows(scoring_policy_version=version)[:100] + [
+        row for other in others for row in _rows(prefix=other, scoring_policy_version=other)[:50]]
     policy, stats = reliability.fit_policy(_snapshot(rows), POLICY, scoring_policy_version=version)
     assert policy.scoring_policy_version == version
     assert policy.save_factor == 1
     assert stats["save"]["eligible_works"] == 100
-    assert stats["save"]["excluded"]["other_or_missing_scoring_policy"] == 100
+    assert stats["save"]["excluded"]["other_or_missing_scoring_policy"] == 150
 
     later_args = {"scored": "2026-04-02T00:00:00Z", "shown": "2026-04-03T00:00:00Z",
                   "observed": "2026-04-04T00:00:00Z"}
     later = (_rows(prefix="later", scoring_policy_version=version, **later_args)[:100]
-             + _rows(prefix="later-other", scoring_policy_version=other, **later_args)[:100])
+             + [row for other in others for row in
+                _rows(prefix=f"later-{other}", scoring_policy_version=other, **later_args)[:50]])
     report = reliability.evaluate_forward(_snapshot(rows), _snapshot(later, datetime(2026, 6, 1, tzinfo=UTC)),
                                           POLICY, scoring_policy_version=version)
     assert report["scoring_policy_version"] == version
     assert report["holdout"]["save"]["eligible_works"] == 100
-    assert report["holdout"]["save"]["excluded"]["other_or_missing_scoring_policy"] == 100
+    assert report["holdout"]["save"]["excluded"]["other_or_missing_scoring_policy"] == 150
 
 
-def test_scoring_policy_defaults_to_v7_and_rejects_unknown_versions():
+def test_scoring_policy_defaults_to_current_and_rejects_unknown_versions():
     old = _rows(scoring_policy_version=reliability.V6_SCORING_POLICY_VERSION)
     policy, stats = reliability.fit_policy(_snapshot(old), POLICY)
-    assert policy.scoring_policy_version == reliability.V7_SCORING_POLICY_VERSION
+    assert policy.scoring_policy_version == reliability.SCORING_POLICY_VERSION
     assert stats["save"]["eligible_works"] == 0
     with pytest.raises(ValueError, match="scoring policy"):
         reliability.fit_policy(_snapshot([]), POLICY, scoring_policy_version="unknown")
+
+
+@pytest.mark.parametrize(("option", "version"), [
+    ([], reliability.SCORING_POLICY_VERSION),
+    (["--scoring-policy", "v6"], reliability.V6_SCORING_POLICY_VERSION),
+    (["--scoring-policy", "v7"], reliability.V7_SCORING_POLICY_VERSION),
+    (["--scoring-policy", "v8"], reliability.V8_SCORING_POLICY_VERSION),
+    (["--scoring-policy", "v9"], reliability.V9_SCORING_POLICY_VERSION),
+])
+def test_adapter_cli_selects_exact_policy(monkeypatch, capsys, option, version):
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+    import evaluate_prediction_reliability as adapter
+
+    monkeypatch.setattr(sys, "argv", ["adapter", "snapshot.sqlite", "--train-cutoff", "2026-01-01T00:00:00Z",
+                                     "--holdout-cutoff", "2026-02-01T00:00:00Z", "--prediction-policy", POLICY,
+                                     *option])
+    monkeypatch.setattr(adapter, "report", lambda _path, _train, _end, _policy, selected: {"version": selected})
+    adapter.main()
+    import json
+    assert json.loads(capsys.readouterr().out) == {"version": version}
 
 
 def test_adapter_refuses_pre_policy_archives_and_source_snapshot_is_untouched(tmp_path):
@@ -242,7 +270,7 @@ def test_adapter_refuses_pre_policy_archives_and_source_snapshot_is_untouched(tm
     before = source.read_bytes()
     result = adapter.report(source, CUTOFF, datetime(2026, 6, 1, tzinfo=UTC), POLICY)
     assert result["training"]["save"]["selected_factor"] == 1
-    assert result["scoring_policy_version"] == reliability.V7_SCORING_POLICY_VERSION
+    assert result["scoring_policy_version"] == reliability.SCORING_POLICY_VERSION
     legacy = adapter.report(source, CUTOFF, datetime(2026, 6, 1, tzinfo=UTC), POLICY,
                             reliability.V6_SCORING_POLICY_VERSION)
     assert legacy["scoring_policy_version"] == reliability.V6_SCORING_POLICY_VERSION
@@ -250,7 +278,7 @@ def test_adapter_refuses_pre_policy_archives_and_source_snapshot_is_untouched(tm
     assert not Path(str(source) + "-wal").exists()
 
 
-def test_adapter_verifies_both_version_replays_without_model_calls(tmp_path, monkeypatch):
+def test_adapter_verifies_all_version_replays_without_model_calls(tmp_path, monkeypatch):
     import asyncio
     import copy
     import sys
@@ -270,7 +298,7 @@ def test_adapter_verifies_both_version_replays_without_model_calls(tmp_path, mon
                         llm_rating_adjustment=3.0, llm_save_adjustment=2.0, llm_adjustment=5.0)
 
     monkeypatch.setattr(llm_scoring, "attach_llm_scores", attach)
-    settings.db = str(tmp_path / "v7.sqlite")
+    settings.db = str(tmp_path / "current.sqlite")
     initialize()
     _, _, _, candidate = _create_production_shape(settings.db)
     assert asyncio.run(score_all(embedder=_CachedEmbedder())) == 1
@@ -279,19 +307,26 @@ def test_adapter_verifies_both_version_replays_without_model_calls(tmp_path, mon
         scores, reason = adapter._batch_arms(con, batch)
         assert reason == "missing_or_ambiguous_prediction"
         assert any(key[0] == candidate for key in scores)
-        assert all(row["scoring_policy_version"] == reliability.V7_SCORING_POLICY_VERSION for row in scores.values())
+        assert all(row["scoring_policy_version"] == reliability.SCORING_POLICY_VERSION for row in scores.values())
         assert adapter._batch_arms(con, batch, reliability.V6_SCORING_POLICY_VERSION) == ({}, "other_policy")
-        # Build a synthetic v6 archive from the same frozen inputs, using the
-        # v6 replay to establish its archived outputs before verification.
-        legacy = copy.deepcopy(adapter.load_scoring_batch(con, batch))
-        legacy["decision"]["policy"]["version"] = reliability.V6_SCORING_POLICY_VERSION
-        legacy["decision"]["candidate_outputs"] = adapter.replay_scoring_batch(legacy)["candidate_outputs"]
-        monkeypatch.setattr(adapter, "load_scoring_batch", lambda *_: legacy)
-        scores, _ = adapter._batch_arms(con, batch, reliability.V6_SCORING_POLICY_VERSION)
-        assert any(key[0] == candidate for key in scores)
-        assert all(row["scoring_policy_version"] == reliability.V6_SCORING_POLICY_VERSION for row in scores.values())
-        legacy["decision"]["candidate_outputs"][0]["base_score"] += 1
-        assert adapter._batch_arms(con, batch, reliability.V6_SCORING_POLICY_VERSION) == ({}, "replay_mismatch")
+        assert adapter._batch_arms(con, batch, reliability.V8_SCORING_POLICY_VERSION) == ({}, "other_policy")
+        original = adapter.load_scoring_batch(con, batch)
+        damaged = copy.deepcopy(original)
+        damaged["decision"]["candidate_outputs"][0]["base_score"] += 1
+        monkeypatch.setattr(adapter, "load_scoring_batch", lambda *_: damaged)
+        assert adapter._batch_arms(con, batch) == ({}, "replay_mismatch")
+        # Verify older synthetic archives from the same frozen inputs.
+        for version in reliability.SCORING_POLICIES - {reliability.SCORING_POLICY_VERSION}:
+            legacy = copy.deepcopy(original)
+            legacy["decision"]["policy"]["version"] = version
+            legacy["decision"]["candidate_outputs"] = adapter.replay_scoring_batch(legacy)["candidate_outputs"]
+            monkeypatch.setattr(adapter, "load_scoring_batch", lambda *_, archive=legacy: archive)
+            scores, _ = adapter._batch_arms(con, batch, version)
+            assert any(key[0] == candidate for key in scores)
+            assert all(row["scoring_policy_version"] == version for row in scores.values())
+            assert adapter._batch_arms(con, batch) == ({}, "other_policy")
+            legacy["decision"]["candidate_outputs"][0]["base_score"] += 1
+            assert adapter._batch_arms(con, batch, version) == ({}, "replay_mismatch")
 
 
 def test_simultaneous_discounts_are_withheld_without_joint_evidence():

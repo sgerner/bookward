@@ -197,8 +197,55 @@ def test_sparse_refresh_captures_verified_rating_without_extra_requests(provider
         assert job["score_job_id"] is None
 
 
+@pytest.mark.parametrize("outcome", ["removed", "four_votes", "outage", "no_match", "other_id", "other_author", "off"])
+def test_sparse_refresh_retires_only_confirmed_missing_ratings(outcome, monkeypatch, google_books_key):
+    from afterword_engine.main import handle_job
+
+    monkeypatch.setattr(settings, "community_ratings_enabled", True)
+    initialize()
+    provider_id = "/works/OL123W"
+    prior = rating_snapshot(TITLE, AUTHOR, {
+        "quality_score": 1, "catalog_title": TITLE, "catalog_author": AUTHOR,
+        "provider": "openlibrary", "provider_id": provider_id, "work_id": provider_id,
+        "rating_average": 4.8, "rating_count": 120,
+    })
+    assert prior
+    with transaction() as con:
+        con.execute("DELETE FROM candidates")
+        cid = con.execute(
+            "INSERT INTO candidates(title,author,description,release_date,genres,normalized_key) "
+            "VALUES(?,?,?,'2020-01-01','[\"Fiction\"]','winter lens')", (TITLE, AUTHOR, "Existing")
+        ).lastrowid
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='accepted',quality_score=1,"
+            "provider='openlibrary',provider_id=?,work_id=?,openlibrary_work_id=?,catalog_rating=? "
+            "WHERE candidate_id=?", (provider_id, provider_id, provider_id, prior, cid),
+        )
+    if outcome == "off":
+        monkeypatch.setattr(settings, "community_ratings_enabled", False)
+    doc = {
+        "key": "/works/OL456W" if outcome == "other_id" else provider_id, "title": TITLE,
+        "author_name": ["Different Person" if outcome == "other_author" else AUTHOR],
+    }
+    if outcome == "four_votes":
+        doc.update(ratings_average=5.0, ratings_count=4)
+    with respx.mock(assert_all_called=False) as router:
+        ol = router.get(OPEN_LIBRARY_SEARCH).respond(
+            503 if outcome == "outage" else 200, json={"docs": [] if outcome == "no_match" else [doc]},
+        )
+        google = router.get(GOOGLE_BOOKS_SEARCH).respond(200, json={"items": []})
+        job = asyncio.run(handle_job("metadata"))
+    assert ol.call_count == google.call_count == 1
+    stored = row("SELECT catalog_rating FROM candidate_quality WHERE candidate_id=?", (cid,))["catalog_rating"]
+    removed = outcome in {"removed", "four_votes"}
+    assert stored == (None if removed else prior)
+    assert job["metadata"] == int(removed)
+    assert (job["score_job_id"] is not None) == removed
+
+
+@pytest.mark.parametrize("clearing", [False, True])
 @pytest.mark.parametrize("edit", ["title", "provider", "audit", "refresh", "rating", "status", "flags", "initial_flags"])
-def test_refresh_does_not_store_rating_from_stale_lookup(edit, monkeypatch):
+def test_refresh_does_not_store_rating_from_stale_lookup(edit, clearing, monkeypatch):
     from afterword_engine import ingestion
     from datetime import UTC, datetime
 
@@ -214,13 +261,16 @@ def test_refresh_does_not_store_rating_from_stale_lookup(edit, monkeypatch):
                     "openlibrary_work_id='/works/OL123W' WHERE candidate_id=?", (cid,))
         if edit == "initial_flags":
             con.execute("UPDATE candidate_quality SET flags_json='[\"identifier_mismatch\"]' WHERE candidate_id=?", (cid,))
-    _, candidates, _ = ingestion._prepare_missing_candidate_metadata_inputs(datetime.now(UTC))
     snapshot = rating_snapshot(TITLE, AUTHOR, {
         "quality_score": 1, "catalog_title": TITLE, "catalog_author": AUTHOR,
         "provider": "openlibrary", "provider_id": "/works/OL123W", "work_id": "/works/OL123W",
         "rating_average": 4.8, "rating_count": 120,
     })
     assert snapshot
+    prior = snapshot if clearing else None
+    with transaction() as con:
+        con.execute("UPDATE candidate_quality SET catalog_rating=? WHERE candidate_id=?", (prior, cid))
+    _, candidates, _ = ingestion._prepare_missing_candidate_metadata_inputs(datetime.now(UTC))
     with transaction() as con:
         changes = {
             "title": ("UPDATE candidates SET title='Changed' WHERE id=?", (cid,)),
@@ -234,10 +284,10 @@ def test_refresh_does_not_store_rating_from_stale_lookup(edit, monkeypatch):
         }
         con.execute(*changes[edit])
     assert not ingestion._persist_missing_candidate_metadata(
-        candidates, [{**candidates[0], "_catalog_rating": snapshot}], datetime.now(UTC)
+        candidates, [{**candidates[0], "_catalog_rating": None if clearing else snapshot}], datetime.now(UTC)
     )
     stored = row("SELECT catalog_rating FROM candidate_quality WHERE candidate_id=?", (cid,))["catalog_rating"]
-    assert stored == ("{}" if edit == "rating" else None)
+    assert stored == ("{}" if edit == "rating" else prior)
 
 
 @pytest.mark.parametrize("changed_title", [False, True])
@@ -289,3 +339,56 @@ def test_sparse_refresh_batch_shares_existing_requests_for_mixed_candidates(monk
     assert ol.call_count == google.call_count == 1
     assert "_catalog_rating" not in enriched[0]
     assert json.loads(enriched[1]["_catalog_rating"])["count"] == 120
+
+
+def test_batch_uses_verified_rating_even_when_another_edition_has_better_metadata(monkeypatch, google_books_key):
+    from afterword_engine.ingestion import enrich_book_metadata
+
+    monkeypatch.setattr(settings, "community_ratings_enabled", True)
+    initialize()
+
+    def item(provider, provider_id):
+        return {
+            "title": TITLE, "author": AUTHOR, "description": "", "genres": [],
+            "_expected_provider": provider, "_expected_provider_id": provider_id,
+            "_rating_provider": provider, "_rating_provider_id": provider_id,
+        }
+
+    cases = [
+        item("openlibrary", "/works/OL123W"), item("openlibrary", "/works/OL456W"),
+        item("google_books", "volume7"), item("google_books", "volume8"),
+        item("google_books", "volume9"), item("google_books", "volume10"),
+        item("google_books", "volume11"),
+    ]
+    with respx.mock(assert_all_called=False) as router:
+        ol = router.get(OPEN_LIBRARY_SEARCH).respond(200, json={"docs": [
+            {"key": "/works/OL123W", "title": TITLE, "author_name": [AUTHOR],
+             "ratings_average": 4.8, "ratings_count": 120},
+            {"key": "/works/OL456W", "title": TITLE, "author_name": [AUTHOR],
+             "description": "A longer synopsis", "ratings_average": 4.1, "ratings_count": 220},
+        ]})
+        google = router.get(GOOGLE_BOOKS_SEARCH).respond(200, json={"items": [
+            {"id": "volume7", "volumeInfo": {"title": TITLE, "authors": [AUTHOR],
+                                             "averageRating": 3.2, "ratingsCount": 30}},
+            {"id": "volume8", "volumeInfo": {"title": TITLE, "authors": [AUTHOR],
+                                             "description": "The best available synopsis"}},
+            {"id": "volume9", "volumeInfo": {"title": TITLE, "authors": ["Unrelated Person"],
+                                             "averageRating": 4.7, "ratingsCount": 600}},
+            {"id": "volume10", "volumeInfo": {"title": TITLE, "authors": [AUTHOR],
+                                              "averageRating": 4.7, "ratingsCount": 3}},
+            {"id": "volume11", "volumeInfo": {"title": TITLE, "authors": [AUTHOR],
+                                              "averageRating": 4.7, "ratingsCount": "bad"}},
+        ]})
+        enriched = asyncio.run(enrich_book_metadata(cases))
+    assert ol.call_count == google.call_count == 1
+    assert len(enriched) == len(cases)
+    for before, after, count in zip(cases[:3], enriched[:3], (120, 220, 30), strict=True):
+        stored = json.loads(after["_catalog_rating"])
+        assert stored["provider"] == before["_rating_provider"]
+        assert stored["provider_id"] == before["_rating_provider_id"]
+        assert stored["count"] == count
+    assert "_catalog_rating" not in enriched[3]
+    assert "_catalog_rating" not in enriched[4]
+    assert enriched[5]["_catalog_rating"] is None
+    assert "_catalog_rating" not in enriched[6]
+    assert all("_matched_ratings" not in result for result in enriched)

@@ -216,15 +216,16 @@ def test_prediction_comparisons_use_paired_coverage_and_guard_small_samples(monk
     assert "brier" not in summary["prediction_diagnostics"]
 
 
-def test_v7_summary_uses_v6_predecessor_and_v7_for_prediction_ablations(monkeypatch):
+@pytest.mark.parametrize(("old", "new"), [("v6", "v7"), ("v7", "v8")])
+def test_summary_uses_selected_policy_and_predecessor_for_prediction_ablations(monkeypatch, old, new):
     monkeypatch.setattr(audit.evaluation, "DEFAULT_BOOTSTRAP_ITERATIONS", 20)
     rows = [{"run_id": i // 10, "label": i % 2, "confidence": 1, "propensity": 1,
-             "v6": i % 2, "v7": 1 - i % 2, "neither": .5,
+             old: i % 2, new: 1 - i % 2, "neither": .5,
              "rating_only": i % 2, "save_only": .5,
              "rating_available": True, "save_available": True,
              "predicted_rating": 4, "save_chance": 50} for i in range(200)]
-    summary = audit._facet_summary(rows, {}, "rating_4plus", "v7")
-    assert summary["ips_auc"] == {"v6": 1, "v7": 0, "delta": -1}
+    summary = audit._facet_summary(rows, {}, "rating_4plus", new)
+    assert summary["ips_auc"] == {old: 1, new: 0, "delta": -1}
     assert summary["prediction_ablation"]["joint"]["ips_auc"]["delta"] == -.5
     assert summary["prediction_ablation"]["save_given_rating"]["ips_auc"]["delta"] == -1
 
@@ -282,15 +283,15 @@ def test_actual_scoring_archive_can_be_replayed_for_ablations(tmp_path):
     with connect() as con:
         batch = con.execute("SELECT score_batch_id FROM candidates WHERE id=?", (candidate,)).fetchone()[0]
         archive = audit.load_scoring_batch(con, batch)
-        assert archive["decision"]["policy"]["version"] == audit.V7_SCORING_POLICY_VERSION
+        assert archive["decision"]["policy"]["version"] == audit.V9_SCORING_POLICY_VERSION
         scores, _ = audit._batch_scores(con, batch)
     result = next(iter(scores.values()))
-    assert result["neither"] == result["v7"]
-    assert "v6" in result and "v5" not in result
+    assert result["neither"] == result["v9"]
+    assert "v8" in result and "v7" not in result and "v6" not in result
     assert not result["rating_available"] and not result["save_available"]
 
 
-def test_served_v7_and_legacy_archives_have_the_right_counterfactuals(tmp_path, monkeypatch):
+def test_served_v9_and_legacy_archives_have_the_right_counterfactuals(tmp_path, monkeypatch):
     import asyncio
     import copy
 
@@ -300,7 +301,7 @@ def test_served_v7_and_legacy_archives_have_the_right_counterfactuals(tmp_path, 
     from afterword_engine.config import settings
     from afterword_engine.database import connect, initialize, transaction
     from afterword_engine.embeddings import LocalHashingEmbedder
-    from afterword_engine.ranking import rank_candidates
+    from afterword_engine.ranking import LOCAL_CONFIDENCE_MIN_RATINGS, rank_candidates
     from afterword_engine.scoring import score_all
 
     monkeypatch.setattr(settings, "db", str(tmp_path / "scoring.sqlite"))
@@ -340,20 +341,36 @@ def test_served_v7_and_legacy_archives_have_the_right_counterfactuals(tmp_path, 
         scores, _ = audit._batch_scores(con, batch_id)
 
     decision = archive["decision"]
-    assert decision["policy"]["version"] == audit.V7_SCORING_POLICY_VERSION
+    assert decision["policy"]["version"] == audit.V9_SCORING_POLICY_VERSION
     current = next(iter(scores.values()))
-    assert current["v7"] == decision["candidate_outputs"][0]["base_score"]
+    assert current["v9"] == decision["candidate_outputs"][0]["base_score"]
     assert current["rating_available"] and current["save_available"]
-    assert current["neither"] < current["rating_only"] < current["v7"]
-    assert current["neither"] < current["save_only"] < current["v7"]
+    assert current["neither"] < current["rating_only"] < current["v9"]
+    assert current["neither"] < current["save_only"] < current["v9"]
     vectors = {(v["entity_type"], v["entity_id"]): np.frombuffer(v["vector_bytes"], dtype="<f4")
                for v in decision["vectors"]}
     previous = rank_candidates(
         decision["rated_read_inputs"], [vectors["read", item["id"]] for item in decision["rated_read_inputs"]],
         decision["candidate_inputs"], [vectors["candidate", candidate]], exact_words=True, reader_interests=True,
     )[0]
-    assert current["v6"] == previous["score"]
-    assert current["v6"] != current["v7"]
+    v7_actual = rank_candidates(
+        decision["rated_read_inputs"], [vectors["read", item["id"]] for item in decision["rated_read_inputs"]],
+        decision["candidate_inputs"], [vectors["candidate", candidate]], exact_words=True, reader_interests=True,
+        calibrated_topics=True,
+    )[0]
+    assert current["v8"] == rank_candidates(
+        decision["rated_read_inputs"],
+        [vectors["read", item["id"]] for item in decision["rated_read_inputs"]],
+        decision["candidate_inputs"], [vectors["candidate", candidate]],
+        exact_words=True, reader_interests=True, calibrated_topics=True,
+        min_personal_ratings=LOCAL_CONFIDENCE_MIN_RATINGS,
+    )[0]["score"]
+    assert current["v8"] != previous["score"]
+    assert current["v8"] == current["v9"]
+    damaged = copy.deepcopy(archive)
+    damaged["decision"]["candidate_outputs"][0]["base_score"] += 1
+    monkeypatch.setattr(audit, "load_scoring_batch", lambda *_: damaged)
+    assert audit._batch_scores(None, "damaged") == ({}, "replay_mismatch")
 
     # Synthetic older archives use independently ranked outputs from the same
     # frozen inputs; replay must verify before comparing their predecessors.
@@ -366,12 +383,13 @@ def test_served_v7_and_legacy_archives_have_the_right_counterfactuals(tmp_path, 
         decision["candidate_inputs"], [vectors["candidate", candidate]], exact_words=True, rating_preferences=False,
     )[0]
     for version, name, predecessor, flag in (
+        (audit.V7_SCORING_POLICY_VERSION, "v7", "v6", "compare_v6"),
         (audit.V6_SCORING_POLICY_VERSION, "v6", "v5", "compare_v5"),
         (audit.V5_SCORING_POLICY_VERSION, "v5", "v4", "compare_v4"),
     ):
         legacy = copy.deepcopy(archive)
         legacy["decision"]["policy"]["version"] = version
-        independent = previous if name == "v6" else v5_actual
+        independent = {"v7": v7_actual, "v6": previous, "v5": v5_actual}[name]
         output = legacy["decision"]["candidate_outputs"][0]
         output.update(base_score=independent["score"], score=independent["score"],
                       explanation=independent["explanation"], metadata_confidence=independent["metadata_confidence"])
@@ -382,7 +400,7 @@ def test_served_v7_and_legacy_archives_have_the_right_counterfactuals(tmp_path, 
         row = next(iter(legacy_scores.values()))
         assert row[name] == verified["candidate_outputs"][0]["base_score"]
         assert row[predecessor] == verified[f"{predecessor}_base_scores"][candidate]
-        assert row[predecessor] == (v5_actual if name == "v6" else v4_actual)["score"]
+        assert row[predecessor] == {"v7": previous, "v6": v5_actual, "v5": v4_actual}[name]["score"]
         assert {key for key in row if key.startswith("v") and key[1:].isdigit()} == {name, predecessor}
         assert row["rating_available"] and row["save_available"]
         legacy["decision"]["candidate_outputs"][0]["base_score"] += 1

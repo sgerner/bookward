@@ -14,11 +14,15 @@ UV_PYTHON=3.12 uv run --project engine --locked python engine/scripts/compare_sc
 UV_PYTHON=3.12 uv run --project engine --locked python engine/scripts/compare_scoring_outcomes.py "$SNAPSHOT" --policy v6
 # Compare v6 and v7 on verified v7 impressions.
 UV_PYTHON=3.12 uv run --project engine --locked python engine/scripts/compare_scoring_outcomes.py "$SNAPSHOT" --policy v7
+# Compare v7 and v8 on verified v8 impressions.
+UV_PYTHON=3.12 uv run --project engine --locked python engine/scripts/compare_scoring_outcomes.py "$SNAPSHOT" --policy v8
+# Compare v8 and v9 on verified v9 impressions.
+UV_PYTHON=3.12 uv run --project engine --locked python engine/scripts/compare_scoring_outcomes.py "$SNAPSHOT" --policy v9
 ```
 
 The report checks the archived recommendation exposure, identity, score, input
 freshness and scoring batch. The default compares v4 and v5 on v5-scored
-impressions. Select `--policy v6` or `--policy v7` to compare a later
+impressions. Select `--policy` with v6, v7, v8 or v9 to compare a later
 version with its immediate predecessor on that version's impressions.
 It never pools those scored versions in the outcome metrics. It requires a complete
 batch of the selected version whose unchanged replay matches the archive, a scoring capture no later than the impression,
@@ -45,13 +49,15 @@ Three outcomes are distinct:
   only among books the reader chose to rate.
 
 Each reports the selected policy and its predecessor's base-score ordering on
-the same verified books. The v7 comparison retains the archived community
+the same verified books. The v9 comparison removes the additional
+BGE-small title and author evidence and restores the earlier direct
+signal weights. The v8 comparison replays v7's text confidence for
+personal signals using the archived inputs. The v7 comparison retains the archived community
 signals and replays v6 with its earlier topic and author scoring rule.
 The v6 comparison removes its archived reader-interest
 adjustment and restores archived v5 reference points before replaying v5.
 The v7 report is a v6-versus-v7 comparison, not a direct v5-versus-v7
-comparison. Its prediction ablations replay the archived v7 policy; the
-v6 and v5 reports likewise ablate their own selected policies.
+comparison. Each report replays prediction ablations under its own selected policy.
 It evaluates ordering among shown, subsequently labeled books, not the outcome
 of deploying a different ranker or the books that ranker would have shown.
 For optional paid predictions, the script replays copies of the same

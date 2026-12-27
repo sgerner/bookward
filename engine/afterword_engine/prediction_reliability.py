@@ -17,10 +17,20 @@ from typing import Any
 import numpy as np
 
 from .evaluation import _time, ips_auc
-from .scoring_evidence import V6_SCORING_POLICY_VERSION, V7_SCORING_POLICY_VERSION
+from .scoring_evidence import (
+    SCORING_POLICY_VERSION,
+    V6_SCORING_POLICY_VERSION, V7_SCORING_POLICY_VERSION,
+    V8_SCORING_POLICY_VERSION, V9_SCORING_POLICY_VERSION,
+)
 
 SIGNALS = ("save", "rating")
-SCORING_POLICIES = frozenset({V6_SCORING_POLICY_VERSION, V7_SCORING_POLICY_VERSION})
+SCORING_POLICY_NAMES = {
+    "v6": V6_SCORING_POLICY_VERSION,
+    "v7": V7_SCORING_POLICY_VERSION,
+    "v8": V8_SCORING_POLICY_VERSION,
+    "v9": V9_SCORING_POLICY_VERSION,
+}
+SCORING_POLICIES = frozenset(SCORING_POLICY_NAMES.values())
 _BOOTSTRAP = 1000
 _MIN_ROWS = 200
 _MIN_RUNS = 20
@@ -52,7 +62,7 @@ class ReliabilityPolicy:
     as_of: datetime
     save_factor: float = 1.0
     rating_factor: float = 1.0
-    scoring_policy_version: str = V7_SCORING_POLICY_VERSION
+    scoring_policy_version: str = SCORING_POLICY_VERSION
 
     def factor(self, signal: str) -> float:
         if signal == "save":
@@ -80,7 +90,7 @@ def _number(value: Any) -> float | None:
 
 
 def _cohort(snapshot: ObservationSnapshot, signal: str, policy_id: str, *,
-            scoring_policy_version: str = V7_SCORING_POLICY_VERSION,
+            scoring_policy_version: str = SCORING_POLICY_VERSION,
             exclude_identity: str | None = None, after: datetime | None = None,
             exclude_identities: frozenset[str] = frozenset()) -> tuple[list[dict[str, Any]], dict[str, int]]:
     cutoff = _timestamp(snapshot.as_of)
@@ -217,7 +227,7 @@ def _compare(groups: list[list[dict[str, Any]]], arm: str) -> dict[str, Any]:
 
 
 def fit_policy(snapshot: ObservationSnapshot, prediction_policy: str, *,
-               scoring_policy_version: str = V7_SCORING_POLICY_VERSION,
+               scoring_policy_version: str = SCORING_POLICY_VERSION,
                exclude_identity: str | None = None) -> tuple[ReliabilityPolicy, dict[str, Any]]:
     """Fit two independent discount gates using strictly prior paired run data.
 
@@ -262,7 +272,7 @@ def fit_policy(snapshot: ObservationSnapshot, prediction_policy: str, *,
 
 def evaluate_forward(train: ObservationSnapshot, holdout: ObservationSnapshot,
                      prediction_policy: str, *,
-                     scoring_policy_version: str = V7_SCORING_POLICY_VERSION) -> dict[str, Any]:
+                     scoring_policy_version: str = SCORING_POLICY_VERSION) -> dict[str, Any]:
     """Fit at train cutoff, then evaluate frozen arms on later, distinct works.
 
     Both snapshots must be reconstructed as of their respective cutoffs. A

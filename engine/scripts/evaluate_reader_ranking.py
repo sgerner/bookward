@@ -95,7 +95,7 @@ def _verify_release(directory, digests):
             raise ValueError(f"Unexpected public dataset release for {name}")
 
 
-def bookcrossing(directory, phase):
+def bookcrossing(directory, phase, *, shorter=False):
     """External test only. Zero marks implicit feedback. There are no review dates."""
     if phase != "test":
         raise ValueError("Book-Crossing is reserved for testing")
@@ -111,7 +111,9 @@ def bookcrossing(directory, phase):
     # order in the file, and tie-breaking order in the candidate pool.
     selected = []
     for reader in sorted(histories, key=reader_key):
-        if len(histories[reader]) >= 49:
+        size = len(histories[reader])
+        include = 18 <= size < 49 if shorter else size >= 49
+        if include:
             selected.append(sorted(histories[reader], key=lambda e: reader_key(f"bx:{reader}:{e[1]}")))
     wanted = {key for history in selected for _, key, _ in history}
     catalog = {}

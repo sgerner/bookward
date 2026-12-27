@@ -636,6 +636,15 @@ def test_retry_historical_delivery_preserves_newer_digest_last_period(monkeypatc
                 ("Book Fifty", "Author B", "book-fifty::author-b"),
             ).lastrowid
         )
+        # These earlier picks are still eligible for their stored retries.
+        con.execute(
+            "UPDATE candidates SET status='recommended' WHERE id IN (?,?)",
+            (cand_51_id, cand_50_id),
+        )
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='accepted' WHERE candidate_id IN (?,?)",
+            (cand_51_id, cand_50_id),
+        )
         read_id = int(
             con.execute(
                 "INSERT INTO reads(title,author,rating,read_at,source) VALUES(?,?,?,?,?)",

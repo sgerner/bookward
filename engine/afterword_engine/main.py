@@ -38,7 +38,7 @@ from . import google_books_access, source_fetch_state
 from .book_reference import configured_book_reference
 from .open_catalog import configured_open_catalog
 from .reader_model import configured_reader_model
-from .lexical import document, uses_local_words
+from .lexical import document, uses_local_words, uses_short_semantic_model, vectors_use_short_semantic_model
 from .similar_books import adjust_for_fit, local_similarities
 from .rating_picks import PICK_LIMIT, rating_picks
 from .config import settings
@@ -542,6 +542,7 @@ from .scoring import (
 )
 from .read_profile import ReadProfile, normalized_vector_matrix, prepare_read_profile
 from .ranking import (
+    LOCAL_CONFIDENCE_MIN_RATINGS,
     normalize_explanation_items,
     rank_candidates_with_profile,
 )
@@ -8478,12 +8479,14 @@ def _prepare_tracked_recommendations(
                         now=fatigue_anchor_at,
                         visible_before=fatigue_anchor_at,
                         exclude_run_id=fatigue_exclude_run_id,
+                        candidate_match_keys=candidate_match_keys,
                     )
                 else:
                     visible_day_counts = load_unacted_visible_impression_counts(
                         connection,
                         window_days=settings.impression_fatigue_window_days,
                         now=ranking_at,
+                        candidate_match_keys=candidate_match_keys,
                     )
                 ranked, fatigue_diagnostics = apply_impression_fatigue(
                     ranked,
@@ -9598,6 +9601,15 @@ def _complete_tracked_recommendations(
                         active_slate_size = 0
                     else:
                         active_slate_size = min(len(recommended), start + page_limit)
+                if (
+                    active_slate_size != 0
+                    and settings.exploration_enabled
+                    and settings.exploration_epsilon > 0
+                    and len(recommended) - settings.exploration_stable_top_k > 1
+                ):
+                    # Exploration shuffles the entire tail. Every page must
+                    # therefore diversify that same tail before sampling it.
+                    active_slate_size = None
                 if active_slate_size is None:
                     hydrate_window = recommended
                 elif active_slate_size == 0:
@@ -16255,6 +16267,8 @@ def _rank_and_format_reading_history_scores(
     read_profile: ReadProfile,
     virtual_candidates: list[dict[str, Any]],
     candidate_vectors: Sequence[Sequence[float]],
+    *,
+    short_semantic_history: bool = False,
 ) -> list[dict[str, Any]]:
     ranked = rank_candidates_with_profile(
         read_profile,
@@ -16266,6 +16280,8 @@ def _rank_and_format_reading_history_scores(
         open_catalog=configured_open_catalog(),
         reader_interests=True,
         calibrated_topics=read_profile.uses_local_topics,
+        min_personal_ratings=LOCAL_CONFIDENCE_MIN_RATINGS if read_profile.uses_local_topics else None,
+        short_semantic_history=short_semantic_history,
     )
     ranked_by_id = {int(item["id"]): item for item in ranked}
     return [
@@ -16353,6 +16369,10 @@ async def reading_history_scores(
                 read_profile,
                 virtual_candidates,
                 candidate_vectors,
+                short_semantic_history=(
+                    uses_short_semantic_model(embedder.name, embedder.model)
+                    and vectors_use_short_semantic_model(candidate_vectors)
+                ),
             )
         except RestoreEpochError:
             raise

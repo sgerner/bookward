@@ -34,10 +34,18 @@ malformed or dimension-mismatched vectors cannot trigger a similarity swap.
 
 Recommendation-run metadata includes the `discovery-slate-v4` policy version,
 the active bounds, and aggregate swap counts. It does not include author names,
-titles, vectors, or interaction text. The recommendation run's policy version
-also changed to `rating-kernel-recency-era-confidence-interaction-installation-slate-v4`
-so outcomes can be separated from earlier ranking behavior while archived legacy
-runs continue to replay with their original author keys and explanation rules.
+titles, vectors, or interaction text. The composite recommendation policy
+now uses `rating-kernel-recency-era-confidence-interaction-installation-slate-v5`.
+The diversity algorithm itself is unchanged.
+
+Before diversification, Bookward counts the days a reader actually saw
+each recommendation. When a better listing replaces a hidden duplicate,
+those days carry over on a matching validated identifier or an exact
+title with the full set of contributors. A shared subtitle prefix or a
+single shared coauthor is insufficient, even in a filtered view. If the
+keys point to multiple visible books the listing contributes nothing.
+Each date counts once across listings and the most recent applicable
+reset clears earlier views. Viewing a book never becomes a negative rating.
 
 To check whether readers prefer a more varied list, evaluate saves, passes,
 attributed ratings and later reading outcomes by policy version. Pair
