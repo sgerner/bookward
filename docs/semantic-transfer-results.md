@@ -69,8 +69,13 @@ cannot tell us how a reader would rate the other 44 books.
 ## Why the rule extends through 24 ratings
 
 Two checks were required in each catalog in both phases. Independent
-14–24 samples gained both high hits and high hits above peers. These
-samples were small, especially in Books. The second check reused
+14–24 samples gained both high hits and high hits above peers. The test
+included 660 Books readers and 1,764 Kindle readers. We have less
+certainty about avoiding low ratings in that range. Avoid-low AUC fell
+by 0.0070 in Books [−0.0223, +0.0098] and 0.0063 in Kindle
+[−0.0182, +0.0044]. Both intervals include zero.
+
+The table below shows the second check, which reused
 [earlier candidate pools](sparse-catalog-results.md). The lower bound for
 high hits was positive in each 14–24 subset. The amount of additional
 evidence tapers after 15 ratings and drops to zero at 25.
