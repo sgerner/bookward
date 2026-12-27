@@ -2,12 +2,21 @@ import { describe, expect, it } from "vitest";
 import {
   computeBookSpendingAnalytics,
   computeYearScopedSpending,
+  DEFAULT_LIBRARY_SAVINGS_VALUES,
   extractAcquiredYear,
   formatCurrencyAmount,
+  formatShelfAgeDays,
+  isLibraryAcquisitionSource,
+  loadLibrarySavingsDefaultValues,
+  normalizeAcquiredAtToUtcDay,
+  normalizeLibrarySavingsFormatValues,
   parsePurchasePrice,
+  resetLibrarySavingsDefaultValues,
+  saveLibrarySavingsDefaultValues,
   UNSPECIFIED_CURRENCY_KEY,
   type SpendingSourceItem,
 } from "./book-spending.js";
+import type { BookLoan } from "./book-loans.js";
 
 describe("book-spending", () => {
   describe("parsePurchasePrice", () => {
@@ -518,6 +527,407 @@ describe("book-spending", () => {
       expect(
         analytics.backlog.totalsByCurrency.map((c) => [c.currencyKey, c.amount]),
       ).toEqual([["EUR", 15]]);
+    });
+
+    it("computes library borrowing savings across borrowed loans and library-sourced non-owned items without double-counting, excluding lent/hold and owned library purchases", () => {
+      const makeLoan = (overrides: Partial<BookLoan>): BookLoan => ({
+        id: 1,
+        candidate_id: null,
+        read_id: null,
+        direction: "borrowed",
+        counterparty: "Seattle Public Library",
+        loaned_at: "2026-10-01",
+        due_at: "2026-10-21",
+        returned_at: null,
+        note: "",
+        ...overrides,
+      });
+
+      const readItems: SpendingSourceItem[] = [
+        {
+          id: 1,
+          title: "Dual-Matched Libby Ebook",
+          owned: false,
+          book_format: "ebook",
+          acquisition_source: "Libby",
+          active_loan: makeLoan({ id: 101, read_id: 1, direction: "borrowed" }),
+        },
+        {
+          id: 2,
+          title: "Hoopla Audiobook",
+          owned: false,
+          book_format: "audiobook",
+          acquisition_source: "Hoopla Digital",
+        },
+        {
+          id: 3,
+          title: "OverDrive With Explicit Replacement",
+          owned: false,
+          book_format: "ebook",
+          acquisition_source: "OverDrive",
+          replacement_value: "€21.50",
+        },
+        {
+          id: 4,
+          title: "Library Book With Unspecified Format",
+          owned: false,
+          book_format: null,
+          acquisition_source: "Public Library",
+        },
+        {
+          id: 5,
+          title: "Owned Library Book Sale Purchase",
+          owned: true,
+          book_format: "print",
+          acquisition_source: "Library",
+          purchase_price: "$3.00",
+        },
+        {
+          id: 6,
+          title: "Lent To Friend",
+          owned: true,
+          book_format: "print",
+          active_loan: makeLoan({ id: 102, read_id: 6, direction: "lent" }),
+        },
+      ];
+
+      const shortlistItems: SpendingSourceItem[] = [
+        {
+          id: 20,
+          title: "Hold At Library",
+          owned: false,
+          book_format: "print",
+          active_loan: makeLoan({
+            id: 103,
+            candidate_id: 20,
+            direction: "hold",
+            counterparty: "County Library",
+          }),
+        },
+        {
+          id: 21,
+          title: "Borrowed From Friend",
+          owned: false,
+          book_format: "print",
+          active_loan: makeLoan({
+            id: 104,
+            candidate_id: 21,
+            direction: "borrowed",
+            counterparty: "Alex",
+          }),
+        },
+      ];
+
+      const analytics = computeBookSpendingAnalytics(readItems, {
+        shortlistItems,
+        shortlistLoaded: true,
+        referenceDate: "2026-12-19",
+      });
+
+      // Counted items (5 total):
+      // 1) id 1 (ebook, $15 default) via active_loan — NOT double-counted by Libby source
+      // 2) id 2 (audiobook, $25 default) via Hoopla source
+      // 3) id 3 (ebook, €21.50 explicit replacement_value) via OverDrive source
+      // 4) id 4 (unspecified -> print, $18 default) via Public Library source
+      // 5) id 21 (print, $18 default) via active_loan
+      // Excluded: id 5 (owned: true), id 6 (lent), id 20 (hold)
+      expect(analytics.librarySavings.borrowedCount).toBe(5);
+      expect(analytics.librarySavings.activeLoanCount).toBe(2);
+      expect(analytics.librarySavings.librarySourceCount).toBe(3);
+      expect(analytics.librarySavings.estimatedValueCount).toBe(4);
+      // USD: $15 + $25 + $18 + $18 = $76.00; EUR: €21.50 (kept isolated)
+      expect(
+        analytics.librarySavings.totalsByCurrency.map((c) => [
+          c.currencyKey,
+          c.amount,
+        ]),
+      ).toEqual([
+        ["USD", 76],
+        ["EUR", 21.5],
+      ]);
+
+      // Custom default retail values recalculate immediately
+      const custom = computeBookSpendingAnalytics(readItems, {
+        shortlistItems,
+        shortlistLoaded: true,
+        referenceDate: "2026-12-19",
+        defaultRetailValues: { print: 20, ebook: 12, audiobook: 30 },
+      });
+      // USD: 12 + 30 + 20 + 20 = 82
+      expect(
+        custom.librarySavings.totalsByCurrency.map((c) => [
+          c.currencyKey,
+          c.amount,
+        ]),
+      ).toEqual([
+        ["USD", 82],
+        ["EUR", 21.5],
+      ]);
+    });
+
+    it("does not count bought or once-owned library sale books as borrowed", () => {
+      const analytics = computeBookSpendingAnalytics([
+        {
+          id: 1,
+          owned: false,
+          acquisition_source: "Library book sale",
+          purchase_price: "$2",
+        },
+        {
+          id: 2,
+          owned: false,
+          acquisition_source: "Library sale",
+          disposition_status: "donated",
+        },
+      ]);
+
+      expect(analytics.librarySavings.borrowedCount).toBe(0);
+    });
+
+    it("computes owned-shelf utilization, unread shelf age across YYYY/YYYY-MM/YYYY-MM-DD dates, and cost per finished owned book", () => {
+      const readItems: SpendingSourceItem[] = [
+        {
+          id: 1,
+          title: "Finished USD 1",
+          owned: true,
+          purchase_price: "$20.00",
+        },
+        {
+          id: 2,
+          title: "Finished USD 2",
+          owned: true,
+          purchase_price: "$10.00",
+        },
+        {
+          id: 3,
+          title: "Finished EUR",
+          owned: true,
+          purchase_price: "€18.00",
+        },
+        {
+          id: 4,
+          title: "Finished Free Owned",
+          owned: true,
+          purchase_price: "Free",
+        },
+        {
+          id: 5,
+          title: "Finished Deaccessioned",
+          owned: true,
+          purchase_price: "$99.00",
+          disposition_status: "sold",
+        },
+        {
+          id: 6,
+          title: "Finished Library Borrow",
+          owned: false,
+          purchase_price: "$50.00",
+        },
+      ];
+
+      const shortlistItems: SpendingSourceItem[] = [
+        {
+          id: 101,
+          title: "Year Only Book",
+          owned: true,
+          acquired_at: "2025",
+        },
+        {
+          id: 102,
+          title: "Year Month Book",
+          owned: true,
+          acquired_at: "2026-06",
+        },
+        {
+          id: 103,
+          title: "Full Date Book",
+          owned: true,
+          acquired_at: "2026-12-09",
+        },
+        {
+          id: 104,
+          title: "Future Date Book",
+          owned: true,
+          acquired_at: "2027-02-01",
+        },
+        {
+          id: 105,
+          title: "Undated Owned Book",
+          owned: true,
+          acquired_at: null,
+        },
+        {
+          id: 106,
+          title: "Deaccessioned Unread",
+          owned: true,
+          acquired_at: "2020-01-01",
+          disposition_status: "donated",
+        },
+      ];
+
+      const analytics = computeBookSpendingAnalytics(readItems, {
+        shortlistItems,
+        shortlistLoaded: true,
+        referenceDate: "2026-12-19",
+      });
+
+      // Active finished owned: 4 (ids 1-4; excludes id 5 deaccessioned & id 6 not owned)
+      // Active unread owned: 5 (ids 101-105; excludes id 106 deaccessioned)
+      // Total active owned: 9 -> 4/9 = 44.4%
+      expect(analytics.shelfUtilization).toEqual({
+        finishedOwnedCount: 4,
+        unreadOwnedCount: 5,
+        totalActiveOwnedCount: 9,
+        utilizationPercentage: 44.4,
+        unloadedShortlist: false,
+      });
+
+      // Unread shelf age relative to 2026-12-19:
+      // 2025 -> 2025-01-01 = 717 days
+      // 2026-06 -> 2026-06-01 = 201 days
+      // 2026-12-09 -> 10 days
+      // 2027-02-01 -> clamped to 0 days (never negative!)
+      // Sorted: [0, 10, 201, 717] -> median = round((10 + 201) / 2) = 106
+      expect(analytics.unreadShelfAge.datedUnreadCount).toBe(4);
+      expect(analytics.unreadShelfAge.undatedUnreadCount).toBe(1);
+      expect(analytics.unreadShelfAge.medianAgeDays).toBe(106);
+      expect(analytics.unreadShelfAge.oldestAgeDays).toBe(717);
+      expect(analytics.unreadShelfAge.oldestTitle).toBe("Year Only Book");
+
+      // Cost per finished owned book:
+      // USD: ($20 + $10) / 2 = $15.00
+      // EUR: €18 / 1 = €18.00
+      expect(analytics.costPerFinishedOwned.pricedCount).toBe(3);
+      expect(analytics.costPerFinishedOwned.freeCount).toBe(1);
+      expect(
+        analytics.costPerFinishedOwned.averagesByCurrency.map((entry) => [
+          entry.currencyKey,
+          entry.averageAmount,
+          entry.formattedAverage,
+        ]),
+      ).toEqual([
+        ["USD", 15, "$15.00"],
+        ["EUR", 18, "€18.00"],
+      ]);
+    });
+
+    it("handles empty inputs deterministically without NaN", () => {
+      const analytics = computeBookSpendingAnalytics([], {
+        shortlistItems: [],
+        shortlistLoaded: true,
+        referenceDate: "2026-12-19",
+      });
+      expect(analytics.hasData).toBe(false);
+      expect(analytics.librarySavings.borrowedCount).toBe(0);
+      expect(analytics.librarySavings.totalsByCurrency).toEqual([]);
+      expect(analytics.shelfUtilization.totalActiveOwnedCount).toBe(0);
+      expect(analytics.shelfUtilization.utilizationPercentage).toBeNull();
+      expect(analytics.unreadShelfAge.medianAgeDays).toBeNull();
+      expect(analytics.unreadShelfAge.oldestAgeDays).toBeNull();
+      expect(analytics.costPerFinishedOwned.averagesByCurrency).toEqual([]);
+    });
+  });
+
+  describe("library savings defaults & shelf age helpers", () => {
+    it("detects library acquisition sources case-insensitively", () => {
+      expect(isLibraryAcquisitionSource("Library")).toBe(true);
+      expect(isLibraryAcquisitionSource("Seattle Public Library")).toBe(true);
+      expect(isLibraryAcquisitionSource("Libby")).toBe(true);
+      expect(isLibraryAcquisitionSource("Hoopla")).toBe(true);
+      expect(isLibraryAcquisitionSource("OverDrive")).toBe(true);
+      expect(isLibraryAcquisitionSource("Powell's")).toBe(false);
+      expect(isLibraryAcquisitionSource(null)).toBe(false);
+    });
+
+    it("normalizes, saves, loads, and resets default retail values with safe storage fallback", () => {
+      expect(
+        normalizeLibrarySavingsFormatValues({
+          print: 22.5,
+          ebook: -5,
+          audiobook: 9999,
+        }),
+      ).toEqual({
+        print: 22.5,
+        ebook: DEFAULT_LIBRARY_SAVINGS_VALUES.ebook,
+        audiobook: 1000,
+      });
+
+      const store = new Map<string, string>();
+      const memoryStorage = {
+        getItem: (key: string) => store.get(key) ?? null,
+        setItem: (key: string, value: string) => {
+          store.set(key, value);
+        },
+        removeItem: (key: string) => {
+          store.delete(key);
+        },
+      };
+
+      expect(loadLibrarySavingsDefaultValues("profile-a", memoryStorage)).toEqual(
+        DEFAULT_LIBRARY_SAVINGS_VALUES,
+      );
+
+      saveLibrarySavingsDefaultValues(
+        { print: 24, ebook: 12.5, audiobook: 32 },
+        "profile-a",
+        memoryStorage,
+      );
+      expect(loadLibrarySavingsDefaultValues("profile-a", memoryStorage)).toEqual({
+        print: 24,
+        ebook: 12.5,
+        audiobook: 32,
+      });
+      // Other profiles stay isolated
+      expect(loadLibrarySavingsDefaultValues("profile-b", memoryStorage)).toEqual(
+        DEFAULT_LIBRARY_SAVINGS_VALUES,
+      );
+
+      expect(resetLibrarySavingsDefaultValues("profile-a", memoryStorage)).toEqual(
+        DEFAULT_LIBRARY_SAVINGS_VALUES,
+      );
+      expect(loadLibrarySavingsDefaultValues("profile-a", memoryStorage)).toEqual(
+        DEFAULT_LIBRARY_SAVINGS_VALUES,
+      );
+
+      // Throwing storage degrades safely to built-in defaults
+      const brokenStorage = {
+        getItem: () => {
+          throw new Error("SecurityError");
+        },
+        setItem: () => {
+          throw new Error("QuotaExceededError");
+        },
+        removeItem: () => {
+          throw new Error("SecurityError");
+        },
+      };
+      expect(loadLibrarySavingsDefaultValues("p1", brokenStorage)).toEqual(
+        DEFAULT_LIBRARY_SAVINGS_VALUES,
+      );
+      expect(
+        saveLibrarySavingsDefaultValues({ print: 20 }, "p1", brokenStorage),
+      ).toEqual({
+        ...DEFAULT_LIBRARY_SAVINGS_VALUES,
+        print: 20,
+      });
+      expect(resetLibrarySavingsDefaultValues("p1", brokenStorage)).toEqual(
+        DEFAULT_LIBRARY_SAVINGS_VALUES,
+      );
+    });
+
+    it("formats shelf ages and normalizes partial acquisition dates deterministically", () => {
+      expect(normalizeAcquiredAtToUtcDay("2026")).toBe(
+        normalizeAcquiredAtToUtcDay("2026-01-01"),
+      );
+      expect(normalizeAcquiredAtToUtcDay("2026-07")).toBe(
+        normalizeAcquiredAtToUtcDay("2026-07-01"),
+      );
+      expect(normalizeAcquiredAtToUtcDay("invalid")).toBeNull();
+      expect(formatShelfAgeDays(0)).toBe("0 days");
+      expect(formatShelfAgeDays(1)).toBe("1 day");
+      expect(formatShelfAgeDays(45)).toBe("45 days");
+      expect(formatShelfAgeDays(120)).toBe("4 mos");
+      expect(formatShelfAgeDays(400)).toBe("1 yr 1 mo");
     });
   });
 

@@ -1748,13 +1748,13 @@ describe("+page.svelte UI form wiring & multi-click Discover session flow", () =
     const forms = [...pageForms, ...markReadForms, ...librarrForms];
 
     const expectedEnhancers: Record<string, string[]> = {
-      "?/decide": ["use:enhance={setPending("],
-      "?/undoDecision": ["use:enhance={submitUndoDecision("],
-      "?/markRead": ["use:enhance={submitMarkRead("],
-      "?/shortlistBulk": ["use:enhance={setPendingDigestBulk()"],
+      "?/decide": ["{@attach enhance(setPending("],
+      "?/undoDecision": ["{@attach enhance(submitUndoDecision("],
+      "?/markRead": ["{@attach enhance(submitMarkRead("],
+      "?/shortlistBulk": ["{@attach enhance(setPendingDigestBulk()"],
       "?/importLibrar": [
-        "use:enhance={setPending(",
-        "use:enhance={buildWaitlistSubmit(",
+        "{@attach enhance(setPending(",
+        "{@attach enhance(buildWaitlistSubmit(",
       ],
     };
 

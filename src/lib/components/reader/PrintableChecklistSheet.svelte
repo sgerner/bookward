@@ -79,9 +79,9 @@
   {#if items.length > 0}
     <ol data-print-checklist-rows class="m-0 list-none divide-y divide-neutral-300 p-0">
       {#each items as item, index (item.id)}
-        {@const isbn = resolveChecklistIsbn(item)}
-        {@const formatLabel = formatBookFormatLabel(item.bookFormat ?? null)}
-        {@const displayNumber = item.position ?? index + 1}
+        {const isbn = $derived(resolveChecklistIsbn(item))}
+        {const formatLabel = $derived(formatBookFormatLabel(item.bookFormat ?? null))}
+        {const displayNumber = $derived(item.position ?? index + 1)}
         <li
           data-print-checklist-row
           class="flex items-start gap-2.5 py-1.5"

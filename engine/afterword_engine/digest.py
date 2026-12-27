@@ -19,7 +19,7 @@ import ssl
 import time
 import uuid
 from collections.abc import Mapping, Sequence
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from email.message import EmailMessage
 from email.utils import formatdate, parseaddr
 from urllib.parse import quote, urlparse
@@ -29,6 +29,12 @@ import httpx
 
 from .book_quotes import format_quote_location
 from .book_awards import fetch_awards_by_candidate_ids
+from .calendar_export import (
+    fetch_active_hold_pickup_rows,
+    fetch_active_loan_due_rows,
+    fetch_pending_deferral_rows,
+    parse_iso_calendar_day,
+)
 from .config import settings
 from .contrast import load_contrast_read_rows, rank_contrast_recommendations
 from .database import (
@@ -180,6 +186,12 @@ def digest_config(values: dict | None = None) -> dict:
         "only_new": _bool(values.get("digest_only_new"), True),
         "include_quote_resurface": _bool(
             values.get("digest_include_quote_resurface"), False
+        ),
+        "include_deadlines": _bool(
+            values.get("digest_include_deadlines"), False
+        ),
+        "deadline_lookahead_days": _int(
+            values.get("digest_deadline_lookahead_days"), 14, 1, 90
         ),
         "filter_preset_id": str(values.get("digest_filter_preset_id") or "").strip(),
         "app_url": str(
@@ -1076,11 +1088,118 @@ def _preview_resurfaced_quote(config: dict) -> dict | None:
     return selected
 
 
+_DEADLINE_KIND_ORDER = {
+    "hold_pickup": 0,
+    "loan_due": 1,
+    "deferral_wakeup": 2,
+}
+
+
+def _digest_today(config: dict) -> date:
+    timezone_name = str(config.get("timezone") or "UTC").strip() or "UTC"
+    try:
+        zone = ZoneInfo(timezone_name)
+    except (ZoneInfoNotFoundError, ValueError, OSError):
+        zone = ZoneInfo("UTC")
+    return datetime.now(zone).date()
+
+
+def _upcoming_deadlines(
+    config: dict,
+    *,
+    today: date | None = None,
+) -> list[dict]:
+    if not config.get("include_deadlines"):
+        return []
+    reference_day = today or _digest_today(config)
+    lookahead_days = _int(config.get("deadline_lookahead_days"), 14, 1, 90)
+    cutoff_day = reference_day + timedelta(days=lookahead_days)
+
+    with connect() as con:
+        loan_rows = fetch_active_loan_due_rows(con)
+        hold_rows = fetch_active_hold_pickup_rows(con)
+        deferral_rows = fetch_pending_deferral_rows(con)
+
+    deadlines: list[dict] = []
+
+    for entry in loan_rows:
+        due_day = parse_iso_calendar_day(entry.get("due_at"))
+        if due_day is None or due_day > cutoff_day:
+            continue
+        days_until = (due_day - reference_day).days
+        deadlines.append(
+            {
+                "kind": "loan_due",
+                "id": int(entry["id"]),
+                "title": str(entry.get("title") or "Untitled book"),
+                "author": str(entry.get("author") or ""),
+                "date": due_day.isoformat(),
+                "days_until": days_until,
+                "overdue": days_until < 0,
+                "counterparty": str(entry.get("counterparty") or "").strip() or None,
+                "direction": str(entry.get("direction") or "").strip().lower() or None,
+                "hold_status": None,
+            }
+        )
+
+    for entry in hold_rows:
+        expires_day = parse_iso_calendar_day(entry.get("pickup_expires_at"))
+        if expires_day is None or expires_day > cutoff_day:
+            continue
+        days_until = (expires_day - reference_day).days
+        deadlines.append(
+            {
+                "kind": "hold_pickup",
+                "id": int(entry["id"]),
+                "title": str(entry.get("title") or "Untitled book"),
+                "author": str(entry.get("author") or ""),
+                "date": expires_day.isoformat(),
+                "days_until": days_until,
+                "overdue": days_until < 0,
+                "counterparty": str(entry.get("counterparty") or "").strip() or None,
+                "direction": "hold",
+                "hold_status": str(entry.get("hold_status") or "").strip().lower() or None,
+            }
+        )
+
+    for entry in deferral_rows:
+        defer_day = parse_iso_calendar_day(entry.get("defer_until"))
+        if defer_day is None or defer_day > cutoff_day:
+            continue
+        days_until = (defer_day - reference_day).days
+        deadlines.append(
+            {
+                "kind": "deferral_wakeup",
+                "id": int(entry["id"]),
+                "title": str(entry.get("title") or "Untitled book"),
+                "author": str(entry.get("author") or ""),
+                "date": defer_day.isoformat(),
+                "days_until": days_until,
+                "overdue": days_until < 0,
+                "counterparty": None,
+                "direction": None,
+                "hold_status": None,
+            }
+        )
+
+    deadlines.sort(
+        key=lambda item: (
+            not item["overdue"],
+            item["date"],
+            _DEADLINE_KIND_ORDER.get(str(item["kind"]), 9),
+            str(item["title"]).casefold(),
+            int(item["id"]),
+        )
+    )
+    return deadlines
+
+
 def digest_preview(values: dict | None = None) -> dict:
     config = digest_config(values)
     preset, preset_missing = resolve_digest_filter_preset(config, values=values)
     items = _candidate_rows(config, preset=preset)
     resurfaced_quote = _preview_resurfaced_quote(config)
+    upcoming_deadlines = _upcoming_deadlines(config)
     return {
         "period": period_key(timezone_name=config["timezone"]),
         "items": items,
@@ -1093,6 +1212,9 @@ def digest_preview(values: dict | None = None) -> dict:
         "filter_preset_missing": preset_missing,
         "include_quote_resurface": config["include_quote_resurface"],
         "resurfaced_quote": resurfaced_quote,
+        "include_deadlines": config["include_deadlines"],
+        "deadline_lookahead_days": config["deadline_lookahead_days"],
+        "upcoming_deadlines": upcoming_deadlines,
     }
 
 
@@ -1181,6 +1303,56 @@ def _format_resurfaced_quote_lines(
     return quote_lines
 
 
+def _deadline_kind_label(deadline: Mapping[str, object]) -> str:
+    kind = str(deadline.get("kind") or "")
+    direction = str(deadline.get("direction") or "")
+    if kind == "loan_due":
+        return "Lent book due" if direction == "lent" else "Loan due"
+    if kind == "hold_pickup":
+        return "Hold pickup expires"
+    if kind == "deferral_wakeup":
+        return "Snoozed book wakes"
+    return "Reading deadline"
+
+
+def _format_deadline_line(deadline: Mapping[str, object]) -> str:
+    prefix = "[OVERDUE] " if bool(deadline.get("overdue")) else ""
+    kind_label = _deadline_kind_label(deadline)
+    title = str(deadline.get("title") or "Untitled book")
+    author = str(deadline.get("author") or "").strip()
+    date_str = str(deadline.get("date") or "").strip()
+    counterparty = str(deadline.get("counterparty") or "").strip()
+    book_label = f"{title} — {author}" if author else title
+    meta_parts = [kind_label]
+    if date_str:
+        meta_parts.append(date_str)
+    if counterparty:
+        meta_parts.append(counterparty)
+    return f"• {prefix}{book_label} ({' · '.join(meta_parts)})"
+
+
+def _format_deadlines_lines(
+    upcoming_deadlines: Sequence[Mapping[str, object]],
+    *,
+    max_items: int | None = None,
+) -> list[str]:
+    if not upcoming_deadlines:
+        return []
+    visible = (
+        list(upcoming_deadlines[:max_items])
+        if max_items is not None
+        else list(upcoming_deadlines)
+    )
+    remaining = len(upcoming_deadlines) - len(visible)
+    deadline_lines = ["Upcoming deadlines"]
+    deadline_lines.extend(_format_deadline_line(item) for item in visible)
+    if remaining > 0:
+        deadline_lines.append(
+            f"… and {remaining} more upcoming deadline{'s' if remaining != 1 else ''}"
+        )
+    return deadline_lines
+
+
 def _lines(
     items: list[dict],
     config: dict,
@@ -1189,6 +1361,8 @@ def _lines(
     *,
     preset_name: str | None = None,
     resurfaced_quote: Mapping[str, object] | None = None,
+    upcoming_deadlines: Sequence[Mapping[str, object]] = (),
+    max_deadlines: int | None = None,
 ) -> str:
     if test:
         return (
@@ -1196,11 +1370,12 @@ def _lines(
             "This is a test notification. Your digest channel is configured correctly.\n"
             f"Open Bookward: {config['app_url']}"
         )
-    heading = (
-        f"Bookward · {preset_name} ({key})"
-        if preset_name
-        else f"Bookward · new recommendations ({key})"
-    )
+    if not items and upcoming_deadlines:
+        heading = f"Bookward · upcoming deadlines ({key})"
+    elif preset_name:
+        heading = f"Bookward · {preset_name} ({key})"
+    else:
+        heading = f"Bookward · new recommendations ({key})"
     lines = [heading, ""]
     for item in items:
         selected_reason = _select_digest_reason(item)
@@ -1212,9 +1387,18 @@ def _lines(
         lines.append(
             f"• {item['title']} — {item['author']} (ranking score {float(item['score']):.0f}){reason}{warning_label}"
         )
+    if upcoming_deadlines:
+        if items:
+            lines.append("")
+        lines.extend(
+            _format_deadlines_lines(upcoming_deadlines, max_items=max_deadlines)
+        )
     if resurfaced_quote:
         lines.extend(_format_resurfaced_quote_lines(resurfaced_quote))
-    lines += ["", f"Review and shortlist these books in Bookward: {_link(config, key)}"]
+    if not items and upcoming_deadlines:
+        lines += ["", f"Review your reading deadlines in Bookward: {_link(config, key)}"]
+    else:
+        lines += ["", f"Review and shortlist these books in Bookward: {_link(config, key)}"]
     return "\n".join(lines)
 
 
@@ -1226,6 +1410,7 @@ def _email_html(
     *,
     preset_name: str | None = None,
     resurfaced_quote: Mapping[str, object] | None = None,
+    upcoming_deadlines: Sequence[Mapping[str, object]] = (),
 ) -> str:
     if test:
         return render_digest_email(
@@ -1236,7 +1421,31 @@ def _email_html(
             link=config["app_url"],
         )
     count = len(items)
+    deadline_count = len(upcoming_deadlines)
     year, week = key.split("-W")
+    if count == 0 and deadline_count > 0:
+        overdue_count = sum(1 for item in upcoming_deadlines if bool(item.get("overdue")))
+        titles = [str(item.get("title") or "Untitled book") for item in upcoming_deadlines[:2]]
+        remaining = deadline_count - len(titles)
+        if remaining > 0:
+            titles_text = f"{', '.join(titles)} and {remaining} more."
+        else:
+            titles_text = f"{' and '.join(titles)}."
+        intro = (
+            f"{overdue_count} overdue. {titles_text}"
+            if overdue_count > 0
+            else titles_text
+        )
+        return render_digest_email(
+            heading=f"{deadline_count} upcoming reading deadline{'s' if deadline_count != 1 else ''}",
+            intro=intro,
+            period=f"Week {int(week)}, {year}",
+            button_label="Open Bookward",
+            link=_link(config, key),
+            books=[],
+            quote=_resurfaced_quote_parts(resurfaced_quote),
+            deadlines=upcoming_deadlines,
+        )
     titles = [str(item["title"]) for item in items[:2]]
     remaining = count - len(titles)
     if remaining:
@@ -1258,6 +1467,7 @@ def _email_html(
             for item in items
         ],
         quote=_resurfaced_quote_parts(resurfaced_quote),
+        deadlines=upcoming_deadlines,
     )
 
 
@@ -1269,6 +1479,7 @@ def _discord_payload(
     *,
     preset_name: str | None = None,
     resurfaced_quote: Mapping[str, object] | None = None,
+    upcoming_deadlines: Sequence[Mapping[str, object]] = (),
 ) -> dict:
     content = _lines(
         items,
@@ -1277,9 +1488,37 @@ def _discord_payload(
         test,
         preset_name=preset_name,
         resurfaced_quote=resurfaced_quote,
+        upcoming_deadlines=upcoming_deadlines,
     )
-    # Discord rejects content over 2,000 characters. The selection limit keeps
-    # this uncommon, but truncate as a final guard for long titles/reasons.
+    # Discord rejects content over 2,000 characters. When deadlines push the
+    # message past the budget, reduce rendered deadline rows cleanly first
+    # before falling back to the hard 1,990-character guard.
+    if len(content) > 1990 and upcoming_deadlines:
+        for cap in range(len(upcoming_deadlines) - 1, 0, -1):
+            candidate_content = _lines(
+                items,
+                config,
+                key,
+                test,
+                preset_name=preset_name,
+                resurfaced_quote=resurfaced_quote,
+                upcoming_deadlines=upcoming_deadlines,
+                max_deadlines=cap,
+            )
+            if len(candidate_content) <= 1990:
+                content = candidate_content
+                break
+        else:
+            content = _lines(
+                items,
+                config,
+                key,
+                test,
+                preset_name=preset_name,
+                resurfaced_quote=resurfaced_quote,
+                upcoming_deadlines=upcoming_deadlines,
+                max_deadlines=0,
+            )
     return {"username": "Bookward", "content": content[:1990], "allowed_mentions": {"parse": []}}
 
 
@@ -1385,10 +1624,17 @@ def _webhook_title(
     test: bool = False,
     *,
     preset_name: str | None = None,
+    upcoming_deadlines: Sequence[Mapping[str, object]] = (),
 ) -> str:
     if test:
         return "Bookward weekly digest test"
     count = len(items)
+    if count == 0 and upcoming_deadlines:
+        deadline_count = len(upcoming_deadlines)
+        return (
+            f"Bookward: {deadline_count} upcoming reading "
+            f"deadline{'s' if deadline_count != 1 else ''}"
+        )
     if preset_name:
         return (
             f"Bookward ({preset_name}): {count} new book "
@@ -1405,11 +1651,17 @@ def _webhook_payload(
     *,
     preset_name: str | None = None,
     resurfaced_quote: Mapping[str, object] | None = None,
+    upcoming_deadlines: Sequence[Mapping[str, object]] = (),
 ) -> dict:
     fmt = str(config.get("webhook_format") or "json").strip().lower()
     if fmt not in WEBHOOK_FORMATS:
         fmt = "json"
-    title = _webhook_title(items, test=test, preset_name=preset_name)
+    title = _webhook_title(
+        items,
+        test=test,
+        preset_name=preset_name,
+        upcoming_deadlines=upcoming_deadlines,
+    )
     if fmt == "text":
         return {
             "format": "text",
@@ -1421,6 +1673,7 @@ def _webhook_payload(
                 test,
                 preset_name=preset_name,
                 resurfaced_quote=resurfaced_quote,
+                upcoming_deadlines=upcoming_deadlines,
             ),
         }
     body: dict = {
@@ -1448,6 +1701,22 @@ def _webhook_payload(
     if not test and preset_name:
         body["filter_preset_id"] = config.get("filter_preset_id") or ""
         body["filter_preset_name"] = preset_name
+    if not test and upcoming_deadlines:
+        body["upcoming_deadlines"] = [
+            {
+                "kind": str(deadline.get("kind") or ""),
+                "id": int(str(deadline.get("id") or 0)),
+                "title": str(deadline.get("title") or ""),
+                "author": str(deadline.get("author") or ""),
+                "date": str(deadline.get("date") or ""),
+                "days_until": int(str(deadline.get("days_until") or 0)),
+                "overdue": bool(deadline.get("overdue")),
+                "counterparty": deadline.get("counterparty"),
+                "direction": deadline.get("direction"),
+                "hold_status": deadline.get("hold_status"),
+            }
+            for deadline in upcoming_deadlines
+        ]
     if not test and isinstance(resurfaced_quote, Mapping):
         quote_text = str(resurfaced_quote.get("quote_text") or "").strip()
         if quote_text:
@@ -1786,6 +2055,10 @@ async def send_digest(
     # email notifications while the failed channel is being recovered.
     if existing_deliveries:
         for delivery in existing_deliveries.values():
+            # A deadline-only digest went out with no books; retry it that way.
+            if delivery["candidate_ids"] == "[]":
+                items = []
+                break
             if delivery["candidate_ids"]:
                 try:
                     existing_ids = [int(value) for value in json.loads(delivery["candidate_ids"])]
@@ -1843,7 +2116,8 @@ async def send_digest(
             < MAX_DELIVERY_ATTEMPTS
         )
     ]
-    if not items:
+    upcoming_deadlines = _upcoming_deadlines(config)
+    if not items and not upcoming_deadlines:
         # The scheduler records the period even when the threshold produced no
         # matches, preventing a tight loop until the next week. Manual runs keep
         # the weekly schedule armed for books that arrive later in the week.
@@ -1854,7 +2128,7 @@ async def send_digest(
     if not channels:
         if (
             not test
-            and items
+            and (items or upcoming_deadlines)
             and configured_channels
             and all(existing_deliveries.get(channel, {}).get("status") == "sent" for channel in configured_channels)
         ):
@@ -1879,9 +2153,16 @@ async def send_digest(
         test,
         preset_name=preset_name,
         resurfaced_quote=resurfaced_quote,
+        upcoming_deadlines=upcoming_deadlines,
     )
     if test:
         subject = "Bookward weekly digest test"
+    elif not items and upcoming_deadlines:
+        deadline_count = len(upcoming_deadlines)
+        subject = (
+            f"Bookward · {deadline_count} upcoming reading "
+            f"deadline{'s' if deadline_count != 1 else ''}"
+        )
     elif preset_name:
         subject = (
             f"Bookward · {preset_name}: {len(items)} new book "
@@ -1899,6 +2180,7 @@ async def send_digest(
                 test,
                 preset_name=preset_name,
                 resurfaced_quote=resurfaced_quote,
+                upcoming_deadlines=upcoming_deadlines,
             )
             recipient = "Discord webhook"
         elif channel == "webhook":
@@ -1909,6 +2191,7 @@ async def send_digest(
                 test,
                 preset_name=preset_name,
                 resurfaced_quote=resurfaced_quote,
+                upcoming_deadlines=upcoming_deadlines,
             )
             recipient = "Webhook"
         else:
@@ -1921,6 +2204,7 @@ async def send_digest(
                     key,
                     preset_name=preset_name,
                     resurfaced_quote=resurfaced_quote,
+                    upcoming_deadlines=upcoming_deadlines,
                 ),
             }
             recipient = config["email_to"]
@@ -2074,6 +2358,8 @@ def safe_digest_settings(values: dict | None = None, connection=None) -> dict:
         "maximum_books": config["maximum_books"],
         "only_new": config["only_new"],
         "include_quote_resurface": config["include_quote_resurface"],
+        "include_deadlines": config["include_deadlines"],
+        "deadline_lookahead_days": config["deadline_lookahead_days"],
         "filter_preset_id": config["filter_preset_id"],
         "filter_preset_name": str(preset["name"]) if preset else None,
         "filter_preset_missing": preset_missing,

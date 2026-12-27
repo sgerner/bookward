@@ -22,6 +22,23 @@ describe("reading-history started-series endpoint", () => {
         author: "Tamsyn Muir",
         read_volumes: ["1", "3"],
         latest_volume: "3",
+        missing_volumes: ["2"],
+        entries: [
+          {
+            title: "Gideon the Ninth (The Locked Tomb, #1)",
+            volume: "1",
+            role: "core",
+            status: "read",
+            first_publication_year: 2019,
+          },
+          {
+            title: "Nona the Ninth (The Locked Tomb, #3)",
+            volume: "3",
+            role: "core",
+            status: "read",
+            first_publication_year: 2022,
+          },
+        ],
         read_count: 2,
         discover_count: 1,
         shortlist_count: 0,

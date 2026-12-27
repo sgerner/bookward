@@ -1,7 +1,16 @@
 <script lang="ts">
-  import { ChevronDown, Receipt } from "@lucide/svelte";
+  import { ChevronDown, Receipt, RotateCcw, SlidersHorizontal } from "@lucide/svelte";
+  import { BOOK_FORMAT_OPTIONS, type BookFormat } from "#lib/book-format.js";
   import {
     computeBookSpendingAnalytics,
+    DEFAULT_LIBRARY_SAVINGS_VALUES,
+    formatShelfAgeDays,
+    loadLibrarySavingsDefaultValues,
+    MAX_LIBRARY_SAVINGS_VALUE,
+    MIN_LIBRARY_SAVINGS_VALUE,
+    resetLibrarySavingsDefaultValues,
+    saveLibrarySavingsDefaultValues,
+    type LibrarySavingsFormatValues,
     type SpendingSourceItem,
   } from "#lib/book-spending.js";
 
@@ -10,20 +19,54 @@
     shortlistBooks = [],
     shortlistCount = 0,
     shortlistLoaded = true,
+    todayIsoDate = "",
+    profileId = undefined,
   }: {
     readItems: readonly SpendingSourceItem[];
     shortlistBooks?: readonly SpendingSourceItem[];
     shortlistCount?: number;
     shortlistLoaded?: boolean;
+    todayIsoDate?: string;
+    profileId?: string | null;
   } = $props();
 
   let sectionOpen = $state(false);
+  let valuationSettingsOpen = $state(false);
+  let defaultRetailValues = $state<LibrarySavingsFormatValues>({
+    ...DEFAULT_LIBRARY_SAVINGS_VALUES,
+  });
+
+  $effect(() => {
+    defaultRetailValues = loadLibrarySavingsDefaultValues(
+      profileId ?? undefined,
+    );
+  });
+
+  function handleFormatValueInput(format: BookFormat, event: Event) {
+    const input = event.currentTarget as HTMLInputElement;
+    const raw = input.value.trim();
+    if (!raw) return;
+    const parsed = Number(raw);
+    if (!Number.isFinite(parsed) || parsed < MIN_LIBRARY_SAVINGS_VALUE) return;
+    defaultRetailValues = saveLibrarySavingsDefaultValues(
+      { ...defaultRetailValues, [format]: parsed },
+      profileId ?? undefined,
+    );
+  }
+
+  function handleResetDefaultValues() {
+    defaultRetailValues = resetLibrarySavingsDefaultValues(
+      profileId ?? undefined,
+    );
+  }
 
   const analytics = $derived(
     computeBookSpendingAnalytics(readItems, {
       shortlistItems: shortlistBooks,
       shortlistCount,
       shortlistLoaded,
+      referenceDate: todayIsoDate || undefined,
+      defaultRetailValues,
     }),
   );
 
@@ -344,6 +387,271 @@
               </p>
               <p class="mt-0.5 text-xs text-surface-700-300">
                 No unhauled copies recorded yet
+              </p>
+            {/if}
+          </div>
+
+          <div
+            class="rounded-container bg-surface-500/10 p-3"
+            data-spending-card="library-savings"
+          >
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <p class="text-xs font-medium text-surface-700-300">
+                Library borrowing savings
+              </p>
+              <button
+                type="button"
+                data-library-savings-settings-toggle
+                class="btn btn-xs btn-reflow focus-ring min-h-9 preset-tonal-surface"
+                aria-expanded={valuationSettingsOpen}
+                aria-controls="library-savings-settings"
+                onclick={() => (valuationSettingsOpen = !valuationSettingsOpen)}
+              >
+                <SlidersHorizontal size={12} aria-hidden="true" />
+                <span>{valuationSettingsOpen ? "Hide values" : "Default values"}</span>
+              </button>
+            </div>
+            {#if analytics.librarySavings.borrowedCount > 0}
+              {#if analytics.librarySavings.totalsByCurrency.length > 0}
+                <div class="mt-1.5 flex flex-wrap gap-1.5">
+                  {#each analytics.librarySavings.totalsByCurrency as entry (entry.currencyKey)}
+                    <span
+                      data-library-savings-currency={entry.currencyKey}
+                      class="rounded-full bg-surface-500/10 px-2.5 py-0.5 text-sm font-semibold text-surface-950-50 tabular-nums"
+                    >
+                      {entry.formatted}
+                    </span>
+                  {/each}
+                </div>
+              {:else}
+                <p class="mt-1 text-xl font-semibold text-surface-950-50 tabular-nums">
+                  $0.00
+                </p>
+              {/if}
+              <p
+                data-library-savings-breakdown
+                class="mt-1.5 text-xs text-surface-700-300 tabular-nums"
+              >
+                {analytics.librarySavings.borrowedCount.toLocaleString("en-US")}
+                borrowed
+                {analytics.librarySavings.borrowedCount === 1 ? "book" : "books"}
+                {#if analytics.librarySavings.activeLoanCount > 0 && analytics.librarySavings.librarySourceCount > 0}
+                  ({analytics.librarySavings.activeLoanCount.toLocaleString("en-US")}
+                  active
+                  {analytics.librarySavings.activeLoanCount === 1 ? "loan" : "loans"}
+                  ·
+                  {analytics.librarySavings.librarySourceCount.toLocaleString("en-US")}
+                  library-tagged)
+                {:else if analytics.librarySavings.activeLoanCount > 0}
+                  (active
+                  {analytics.librarySavings.activeLoanCount === 1 ? "loan" : "loans"})
+                {:else}
+                  (library-tagged)
+                {/if}
+                {#if analytics.librarySavings.estimatedValueCount > 0}
+                  · {analytics.librarySavings.estimatedValueCount.toLocaleString("en-US")}
+                  valued at default prices
+                {/if}
+              </p>
+            {:else}
+              <p class="mt-1 text-xl font-semibold text-surface-950-50 tabular-nums">
+                —
+              </p>
+              <p class="mt-0.5 text-xs text-surface-700-300">
+                No active borrowed loans or library-tagged books yet
+              </p>
+            {/if}
+            <p
+              data-library-savings-note
+              class="text-reflow mt-1 text-xs text-surface-700-300"
+            >
+              Estimates reflect active borrowed loans and library-tagged items
+              (returned loan history is not included).
+            </p>
+            {#if valuationSettingsOpen}
+              <div
+                id="library-savings-settings"
+                data-library-savings-settings
+                class="mt-2.5 space-y-2 border-t border-surface-300-700/30 pt-2.5"
+              >
+                <div class="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                  {#each BOOK_FORMAT_OPTIONS as option (option.value)}
+                    <div class="space-y-1">
+                      <label
+                        for={`library-savings-default-${option.value}`}
+                        class="block text-xs font-medium text-surface-700-300"
+                      >
+                        {option.label} ({analytics.librarySavings.defaultCurrencyKey})
+                      </label>
+                      <input
+                        id={`library-savings-default-${option.value}`}
+                        data-library-savings-input={option.value}
+                        type="number"
+                        min={MIN_LIBRARY_SAVINGS_VALUE}
+                        max={MAX_LIBRARY_SAVINGS_VALUE}
+                        step="0.5"
+                        value={defaultRetailValues[option.value]}
+                        oninput={(event) =>
+                          handleFormatValueInput(option.value, event)}
+                        class="input focus-ring min-h-9 w-full px-2 py-1 text-xs tabular-nums"
+                      />
+                    </div>
+                  {/each}
+                </div>
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <span class="text-xs text-surface-700-300">
+                    Unspecified formats use Print.
+                  </span>
+                  <button
+                    type="button"
+                    data-library-savings-reset
+                    class="btn btn-xs btn-reflow focus-ring min-h-9 preset-tonal-surface"
+                    onclick={handleResetDefaultValues}
+                  >
+                    <RotateCcw size={12} aria-hidden="true" />
+                    <span>Reset defaults</span>
+                  </button>
+                </div>
+              </div>
+            {/if}
+          </div>
+
+          <div
+            class="rounded-container bg-surface-500/10 p-3"
+            data-spending-card="shelf-utilization"
+          >
+            <p class="text-xs font-medium text-surface-700-300">
+              Owned-shelf utilization
+            </p>
+            {#if analytics.shelfUtilization.unloadedShortlist}
+              <p class="mt-1 text-xl font-semibold text-surface-950-50 tabular-nums">
+                {#if analytics.shelfUtilization.finishedOwnedCount > 0}
+                  {analytics.shelfUtilization.finishedOwnedCount.toLocaleString("en-US")}
+                  <span class="text-xs font-normal text-surface-700-300">
+                    finished owned
+                  </span>
+                {:else}
+                  —
+                {/if}
+              </p>
+              <p
+                data-shelf-utilization-unloaded-note
+                class="text-reflow mt-1 text-xs text-surface-700-300"
+              >
+                Open Shortlist to include unread owned books and unread shelf age.
+              </p>
+            {:else if analytics.shelfUtilization.totalActiveOwnedCount > 0}
+              <p
+                data-shelf-utilization-rate
+                class="mt-1 text-xl font-semibold text-surface-950-50 tabular-nums"
+              >
+                {Math.round(analytics.shelfUtilization.utilizationPercentage ?? 0)}%
+                <span class="text-xs font-normal text-surface-700-300">
+                  finished
+                </span>
+              </p>
+              <p
+                data-shelf-utilization-counts
+                class="mt-0.5 text-xs text-surface-700-300 tabular-nums"
+              >
+                {analytics.shelfUtilization.finishedOwnedCount.toLocaleString("en-US")}
+                of
+                {analytics.shelfUtilization.totalActiveOwnedCount.toLocaleString("en-US")}
+                active owned ·
+                {analytics.shelfUtilization.unreadOwnedCount.toLocaleString("en-US")}
+                unread
+              </p>
+              <div
+                data-unread-shelf-age
+                class="mt-1.5 space-y-0.5 border-t border-surface-300-700/30 pt-1.5 text-xs text-surface-700-300 tabular-nums"
+              >
+                {#if analytics.unreadShelfAge.datedUnreadCount > 0}
+                  <p>
+                    Median unread age:
+                    <span class="font-medium text-surface-950-50">
+                      {formatShelfAgeDays(analytics.unreadShelfAge.medianAgeDays ?? 0)}
+                    </span>
+                  </p>
+                  <p class="truncate">
+                    Oldest unread:
+                    <span class="font-medium text-surface-950-50">
+                      {formatShelfAgeDays(analytics.unreadShelfAge.oldestAgeDays ?? 0)}
+                    </span>
+                    {#if analytics.unreadShelfAge.oldestTitle}
+                      · {analytics.unreadShelfAge.oldestTitle}
+                    {/if}
+                  </p>
+                {:else if analytics.unreadShelfAge.undatedUnreadCount === 0}
+                  <p>No unread owned books waiting</p>
+                {/if}
+                {#if analytics.unreadShelfAge.undatedUnreadCount > 0}
+                  <p data-unread-shelf-age-undated>
+                    {analytics.unreadShelfAge.undatedUnreadCount.toLocaleString("en-US")}
+                    undated unread
+                    {analytics.unreadShelfAge.undatedUnreadCount === 1
+                      ? "book"
+                      : "books"}
+                    excluded from age
+                  </p>
+                {/if}
+              </div>
+            {:else}
+              <p class="mt-1 text-xl font-semibold text-surface-950-50 tabular-nums">
+                —
+              </p>
+              <p class="mt-0.5 text-xs text-surface-700-300">
+                No active owned books recorded yet
+              </p>
+            {/if}
+          </div>
+
+          <div
+            class="rounded-container bg-surface-500/10 p-3"
+            data-spending-card="cost-per-finished"
+          >
+            <p class="text-xs font-medium text-surface-700-300">
+              Cost per finished owned book
+            </p>
+            {#if analytics.costPerFinishedOwned.averagesByCurrency.length > 0}
+              <div class="mt-1.5 flex flex-wrap gap-1.5">
+                {#each analytics.costPerFinishedOwned.averagesByCurrency as entry (entry.currencyKey)}
+                  <span
+                    data-cost-per-finished-currency={entry.currencyKey}
+                    class="rounded-full bg-surface-500/10 px-2.5 py-0.5 text-sm font-semibold text-surface-950-50 tabular-nums"
+                  >
+                    {entry.formattedAverage}
+                  </span>
+                {/each}
+              </div>
+              <p
+                data-cost-per-finished-breakdown
+                class="mt-1.5 text-xs text-surface-700-300 tabular-nums"
+              >
+                {analytics.costPerFinishedOwned.pricedCount.toLocaleString("en-US")}
+                priced finished owned
+                {analytics.costPerFinishedOwned.pricedCount === 1
+                  ? "book"
+                  : "books"}
+                {#if analytics.costPerFinishedOwned.freeCount > 0}
+                  ·
+                  {analytics.costPerFinishedOwned.freeCount.toLocaleString("en-US")}
+                  free
+                {/if}
+              </p>
+            {:else if analytics.costPerFinishedOwned.freeCount > 0}
+              <p class="mt-1 text-xl font-semibold text-surface-950-50 tabular-nums">
+                {analytics.costPerFinishedOwned.freeCount.toLocaleString("en-US")}
+                free
+              </p>
+              <p class="mt-0.5 text-xs text-surface-700-300">
+                No paid prices recorded on finished owned books
+              </p>
+            {:else}
+              <p class="mt-1 text-xl font-semibold text-surface-950-50 tabular-nums">
+                —
+              </p>
+              <p class="mt-0.5 text-xs text-surface-700-300">
+                No priced finished owned books yet
               </p>
             {/if}
           </div>

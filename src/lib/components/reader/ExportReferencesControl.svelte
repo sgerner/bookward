@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { fromAction } from "svelte/attachments";
   import { ChevronDown, Copy, Download } from "@lucide/svelte";
   import PopoverDialog from "#lib/components/PopoverDialog.svelte";
   import {
@@ -276,7 +277,7 @@
     {/snippet}
     {#snippet children({ close, panelId: activePanelId })}
       <div
-        use:positionExportMenu={{ open, panelId: activePanelId }}
+        {@attach fromAction(positionExportMenu, () => ({ open, panelId: activePanelId }))}
         class="flex flex-col gap-0.5"
       >
         <button

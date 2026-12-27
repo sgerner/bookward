@@ -1,3 +1,5 @@
+import { extractReadContributors } from './reading-history-metadata.js';
+
 export type MutedAuthor = {
 	key: string;
 	name: string;
@@ -306,6 +308,16 @@ function parseAuthorContributors(author: string | null | undefined): MutedAuthor
 
 export function extractAuthorMatchKeys(author: string | null | undefined): string[] {
 	return parseAuthorContributors(author).map((pair) => pair.key);
+}
+
+/** Each person named in a narrator or translator credit, in credit order. */
+export function splitContributorCredit(credit: string): string[] {
+	// Keys keep only Latin letters, so other scripts would be dropped: split those plainly.
+	const names = /[^\p{Script=Latin}\P{L}]/u.test(credit)
+		? extractReadContributors(credit)
+		: // Without role tags, so that a tagged name is not ranked below the others.
+			parseAuthorContributors(credit.replace(ROLE_TAG_RE, ' ')).map((pair) => pair.name);
+	return names.length ? names : [credit];
 }
 
 export function extractPrimaryMutedAuthor(

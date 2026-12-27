@@ -1479,6 +1479,12 @@ export function createActionJobCoordinator(options: ActionJobCoordinatorOptions)
 				continue;
 			}
 
+			if (kind === 'librarr_deliveries') {
+				// Runs every few minutes; only a changed outcome is worth a reload.
+				if (result?.updated) needsDiscoverRefresh = true;
+				continue;
+			}
+
 			// Fallback for any custom or future recommendation job kind.
 			if (!result?.skipped) {
 				needsDiscoverRefresh = true;

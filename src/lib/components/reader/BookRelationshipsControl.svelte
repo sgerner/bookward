@@ -446,8 +446,8 @@
           </p>
         {:else}
           {#each filteredBooks as option (`${option.kind}:${option.id}`)}
-            {@const optionKey = `${option.kind}:${option.id}`}
-            {@const isSelected = selectedBookKey === optionKey}
+            {const optionKey = $derived(`${option.kind}:${option.id}`)}
+            {const isSelected = $derived(selectedBookKey === optionKey)}
             <button
               type="button"
               data-book-relationship-option={optionKey}

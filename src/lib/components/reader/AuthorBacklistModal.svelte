@@ -36,6 +36,7 @@
   import type {
     AuthorSummaryCandidateItem,
     AuthorSummaryResponse,
+    ProfileRole,
   } from "../../../routes/api/authors/summary/+server.js";
   import type {
     OptimisticChange,
@@ -46,6 +47,7 @@
 
   let {
     open = false,
+    role = "author",
     author = "",
     authorKey = null,
     opener = undefined,
@@ -68,6 +70,7 @@
     onClose,
   }: {
     open?: boolean;
+    role?: ProfileRole;
     author?: string;
     authorKey?: string | null;
     opener?: Element | null;
@@ -187,11 +190,20 @@
     closeButton?.focus({ preventScroll: true });
   }
 
+  // Narrators and translators share this view; only authors can be followed or muted.
+  const isAuthor = $derived(role === "author");
+  const noun = $derived(role[0].toUpperCase() + role.slice(1));
+  const loadError = $derived(
+    isAuthor
+      ? "Author backlist could not be loaded."
+      : "Contributor profile could not be loaded.",
+  );
+
   const resolvedName = $derived(
     summary?.display_name?.trim() ||
       author.trim() ||
       authorKey?.trim() ||
-      "Author",
+      noun,
   );
   const resolvedKey = $derived(
     summary?.canonical_key?.trim() || authorKey?.trim().toLowerCase() || "",
@@ -255,10 +267,13 @@
 
   $effect(() => {
     const isOpen = open;
+    void role;
     const trimmedAuthor = author.trim();
     const trimmedKey = authorKey?.trim() ?? "";
     void trimmedAuthor;
     void trimmedKey;
+    // A dialog reopened mid-fade keeps this instance; never show the last person.
+    summary = null;
     modalSessionEpoch += 1;
     modalInstanceOpen = isOpen;
     actionError = "";
@@ -291,6 +306,8 @@
     const params = new URLSearchParams();
     if (trimmedAuthor) params.set("author", trimmedAuthor);
     if (trimmedKey) params.set("key", trimmedKey);
+    if (role !== "author") params.set("role", role);
+    const fallbackError = loadError;
 
     void fetch(`/api/authors/summary?${params.toString()}`, {
       headers,
@@ -302,7 +319,7 @@
           const message =
             payload && typeof payload.message === "string" && payload.message.trim()
               ? payload.message
-              : "Author backlist could not be loaded.";
+              : fallbackError;
           throw new Error(message);
         }
         summary = payload as AuthorSummaryResponse;
@@ -313,7 +330,7 @@
         error =
           err instanceof Error && err.message.trim()
             ? err.message
-            : "Author backlist could not be loaded.";
+            : fallbackError;
         loading = false;
       });
 
@@ -373,7 +390,7 @@
           ...profileHeaders,
         },
         body: JSON.stringify({
-          entity_type: "author",
+          entity_type: role,
           entity_key: entityKey,
           display_name: resolvedName,
           note: parsed.value,
@@ -389,7 +406,7 @@
         const message =
           (payload && typeof payload.message === "string" && payload.message.trim()) ||
           (payload && typeof payload.detail === "string" && payload.detail.trim()) ||
-          "Author note could not be saved.";
+          `${noun} note could not be saved.`;
         throw new Error(message);
       }
       if (!modalInstanceOpen || requestEpoch !== modalSessionEpoch) return;
@@ -413,7 +430,7 @@
       const message =
         err instanceof Error && err.message.trim()
           ? err.message
-          : "Author note could not be saved.";
+          : `${noun} note could not be saved.`;
       authorNoteError = message;
       announceActionError?.(message);
       authorNoteSaving = false;
@@ -605,11 +622,15 @@
   {onClose}
   class="card w-[min(46rem,calc(100vw-1.5rem))] preset-filled-surface-100-900 p-5 shadow-2xl sm:p-6"
 >
-  <div bind:this={modalContentEl} data-author-backlist-modal class="flex flex-col gap-4">
+  <div
+    bind:this={modalContentEl}
+    data-author-backlist-modal={role}
+    class="flex flex-col gap-4"
+  >
     <div class="flex items-start justify-between gap-3">
       <div class="min-w-0">
         <p class="text-xs font-semibold uppercase tracking-[0.16em] text-surface-700-300">
-          Author backlist
+          {isAuthor ? "Author backlist" : noun}
         </p>
         <h2
           id="author-backlist-modal-title"
@@ -650,7 +671,7 @@
         bind:this={closeButton}
         data-author-modal-close
         class="btn btn-icon btn-sm focus-ring min-h-10 min-w-10 shrink-0 preset-tonal-surface"
-        aria-label="Close author backlist"
+        aria-label={isAuthor ? "Close author backlist" : `Close ${role} profile`}
         onclick={onClose}
       >
         <X size={16} aria-hidden="true" />
@@ -658,77 +679,79 @@
     </div>
 
     <div class="flex flex-wrap items-center gap-2 border-y border-surface-300-700/40 py-3">
-      <form
-        method="POST"
-        action={isFollowed ? "?/unfollowAuthor" : "?/followAuthor"}
-        class="shrink-0"
-        use:enhance={enhanceModalAction(followPendingKey, () =>
-          isFollowed
-            ? optimisticUnfollowAuthor?.(matchedFollowed?.key ?? resolvedKey)
-            : optimisticFollowAuthor?.(resolvedName),
-        )}
-      >
-        <ProfileField {profileId} view={activeView} />
-        {#if isFollowed}
-          <input type="hidden" name="key" value={matchedFollowed?.key ?? resolvedKey} />
-          <input type="hidden" name="name" value={matchedFollowed?.name ?? resolvedName} />
-        {:else}
-          <input type="hidden" name="author" value={resolvedName} />
-        {/if}
-        <button
-          type="submit"
-          data-author-modal-follow-toggle
-          aria-pressed={isFollowed}
-          aria-label={isFollowed ? `Unfollow ${resolvedName}` : `Follow ${resolvedName}`}
-          aria-disabled={followPending || undefined}
-          aria-busy={followPending}
-          class={`btn btn-sm focus-ring min-h-10 px-3 text-xs ${isFollowed ? "preset-tonal-primary" : "preset-filled-primary-500"}`}
+      {#if isAuthor}
+        <form
+          method="POST"
+          action={isFollowed ? "?/unfollowAuthor" : "?/followAuthor"}
+          class="shrink-0"
+          {@attach enhance(enhanceModalAction(followPendingKey, () =>
+            isFollowed
+              ? optimisticUnfollowAuthor?.(matchedFollowed?.key ?? resolvedKey)
+              : optimisticFollowAuthor?.(resolvedName),
+          ))}
         >
-          {#if followPending}
-            <RefreshCw size={14} class="animate-spin" aria-hidden="true" />
-          {:else if isFollowed}
-            <UserCheck size={14} aria-hidden="true" />
+          <ProfileField {profileId} view={activeView} />
+          {#if isFollowed}
+            <input type="hidden" name="key" value={matchedFollowed?.key ?? resolvedKey} />
+            <input type="hidden" name="name" value={matchedFollowed?.name ?? resolvedName} />
           {:else}
-            <UserPlus size={14} aria-hidden="true" />
+            <input type="hidden" name="author" value={resolvedName} />
           {/if}
-          <span>{isFollowed ? "Following" : "Follow"}</span>
-        </button>
-      </form>
+          <button
+            type="submit"
+            data-author-modal-follow-toggle
+            aria-pressed={isFollowed}
+            aria-label={isFollowed ? `Unfollow ${resolvedName}` : `Follow ${resolvedName}`}
+            aria-disabled={followPending || undefined}
+            aria-busy={followPending}
+            class={`btn btn-sm focus-ring min-h-10 px-3 text-xs ${isFollowed ? "preset-tonal-primary" : "preset-filled-primary-500"}`}
+          >
+            {#if followPending}
+              <RefreshCw size={14} class="animate-spin" aria-hidden="true" />
+            {:else if isFollowed}
+              <UserCheck size={14} aria-hidden="true" />
+            {:else}
+              <UserPlus size={14} aria-hidden="true" />
+            {/if}
+            <span>{isFollowed ? "Following" : "Follow"}</span>
+          </button>
+        </form>
 
-      <form
-        method="POST"
-        action={isMuted ? "?/unmuteAuthor" : "?/muteAuthor"}
-        class="shrink-0"
-        use:enhance={enhanceModalAction(mutePendingKey, () =>
-          isMuted
-            ? optimisticUnmuteAuthor?.(matchedMuted?.key ?? resolvedKey)
-            : optimisticMuteAuthor?.(resolvedName),
-        )}
-      >
-        <ProfileField {profileId} view={activeView} />
-        {#if isMuted}
-          <input type="hidden" name="key" value={matchedMuted?.key ?? resolvedKey} />
-          <input type="hidden" name="name" value={matchedMuted?.name ?? resolvedName} />
-        {:else}
-          <input type="hidden" name="author" value={resolvedName} />
-        {/if}
-        <button
-          type="submit"
-          data-author-modal-mute-toggle
-          aria-pressed={isMuted}
-          aria-label={isMuted ? `Unmute ${resolvedName}` : `Mute ${resolvedName}`}
-          aria-disabled={mutePending || undefined}
-          aria-busy={mutePending}
-          class={`btn btn-sm focus-ring min-h-10 px-3 text-xs ${isMuted ? "preset-tonal-warning" : "preset-tonal-surface"}`}
+        <form
+          method="POST"
+          action={isMuted ? "?/unmuteAuthor" : "?/muteAuthor"}
+          class="shrink-0"
+          {@attach enhance(enhanceModalAction(mutePendingKey, () =>
+            isMuted
+              ? optimisticUnmuteAuthor?.(matchedMuted?.key ?? resolvedKey)
+              : optimisticMuteAuthor?.(resolvedName),
+          ))}
         >
-          {#if mutePending}
-            <RefreshCw size={14} class="animate-spin" aria-hidden="true" />
+          <ProfileField {profileId} view={activeView} />
+          {#if isMuted}
+            <input type="hidden" name="key" value={matchedMuted?.key ?? resolvedKey} />
+            <input type="hidden" name="name" value={matchedMuted?.name ?? resolvedName} />
           {:else}
-            <EyeOff size={14} aria-hidden="true" />
+            <input type="hidden" name="author" value={resolvedName} />
           {/if}
-          <span>{isMuted ? "Unmute author" : "Mute author"}</span>
-        </button>
-      </form>
+          <button
+            type="submit"
+            data-author-modal-mute-toggle
+            aria-pressed={isMuted}
+            aria-label={isMuted ? `Unmute ${resolvedName}` : `Mute ${resolvedName}`}
+            aria-disabled={mutePending || undefined}
+            aria-busy={mutePending}
+            class={`btn btn-sm focus-ring min-h-10 px-3 text-xs ${isMuted ? "preset-tonal-warning" : "preset-tonal-surface"}`}
+          >
+            {#if mutePending}
+              <RefreshCw size={14} class="animate-spin" aria-hidden="true" />
+            {:else}
+              <EyeOff size={14} aria-hidden="true" />
+            {/if}
+            <span>{isMuted ? "Unmute author" : "Mute author"}</span>
+          </button>
+        </form>
+      {/if}
 
       {#if onFilterCurrentTab}
         <button
@@ -756,7 +779,7 @@
         class="flex min-h-40 items-center justify-center gap-3 rounded-lg preset-tonal-surface p-6 text-sm text-surface-700-300"
       >
         <RefreshCw size={16} class="animate-spin" aria-hidden="true" />
-        <span>Loading author backlist…</span>
+        <span>{isAuthor ? "Loading author backlist…" : `Loading ${role} profile…`}</span>
       </div>
     {:else if error}
       <div
@@ -787,13 +810,13 @@
               id="author-modal-note-heading"
               class="text-xs font-semibold text-surface-700-300"
             >
-              Author note
+              {noun} note
             </h3>
             {#if !authorNoteEditing}
               <button
                 type="button"
                 data-author-modal-note-edit
-                aria-label={summary.note?.trim() ? `Edit author note for ${resolvedName}` : `Add author note for ${resolvedName}`}
+                aria-label={summary.note?.trim() ? `Edit ${role} note for ${resolvedName}` : `Add ${role} note for ${resolvedName}`}
                 class="btn btn-xs focus-ring min-h-8 px-2.5 text-xs preset-tonal-surface"
                 onclick={() => void openAuthorNoteEditor()}
               >
@@ -821,7 +844,11 @@
                 data-author-modal-note-input
                 rows="3"
                 maxlength={MAX_ENTITY_NOTE_LENGTH}
-                placeholder="Reading order, world-building reminders, or backlist priorities…"
+                placeholder={isAuthor
+                  ? "Reading order, world-building reminders, or backlist priorities…"
+                  : role === "narrator"
+                    ? "Pacing, character voices, or audiobook impressions…"
+                    : "Prose style, fidelity, or favorite translated editions…"}
                 value={authorNoteDraft}
                 readonly={authorNoteSaving}
                 aria-busy={authorNoteSaving}
@@ -891,7 +918,7 @@
               data-author-modal-note-empty
               class="mt-1.5 text-xs text-surface-700-300"
             >
-              No personal note yet. Save reading order, lore reminders, or backlist priorities for {resolvedName}.
+              No personal note yet.
             </p>
           {/if}
         </section>
@@ -901,7 +928,7 @@
             data-author-modal-empty
             class="rounded-lg preset-tonal-surface p-6 text-center text-sm text-surface-700-300"
           >
-            No books by <strong class="font-semibold text-surface-950-50">{resolvedName}</strong> were found across your Reading History, Shortlist, Discover, or Past Decisions yet.
+            No books {isAuthor ? "by" : role === "narrator" ? "narrated by" : "translated by"} <strong class="font-semibold text-surface-950-50">{resolvedName}</strong> were found across your Reading History, Shortlist, Discover, or Past Decisions yet.
           </div>
         {:else}
         <!-- Reading History -->
@@ -932,6 +959,9 @@
                 <li class="flex flex-wrap items-start justify-between gap-2 rounded-container bg-surface-500/10 p-3">
                   <div class="min-w-0 flex-1">
                     <p class="text-reflow text-sm font-medium text-surface-950-50">{item.title}</p>
+                    {#if !isAuthor}
+                      <p class="text-reflow text-xs text-surface-700-300">{item.author}</p>
+                    {/if}
                     <div class="mt-1 flex flex-wrap items-center gap-1.5 text-xs text-surface-700-300">
                       {#if item.series_label}
                         <span class="badge badge-sm preset-tonal-surface tabular-nums">{item.series_label}</span>
@@ -986,13 +1016,16 @@
           {#if summary.shortlist.length > 0}
             <ul class="space-y-2">
               {#each summary.shortlist as book (book.id)}
-                {@const releaseText = formatReleaseDate(book)}
+                {const releaseText = $derived(formatReleaseDate(book))}
                 <li
                   data-author-book-id={book.id}
                   class="flex flex-wrap items-center justify-between gap-2 rounded-container bg-surface-500/10 p-3"
                 >
                   <div class="min-w-0 flex-1">
                     <p class="text-reflow text-sm font-medium text-surface-950-50">{book.title}</p>
+                    {#if !isAuthor}
+                      <p class="text-reflow text-xs text-surface-700-300">{book.author}</p>
+                    {/if}
                     <div class="mt-1 flex flex-wrap items-center gap-1.5 text-xs text-surface-700-300">
                       {#if book.release_status === "upcoming"}
                         <span
@@ -1014,7 +1047,7 @@
                     <form
                       method="POST"
                       action="?/decide"
-                      use:enhance={enhanceDecision(`restore-${book.id}`, book.id, book.status)}
+                      {@attach enhance(enhanceDecision(`restore-${book.id}`, book.id, book.status))}
                     >
                       <ProfileField {profileId} view={activeView} />
                       <input type="hidden" name="id" value={book.id} />
@@ -1062,13 +1095,16 @@
           {#if summary.discover.length > 0}
             <ul class="space-y-2">
               {#each summary.discover as book (book.id)}
-                {@const releaseText = formatReleaseDate(book)}
+                {const releaseText = $derived(formatReleaseDate(book))}
                 <li
                   data-author-book-id={book.id}
                   class="flex flex-wrap items-center justify-between gap-2 rounded-container bg-surface-500/10 p-3"
                 >
                   <div class="min-w-0 flex-1">
                     <p class="text-reflow text-sm font-medium text-surface-950-50">{book.title}</p>
+                    {#if !isAuthor}
+                      <p class="text-reflow text-xs text-surface-700-300">{book.author}</p>
+                    {/if}
                     <div class="mt-1 flex flex-wrap items-center gap-1.5 text-xs text-surface-700-300">
                       {#if book.release_status === "upcoming"}
                         <span
@@ -1090,7 +1126,7 @@
                     <form
                       method="POST"
                       action="?/decide"
-                      use:enhance={enhanceDecision(`save-${book.id}`, book.id, book.status)}
+                      {@attach enhance(enhanceDecision(`save-${book.id}`, book.id, book.status))}
                     >
                       <ProfileField {profileId} view={activeView} />
                       <input type="hidden" name="id" value={book.id} />
@@ -1112,7 +1148,7 @@
                     <form
                       method="POST"
                       action="?/decide"
-                      use:enhance={enhanceDecision(`pass-${book.id}`, book.id, book.status)}
+                      {@attach enhance(enhanceDecision(`pass-${book.id}`, book.id, book.status))}
                     >
                       <ProfileField {profileId} view={activeView} />
                       <input type="hidden" name="id" value={book.id} />
@@ -1169,6 +1205,9 @@
                 >
                   <div class="min-w-0 flex-1">
                     <p class="text-reflow text-sm font-medium text-surface-950-50">{book.title}</p>
+                    {#if !isAuthor}
+                      <p class="text-reflow text-xs text-surface-700-300">{book.author}</p>
+                    {/if}
                     <div class="mt-1 flex flex-wrap items-center gap-1.5 text-xs text-surface-700-300">
                       <span class="badge badge-sm preset-tonal-surface">
                         {formatPastDecisionStatus(book.status)}
@@ -1182,7 +1221,7 @@
                     <form
                       method="POST"
                       action="?/decide"
-                      use:enhance={enhanceDecision(`save-${book.id}`, book.id, book.status)}
+                      {@attach enhance(enhanceDecision(`save-${book.id}`, book.id, book.status))}
                     >
                       <ProfileField {profileId} view={activeView} />
                       <input type="hidden" name="id" value={book.id} />
@@ -1200,7 +1239,7 @@
                     <form
                       method="POST"
                       action="?/decide"
-                      use:enhance={enhanceDecision(`restore-${book.id}`, book.id, book.status)}
+                      {@attach enhance(enhanceDecision(`restore-${book.id}`, book.id, book.status))}
                     >
                       <ProfileField {profileId} view={activeView} />
                       <input type="hidden" name="id" value={book.id} />
@@ -1220,7 +1259,7 @@
               {/each}
             </ul>
           {:else}
-            <p class="text-xs text-surface-700-300">No past decisions for this author.</p>
+            <p class="text-xs text-surface-700-300">No past decisions for this {role}.</p>
           {/if}
         </section>
         {/if}

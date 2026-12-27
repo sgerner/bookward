@@ -6,8 +6,28 @@ import {
   type DispositionStatus,
 } from "./shelf-acquisition.js";
 import type { BookCopy } from "./book-copies.js";
+import { normalizeBookFormat, type BookFormat } from "./book-format.js";
+import {
+  isValidIsoDate,
+  todayIsoDate,
+  type BookLoan,
+} from "./book-loans.js";
 
 export const UNSPECIFIED_CURRENCY_KEY = "UNSPECIFIED";
+export const DEFAULT_LIBRARY_SAVINGS_CURRENCY = "USD";
+export const LIBRARY_SAVINGS_DEFAULTS_STORAGE_KEY =
+  "bookward:library-savings-defaults";
+export const MIN_LIBRARY_SAVINGS_VALUE = 0;
+export const MAX_LIBRARY_SAVINGS_VALUE = 1000;
+
+export type LibrarySavingsFormatValues = Record<BookFormat, number>;
+
+export const DEFAULT_LIBRARY_SAVINGS_VALUES: Readonly<LibrarySavingsFormatValues> =
+  {
+    print: 18,
+    ebook: 15,
+    audiobook: 25,
+  };
 
 export type ParsedPurchasePrice =
   | { status: "empty" }
@@ -19,6 +39,8 @@ export type SpendingSourceItem = {
   id?: number;
   title?: string;
   owned?: boolean | null;
+  book_format?: BookFormat | string | null;
+  active_loan?: BookLoan | null;
   acquisition_source?: string | null;
   acquired_at?: string | null;
   purchase_price?: string | null;
@@ -92,6 +114,43 @@ export type DisposalProceedsSummary = {
   totalsByCurrency: CurrencyTotal[];
 };
 
+export type LibrarySavingsSummary = {
+  borrowedCount: number;
+  activeLoanCount: number;
+  librarySourceCount: number;
+  estimatedValueCount: number;
+  totalsByCurrency: CurrencyTotal[];
+  defaultCurrencyKey: string;
+};
+
+export type ShelfUtilizationSummary = {
+  finishedOwnedCount: number;
+  unreadOwnedCount: number;
+  totalActiveOwnedCount: number;
+  utilizationPercentage: number | null;
+  unloadedShortlist: boolean;
+};
+
+export type UnreadShelfAgeSummary = {
+  datedUnreadCount: number;
+  undatedUnreadCount: number;
+  medianAgeDays: number | null;
+  oldestAgeDays: number | null;
+  oldestTitle: string | null;
+};
+
+export type CurrencyAverage = {
+  currencyKey: string;
+  averageAmount: number;
+  formattedAverage: string;
+};
+
+export type CostPerFinishedOwnedSummary = {
+  pricedCount: number;
+  freeCount: number;
+  averagesByCurrency: CurrencyAverage[];
+};
+
 export type BookSpendingAnalytics = {
   totalBooksConsidered: number;
   pricedCount: number;
@@ -111,6 +170,10 @@ export type BookSpendingAnalytics = {
   backlog: BacklogValueSummary;
   replacementValue: ReplacementValueSummary;
   disposalProceeds: DisposalProceedsSummary;
+  librarySavings: LibrarySavingsSummary;
+  shelfUtilization: ShelfUtilizationSummary;
+  unreadShelfAge: UnreadShelfAgeSummary;
+  costPerFinishedOwned: CostPerFinishedOwnedSummary;
   hasData: boolean;
 };
 
@@ -494,6 +557,209 @@ export function extractAcquiredYear(
   return normalized.slice(0, 4);
 }
 
+const LIBRARY_SOURCE_PATTERNS: ReadonlyArray<RegExp> = [
+  /\blibrary\b/i,
+  /\blibby\b/i,
+  /\bhoopla\b/i,
+  /\boverdrive\b/i,
+  /\bcloudlibrary\b/i,
+  /\bborrowbox\b/i,
+  /\bkanopy\b/i,
+  /\bpalace\b/i,
+  /\binterlibrary\b/i,
+  /\bbibliotheca\b/i,
+  /\baxis\s*360\b/i,
+  /\bboundless\b/i,
+];
+
+export function isLibraryAcquisitionSource(
+  source: string | null | undefined,
+): boolean {
+  const normalized = normalizeAcquisitionSource(source);
+  if (!normalized) return false;
+  return LIBRARY_SOURCE_PATTERNS.some((pattern) => pattern.test(normalized));
+}
+
+function normalizeSavingsFormatAmount(
+  value: unknown,
+  fallback: number,
+): number {
+  const numeric =
+    typeof value === "number"
+      ? value
+      : typeof value === "string" && value.trim() !== ""
+        ? Number(value.trim())
+        : Number.NaN;
+  if (!Number.isFinite(numeric) || numeric < MIN_LIBRARY_SAVINGS_VALUE) {
+    return fallback;
+  }
+  const clamped = Math.min(
+    MAX_LIBRARY_SAVINGS_VALUE,
+    Math.max(MIN_LIBRARY_SAVINGS_VALUE, numeric),
+  );
+  return roundCurrencyAmount(clamped);
+}
+
+export function normalizeLibrarySavingsFormatValues(
+  raw?: Partial<LibrarySavingsFormatValues> | null,
+): LibrarySavingsFormatValues {
+  if (!raw || typeof raw !== "object") {
+    return { ...DEFAULT_LIBRARY_SAVINGS_VALUES };
+  }
+  return {
+    print: normalizeSavingsFormatAmount(
+      raw.print,
+      DEFAULT_LIBRARY_SAVINGS_VALUES.print,
+    ),
+    ebook: normalizeSavingsFormatAmount(
+      raw.ebook,
+      DEFAULT_LIBRARY_SAVINGS_VALUES.ebook,
+    ),
+    audiobook: normalizeSavingsFormatAmount(
+      raw.audiobook,
+      DEFAULT_LIBRARY_SAVINGS_VALUES.audiobook,
+    ),
+  };
+}
+
+function getDefaultStorage(): Storage | null {
+  try {
+    if (typeof globalThis === "undefined" || !("localStorage" in globalThis)) {
+      return null;
+    }
+    return globalThis.localStorage ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function librarySavingsStorageKey(profileId: string | undefined): string {
+  return profileId
+    ? `${LIBRARY_SAVINGS_DEFAULTS_STORAGE_KEY}:${profileId}`
+    : LIBRARY_SAVINGS_DEFAULTS_STORAGE_KEY;
+}
+
+export function loadLibrarySavingsDefaultValues(
+  profileId?: string,
+  storage?: Pick<Storage, "getItem"> | null,
+): LibrarySavingsFormatValues {
+  try {
+    const target = storage === undefined ? getDefaultStorage() : storage;
+    if (!target) return { ...DEFAULT_LIBRARY_SAVINGS_VALUES };
+    const raw = target.getItem(librarySavingsStorageKey(profileId));
+    if (!raw) return { ...DEFAULT_LIBRARY_SAVINGS_VALUES };
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { ...DEFAULT_LIBRARY_SAVINGS_VALUES };
+    }
+    return normalizeLibrarySavingsFormatValues(
+      parsed as Partial<LibrarySavingsFormatValues>,
+    );
+  } catch {
+    return { ...DEFAULT_LIBRARY_SAVINGS_VALUES };
+  }
+}
+
+export function saveLibrarySavingsDefaultValues(
+  values: Partial<LibrarySavingsFormatValues>,
+  profileId?: string,
+  storage?: Pick<Storage, "setItem"> | null,
+): LibrarySavingsFormatValues {
+  const normalized = normalizeLibrarySavingsFormatValues(values);
+  try {
+    const target = storage === undefined ? getDefaultStorage() : storage;
+    if (target) {
+      target.setItem(
+        librarySavingsStorageKey(profileId),
+        JSON.stringify(normalized),
+      );
+    }
+  } catch {
+    // Ignore storage quota / private-browsing / SSR errors.
+  }
+  return normalized;
+}
+
+export function resetLibrarySavingsDefaultValues(
+  profileId?: string,
+  storage?: Pick<Storage, "removeItem"> | null,
+): LibrarySavingsFormatValues {
+  try {
+    const target = storage === undefined ? getDefaultStorage() : storage;
+    if (target) {
+      target.removeItem(librarySavingsStorageKey(profileId));
+    }
+  } catch {
+    // Ignore storage errors.
+  }
+  return { ...DEFAULT_LIBRARY_SAVINGS_VALUES };
+}
+
+function isoDatePartsToUtcDay(year: number, month: number, day: number): number {
+  return Math.floor(Date.UTC(year, month - 1, day) / 86_400_000);
+}
+
+/**
+ * Normalizes a valid YYYY, YYYY-MM, or YYYY-MM-DD acquired_at value to a
+ * deterministic UTC day number (start of year/month for partial dates).
+ */
+export function normalizeAcquiredAtToUtcDay(
+  acquiredAt: string | null | undefined,
+): number | null {
+  const normalized = normalizeAcquiredAt(acquiredAt);
+  if (!normalized) return null;
+  if (normalized.length === 4) {
+    const year = Number(normalized);
+    return isoDatePartsToUtcDay(year, 1, 1);
+  }
+  if (normalized.length === 7) {
+    const [year, month] = normalized.split("-").map(Number);
+    return isoDatePartsToUtcDay(year, month, 1);
+  }
+  const [year, month, day] = normalized.split("-").map(Number);
+  return isoDatePartsToUtcDay(year, month, day);
+}
+
+export function formatShelfAgeDays(days: number): string {
+  const safeDays = Math.max(0, Math.round(days));
+  if (safeDays === 1) return "1 day";
+  if (safeDays < 60) return `${safeDays.toLocaleString("en-US")} days`;
+  if (safeDays < 365) {
+    const months = Math.max(2, Math.floor(safeDays / 30));
+    return `${months.toLocaleString("en-US")} mos`;
+  }
+  const years = Math.floor(safeDays / 365);
+  const remainingMonths = Math.floor((safeDays % 365) / 30);
+  const yearLabel = years === 1 ? "1 yr" : `${years.toLocaleString("en-US")} yrs`;
+  if (remainingMonths <= 0) return yearLabel;
+  return `${yearLabel} ${remainingMonths} ${remainingMonths === 1 ? "mo" : "mos"}`;
+}
+
+function getActiveOwnedState(item: SpendingSourceItem): {
+  isActiveOwned: boolean;
+  primaryActiveCopy: BookCopy | null;
+} {
+  const hasCopies = Array.isArray(item.copies) && item.copies.length > 0;
+  if (hasCopies) {
+    const activeCopies = (item.copies ?? []).filter(
+      (copy) => normalizeDispositionStatus(copy.disposition_status) === null,
+    );
+    if (activeCopies.length === 0) {
+      return { isActiveOwned: false, primaryActiveCopy: null };
+    }
+    const primaryActiveCopy =
+      activeCopies.find((copy) => copy.is_primary) ?? activeCopies[0] ?? null;
+    return { isActiveOwned: true, primaryActiveCopy };
+  }
+  if (normalizeDispositionStatus(item.disposition_status) !== null) {
+    return { isActiveOwned: false, primaryActiveCopy: null };
+  }
+  return {
+    isActiveOwned: item.owned === true,
+    primaryActiveCopy: null,
+  };
+}
+
 type MutableCurrencyBucket = {
   amount: number;
   pricedCount: number;
@@ -639,6 +905,8 @@ export function computeBookSpendingAnalytics(
     shortlistCount?: number;
     shortlistLoaded?: boolean;
     topSourceLimit?: number;
+    referenceDate?: string;
+    defaultRetailValues?: Partial<LibrarySavingsFormatValues>;
   },
 ): BookSpendingAnalytics {
   const shortlistLoaded = options?.shortlistLoaded ?? true;
@@ -648,6 +916,17 @@ export function computeBookSpendingAnalytics(
       ? options.shortlistCount
       : shortlistItems.length;
   const unloadedShortlist = !shortlistLoaded && shortlistTotalCount > 0;
+  const resolvedReferenceDate =
+    options?.referenceDate && isValidIsoDate(options.referenceDate.trim())
+      ? options.referenceDate.trim()
+      : todayIsoDate();
+  const referenceUtcDay =
+    normalizeAcquiredAtToUtcDay(resolvedReferenceDate) ??
+    normalizeAcquiredAtToUtcDay(todayIsoDate()) ??
+    0;
+  const defaultValues = normalizeLibrarySavingsFormatValues(
+    options?.defaultRetailValues,
+  );
 
   const allItems: SpendingSourceItem[] = [...readItems, ...shortlistItems];
 
@@ -743,22 +1022,19 @@ export function computeBookSpendingAnalytics(
   let backlogFreeCount = 0;
   let backlogUnparsedCount = 0;
 
+  const unreadAgeEntries: Array<{
+    ageDays: number;
+    title: string;
+    acquiredAt: string;
+  }> = [];
+  let undatedUnreadCount = 0;
+
   for (const item of shortlistItems) {
-    const hasCopies = Array.isArray(item.copies) && item.copies.length > 0;
-    const activeShortlistCopies = hasCopies
-      ? (item.copies ?? []).filter(
-          (copy) => normalizeDispositionStatus(copy.disposition_status) === null,
-        )
-      : [];
-    const isDeaccessionedItem = hasCopies
-      ? activeShortlistCopies.length === 0
-      : normalizeDispositionStatus(item.disposition_status) !== null;
-    if (isDeaccessionedItem) continue;
-    if (!hasCopies && item.owned !== true) continue;
+    const { isActiveOwned, primaryActiveCopy } = getActiveOwnedState(item);
+    if (!isActiveOwned) continue;
     ownedUnreadCount += 1;
-    const backlogPriceSource = hasCopies
-      ? (activeShortlistCopies.find((copy) => copy.is_primary) ?? activeShortlistCopies[0])
-          ?.purchase_price
+    const backlogPriceSource = primaryActiveCopy
+      ? primaryActiveCopy.purchase_price
       : item.purchase_price;
     const parsed = parsePurchasePrice(backlogPriceSource);
     if (parsed.status === "parsed") {
@@ -769,7 +1045,158 @@ export function computeBookSpendingAnalytics(
     } else if (parsed.status === "unparsed") {
       backlogUnparsedCount += 1;
     }
+
+    const acquiredRaw = primaryActiveCopy?.acquired_at ?? item.acquired_at;
+    const normalizedAcquired = normalizeAcquiredAt(acquiredRaw);
+    const acquiredUtcDay = normalizeAcquiredAtToUtcDay(normalizedAcquired);
+    if (normalizedAcquired && acquiredUtcDay !== null) {
+      const ageDays = Math.max(0, referenceUtcDay - acquiredUtcDay);
+      unreadAgeEntries.push({
+        ageDays,
+        title: item.title?.trim() || "Untitled book",
+        acquiredAt: normalizedAcquired,
+      });
+    } else {
+      undatedUnreadCount += 1;
+    }
   }
+
+  let finishedOwnedCount = 0;
+  const costPerFinishedCurrencyMap = new Map<string, MutableCurrencyBucket>();
+  let costPerFinishedPricedCount = 0;
+  let costPerFinishedFreeCount = 0;
+
+  for (const item of readItems) {
+    const { isActiveOwned, primaryActiveCopy } = getActiveOwnedState(item);
+    if (!isActiveOwned) continue;
+    finishedOwnedCount += 1;
+    const priceSource = primaryActiveCopy?.purchase_price ?? item.purchase_price;
+    const parsed = parsePurchasePrice(priceSource);
+    if (parsed.status === "parsed") {
+      costPerFinishedPricedCount += 1;
+      addCurrencyAmount(
+        costPerFinishedCurrencyMap,
+        parsed.currencyKey,
+        parsed.amount,
+      );
+    } else if (parsed.status === "free") {
+      costPerFinishedFreeCount += 1;
+    }
+  }
+
+  const totalActiveOwnedCount = finishedOwnedCount + ownedUnreadCount;
+  const utilizationPercentage =
+    totalActiveOwnedCount > 0
+      ? Math.round((finishedOwnedCount / totalActiveOwnedCount) * 1000) / 10
+      : null;
+
+  let medianAgeDays: number | null = null;
+  let oldestAgeDays: number | null = null;
+  let oldestTitle: string | null = null;
+  if (unreadAgeEntries.length > 0) {
+    const sortedAges = unreadAgeEntries
+      .map((entry) => entry.ageDays)
+      .sort((a, b) => a - b);
+    const mid = Math.floor(sortedAges.length / 2);
+    medianAgeDays =
+      sortedAges.length % 2 === 1
+        ? sortedAges[mid]
+        : Math.round((sortedAges[mid - 1] + sortedAges[mid]) / 2);
+
+    const sortedByOldest = [...unreadAgeEntries].sort((left, right) => {
+      if (right.ageDays !== left.ageDays) return right.ageDays - left.ageDays;
+      const dateCmp = left.acquiredAt.localeCompare(right.acquiredAt);
+      if (dateCmp !== 0) return dateCmp;
+      return left.title.localeCompare(right.title);
+    });
+    oldestAgeDays = sortedByOldest[0].ageDays;
+    oldestTitle = sortedByOldest[0].title;
+  }
+
+  const costPerFinishedTotals = finalizeCurrencyTotals(
+    costPerFinishedCurrencyMap,
+  );
+  const averagesByCurrency: CurrencyAverage[] = costPerFinishedTotals.map(
+    (entry) => {
+      const averageAmount = roundCurrencyAmount(
+        entry.amount / entry.pricedCount,
+      );
+      return {
+        currencyKey: entry.currencyKey,
+        averageAmount,
+        formattedAverage: formatCurrencyAmount(
+          averageAmount,
+          entry.currencyKey,
+        ),
+      };
+    },
+  );
+
+  // Library borrowing savings (active borrowed loans + library-sourced non-owned items)
+  const librarySavingsCurrencyMap = new Map<string, MutableCurrencyBucket>();
+  let libraryBorrowedCount = 0;
+  let libraryActiveLoanCount = 0;
+  let librarySourceOnlyCount = 0;
+  let libraryEstimatedValueCount = 0;
+
+  const countedLoanIds = new Set<number>();
+
+  const recordLibraryBorrow = (
+    item: SpendingSourceItem,
+    viaLoan: boolean,
+  ): void => {
+    libraryBorrowedCount += 1;
+    if (viaLoan) {
+      libraryActiveLoanCount += 1;
+    } else {
+      librarySourceOnlyCount += 1;
+    }
+    const format: BookFormat = normalizeBookFormat(item.book_format) ?? "print";
+
+    const parsedReplacement = parsePurchasePrice(item.replacement_value);
+    if (parsedReplacement.status === "parsed") {
+      addCurrencyAmount(
+        librarySavingsCurrencyMap,
+        parsedReplacement.currencyKey,
+        parsedReplacement.amount,
+      );
+      return;
+    }
+
+    libraryEstimatedValueCount += 1;
+    const fallbackAmount = defaultValues[format];
+    if (fallbackAmount > 0) {
+      addCurrencyAmount(
+        librarySavingsCurrencyMap,
+        DEFAULT_LIBRARY_SAVINGS_CURRENCY,
+        fallbackAmount,
+      );
+    }
+  };
+
+  for (const item of allItems) {
+    const loan = item.active_loan?.direction === "borrowed" ? item.active_loan : null;
+    const hasCopies = Array.isArray(item.copies) && item.copies.length > 0;
+    // A recorded price or disposal means the book was bought or once owned
+    // (a library book sale), not borrowed.
+    const hasLibrarySource =
+      item.owned !== true &&
+      !hasCopies &&
+      parsePurchasePrice(item.purchase_price).status !== "parsed" &&
+      normalizeDispositionStatus(item.disposition_status) === null &&
+      isLibraryAcquisitionSource(item.acquisition_source);
+
+    if (!loan && !hasLibrarySource) continue;
+    if (typeof loan?.id === "number" && loan.id > 0) {
+      if (countedLoanIds.has(loan.id)) continue;
+      countedLoanIds.add(loan.id);
+    }
+    recordLibraryBorrow(item, loan !== null);
+  }
+
+  const librarySavingsTotalsByCurrency = finalizeCurrencyTotals(
+    librarySavingsCurrencyMap,
+  );
 
   const replacementCurrencyMap = new Map<string, MutableCurrencyBucket>();
   let activeCopyCount = 0;
@@ -883,7 +1310,9 @@ export function computeBookSpendingAnalytics(
     topSources.length > 0 ||
     ownedUnreadCount > 0 ||
     replacementValuedCount > 0 ||
-    disposalDeaccessionedCount > 0;
+    disposalDeaccessionedCount > 0 ||
+    libraryBorrowedCount > 0 ||
+    totalActiveOwnedCount > 0;
 
   return {
     totalBooksConsidered: allItems.length,
@@ -926,6 +1355,33 @@ export function computeBookSpendingAnalytics(
       freeCount: disposalFreeCount,
       unparsedCount: disposalUnparsedCount,
       totalsByCurrency: disposalTotalsByCurrency,
+    },
+    librarySavings: {
+      borrowedCount: libraryBorrowedCount,
+      activeLoanCount: libraryActiveLoanCount,
+      librarySourceCount: librarySourceOnlyCount,
+      estimatedValueCount: libraryEstimatedValueCount,
+      totalsByCurrency: librarySavingsTotalsByCurrency,
+      defaultCurrencyKey: DEFAULT_LIBRARY_SAVINGS_CURRENCY,
+    },
+    shelfUtilization: {
+      finishedOwnedCount,
+      unreadOwnedCount: ownedUnreadCount,
+      totalActiveOwnedCount,
+      utilizationPercentage,
+      unloadedShortlist,
+    },
+    unreadShelfAge: {
+      datedUnreadCount: unreadAgeEntries.length,
+      undatedUnreadCount,
+      medianAgeDays,
+      oldestAgeDays,
+      oldestTitle,
+    },
+    costPerFinishedOwned: {
+      pricedCount: costPerFinishedPricedCount,
+      freeCount: costPerFinishedFreeCount,
+      averagesByCurrency,
     },
     hasData,
   };

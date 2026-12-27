@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { fromAction } from 'svelte/attachments';
 	import FormField from '#lib/components/FormField.svelte';
 	import InlineAlert from '#lib/components/InlineAlert.svelte';
 	import LogoutMenuForm from '#lib/components/LogoutMenuForm.svelte';
@@ -195,7 +196,7 @@
 		{#if formErrorBanner(form, 'updateProfile')}
 			<p class="mt-4 rounded-xl p-3 text-sm preset-tonal-error" role="alert">{formErrorBanner(form, 'updateProfile')}</p>
 		{/if}
-		<form method="POST" action="?/updateProfile" use:enhanceValidatedForm={accountEnhanceOptions} class="mt-5 grid gap-4">
+		<form method="POST" action="?/updateProfile" {@attach fromAction(enhanceValidatedForm, () => accountEnhanceOptions)} class="mt-5 grid gap-4">
 			<ProfileField profileId={data.user?.profile_id} />
 			<FormField
 				id="account-display-name"
@@ -226,7 +227,7 @@
 			{#if formSuccessBanner(form, 'changeUsername')}
 				<p class="mt-4 rounded-xl p-3 text-sm preset-tonal-success" role="status">{formSuccessBanner(form, 'changeUsername')}</p>
 			{/if}
-			<form method="POST" action="?/changeUsername" use:enhanceValidatedForm={accountEnhanceOptions} class="mt-5 grid gap-4">
+			<form method="POST" action="?/changeUsername" {@attach fromAction(enhanceValidatedForm, () => accountEnhanceOptions)} class="mt-5 grid gap-4">
 				<ProfileField profileId={data.user?.profile_id} />
 				<FormField
 					id="account-rename-username"
@@ -292,7 +293,7 @@
 			<p class="text-reflow mt-4 rounded-xl p-3 text-sm preset-tonal-success" role="status">{formSuccessBanner(form, 'changePassword')}</p>
 		{/if}
 		{#if localLoginReady || enrollmentVerified}
-			<form method="POST" action="?/changePassword" use:enhanceValidatedForm={accountEnhanceOptions} class="mt-5 grid min-w-0 gap-4">
+			<form method="POST" action="?/changePassword" {@attach fromAction(enhanceValidatedForm, () => accountEnhanceOptions)} class="mt-5 grid min-w-0 gap-4">
 				<ProfileField profileId={data.user?.profile_id} />
 				{#if data.forcePasswordChange}
 					<input type="hidden" name="next" value={data.next ?? '/'} />
@@ -425,7 +426,7 @@
 						{#if canUnlinkSso}
 							<details class="min-w-0 max-w-full">
 								<summary class="btn btn-sm btn-reflow cursor-pointer preset-tonal-error" aria-label={`Disconnect ${identity.email || identity.issuer} from this account`}>Disconnect</summary>
-								<form method="POST" action="?/unlink" use:enhanceValidatedForm={accountEnhanceOptions} class="mt-2 grid min-w-0 max-w-xs justify-items-start gap-2">
+								<form method="POST" action="?/unlink" {@attach fromAction(enhanceValidatedForm, () => accountEnhanceOptions)} class="mt-2 grid min-w-0 max-w-xs justify-items-start gap-2">
 									<ProfileField profileId={data.user?.profile_id} />
 									<input type="hidden" name="id" value={identity.id} />
 									<p class="text-reflow text-xs text-surface-700-300">You will need another sign-in method to access this profile.</p>
@@ -449,7 +450,7 @@
 		{/if}
 		{#if data.oidcEnabled}
 			{#if localLoginReady && needsSsoLinkStepUp}
-				<form method="POST" action="?/confirmReauth" use:enhanceValidatedForm={accountEnhanceOptions} class="mt-5 grid min-w-0 gap-4">
+				<form method="POST" action="?/confirmReauth" {@attach fromAction(enhanceValidatedForm, () => accountEnhanceOptions)} class="mt-5 grid min-w-0 gap-4">
 					<ProfileField profileId={data.user?.profile_id} />
 					<p class="text-reflow text-sm text-surface-700-300">Confirm your password to link single sign-on for the next 10 minutes.</p>
 					<FormField
@@ -526,7 +527,7 @@
 								<form
 									method="POST"
 									action="?/revokeSession"
-									use:enhanceValidatedForm={accountEnhanceOptions}
+									{@attach fromAction(enhanceValidatedForm, () => accountEnhanceOptions)}
 									class="mt-2 grid min-w-0 max-w-xs justify-items-start gap-2"
 								>
 									<ProfileField profileId={data.user?.profile_id} />
@@ -552,7 +553,7 @@
 				<form
 					method="POST"
 					action="?/revokeOtherSessions"
-					use:enhanceValidatedForm={accountEnhanceOptions}
+					{@attach fromAction(enhanceValidatedForm, () => accountEnhanceOptions)}
 					class="mt-3 grid min-w-0 max-w-md justify-items-start gap-2"
 				>
 					<ProfileField profileId={data.user?.profile_id} />
@@ -570,7 +571,7 @@
 		{#if formSuccessBanner(form, 'resetHistory')}
 			<p class="text-reflow mt-4 rounded-xl p-3 text-sm preset-tonal-success" role="status">{formSuccessBanner(form, 'resetHistory')}</p>
 		{/if}
-		<form method="POST" action="?/resetHistory" use:enhanceValidatedForm={accountEnhanceOptions} class="mt-5 grid min-w-0 gap-4">
+		<form method="POST" action="?/resetHistory" {@attach fromAction(enhanceValidatedForm, () => accountEnhanceOptions)} class="mt-5 grid min-w-0 gap-4">
 			<ProfileField profileId={data.user?.profile_id} />
 			{#if data.methods.password_enabled}
 				<FormField
@@ -621,7 +622,7 @@
 		<form
 			method="POST"
 			action="?/deleteAccount"
-			use:enhanceValidatedForm={deleteAccountEnhanceOptions}
+			{@attach fromAction(enhanceValidatedForm, () => deleteAccountEnhanceOptions)}
 			class="mt-5 grid min-w-0 gap-4"
 		>
 			<ProfileField profileId={data.user?.profile_id} />

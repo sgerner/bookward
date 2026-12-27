@@ -449,7 +449,12 @@ export type BookQuoteSearchResult = BookQuote & {
   book_author: string;
 };
 
-export type QuoteImportSource = "kindle_clippings" | "readwise_csv";
+export type QuoteImportSource =
+  | "kindle_clippings"
+  | "readwise_csv"
+  | "kobo_sqlite"
+  | "kobo_text"
+  | "kobo_json";
 
 export type QuoteImportUnmatchedBook = {
   title: string;
@@ -465,6 +470,7 @@ export type QuoteImportPreviewItem = {
   location_type: BookQuoteLocationType | null;
   location_value: string | null;
   note: string;
+  tags?: string[];
   action: "import" | "merge_note" | "duplicate";
 };
 
@@ -563,12 +569,24 @@ export type ReadingHistoryItem = {
   metadata_confidence: number | null;
 };
 
+export type StartedSeriesVolumeRole = "core" | "novella" | "omnibus";
+
+export type StartedSeriesChecklistEntry = {
+  title: string;
+  volume: string | null;
+  role: StartedSeriesVolumeRole | null;
+  status: "read" | "candidate";
+  first_publication_year: number | null;
+};
+
 export type StartedSeriesSummaryItem = {
   series_key: string;
   display_name: string;
   author: string;
   read_volumes: string[];
   latest_volume: string | null;
+  missing_volumes?: string[];
+  entries?: StartedSeriesChecklistEntry[];
   read_count: number;
   discover_count: number;
   shortlist_count: number;

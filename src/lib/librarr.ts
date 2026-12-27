@@ -80,6 +80,50 @@ export interface LibrarrHandoffRecord {
   remote_id?: string | null;
   created_at?: string | null;
   updated_at?: string | null;
+  delivery_status?: string | null;
+  delivery_error?: string | null;
+}
+
+export interface LibrarrProblem {
+  status: "failed" | "missing";
+  reason: string;
+  media_type: string;
+}
+
+function librarrMediaLabel(mediaType: string): string {
+  return mediaType === "ebook"
+    ? "Ebook"
+    : mediaType === "audiobook"
+      ? "Audiobook"
+      : "Book";
+}
+
+export function normalizeLibrarrProblem(value: unknown): LibrarrProblem | null {
+  if (!value || typeof value !== "object") return null;
+  const raw = value as Record<string, unknown>;
+  if (raw.status !== "failed" && raw.status !== "missing") return null;
+  return {
+    status: raw.status,
+    reason: typeof raw.reason === "string" ? raw.reason.trim() : "",
+    media_type: typeof raw.media_type === "string" ? raw.media_type : "",
+  };
+}
+
+export function librarrProblemLabel(problem: LibrarrProblem): string {
+  const media = librarrMediaLabel(problem.media_type);
+  return problem.status === "failed"
+    ? `${media} download failed`
+    : `${media} hasn't arrived`;
+}
+
+/** Move books Librarr could not deliver to the top, keeping the order otherwise. */
+export function librarrProblemsFirst<
+  T extends { librarr_problem?: LibrarrProblem | null },
+>(books: readonly T[]): T[] {
+  return [
+    ...books.filter((book) => book.librarr_problem),
+    ...books.filter((book) => !book.librarr_problem),
+  ];
 }
 
 export function formatLibrarrHandoffTimestamp(raw: string | null | undefined): string {
@@ -96,18 +140,19 @@ export function formatLibrarrHandoffTimestamp(raw: string | null | undefined): s
 }
 
 export function formatLibrarrHandoffSummary(record: LibrarrHandoffRecord): string {
-  const mediaLabel =
-    record.media_type === "ebook"
-      ? "Ebook"
-      : record.media_type === "audiobook"
-        ? "Audiobook"
-        : "Book";
+  const mediaLabel = librarrMediaLabel(record.media_type);
   const kindLabel =
-    record.handoff_kind === "download"
-      ? "downloaded"
-      : record.handoff_kind === "wishlist"
-        ? "waitlisted"
-        : "requested";
+    record.delivery_status === "failed"
+      ? "download failed"
+      : record.delivery_status === "missing"
+        ? "hasn't arrived"
+        : record.delivery_status === "waiting"
+          ? "sent to Librarr"
+          : record.handoff_kind === "download"
+            ? "downloaded"
+            : record.handoff_kind === "wishlist"
+              ? "waitlisted"
+              : "requested";
   const stamp = formatLibrarrHandoffTimestamp(record.updated_at || record.created_at);
   return stamp
     ? `${mediaLabel} ${kindLabel} · ${stamp}`

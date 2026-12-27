@@ -1,6 +1,7 @@
+import cProfile
 import json
+import pstats
 import sqlite3
-import time
 from datetime import UTC, datetime, timedelta
 
 import numpy as np
@@ -1198,18 +1199,15 @@ def test_five_thousand_events_equivalence_and_speedup():
     )
     assert actual_obs == expected_obs
 
-    eager_samples = []
-    deferred_samples = []
-    for _ in range(5):
-        start = time.perf_counter()
-        _eager_reference_observations(events, now=NOW, interaction_vectors=vectors)
-        eager_samples.append(time.perf_counter() - start)
+    # Count calls instead of time: a shared CI runner makes timings too noisy.
+    def call_count(function) -> int:
+        profile = cProfile.Profile()
+        profile.runcall(function, events, now=NOW, interaction_vectors=vectors)
+        return pstats.Stats(profile).total_calls
 
-        start = time.perf_counter()
-        _latest_observations(events, now=NOW, interaction_vectors=vectors)
-        deferred_samples.append(time.perf_counter() - start)
-
-    assert min(deferred_samples) < min(eager_samples)
+    eager_calls = call_count(_eager_reference_observations)
+    deferred_calls = call_count(_latest_observations)
+    assert deferred_calls < eager_calls * 0.9, (deferred_calls, eager_calls)
 
     original_fn = ip._latest_observations
     ip._latest_observations = _eager_reference_observations

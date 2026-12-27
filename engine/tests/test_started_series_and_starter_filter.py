@@ -547,3 +547,181 @@ def test_recommendations_search_hydrates_provenance_only_series_tags(monkeypatch
         assert [item["title"] for item in shortlist_items] == ["The Stone Sky"]
         assert shortlist_items[0]["series_name"] == "The Broken Earth"
         assert len(prov_calls) == 1
+
+
+def test_started_series_endpoint_returns_missing_volumes_roles_and_fail_closed_pub_years():
+    import hashlib
+    from afterword_engine.identity import read_metadata_identity_hash
+
+    initialize(seed_demo=False)
+
+    with connect() as con:
+        con.execute("DELETE FROM reads")
+        con.execute("DELETE FROM candidates")
+        source_id = _insert_source(con, "Classification Feed")
+
+        # Series 1: Read #1, #2, #4 -> missing_volumes == ["3"]
+        r1 = int(
+            con.execute(
+                "INSERT INTO reads(title, author, rating, read_at, source, openlibrary_work_id) VALUES (?, ?, ?, ?, ?, ?)",
+                ("First Book (Gap Chronicles, #1)", "Ada Writer", 5.0, "2024-05-01", "manual", "/works/OL101W"),
+            ).lastrowid
+        )
+        con.execute(
+            "INSERT INTO reads(title, author, rating, read_at, source) VALUES (?, ?, ?, ?, ?)",
+            ("Second Book (Gap Chronicles, #2)", "Ada Writer", 4.5, "2024-06-01", "manual"),
+        )
+        con.execute(
+            "INSERT INTO reads(title, author, rating, read_at, source) VALUES (?, ?, ?, ?, ?)",
+            ("Fourth Book (Gap Chronicles, #4)", "Ada Writer", 4.0, "2024-07-01", "manual"),
+        )
+
+        # Attach verified fail-closed publication year (2018) to read #1 only
+        read_row_1 = dict(
+            con.execute(
+                "SELECT id,title,author,additional_authors,isbn,openlibrary_work_id,read_at FROM reads WHERE id=?",
+                (r1,),
+            ).fetchone()
+        )
+        r1_release = "2018-04-10"
+        r1_hash = hashlib.sha256(r1_release.encode("utf-8")).hexdigest()
+        con.execute(
+            """
+            INSERT INTO read_metadata(
+                read_id, identity_hash, verified_work_id, identity_provider,
+                identity_provider_id, release_date, metadata_provenance
+            ) VALUES (?, ?, ?, 'openlibrary', ?, ?, ?)
+            """,
+            (
+                r1,
+                read_metadata_identity_hash(read_row_1),
+                "/works/OL101W",
+                "/works/OL101W",
+                r1_release,
+                json.dumps(
+                    {
+                        "fields": {
+                            "release_date": {
+                                "provider": "openlibrary",
+                                "provider_id": "/works/OL101W",
+                                "source_field": "first_publish_date",
+                                "value_sha256": r1_hash,
+                            }
+                        }
+                    }
+                ),
+            ),
+        )
+
+        # Candidate #3 (missing core volume) with verified publication year 2020
+        c3 = _insert_candidate(
+            con,
+            source_id=source_id,
+            title="Third Book (Gap Chronicles, #3)",
+            author="Ada Writer",
+            status="recommended",
+            release_date="2020-09-15",
+        )
+        c3_release = "2020-09-15"
+        c3_hash = hashlib.sha256(c3_release.encode("utf-8")).hexdigest()
+        con.execute(
+            "UPDATE candidate_quality SET provider='openlibrary', work_id='/works/OL103W' WHERE candidate_id=?",
+            (c3,),
+        )
+        con.execute(
+            """
+            INSERT INTO metadata_field_provenance(
+                entity_type, entity_id, field, provider, provider_id, source_payload
+            ) VALUES ('candidate', ?, 'release_date', 'openlibrary', '/works/OL103W', ?)
+            """,
+            (
+                c3,
+                json.dumps(
+                    {
+                        "field": "release_date",
+                        "field_provenance": {
+                            "provider": "openlibrary",
+                            "provider_id": "/works/OL103W",
+                            "source_field": "first_publish_date",
+                            "value_sha256": c3_hash,
+                        },
+                        "payload": {
+                            "key": "/works/OL103W",
+                            "publication_date": "2020",
+                            "publication_date_source_field": "first_publish_year",
+                        },
+                    }
+                ),
+            ),
+        )
+
+        # Unverified candidate #5 (must fail closed to first_publication_year=None)
+        _insert_candidate(
+            con,
+            source_id=source_id,
+            title="Fifth Book (Gap Chronicles, #5)",
+            author="Ada Writer",
+            status="saved",
+            release_date="2023-02-01",
+        )
+
+        # Series 2: Novella #0.5 + Omnibus #1-3 + Core #4 -> no gaps
+        con.execute(
+            "INSERT INTO reads(title, author, rating, read_at, source) VALUES (?, ?, ?, ?, ?)",
+            ("Origin Short (Omni Saga, #0.5)", "Ben Author", 4.0, "2024-01-01", "manual"),
+        )
+        con.execute(
+            "INSERT INTO reads(title, author, rating, read_at, source) VALUES (?, ?, ?, ?, ?)",
+            ("Trilogy Omnibus (Omni Saga, #1-3)", "Ben Author", 5.0, "2024-02-01", "manual"),
+        )
+        con.execute(
+            "INSERT INTO reads(title, author, rating, read_at, source) VALUES (?, ?, ?, ?, ?)",
+            ("Fourth Novel (Omni Saga, #4)", "Ben Author", 4.5, "2024-03-01", "manual"),
+        )
+        con.commit()
+
+    with TestClient(app) as client:
+        headers = authenticated_headers()
+        res = client.get("/api/reading-history/started-series", headers=headers)
+        assert res.status_code == 200
+        by_key = {item["series_key"]: item for item in res.json()}
+
+        gap = by_key["gap chronicles"]
+        assert gap["missing_volumes"] == ["3"]
+        assert gap["read_volumes"] == ["1", "2", "4"]
+        assert gap["latest_volume"] == "4"
+        assert gap["next_candidate_title"] == "Fifth Book (Gap Chronicles, #5)"
+        assert [e["volume"] for e in gap["entries"]] == ["1", "2", "3", "4", "5"]
+        assert [e["role"] for e in gap["entries"]] == ["core", "core", "core", "core", "core"]
+        assert [e["status"] for e in gap["entries"]] == ["read", "read", "candidate", "read", "candidate"]
+        assert [e["first_publication_year"] for e in gap["entries"]] == [2018, None, 2020, None, None]
+
+        omni = by_key["omni saga"]
+        assert omni["missing_volumes"] == []
+        assert [e["volume"] for e in omni["entries"]] == ["0.5", "1-3", "4"]
+        assert [e["role"] for e in omni["entries"]] == ["novella", "omnibus", "core"]
+        assert all(e["first_publication_year"] is None for e in omni["entries"])
+
+
+
+def test_omnibus_suggestion_and_excluded_reads_do_not_create_gaps():
+    initialize()
+    with connect() as con:
+        source_id = _insert_source(con)
+        for volume, excluded in ((1, 0), (2, 1), (3, 0)):
+            con.execute(
+                "INSERT INTO reads(title, author, source, exclude_from_recommendations) "
+                "VALUES (?, 'Cy Author', 'manual', ?)",
+                (f"Part {volume} (Tide Cycle, #{volume})", excluded),
+            )
+        for title in ("Tide Collected (Tide Cycle, #1-4)", "Fourth (Tide Cycle, #4)"):
+            _insert_candidate(con, source_id=source_id, title=title, author="Cy Author")
+        con.commit()
+
+    with TestClient(app) as client:
+        res = client.get(
+            "/api/reading-history/started-series", headers=authenticated_headers()
+        )
+    [series] = res.json()
+    assert series["missing_volumes"] == []
+    assert series["next_candidate_volume"] == "4"

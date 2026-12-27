@@ -415,14 +415,14 @@
       </div>
 
       {#if activeMode === "compare" && segmentComparison}
-        {@const segA = segmentComparison.segmentA}
-        {@const segB = segmentComparison.segmentB}
-        {@const segmentShiftCards: {
+        {const segA = $derived(segmentComparison.segmentA)}
+        {const segB = $derived(segmentComparison.segmentB)}
+        {const segmentShiftCards: {
           key: "genre" | "length" | "format" | "mood" | "pace";
           title: string;
           emptyText: string;
           shifts: readonly SegmentDimensionShift[];
-        }[] = [
+        }[] = $derived([
           {
             key: "genre",
             title: "Genre",
@@ -453,7 +453,7 @@
             emptyText: "No pace recorded in either segment.",
             shifts: segmentComparison.paceShifts,
           },
-        ]}
+        ])}
         <div
           role="tabpanel"
           id="wrap-up-panel-compare"
@@ -804,16 +804,16 @@
         </div>
 
         {#if comparison && baselineWrapUp}
-          {@const activeFormatShifts = comparison.formatShifts.filter(
+          {const activeFormatShifts = $derived(comparison.formatShifts.filter(
             (shift) => shift.primaryCount > 0 || shift.baselineCount > 0,
-          )}
-          {@const activeMoodShifts = comparison.moodShifts.slice(0, 6)}
-          {@const activePaceShifts = comparison.paceShifts.filter(
+          ))}
+          {const activeMoodShifts = $derived(comparison.moodShifts.slice(0, 6))}
+          {const activePaceShifts = $derived(comparison.paceShifts.filter(
             (shift) => shift.primaryCount > 0 || shift.baselineCount > 0,
-          )}
-          {@const showListeningDelta =
-            wrapUp.totalListeningMinutes > 0 ||
-            baselineWrapUp.totalListeningMinutes > 0}
+          ))}
+          {const showListeningDelta =
+            $derived(wrapUp.totalListeningMinutes > 0 ||
+            baselineWrapUp.totalListeningMinutes > 0)}
           <div
             data-wrap-up-comparison
             class="space-y-3 rounded-container bg-primary-500/5 p-3.5"
@@ -1056,10 +1056,10 @@
         </div>
 
         {#if wrapUp.goalProgress.hasGoal}
-          {@const activeWrapUpGoalCount =
-            (wrapUp.goalProgress.booksTarget !== null ? 1 : 0) +
+          {const activeWrapUpGoalCount =
+            $derived((wrapUp.goalProgress.booksTarget !== null ? 1 : 0) +
             (wrapUp.goalProgress.pagesTarget !== null ? 1 : 0) +
-            (wrapUp.goalProgress.hoursTarget !== null ? 1 : 0)}
+            (wrapUp.goalProgress.hoursTarget !== null ? 1 : 0))}
           <div
             data-wrap-up-goal
             class="rounded-container bg-surface-500/10 p-3"
@@ -1175,7 +1175,7 @@
             aria-label={`Monthly completions for ${wrapUp.year}`}
           >
             {#each wrapUp.months as bucket (bucket.month)}
-              {@const isSelectedMonth = selectedMonth === bucket.month}
+              {const isSelectedMonth = $derived(selectedMonth === bucket.month)}
               <div
                 role="listitem"
                 data-wrap-up-month={bucket.month}
@@ -1309,10 +1309,10 @@
                       </span>
                     </div>
                   {:else}
-                    {@const firstBook = cell.books[0]}
-                    {@const showCoverImage = Boolean(
+                    {const firstBook = $derived(cell.books[0])}
+                    {const showCoverImage = $derived(Boolean(
                       firstBook.coverUrl && !failedCoverUrls[firstBook.coverUrl],
-                    )}
+                    ))}
                     <button
                       type="button"
                       data-wrap-up-calendar-day={cell.date}
@@ -1392,9 +1392,9 @@
                   </div>
                   <ul class="space-y-2">
                     {#each selectedDayCell.books as book (book.key)}
-                      {@const showDetailCover = Boolean(
+                      {const showDetailCover = $derived(Boolean(
                         book.coverUrl && !failedCoverUrls[book.coverUrl],
-                      )}
+                      ))}
                       <li
                         data-wrap-up-calendar-detail-item
                         class="flex items-center gap-2.5 rounded-container bg-surface-500/10 p-2 text-xs"

@@ -511,12 +511,12 @@
       </p>
 
       {#each groups as group (group.cluster_id)}
-        {@const selectedKeeperId =
-          selectedKeeperByCluster[group.cluster_id] ?? group.default_keeper_id}
-        {@const preview = computeCombinedMergePreview(group, selectedKeeperId)}
-        {@const draft = overridesByCluster[group.cluster_id]}
-        {@const isPendingGroup = pendingClusterId === group.cluster_id}
-        {@const clusterError = clusterErrorByCluster[group.cluster_id] ?? ""}
+        {const selectedKeeperId =
+          $derived(selectedKeeperByCluster[group.cluster_id] ?? group.default_keeper_id)}
+        {const preview = $derived(computeCombinedMergePreview(group, selectedKeeperId))}
+        {const draft = $derived(overridesByCluster[group.cluster_id])}
+        {const isPendingGroup = $derived(pendingClusterId === group.cluster_id)}
+        {const clusterError = $derived(clusterErrorByCluster[group.cluster_id] ?? "")}
 
         <article
           class="rounded-container bg-surface-500/10 p-4 sm:p-5"
@@ -541,7 +541,7 @@
               Choose primary record to keep
             </legend>
             {#each group.reads as entry (entry.id)}
-              {@const isKeeper = selectedKeeperId === entry.id}
+              {const isKeeper = $derived(selectedKeeperId === entry.id)}
               <label
                 class={`flex cursor-pointer items-start gap-3 rounded-container p-3 transition-colors ${
                   isKeeper
@@ -593,8 +593,8 @@
                       </span>
                     {/if}
                     {#if entry.counts.loans > 0}
-                      {@const activeHolds = Math.max(0, entry.counts.active_holds ?? 0)}
-                      {@const activeNonHoldLoans = Math.max(0, entry.counts.active_loans - activeHolds)}
+                      {const activeHolds = $derived(Math.max(0, entry.counts.active_holds ?? 0))}
+                      {const activeNonHoldLoans = $derived(Math.max(0, entry.counts.active_loans - activeHolds))}
                       {#if activeHolds > 0}
                         <span class="badge preset-tonal-warning border border-warning-500/50">
                           {activeHolds} {activeHolds === 1 ? "active hold" : "active holds"}
