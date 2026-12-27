@@ -10,15 +10,15 @@ It is for readers who want recommendations that feel personal without handing th
 
 ## See it in action
 
-These screenshots use Bookward's bundled, sanitized demo catalog and default connection settings. A fresh install includes a small sample so you can explore before connecting your own library. The captures use dark mode with the Sahara theme. Desktop images are 1600 × 1000; mobile images use a 390 × 844 CSS pixel viewport and are saved at 2× resolution.
+These screenshots use Bookward's bundled, sanitized demo catalog and default connection settings. A fresh install includes a small sample so you can explore before connecting your own library. The captures use dark mode with the default Cerberus theme. Desktop images are 1600 × 1000; mobile images use a 390 × 844 CSS pixel viewport and are saved at 2× resolution.
 
 ### Desktop
 
-![Bookward's Discover screen in dark Sahara mode, with ranked books, covers, metadata, an expanded recommendation explanation, and shortlist or pass actions.](docs/screenshots/discover.png)
+![Bookward's Discover screen in dark Cerberus mode, featuring the top pick, ranked book cards with covers and metadata, glassmorphic filter panels, and one-row Librarr, shortlist, pass, and one-click snooze actions.](docs/screenshots/discover.png)
 
-![Bookward's Sources screen in dark Sahara mode, showing the bundled demo list, public feeds, refresh cadence, source controls, and add-source form.](docs/screenshots/sources.png)
+![Bookward's Sources screen in dark Cerberus mode, showing the bundled demo list, public feeds, refresh cadence, source controls, and add-source form.](docs/screenshots/sources.png)
 
-![Bookward's Settings screen in dark Sahara mode, showing Goodreads import, Librarr, and the local embedding provider.](docs/screenshots/settings.png)
+![Bookward's tabbed Settings screen in dark Cerberus mode, showing library imports, Librarr, embedding provider, and preferences.](docs/screenshots/settings.png)
 
 ### Mobile
 
@@ -28,9 +28,9 @@ These screenshots use Bookward's bundled, sanitized demo catalog and default con
   </thead>
   <tbody>
     <tr>
-      <td><a href="docs/screenshots/discover-mobile.png"><img src="docs/screenshots/discover-mobile.png" alt="Bookward's Discover page on a mobile viewport, showing ranked book cards and the bottom navigation." width="220"></a></td>
+      <td><a href="docs/screenshots/discover-mobile.png"><img src="docs/screenshots/discover-mobile.png" alt="Bookward's Discover page on a mobile viewport, showing the featured top pick, ranked book cards, and bottom navigation." width="220"></a></td>
       <td><a href="docs/screenshots/sources-mobile.png"><img src="docs/screenshots/sources-mobile.png" alt="Bookward's Sources page on a mobile viewport, showing the source list and filters." width="220"></a></td>
-      <td><a href="docs/screenshots/settings-mobile.png"><img src="docs/screenshots/settings-mobile.png" alt="Bookward's Settings page on a mobile viewport, showing Goodreads import and connection settings." width="220"></a></td>
+      <td><a href="docs/screenshots/settings-mobile.png"><img src="docs/screenshots/settings-mobile.png" alt="Bookward's Settings page on a mobile viewport, showing tabbed settings and library import." width="220"></a></td>
     </tr>
   </tbody>
 </table>
@@ -50,12 +50,14 @@ Choose the feeds that shape your recommendations. A permanent source can refresh
 
 ### For readers
 
-- Import a complete CSV or TSV export (up to 10 MB or 20,000 books) from Goodreads, The StoryGraph, BookWyrm, Calibre, Open Library, OpenReads, or LibraryThing, including fractional ratings, read dates, and unread shelves.
+- Import a complete CSV or TSV export (up to 10 MB or 20,000 books) from Goodreads, The StoryGraph, BookWyrm, Calibre, Open Library, OpenReads, LibraryThing, Hardcover, or Fable — including fractional ratings, read dates, and unread shelves — or extract metadata locally in your browser from EPUB/OPF files and Calibre `metadata.db` libraries.
 - Refresh your 100 most recent Goodreads reads from a public read shelf. Goodreads retired its RSS feeds in October 2026, so Bookward uses the public shelf widget, which has ratings but no read dates; import a CSV export to add dates.
-- Combine reading history with author, subject, and text-similarity signals.
-- Review recommendations in Discover, then shortlist, pass, or set one aside for later. Undo a recent choice, or revisit passed and deferred books from Past decisions. Mark a shortlisted book Read to add it to your history, with an optional rating.
-- Search Librarr from a recommendation and add a matching ebook or audiobook directly.
-- Choose the visual theme and appearance mode that work best for you.
+- Scan physical book ISBN barcodes directly with your device camera in **Check a book** to look up a title against your library and taste profile.
+- Combine reading history with author, subject, text-similarity, and soft-ranked **Mood & Pace** filters (persisted in Discover and Shortlist URLs).
+- Review recommendations in Discover's refreshed layout — featuring a highlighted top pick, glassmorphic filter panels, and one-row actions — to shortlist, pass, or **one-click Snooze** for a configurable duration (with expiring deferral dates, shortlist snooze, and started-series holds). Undo a recent choice, or revisit passed and deferred books from Past decisions.
+- Search Librarr directly from a recommendation as the lead Discover action, add a matching ebook or audiobook, auto-shortlist added titles, and automatically resurface Librarr downloads that fail or never arrive.
+- Explore your **Reading History** rebuilt around your books: save favorite **quotes** with spaced-repetition review and mastery controls, track copy-level call numbers, disposition, replacement values, and annual book spending, and view your reading year wrap-up.
+- Choose from 24 WCAG-calibrated visual themes and light, dark, or system appearance modes, organized in a clean tabbed Settings view.
 
 ### For curious tinkerers
 
