@@ -460,6 +460,7 @@ def test_score_all_reuses_cached_vector_hashes_and_embedding_rows_with_lazy_fall
             backend=dec["policy"]["embedding_backend"],
             model=dec["policy"]["embedding_model"],
             scoring_batch_size=dec["policy"]["scoring_batch_size"],
+            reference_availability=dec["policy"]["reference_availability"],
             to_read_candidate_ids=dec["input_selection"]["to_read_candidate_ids"],
         )
         assert fallback["capture_status"] == "complete"
@@ -486,6 +487,7 @@ def test_score_all_reuses_cached_vector_hashes_and_embedding_rows_with_lazy_fall
             backend=dec["policy"]["embedding_backend"],
             model=dec["policy"]["embedding_model"],
             scoring_batch_size=dec["policy"]["scoring_batch_size"],
+            reference_availability=dec["policy"]["reference_availability"],
             to_read_candidate_ids=dec["input_selection"]["to_read_candidate_ids"],
             read_document_hashes={
                 int(rated_id): vectors_by_key[("read", int(rated_id))][

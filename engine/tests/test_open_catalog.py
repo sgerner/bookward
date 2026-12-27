@@ -301,6 +301,12 @@ def test_archived_context_replays_without_catalog_and_restores_v5(monkeypatch, b
     assert decision["candidate_inputs"][0]["reader_interest"]["points"] > 0
     assert decision["policy"]["open_catalog_sha256"] == CATALOG_SHA256
     assert decision["policy"]["library_subjects_sha256"] == (open_catalog.SUBJECTS_SHA256 if library else None)
+    availability = decision["policy"]["reference_availability"]
+    assert availability["enabled"] is True
+    assert availability["open_catalog_sha256"] == CATALOG_SHA256
+    assert availability["library_subjects_sha256"] == open_catalog.SUBJECTS_SHA256
+    assert availability["reader_model_sha256"]
+    assert decision["policy"]["reader_model_sha256"] is None  # two reads cannot activate it
     monkeypatch.setattr(settings, "community_ratings_enabled", False)
     monkeypatch.setattr(open_catalog, "load_open_catalog", lambda: pytest.fail("replay opened the catalog"))
     replay = replay_scoring_batch(batch, compare_v5=True)

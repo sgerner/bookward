@@ -362,6 +362,7 @@ def build_scoring_batch_evidence(
     queried_read_ids: set[int] | frozenset[int] | None = None,
     queried_candidate_ids: set[int] | frozenset[int] | None = None,
     to_read_candidate_sources: Mapping[Any, Iterable[str]] | None = None,
+    reference_availability: Mapping[str, str | bool | None] | None = None,
 ) -> dict[str, Any]:
     """Build replay inputs for the exact inputs and outputs written by a scorer job.
 
@@ -778,6 +779,7 @@ def build_scoring_batch_evidence(
                 "version": SCORING_POLICY_VERSION,
                 "exact_word_similarity": exact_word_similarity,
                 "semantic_interests": semantic_interests,
+                "reference_availability": dict(reference_availability) if reference_availability else None,
                 "book_reference_sha256": REFERENCE_SHA256 if has_reference else None,
                 "reader_model_sha256": MODEL_SHA256 if has_calibration else None,
                 "open_catalog_sha256": CATALOG_SHA256 if has_catalog else None,

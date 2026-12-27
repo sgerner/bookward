@@ -34,7 +34,11 @@ The current base policy `rank-candidates-reader-model-v6` retains the v5
 fields described below. A calibrated work estimate preserves its previous
 `v5_points`. An interest adjustment records its points, explanation category,
 catalog contribution and any inferred subject evidence. The policy identifies
-the contributing model and catalog files by SHA-256. Replay takes these
+the contributing model and catalog files by SHA-256. Separately,
+`reference_availability` records whether the reference was enabled and the
+checksums of the files loaded for that pass. A loaded file can contribute
+no points, for example when a history has too few matches. Older archives
+without that field leave availability unknown. Replay takes the actual
 adjustments from the verified archive and needs no live lookup or provider
 call. The [outcome comparison](outcome-analysis.md) with `--policy v6`
 restores the v5 points, drops the extra interest adjustment and reapplies

@@ -8,10 +8,11 @@ from datetime import UTC, datetime
 
 import numpy as np
 
-from .book_reference import configured_book_reference
-from .open_catalog import configured_open_catalog
-from .reader_model import configured_reader_model
+from .book_reference import REFERENCE_SHA256, configured_book_reference
+from .open_catalog import CATALOG_SHA256, SUBJECTS_SHA256, configured_open_catalog
+from .reader_model import MODEL_SHA256, configured_reader_model
 from .catalog_ratings import attach_catalog_rating
+from .config import settings
 from .database import (
     JobClaimError,
     RestoreEpochError,
@@ -998,14 +999,26 @@ def _rank_scoring_candidates_stage(
         for item, vector in zip(candidate_items, all_candidate_vectors)
     }
     candidate_vectors = [vectors_by_id[int(item["id"])] for item in candidates]
+    # Capture the files actually available to this pass. A short history or
+    # an unrelated pool can yield no matches even with every index loaded.
+    reference = configured_book_reference()
+    model = configured_reader_model()
+    catalog = configured_open_catalog()
+    reference_availability = {
+        "enabled": settings.community_ratings_enabled,
+        "book_reference_sha256": REFERENCE_SHA256 if reference is not None else None,
+        "reader_model_sha256": MODEL_SHA256 if model is not None else None,
+        "open_catalog_sha256": CATALOG_SHA256 if catalog is not None else None,
+        "library_subjects_sha256": SUBJECTS_SHA256 if catalog is not None and catalog.library is not None else None,
+    }
     ranked = rank_candidates_with_profile(
         read_profile,
         candidates,
         candidate_vectors,
         era_fit=resolved_era_fit,
-        book_reference=configured_book_reference(),
-        reader_model=configured_reader_model(),
-        open_catalog=configured_open_catalog(),
+        book_reference=reference,
+        reader_model=model,
+        open_catalog=catalog,
         reader_interests=True,
     )
     time.sleep(_WORKER_YIELD_SECONDS)
@@ -1051,6 +1064,7 @@ def _rank_scoring_candidates_stage(
         planned_written,
         planned_to_read_ids,
         planned_to_read_sources,
+        reference_availability,
     )
 
 
@@ -1108,6 +1122,7 @@ def _compress_scoring_evidence_stage(
     planned_written,
     planned_to_read_ids,
     planned_to_read_sources=None,
+    reference_availability=None,
     read_vectors,
     all_candidate_vectors=None,
     backend_name: str,
@@ -1147,6 +1162,7 @@ def _compress_scoring_evidence_stage(
             scoring_batch_size=SCORING_BATCH_SIZE,
             to_read_candidate_ids=planned_to_read_ids,
             to_read_candidate_sources=planned_to_read_sources,
+            reference_availability=reference_availability,
             **_evidence_cache_kwargs(
                 read_vectors,
                 all_candidate_vectors,
@@ -1182,6 +1198,7 @@ def _persist_scores_stage(
     precompressed_evidence,
     planned_written_ids: set[int],
     evidence_failed: bool,
+    reference_availability=None,
     read_identity_history,
     reads,
     candidate_inputs_by_id,
@@ -1285,6 +1302,7 @@ def _persist_scores_stage(
                         scoring_batch_size=SCORING_BATCH_SIZE,
                         to_read_candidate_ids=to_read_written_ids,
                         to_read_candidate_sources=to_read_written_sources,
+                        reference_availability=reference_availability,
                         **_evidence_cache_kwargs(
                             read_vectors,
                             all_candidate_vectors,
@@ -1446,6 +1464,7 @@ async def score_all(
         planned_written,
         planned_to_read_ids,
         planned_to_read_sources,
+        reference_availability,
     ) = await asyncio.to_thread(
         _rank_scoring_candidates_stage,
         reads,
@@ -1478,6 +1497,7 @@ async def score_all(
             planned_written=planned_written,
             planned_to_read_ids=planned_to_read_ids,
             planned_to_read_sources=planned_to_read_sources,
+            reference_availability=reference_availability,
             read_vectors=read_vectors,
             all_candidate_vectors=all_candidate_vectors,
             backend_name=embedder.name,
@@ -1501,6 +1521,7 @@ async def score_all(
             precompressed_evidence=evidence_box[0],
             planned_written_ids=planned_written_ids,
             evidence_failed=evidence_failed,
+            reference_availability=reference_availability,
             read_identity_history=read_identity_history,
             reads=reads,
             candidate_inputs_by_id=candidate_inputs_by_id,

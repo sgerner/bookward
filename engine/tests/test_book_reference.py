@@ -324,3 +324,6 @@ def test_live_reference_and_exact_points_survive_archive_replay_with_model_disab
     assert updated["score"] < item["score"]
     assert "book_reference" not in new_decision["candidate_inputs"][0]
     assert new_decision["policy"]["book_reference_sha256"] is None
+    availability = new_decision["policy"]["reference_availability"]
+    assert availability["enabled"] is False
+    assert all(value is None for key, value in availability.items() if key.endswith("_sha256"))
