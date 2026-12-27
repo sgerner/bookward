@@ -441,6 +441,30 @@ def _personal_confidence(
     return text_confidence + support * gap
 
 
+def _short_word_confirmation(
+    similarities: np.ndarray,
+    ratings: np.ndarray,
+    excluded: Sequence[int],
+    author_ratings: Sequence[float],
+) -> float:
+    """Signed support from the few exact-word matches in a short library."""
+    author = int(any(stars >= POSITIVE_RATING_MIN for stars in author_ratings))
+    author -= int(any(stars <= NEGATIVE_RATING_MAX for stars in author_ratings))
+    # One neutral match shrinks weak overlaps. A disliked match counts
+    # twice against a boost, even for a reader who mostly rates highly.
+    support, signed = 1.0, 0.0
+    for i, value in enumerate(similarities):
+        weight = float(value)
+        if weight <= 0 or i in excluded:
+            continue
+        support += weight
+        if ratings[i] >= POSITIVE_RATING_MIN:
+            signed += weight
+        elif ratings[i] <= NEGATIVE_RATING_MAX:
+            signed -= 2 * weight
+    return max(-5.0, min(5.0, 1.5 * author + 4 * signed / support))
+
+
 _UNSET = object()
 
 
@@ -683,6 +707,7 @@ def rank_candidates_with_profile(
     calibrated_topics: bool = False,
     min_personal_ratings: int | None = None,
     short_semantic_history: bool = False,
+    short_local_history: bool = False,
     exclude_store_labels: bool = False,
     replay_reference_signals: bool = False,
     skip_missing_vectors: bool = False,
@@ -1152,7 +1177,13 @@ def rank_candidates_with_profile(
             # title-only match dominate the top of discovery.
             score = 50 + metadata_confidence * (score - 50)
             preference_confidence = metadata_confidence
-            if use_interests and min_personal_ratings is not None and n_eff >= min_personal_ratings:
+            short_local = (
+                short_local_history and words is not None and not has_work
+                and 4 <= n_eff < LOCAL_CONFIDENCE_MIN_RATINGS
+            )
+            if use_interests and (
+                short_local or (min_personal_ratings is not None and n_eff >= min_personal_ratings)
+            ):
                 # Ratings, author, title and subject matches need no synopsis.
                 # Keep full text shrinkage for neighbors and source weights.
                 direct = preference_points + float((interest_signal or {}).get("points", 0.0))
@@ -1161,6 +1192,13 @@ def rank_candidates_with_profile(
                     direct, n_eff, bool(author_indices),
                 )
                 score += (preference_confidence - metadata_confidence) * direct
+                if short_local:
+                    # Fade this additional evidence as the full local neighborhood develops.
+                    fade = min(1.0, (LOCAL_CONFIDENCE_MIN_RATINGS - n_eff) / 4)
+                    identity = _catalog_identity_confidence(candidate) or 0.0
+                    score += fade * identity * _short_word_confirmation(
+                        row_all, rating_values, excluded_indices, author_ratings,
+                    )
             reference_points = 0.0
             if reference_signal is not None:
                 # For an exact title and author match, a short synopsis does
