@@ -128,7 +128,7 @@ def test_predictions_are_saved_once_and_history_is_the_cached_prefix(library, mo
     assert requests[0]["system"] == llm_scoring.INSTRUCTIONS
     assert {row["model"] for row in rows("SELECT model FROM predicted_ratings")} == {MODEL}
     assert "temperature" not in requests[0]
-    assert spent() == pytest.approx(0.002 + 0.0025 + 0.0002 + 0.010)
+    assert spent() == pytest.approx(0.002 + 0.0025 + 0.0001 + 0.010)
 
     # The book without a usable prediction is not paid for again right away.
     assert refresh(api(requests, []))["skipped"] == "nothing_to_score"
@@ -200,6 +200,25 @@ def test_maximum_cost_uses_the_adaptive_output_ceiling():
     high = {"model": MODEL, "max_tokens": llm_scoring.MAX_OUTPUT_TOKENS, "system": "compact"}
 
     assert llm_scoring._maximum_cost(low) < llm_scoring._maximum_cost(high)
+
+
+@pytest.mark.parametrize("model, cache_write, cache_read", [(MODEL, 2.5, 0.1), ("claude-opus-5-6", 5.0, 0.2)])
+def test_shared_budget_accounts_for_ephemeral_cache_and_dense_input(model, cache_write, cache_read):
+    from types import SimpleNamespace
+
+    usage = SimpleNamespace(input_tokens=0, output_tokens=0,
+                            cache_creation_input_tokens=1_000_000, cache_read_input_tokens=0)
+    assert llm_scoring.usage_cost(model, usage) == pytest.approx(cache_write)
+    usage.cache_creation_input_tokens = 0
+    usage.cache_read_input_tokens = 1_000_000
+    assert llm_scoring.usage_cost(model, usage) == pytest.approx(cache_read)
+
+    text = "星空🌌@#~" * 2_000
+    request = {"model": model, "system": text, "max_tokens": 4096}
+    usage.cache_read_input_tokens = 0
+    usage.cache_creation_input_tokens = len(text.encode("utf-8"))
+    usage.output_tokens = request["max_tokens"]
+    assert llm_scoring._maximum_cost(request) >= llm_scoring.usage_cost(model, usage)
 
 
 def test_a_few_new_books_wait_but_a_large_group_does_not(library, monkeypatch):
@@ -555,7 +574,7 @@ def test_a_later_batch_failure_keeps_the_earlier_batch(library, monkeypatch):
         refresh(api([], [(1, 4.5), (2, 3.0)], status=[200, 401]))
     assert len(rows("SELECT 1 FROM predicted_ratings")) == 2
     assert rows("SELECT 1 FROM jobs WHERE kind='score' AND status='queued'")
-    assert spent() == pytest.approx(0.002 + 0.0025 + 0.0002 + 0.010)
+    assert spent() == pytest.approx(0.002 + 0.0025 + 0.0001 + 0.010)
 
 
 def test_a_failed_job_does_not_lift_the_weekly_throttle(library, monkeypatch):

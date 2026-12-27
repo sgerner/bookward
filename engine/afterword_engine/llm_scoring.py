@@ -43,11 +43,15 @@ from .profiles import auth_connect
 LOGGER = logging.getLogger(__name__)
 
 JOB_KIND = "llm_scores"
-# USD per million (input, output) tokens. Haiku tested too weak to offer.
+# Standard Claude API USD per million (input, output) tokens. Check the
+# model-specific cache rates too when adding a model or changing the TTL.
+# https://platform.claude.com/docs/en/about-claude/pricing
 MODEL_PRICES = {
     "claude-sonnet-5-6": (2.0, 10.0),
     "claude-opus-5-6": (4.0, 20.0),
 }
+CACHE_WRITE_MULTIPLIER = 1.25  # Five-minute ephemeral cache
+CACHE_READ_MULTIPLIER = 0.05
 BATCH_SIZE = 100
 MAX_BATCHES_PER_JOB = 20
 MAX_OUTPUT_TOKENS = 16_000
@@ -333,18 +337,20 @@ def usage_cost(model: str, usage: Any) -> float:
     input_price, output_price = MODEL_PRICES[model]
     return (
         usage.input_tokens * input_price
-        + (usage.cache_creation_input_tokens or 0) * input_price * 1.25
-        + (usage.cache_read_input_tokens or 0) * input_price * 0.1
+        + (usage.cache_creation_input_tokens or 0) * input_price * CACHE_WRITE_MULTIPLIER
+        + (usage.cache_read_input_tokens or 0) * input_price * CACHE_READ_MULTIPLIER
         + usage.output_tokens * output_price
     ) / 1_000_000
 
 
 def _maximum_cost(request: dict[str, Any]) -> float:
     input_price, output_price = MODEL_PRICES[request["model"]]
-    # Two bytes per token overstates the length of any real title list.
-    input_tokens = len(json.dumps(request, ensure_ascii=False).encode()) / 2
+    # Dense punctuation or uncommon scripts can exceed one token per two
+    # bytes. Reserve a token per UTF-8 byte (including schema and JSON) plus
+    # headroom for provider framing, assuming a full cache miss.
+    input_tokens = len(json.dumps(request, ensure_ascii=False).encode()) + 512
     return (
-        input_tokens * input_price * 1.25 + request["max_tokens"] * output_price
+        input_tokens * input_price * CACHE_WRITE_MULTIPLIER + request["max_tokens"] * output_price
     ) / 1_000_000
 
 
@@ -614,7 +620,7 @@ async def refresh_llm_scores(client: Any = None) -> dict[str, Any]:
                 raise RuntimeError("LLM scoring request failed: connection error") from None
             cost = usage_cost(model, response.usage)
             await asyncio.to_thread(adjust_spend, month, cost - reserved)
-            result["usd"] = round(result["usd"] + cost, 4)
+            result["usd"] += cost
             predictions = parse_predictions(response, books)
             if not decisions:
                 # Without decisions to learn from, only the rating is meaningful.
@@ -629,6 +635,7 @@ async def refresh_llm_scores(client: Any = None) -> dict[str, Any]:
             result["scored"] += scored
             if score_job_id:
                 result["score_job_id"] = score_job_id
+    result["usd"] = round(result["usd"], 6)
     return result
 
 

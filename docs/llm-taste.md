@@ -32,6 +32,15 @@ a completed request. A timed-out request can still be billed, so its reservation
 is retained. An incomplete response is logged with token counts, excluding the
 reader's prompt and response.
 
+For either prompt the engine reserves the full output ceiling and estimates
+input conservatively from UTF-8 bytes, including the schema, extra framing
+space and a cache miss. A large history can therefore pause a run near the
+monthly limit even when it would have cost less on a cache hit. The local
+ledger uses the [standard Claude API rates](https://platform.claude.com/docs/en/about-claude/pricing)
+for the two supported models, including 1.25× base input for five-minute
+cache writes and 0.05× for cache hits. The ledger covers Bookward's prediction
+jobs, with no accounting for other applications that use the key.
+
 Taste predictions use a separate, versioned cache policy marker. This prompt
 layout is `taste-v2`; enabling or disabling the setting changes which
 predictions the next scoring pass uses. The first run
