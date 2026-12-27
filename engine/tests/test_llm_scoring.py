@@ -1181,3 +1181,276 @@ def test_rank_candidates_legacy_fallback_and_near_zero_deltas():
 
     for title in ("Above Average Unlikely", "Below Average Likely"):
         assert not any("to save" in item.casefold() for item in ranked[title])
+
+
+def test_handle_job_queues_llm_scoring_across_all_scoring_paths(library, monkeypatch):
+    from afterword_engine import main
+
+    with transaction() as con:
+        source_id = con.execute(
+            "INSERT INTO sources(name,kind,url,enabled,lifecycle) "
+            "VALUES('Test Feed','rss','https://example.com/feed',1,'permanent')"
+        ).lastrowid
+
+    async def fake_scan_source(_source):
+        return 1
+
+    async def fake_refresh_metadata():
+        return 0
+
+    async def fake_audit_candidates(**_kwargs):
+        return {"audited": 1, "deduped": 0, "enriched": 0}
+
+    async def fake_score_all_current():
+        return 3, False
+
+    async def fake_rebuild_all_embeddings(*_args, **_kwargs):
+        return {"embeddings": 3, "scored": 3, "backend": "local", "model": "hashing-768"}
+
+    monkeypatch.setattr(main, "scan_source", fake_scan_source)
+    monkeypatch.setattr(main, "refresh_missing_candidate_metadata", fake_refresh_metadata)
+    monkeypatch.setattr(main, "_enqueue_metadata_if_remaining", lambda: None)
+    monkeypatch.setattr(main, "audit_candidates", fake_audit_candidates)
+    monkeypatch.setattr(
+        main,
+        "_enqueue_post_audit_jobs",
+        lambda: {"metadata_job_id": None, "quality_job_id": None, "sources": []},
+    )
+    monkeypatch.setattr(main, "_score_all_for_current_settings", fake_score_all_current)
+    monkeypatch.setattr(main, "queue_digest_if_due", lambda: None)
+    monkeypatch.setattr(main, "rebuild_all_embeddings", fake_rebuild_all_embeddings)
+    monkeypatch.setattr(main, "_prune_stale_embeddings", lambda *_args: None)
+    monkeypatch.setattr(
+        main,
+        "_prepare_candidate_quality_recovery_job",
+        lambda: ("legacy", 0.0, None),
+    )
+    monkeypatch.setattr(
+        main,
+        "_finish_candidate_quality_recovery_job",
+        lambda *_args: (0, False, None, None, None, []),
+    )
+    monkeypatch.setattr(main, "quality_summary", lambda: {})
+    monkeypatch.setattr(
+        main,
+        "source_sync_due_sources",
+        lambda: [rows("SELECT * FROM sources WHERE id=?", (source_id,))[0]],
+    )
+
+    for kind in (
+        "sync_due",
+        "sync",
+        f"source:{source_id}",
+        "candidate_quality_recovery",
+        "rebuild_embeddings",
+    ):
+        with transaction() as con:
+            con.execute("DELETE FROM jobs WHERE kind='llm_scores'")
+        asyncio.run(handle_job(kind))
+        queued = rows("SELECT id FROM jobs WHERE kind='llm_scores' AND status='queued'")
+        assert len(queued) == 1, f"{kind} did not queue exactly one llm_scores job"
+
+
+def test_handle_job_skips_llm_scoring_when_score_superseded(library, monkeypatch):
+    from afterword_engine import main
+
+    with transaction() as con:
+        source_id = con.execute(
+            "INSERT INTO sources(name,kind,url,enabled,lifecycle) "
+            "VALUES('Superseded Feed','rss','https://example.com/superseded',1,'permanent')"
+        ).lastrowid
+
+    async def fake_scan_source(_source):
+        return 1
+
+    async def fake_refresh_metadata():
+        return 0
+
+    async def fake_audit_candidates(**_kwargs):
+        return {"audited": 1, "deduped": 0, "enriched": 0}
+
+    async def fake_score_superseded():
+        return 0, True
+
+    async def fake_rebuild_superseded(*_args, **_kwargs):
+        raise main.EmbeddingTargetSupersededError("changed")
+
+    monkeypatch.setattr(main, "scan_source", fake_scan_source)
+    monkeypatch.setattr(main, "refresh_missing_candidate_metadata", fake_refresh_metadata)
+    monkeypatch.setattr(main, "_enqueue_metadata_if_remaining", lambda: None)
+    monkeypatch.setattr(main, "audit_candidates", fake_audit_candidates)
+    monkeypatch.setattr(
+        main,
+        "_enqueue_post_audit_jobs",
+        lambda: {"metadata_job_id": None, "quality_job_id": None, "sources": []},
+    )
+    monkeypatch.setattr(main, "_score_all_for_current_settings", fake_score_superseded)
+    monkeypatch.setattr(main, "queue_digest_if_due", lambda: None)
+    monkeypatch.setattr(main, "rebuild_all_embeddings", fake_rebuild_superseded)
+    monkeypatch.setattr(main, "ensure_superseded_job_followup", lambda *_args: "followup-1")
+    monkeypatch.setattr(
+        main,
+        "_prepare_candidate_quality_recovery_job",
+        lambda: ("legacy", 0.0, None),
+    )
+    monkeypatch.setattr(
+        main,
+        "_finish_candidate_quality_recovery_job",
+        lambda *_args: (0, False, None, None, None, []),
+    )
+    monkeypatch.setattr(main, "quality_summary", lambda: {})
+
+    for kind in ("sync", f"source:{source_id}", "candidate_quality_recovery", "rebuild_embeddings"):
+        with transaction() as con:
+            con.execute("DELETE FROM jobs WHERE kind='llm_scores'")
+        asyncio.run(handle_job(kind))
+        queued = rows("SELECT id FROM jobs WHERE kind='llm_scores' AND status='queued'")
+        assert queued == [], f"{kind} should skip llm_scores when superseded"
+
+
+@pytest.mark.parametrize(
+    ("status", "expected_fragment", "refunded"),
+    [
+        (429, "HTTP 429", True),
+        (503, "HTTP 503", True),
+        (httpx2.ConnectError, "connection error before request was sent", True),
+        (httpx2.ReadTimeout, "timeout", False),
+    ],
+)
+def test_transient_failures_schedule_bounded_retries_and_stop_after_three(
+    library, monkeypatch, status, expected_fragment, refunded
+):
+    from datetime import UTC, datetime, timedelta
+
+    clock = [datetime(2026, 12, 26, 12, 0, 0, tzinfo=UTC)]
+    monkeypatch.setattr(llm_scoring, "_utc_now", lambda: clock[0])
+
+    expected_delays = llm_scoring.RETRY_BACKOFF_SECONDS
+    for attempt in range(llm_scoring.MAX_AUTO_RETRIES):
+        with pytest.raises(RuntimeError, match=expected_fragment):
+            refresh(api([], [], status=status))
+        if refunded:
+            assert spent() == 0.0
+        state = llm_scoring.safe_llm_scoring_settings()
+        assert state["last_status"] == "retry_scheduled"
+        assert expected_fragment in state["last_error"]
+        assert state["last_attempt_at"] == clock[0].isoformat(timespec="seconds")
+        assert state["retry_count"] == attempt + 1
+        expected_due = (clock[0] + timedelta(seconds=expected_delays[attempt])).isoformat(
+            timespec="seconds"
+        )
+        assert state["next_retry_at"] == expected_due
+
+        # Not due yet just before the backoff window expires.
+        clock[0] += timedelta(seconds=expected_delays[attempt] - 1)
+        assert llm_scoring.queue_due_llm_scoring_retry() is None
+
+        # Once elapsed, one deduplicated retry job is queued and next_retry_at is cleared.
+        clock[0] += timedelta(seconds=1)
+        job_id = llm_scoring.queue_due_llm_scoring_retry()
+        assert job_id
+        assert llm_scoring.queue_due_llm_scoring_retry() is None
+        with transaction() as con:
+            con.execute("DELETE FROM jobs WHERE id=?", (job_id,))
+
+    # Fourth failure exhausts the 3 automatic retries and stops scheduling.
+    with pytest.raises(RuntimeError, match=expected_fragment):
+        refresh(api([], [], status=status))
+    state = llm_scoring.safe_llm_scoring_settings()
+    assert state["last_status"] == "failed"
+    assert state["retry_count"] == llm_scoring.MAX_AUTO_RETRIES
+    assert state["next_retry_at"] == ""
+    clock[0] += timedelta(days=2)
+    assert llm_scoring.queue_due_llm_scoring_retry() is None
+
+
+def test_retry_recovery_clears_error_and_resets_retry_count(library, monkeypatch):
+    from datetime import UTC, datetime, timedelta
+
+    clock = [datetime(2026, 12, 26, 12, 0, 0, tzinfo=UTC)]
+    monkeypatch.setattr(llm_scoring, "_utc_now", lambda: clock[0])
+
+    with pytest.raises(RuntimeError, match="HTTP 429"):
+        refresh(api([], [], status=429))
+    failed_state = llm_scoring.safe_llm_scoring_settings()
+    assert failed_state["last_status"] == "retry_scheduled"
+    assert failed_state["retry_count"] == 1
+    assert failed_state["next_retry_at"] != ""
+
+    clock[0] += timedelta(seconds=llm_scoring.RETRY_BACKOFF_SECONDS[0])
+    assert llm_scoring.queue_due_llm_scoring_retry()
+    result = refresh(api([], [(1, 4.5), (2, 3.5), (3, 2.5)]))
+    assert result["scored"] == 3
+
+    recovered = llm_scoring.safe_llm_scoring_settings()
+    assert recovered["last_status"] == "succeeded"
+    assert recovered["last_error"] == ""
+    assert recovered["last_attempt_at"] == clock[0].isoformat(timespec="seconds")
+    assert recovered["last_success_at"] == clock[0].isoformat(timespec="seconds")
+    assert recovered["retry_count"] == 0
+    assert recovered["next_retry_at"] == ""
+    assert recovered["month_spend_usd"] > 0
+
+
+@pytest.mark.parametrize("status", [400, 401, 403, 404])
+def test_permanent_client_errors_record_status_without_scheduling_retry(
+    library, monkeypatch, status
+):
+    from datetime import UTC, datetime, timedelta
+
+    clock = [datetime(2026, 12, 26, 12, 0, 0, tzinfo=UTC)]
+    monkeypatch.setattr(llm_scoring, "_utc_now", lambda: clock[0])
+
+    with pytest.raises(RuntimeError, match=f"HTTP {status}"):
+        refresh(api([], [], status=status))
+    assert spent() == 0.0
+    state = llm_scoring.safe_llm_scoring_settings()
+    assert state["last_status"] == "failed"
+    assert state["last_error"] == f"LLM scoring request failed: HTTP {status}"
+    assert state["last_attempt_at"] == clock[0].isoformat(timespec="seconds")
+    assert state["retry_count"] == 0
+    assert state["next_retry_at"] == ""
+
+    clock[0] += timedelta(days=7)
+    assert llm_scoring.queue_due_llm_scoring_retry() is None
+
+
+def test_safe_settings_and_api_expose_llm_scoring_status_without_leaking_key(
+    library, monkeypatch
+):
+    from datetime import UTC, datetime
+    from fastapi.testclient import TestClient
+    from afterword_engine.main import app, safe_settings
+    from auth_helpers import authenticated_headers
+
+    secret_key = "sk-ant-super-secret-value-12345"
+    monkeypatch.setattr(settings, "anthropic_api_key", secret_key)
+    clock = [datetime(2026, 12, 26, 14, 30, 0, tzinfo=UTC)]
+    monkeypatch.setattr(llm_scoring, "_utc_now", lambda: clock[0])
+
+    with pytest.raises(RuntimeError, match="HTTP 429"):
+        refresh(api([], [], status=429))
+
+    safe = safe_settings(include_api_tokens=False)
+    llm_state = safe["llm_scoring"]
+    assert llm_state["enabled"] is True
+    assert llm_state["model"] == MODEL
+    assert llm_state["api_key_set"] is True
+    assert llm_state["monthly_budget_usd"] == 10.0
+    assert llm_state["month_spend_usd"] == 0.0
+    assert llm_state["last_status"] == "retry_scheduled"
+    assert llm_state["last_error"] == "LLM scoring request failed: HTTP 429"
+    assert llm_state["last_attempt_at"] == "2026-12-26T14:30:00+00:00"
+    assert llm_state["last_success_at"] == ""
+    assert llm_state["retry_count"] == 1
+    assert llm_state["max_retries"] == 3
+    assert llm_state["next_retry_at"] == "2026-12-26T14:45:00+00:00"
+    assert secret_key not in json.dumps(safe)
+
+    with TestClient(app) as client:
+        response = client.get("/api/settings", headers=authenticated_headers())
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["llm_scoring"] == llm_state
+    assert secret_key not in response.text
+
