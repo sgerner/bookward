@@ -26,17 +26,77 @@ function makeEvent(urlStr: string) {
 }
 
 describe("GET /api/recommendations proxy", () => {
-  it("rejects mutually exclusive similar_to_read and similar_to_candidate with HTTP 400", async () => {
+  it("rejects mixing similar_to_list with book similarity seeds with HTTP 400", async () => {
     mockedEngineWithHeaders.mockReset();
     const response = await GET(
       makeEvent(
-        "http://bookward.test/api/recommendations?status=recommended&similar_to_read=1&similar_to_candidate=2",
+        "http://bookward.test/api/recommendations?status=recommended&similar_to_list=3&similar_to_read=1",
       ),
     );
     expect(response.status).toBe(400);
     const body = await response.json();
-    expect(body.message).toBe("Choose a valid recommendation page.");
+    expect(body.message).toMatch(/similar_to_list/i);
     expect(mockedEngineWithHeaders).not.toHaveBeenCalled();
+  });
+
+  it("forwards repeated positive and contrastive similarity seeds and parses blend anchor metadata", async () => {
+    mockedEngineWithHeaders.mockReset();
+    const blendAnchor = {
+      entity_type: "blend",
+      entity_id: 1,
+      title: "Piranesi + 1 more",
+      author: "",
+      cache_status: "cached",
+      positive_anchors: [
+        { entity_type: "read", entity_id: 1, title: "Piranesi", author: "Susanna Clarke", cache_status: "cached" },
+        { entity_type: "candidate", entity_id: 2, title: "The Starless Sea", author: "Erin Morgenstern", cache_status: "cached" },
+      ],
+      negative_anchors: [
+        { entity_type: "candidate", entity_id: 9, title: "Grimdark Siege", author: "Author X", cache_status: "cached" },
+      ],
+    };
+    mockedEngineWithHeaders.mockResolvedValueOnce({
+      data: [],
+      headers: new Headers({
+        "X-Bookward-Has-More": "false",
+        "X-Bookward-Similar-Anchor": JSON.stringify(blendAnchor),
+      }),
+    });
+
+    const response = await GET(
+      makeEvent(
+        "http://bookward.test/api/recommendations?status=recommended&similar_to_read=1&similar_to_read=1&similar_to_candidate=2&not_similar_to_candidate=9",
+      ),
+    );
+    expect(response.status).toBe(200);
+    const [path] = mockedEngineWithHeaders.mock.calls[0];
+    const forwarded = new URL(`http://engine.local${path}`);
+    expect(forwarded.searchParams.getAll("similar_to_read")).toEqual(["1"]);
+    expect(forwarded.searchParams.getAll("similar_to_candidate")).toEqual(["2"]);
+    expect(forwarded.searchParams.getAll("not_similar_to_candidate")).toEqual(["9"]);
+    const body = await response.json();
+    expect(body.similar_anchor).toEqual(blendAnchor);
+  });
+
+  it("rejects invalid multi-seed and contrastive combinations with HTTP 400", async () => {
+    for (const query of [
+      "not_similar_to_read=5",
+      "similar_to_read=1&similar_to_read=2&similar_to_candidate=3&similar_to_candidate=4",
+      "similar_to_read=1&not_similar_to_read=2&not_similar_to_candidate=3&not_similar_to_candidate=4",
+      "similar_to_read=1&not_similar_to_read=1",
+      "similar_to_candidate=2&not_similar_to_candidate=2",
+      "similar_to_read=1&similar_to_candidate=2&search=ocean&search_mode=semantic",
+      "similar_to_read=1&not_similar_to_candidate=2&sort=contrast",
+    ]) {
+      mockedEngineWithHeaders.mockReset();
+      const response = await GET(
+        makeEvent(
+          `http://bookward.test/api/recommendations?status=recommended&${query}`,
+        ),
+      );
+      expect(response.status).toBe(400);
+      expect(mockedEngineWithHeaders).not.toHaveBeenCalled();
+    }
   });
 
   it("rejects non-positive similarity IDs with HTTP 400", async () => {

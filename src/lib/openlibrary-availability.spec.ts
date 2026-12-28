@@ -2,7 +2,9 @@ import { describe, expect, it } from "vitest";
 import {
   getOpenLibraryAvailabilityBadge,
   isSafeOpenLibraryItemUrl,
+  isSafePreviewUrl,
   resolveBookCanonicalIsbn,
+  shouldShowOpeningLine,
 } from "./openlibrary-availability.js";
 
 describe("openlibrary-availability helpers", () => {
@@ -82,5 +84,60 @@ describe("openlibrary-availability helpers", () => {
         item_url: "https://evil.example/books/OL1M",
       }),
     ).toBeNull();
+  });
+
+  it("validates preview URLs strictly on https openlibrary.org, archive.org, and books.google.com", () => {
+    expect(
+      isSafePreviewUrl("https://books.google.com/books?id=gb123&printsec=frontcover"),
+    ).toBe(true);
+    expect(
+      isSafePreviewUrl("https://openlibrary.org/books/OL1M/Piranesi"),
+    ).toBe(true);
+    expect(
+      isSafePreviewUrl("https://archive.org/details/sample"),
+    ).toBe(true);
+
+    expect(
+      isSafePreviewUrl("http://books.google.com/books?id=gb123"),
+    ).toBe(false);
+    expect(
+      isSafePreviewUrl("https://books.google.com.evil.com/books?id=gb123"),
+    ).toBe(false);
+    expect(
+      isSafePreviewUrl("https://books.google.com:8443/books?id=gb123"),
+    ).toBe(false);
+    expect(
+      isSafePreviewUrl("https://user:pass@books.google.com/books?id=gb123"),
+    ).toBe(false);
+    expect(isSafePreviewUrl("javascript:alert(1)")).toBe(false);
+  });
+
+  it("suppresses duplicate opening lines when they match the synopsis", () => {
+    expect(
+      shouldShowOpeningLine(
+        "When the Moon rose in the Third Northern Hall.",
+        "Piranesi's house is no ordinary building.",
+      ),
+    ).toBe(true);
+    expect(
+      shouldShowOpeningLine(
+        "When the Moon rose in the Third Northern Hall.",
+        "",
+      ),
+    ).toBe(true);
+    expect(
+      shouldShowOpeningLine(
+        "When the Moon rose in the Third Northern Hall.",
+        "When the Moon rose in the Third Northern Hall.",
+      ),
+    ).toBe(false);
+    expect(
+      shouldShowOpeningLine(
+        "“When the Moon rose in the Third Northern Hall.”",
+        "When the Moon rose in the Third Northern Hall.",
+      ),
+    ).toBe(false);
+    expect(shouldShowOpeningLine("", "Some synopsis.")).toBe(false);
+    expect(shouldShowOpeningLine(null, "Some synopsis.")).toBe(false);
   });
 });

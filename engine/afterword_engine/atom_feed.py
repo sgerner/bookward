@@ -637,6 +637,11 @@ def saved_view_query_kwargs(
         query_sort = sort_raw or None
     owned_only = bool(filters.get("owned_only")) if view == "saved" else False
     book_format_raw = str(filters.get("book_format") or "").strip().lower() if view == "saved" else ""
+    challenge_raw = (
+        str(filters.get("challenge_filter") or "").strip().lower()
+        if view == "saved"
+        else ""
+    )
     included_tags: list[str] = []
     excluded_tags: list[str] = []
     if view == "saved":
@@ -689,4 +694,6 @@ def saved_view_query_kwargs(
         "track": False,
         "track_impressions": False,
     }
+    if challenge_raw and challenge_raw != "all":
+        kwargs["challenge"] = challenge_raw
     return kwargs, included_tags, excluded_tags

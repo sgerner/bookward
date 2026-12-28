@@ -9,6 +9,7 @@
   } from "@lucide/svelte";
   import {
     findMemberInList,
+    isSmartList,
     MAX_CUSTOM_LIST_DESCRIPTION_LENGTH,
     MAX_CUSTOM_LIST_ITEM_NOTE_LENGTH,
     MAX_CUSTOM_LIST_NAME_LENGTH,
@@ -37,9 +38,11 @@
   let newListDescription = $state("");
   let newItemNote = $state("");
 
+  let manualLists = $derived(lists.filter((list) => !isSmartList(list)));
+
   let membershipListIds = $derived.by(() => {
     const ids: number[] = [];
-    for (const list of lists) {
+    for (const list of manualLists) {
       if (findMemberInList(list, target)) {
         ids.push(list.id);
       }
@@ -319,13 +322,13 @@
         </p>
       {/if}
 
-      {#if lists.length === 0}
+      {#if manualLists.length === 0}
         <p class="mb-2 text-surface-700-300">
-          No personal lists yet. Create one below to organize books across statuses.
+          No manual lists yet. Create one below to organize books across statuses.
         </p>
       {:else}
         <ul class="mb-2 grid gap-1.5">
-          {#each lists as list (list.id)}
+          {#each manualLists as list (list.id)}
             {const member = $derived(findMemberInList(list, target))}
             {const noteOpen = $derived(editingNoteListId === list.id)}
             <li

@@ -26,6 +26,7 @@ from cryptography.fernet import Fernet, InvalidToken
 
 from . import scoring_archive
 from .config import settings
+from .librarr_deliveries import FAILED_ATTEMPT_STATUS_SQL
 from .database import (
     MIGRATIONS,
     RESTORE_EPOCH_KEY,
@@ -65,7 +66,9 @@ from .maintenance import (
     MAINTENANCE_LAST_RUN_KEY,
     run_storage_maintenance,
 )
+from .registry_keys import auth_registry_key_path, read_valid_fernet_key
 from .secret_migration import (
+    reseal_staged_auth_database,
     reseal_staged_database,
     resolve_snapshot_key_sidecar,
     validate_snapshot_secrets,
@@ -1536,7 +1539,12 @@ def identity_backup_status() -> dict:
     try:
         if directory.is_dir():
             for path in directory.iterdir():
-                if path.is_symlink() or not path.is_file() or not AUTH_BACKUP_ID.fullmatch(path.stem):
+                if (
+                    path.is_symlink()
+                    or not path.is_file()
+                    or path.suffix != ".sqlite3"
+                    or not AUTH_BACKUP_ID.fullmatch(path.stem)
+                ):
                     continue
                 match = AUTH_BACKUP_ID.fullmatch(path.stem)
                 try:
@@ -1827,6 +1835,8 @@ def _create_auth_backup_unlocked(*, prune: bool = True) -> dict:
     destination = directory / f"{backup_id}.sqlite3"
     temporary = None
     source = target = None
+    sidecar_written = False
+    destination_written = False
     try:
         _ensure_private_directory(directory)
         descriptor, name = tempfile.mkstemp(prefix=".bookward-auth-", suffix=".tmp", dir=directory)
@@ -1846,27 +1856,74 @@ def _create_auth_backup_unlocked(*, prune: bool = True) -> dict:
         source.close(); source = None
         with temporary.open("rb") as handle:
             os.fsync(handle.fileno())
+        if not _has_configured_key():
+            registry_key_path = auth_registry_key_path()
+            if registry_key_path.is_symlink():
+                raise BackupError(
+                    "The identity-registry encryption key file cannot be a symlink."
+                )
+            registry_key_bytes = read_valid_fernet_key(registry_key_path)
+            if registry_key_bytes is not None:
+                _write_generated_key_sidecar(destination, key_bytes=registry_key_bytes)
+                sidecar_written = True
         os.replace(temporary, destination)
+        destination_written = True
         _chmod_private_file(destination)
         directory_fd = os.open(directory, os.O_RDONLY)
         try:
             os.fsync(directory_fd)
         finally:
             os.close(directory_fd)
+        # The snapshot is published; a later pruning failure must not remove it.
+        destination_written = sidecar_written = False
         if prune and not auth_backup_retention_paused():
             retention = backup_retention_count()
             snapshots = sorted(
-                (path for path in directory.iterdir() if path.is_file() and not path.is_symlink() and AUTH_BACKUP_ID.fullmatch(path.stem)),
+                (
+                    path
+                    for path in directory.iterdir()
+                    if path.is_file()
+                    and not path.is_symlink()
+                    and path.suffix == ".sqlite3"
+                    and AUTH_BACKUP_ID.fullmatch(path.stem)
+                ),
                 key=lambda path: path.stat().st_mtime_ns,
                 reverse=True,
             )
+            retained_ids = {path.stem for path in snapshots[:retention]}
             for old in snapshots[retention:]:
                 old.unlink(missing_ok=True)
+                old_sidecar = _key_sidecar(old)
+                if not old_sidecar.is_symlink():
+                    old_sidecar.unlink(missing_ok=True)
+            for sidecar in directory.glob("bookward-auth-*.secret.key"):
+                sidecar_id = sidecar.name.removesuffix(".secret.key")
+                if sidecar_id not in retained_ids and not sidecar.is_symlink():
+                    try:
+                        sidecar.unlink(missing_ok=True)
+                    except OSError:
+                        LOGGER.warning(
+                            "Could not remove an orphaned identity-registry key recovery file"
+                        )
         created_at = datetime.now(UTC).isoformat(timespec="seconds")
         _record_auth_backup_state(success_at=created_at)
         return {"id": backup_id, "created_at": created_at, "size_bytes": destination.stat().st_size}
     except Exception as exc:
         _record_auth_backup_state(error=exc)
+        if destination_written:
+            try:
+                destination.unlink(missing_ok=True)
+            except OSError:
+                LOGGER.exception("Could not remove an incomplete identity-registry backup")
+        if sidecar_written:
+            try:
+                sidecar_path = _key_sidecar(destination)
+                if not sidecar_path.is_symlink():
+                    sidecar_path.unlink(missing_ok=True)
+            except OSError:
+                LOGGER.exception(
+                    "Could not remove an incomplete identity-registry key recovery file"
+                )
         if temporary is not None:
             try:
                 temporary.unlink(missing_ok=True)
@@ -2469,6 +2526,11 @@ def _restore_auth_backup_unlocked(backup_id: str) -> dict:
     if path.is_symlink() or not path.is_file() or path.resolve().parent != directory.resolve():
         raise BackupError("That identity-registry snapshot is unavailable.")
     _validate_auth_snapshot(path)
+    source_key_sidecar = resolve_snapshot_key_sidecar(
+        path,
+        error_cls=BackupError,
+        require_when_unconfigured=False,
+    )
     from .auth_retention import prune_auth_registry
     from .profiles import (
         AUTH_SCHEMA_INITIALIZED_KEY,
@@ -2549,6 +2611,12 @@ def _restore_auth_backup_unlocked(backup_id: str) -> dict:
                 "INSERT OR IGNORE INTO auth_meta(key,value) VALUES(?,?)",
                 (AUTH_SCHEMA_INITIALIZED_KEY, "1"),
             )
+            reseal_summary = reseal_staged_auth_database(
+                con,
+                source_key_sidecar,
+                error_cls=BackupError,
+            )
+            install_key_unreadable = reseal_summary["unreadable_install_key"]
             con.commit()
         finally:
             con.close()
@@ -2631,12 +2699,20 @@ def _restore_auth_backup_unlocked(backup_id: str) -> dict:
                 )
         _replace_auth_registry(staged, live, on_replace=mark_replaced)
         _record_auth_backup_state(restore_at=datetime.now(UTC).isoformat(timespec="seconds"))
-        return {
+        result: dict[str, Any] = {
             "restored": True,
             "sessions_revoked": True,
             "api_tokens_revoked": True,
             "feed_tokens_revoked": True,
         }
+        if install_key_unreadable:
+            result["google_books_api_key_unreadable"] = True
+            result["warnings"] = [
+                "The shared Google Books API key in this snapshot could not be decrypted "
+                "with the available registry keys. Re-save it in Bookward admin settings "
+                "after starting the engine."
+            ]
+        return result
     except Exception as exc:
         if replaced and safety_backup:
             safety_path = directory / f"{safety_backup['id']}.sqlite3"
@@ -4241,6 +4317,31 @@ def _stage_restored_database(
                         f"UPDATE notification_deliveries SET {', '.join(delivery_assignments)} "
                         "WHERE status='pending'",
                         delivery_params,
+                    )
+            if "librarr_imports" in tables:
+                librarr_columns = {
+                    item[1]
+                    for item in con.execute("PRAGMA table_info(librarr_imports)")
+                }
+                if "status" in librarr_columns:
+                    status_expr = (
+                        FAILED_ATTEMPT_STATUS_SQL
+                        if "delivery_status" in librarr_columns
+                        else "'failed'"
+                    )
+                    librarr_assignments = [f"status={status_expr}"]
+                    librarr_params: list[object] = []
+                    if "error" in librarr_columns:
+                        librarr_assignments.append(
+                            "error=COALESCE(NULLIF(error, ''), ?)"
+                        )
+                        librarr_params.append("Interrupted before backup restore")
+                    if "updated_at" in librarr_columns:
+                        librarr_assignments.append("updated_at=CURRENT_TIMESTAMP")
+                    con.execute(
+                        f"UPDATE librarr_imports SET {', '.join(librarr_assignments)} "
+                        "WHERE status='pending'",
+                        librarr_params,
                     )
             con.execute(
                 "CREATE TABLE IF NOT EXISTS settings ("

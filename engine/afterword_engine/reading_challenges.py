@@ -232,6 +232,50 @@ def _tables_exist(con: sqlite3.Connection) -> bool:
     return bool(row and int(row["cnt"]) == 2)
 
 
+def fetch_active_challenge_prompts_by_candidate_ids(
+    con: sqlite3.Connection,
+    candidate_ids: Sequence[int],
+) -> dict[int, list[dict[str, Any]]]:
+    """Return active (non-archived) prompt assignments keyed by candidate_id."""
+
+    unique_ids = list(
+        dict.fromkeys(
+            int(cid)
+            for cid in candidate_ids
+            if isinstance(cid, int) and not isinstance(cid, bool) and cid > 0
+        )
+    )
+    if not unique_ids or not _tables_exist(con):
+        return {}
+    by_candidate: dict[int, list[dict[str, Any]]] = {}
+    batch_size = 500
+    for start in range(0, len(unique_ids), batch_size):
+        chunk = unique_ids[start : start + batch_size]
+        placeholders = ",".join("?" for _ in chunk)
+        rows = con.execute(
+            f"SELECT p.id AS prompt_id, p.challenge_id, p.candidate_id, "
+            f"p.title AS prompt_title, c.title AS challenge_title "
+            f"FROM reading_challenge_prompts p "
+            f"JOIN reading_challenges c ON c.id = p.challenge_id "
+            f"WHERE c.archived = 0 AND p.candidate_id IN ({placeholders}) "
+            f"ORDER BY c.id ASC, p.position ASC, p.id ASC",
+            chunk,
+        ).fetchall()
+        for row in rows:
+            cid = row["candidate_id"]
+            if cid is None:
+                continue
+            by_candidate.setdefault(int(cid), []).append(
+                {
+                    "prompt_id": int(row["prompt_id"]),
+                    "challenge_id": int(row["challenge_id"]),
+                    "challenge_title": str(row["challenge_title"] or ""),
+                    "prompt_title": str(row["prompt_title"] or ""),
+                }
+            )
+    return by_candidate
+
+
 def _serialize_prompt_row(
     row: sqlite3.Row,
     *,

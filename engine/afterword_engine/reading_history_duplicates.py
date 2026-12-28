@@ -10,6 +10,10 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from .book_awards import award_dedupe_key, fetch_awards_by_read_ids
+from .book_companion_links import (
+    companion_link_dedupe_key,
+    fetch_companion_links_by_read_ids,
+)
 from .book_components import (
     component_dedupe_key,
     fetch_components_by_read_ids,
@@ -758,6 +762,34 @@ def _merge_content_warnings(values: Sequence[Any]) -> str | None:
     return combined or None
 
 
+def _select_merged_page_count(
+    all_rows: Sequence[Mapping[str, Any]],
+    next_isbn: str | None,
+) -> int | None:
+    """Select the merged page count scoped to the target ISBN edition."""
+    if not all_rows:
+        return None
+    target_isbn = canonical_isbn(next_isbn)
+    if target_isbn:
+        for row in all_rows:
+            page_count = row.get("page_count")
+            if page_count is not None and canonical_isbn(row.get("isbn")) == target_isbn:
+                return int(page_count)
+        keeper = all_rows[0]
+        if not canonical_isbn(keeper.get("isbn")) and keeper.get("page_count") is not None:
+            return int(keeper["page_count"])
+        return None
+    if all(not canonical_isbn(row.get("isbn")) for row in all_rows):
+        return next(
+            (int(row["page_count"]) for row in all_rows if row.get("page_count") is not None),
+            None,
+        )
+    keeper = all_rows[0]
+    if not canonical_isbn(keeper.get("isbn")) and keeper.get("page_count") is not None:
+        return int(keeper["page_count"])
+    return None
+
+
 def _merge_additional_authors(values: Sequence[Any]) -> str:
     seen: set[str] = set()
     parts: list[str] = []
@@ -900,8 +932,12 @@ def _eligible_merged_metadata(
 ) -> bool:
     """Do not promote a cached ISBN result to evidence for a different copy."""
     work = book_openlibrary_work_id({"openlibrary_work_id": metadata.get("verified_work_id")})
+    source_work = book_openlibrary_work_id(source)
     merged_work = book_openlibrary_work_id(merged)
-    if work and merged_work and work != merged_work:
+    if merged_work and (
+        (work and work != merged_work)
+        or (source_work and source_work != merged_work)
+    ):
         return False
     if metadata.get("identity_evidence") == "{}":
         # Legacy records and classification-only updates lack a field check.
@@ -1358,6 +1394,7 @@ def merge_reading_history_entries(
     # keeper's own codes and fill individual gaps only from linked copies.
     codes: dict[str, Any] = {}
     merged_isbn = canonical_isbn(next_isbn)
+    merged_work = book_openlibrary_work_id(merged_identity)
     for rid in all_ids:
         record = current_meta.get(rid)
         if record is None:
@@ -1366,6 +1403,13 @@ def merge_reading_history_entries(
         if rid != keeper_id and not (
             merged_isbn and canonical_isbn(source.get("isbn")) == merged_isbn
             and _shares_original_identity(source, keeper_row)
+        ):
+            continue
+        record_work = book_openlibrary_work_id({"openlibrary_work_id": record.get("verified_work_id")})
+        source_work = book_openlibrary_work_id(source)
+        if merged_work and (
+            (record_work and record_work != merged_work)
+            or (source_work and source_work != merged_work)
         ):
             continue
         for code in ("ddc", "lcc"):
@@ -1538,6 +1582,31 @@ def merge_reading_history_entries(
                 con.execute(
                     "UPDATE book_awards SET read_id=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
                     (keeper_id, award["id"]),
+                )
+
+    # 2c-ter. Re-parent book_companion_links (dropping duplicate normalized URLs).
+    if _table_exists(con, "book_companion_links"):
+        links_by_read = fetch_companion_links_by_read_ids(
+            con, [keeper_id, *absorbed_ids]
+        )
+        seen_links = {
+            companion_link_dedupe_key(link)
+            for link in links_by_read.get(keeper_id, [])
+        }
+        for absorbed_id in absorbed_ids:
+            for link in links_by_read.get(absorbed_id, []):
+                link_key = companion_link_dedupe_key(link)
+                if link_key in seen_links:
+                    con.execute(
+                        "DELETE FROM book_companion_links WHERE id=?",
+                        (link["id"],),
+                    )
+                    continue
+                seen_links.add(link_key)
+                con.execute(
+                    "UPDATE book_companion_links "
+                    "SET read_id=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                    (keeper_id, link["id"]),
                 )
 
     # 2c-quater. Re-parent book_components (dropping exact duplicates and preserving order).
@@ -1764,10 +1833,7 @@ def merge_reading_history_entries(
     if "page_count" in overrides:
         next_page_count = overrides["page_count"]
     else:
-        next_page_count = next(
-            (row.get("page_count") for row in all_rows if row.get("page_count") is not None),
-            None,
-        )
+        next_page_count = _select_merged_page_count(all_rows, next_isbn)
 
     if "book_format" in overrides:
         next_book_format = normalize_book_format(overrides["book_format"])
@@ -1927,9 +1993,9 @@ def merge_reading_history_entries(
                     "INSERT OR REPLACE INTO read_metadata "
                     "(read_id, verified_work_id, identity_provider, identity_provider_id, "
                     "identity_evidence, metadata_provenance, identity_hash, description, "
-                    "description_kind, genres, setting_places, setting_periods, cover_url, "
-                    "release_date, date_kind, metadata_checked_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "description_kind, opening_sentence, preview_url, genres, setting_places, "
+                    "setting_periods, cover_url, release_date, date_kind, metadata_checked_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         keeper_id,
                         target_meta["verified_work_id"],
@@ -1940,6 +2006,8 @@ def merge_reading_history_entries(
                         recomputed_identity_hash,
                         target_meta["description"],
                         target_meta["description_kind"],
+                        target_meta["opening_sentence"] if "opening_sentence" in target_meta_keys else "",
+                        target_meta["preview_url"] if "preview_url" in target_meta_keys else "",
                         target_meta["genres"],
                         target_meta["setting_places"] if "setting_places" in target_meta_keys else "[]",
                         target_meta["setting_periods"] if "setting_periods" in target_meta_keys else "[]",
@@ -1966,7 +2034,7 @@ def merge_reading_history_entries(
 
         # An ISBN-10 and its ISBN-13 identify the same edition, even when
         # the original provider lookup digest cannot verify the other form.
-        if codes:
+        if has_read_metadata and codes:
             con.execute(
                 "INSERT INTO read_metadata(read_id,verified_work_id,identity_hash,ddc,lcc) "
                 "VALUES(?,'',?,?,?) ON CONFLICT(read_id) DO UPDATE SET "

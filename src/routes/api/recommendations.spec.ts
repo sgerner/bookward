@@ -38,6 +38,7 @@ const PAGE_BOOK_KEYS = [
   "awards",
   "book_format",
   "call_number",
+  "companion_links",
   "components",
   "content_warnings",
   "copies",
@@ -64,10 +65,12 @@ const PAGE_BOOK_KEYS = [
   "moods",
   "narrator",
   "note",
+  "opening_sentence",
   "original_language",
   "owned",
   "pace",
   "page_count",
+  "preview_url",
   "published_kind",
   "published_on",
   "purchase_price",
@@ -199,6 +202,8 @@ describe("recommendations endpoint", () => {
           country: null,
           setting_places: [],
           setting_periods: [],
+          opening_sentence: null,
+          preview_url: null,
           shelf_location: null,
           work_ddc: null,
           work_lcc: null,
@@ -220,6 +225,7 @@ describe("recommendations endpoint", () => {
           pace: null,
           active_loan: null,
           awards: [],
+          companion_links: [],
           components: [],
           copies: [],
           copy_count: 0,
@@ -307,6 +313,8 @@ describe("recommendations endpoint", () => {
       country: null,
       setting_places: [],
       setting_periods: [],
+      opening_sentence: null,
+      preview_url: null,
       shelf_location: null,
       work_ddc: null,
       work_lcc: null,
@@ -328,6 +336,7 @@ describe("recommendations endpoint", () => {
           pace: null,
       active_loan: null,
       awards: [],
+      companion_links: [],
       components: [],
       copies: [],
       copy_count: 0,
@@ -1191,6 +1200,55 @@ describe("recommendations endpoint", () => {
       ),
     } as never);
     expect(badStrictnessRes.status).toBe(400);
+    expect(engineWithHeadersMock).not.toHaveBeenCalled();
+  });
+
+  it("forwards valid challenge param, rejects invalid challenge with 400, and preserves challenge_prompts", async () => {
+    engineWithHeadersMock.mockResolvedValue({
+      data: [
+        {
+          ...recommendation(92),
+          status: "saved",
+          challenge_prompts: [
+            {
+              challenge_id: 10,
+              challenge_title: "2026 Bingo",
+              prompt_id: 101,
+              prompt_title: "Winter World",
+            },
+          ],
+        },
+      ],
+      headers: new Headers({ "x-bookward-has-more": "false" }),
+    });
+
+    const okRes = await GET({
+      url: new URL(
+        "http://bookward.test/api/recommendations?status=saved&limit=24&offset=0&challenge=10",
+      ),
+    } as never);
+    const payload = await okRes.json();
+
+    expect(okRes.status).toBe(200);
+    expect(engineWithHeadersMock).toHaveBeenLastCalledWith(
+      "/api/recommendations?status=saved&limit=24&offset=0&challenge=10",
+    );
+    expect(payload.items[0].challenge_prompts).toEqual([
+      {
+        challenge_id: 10,
+        challenge_title: "2026 Bingo",
+        prompt_id: 101,
+        prompt_title: "Winter World",
+      },
+    ]);
+
+    engineWithHeadersMock.mockClear();
+    const badRes = await GET({
+      url: new URL(
+        "http://bookward.test/api/recommendations?status=saved&challenge=bogus",
+      ),
+    } as never);
+    expect(badRes.status).toBe(400);
     expect(engineWithHeadersMock).not.toHaveBeenCalled();
   });
 });

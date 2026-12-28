@@ -34,32 +34,61 @@ def _features(row: Book) -> Iterator[tuple[tuple[str, str], float]]:
         yield ("author", key), math.sqrt(0.25 / len(authors))
 
 
-def _community_scores(seeds: Sequence[Book], candidates: Sequence[Book], ref: BookReference) -> np.ndarray:
+NEGATIVE_SEED_WEIGHT = 0.5
+
+
+def _community_scores(
+    seeds: Sequence[Book],
+    candidates: Sequence[Book],
+    ref: BookReference,
+    negative_seeds: Sequence[Book] = (),
+) -> np.ndarray:
     """Mean affinity to the anchors, with no popularity or book quality prior."""
+    if not seeds:
+        return np.zeros(len(candidates))
     size = len(ref.books)
 
     def match(row):
         return ref.match(book_identity(row.get("title"), row.get("author")))
 
-    direction = np.zeros(ref.choice.shape[1])
-    links = np.zeros(size)
+    pos_direction = np.zeros(ref.choice.shape[1])
+    pos_links = np.zeros(size)
     for row in seeds:
         index = match(row)
         if index is None:
             continue
         if index < size:
-            direction += ref.choice[index]
-            links[ref.links[index]] += np.arcsinh(10 * ref.strengths[index])
+            pos_direction += ref.choice[index]
+            pos_links[ref.links[index]] += np.arcsinh(10 * ref.strengths[index])
         else:
-            direction += 0.5 * ref.choice[index]
+            pos_direction += 0.5 * ref.choice[index]
+    direction = pos_direction / len(seeds)
+    links = pos_links / len(seeds)
+
+    if negative_seeds:
+        neg_direction = np.zeros(ref.choice.shape[1])
+        neg_links = np.zeros(size)
+        for row in negative_seeds:
+            index = match(row)
+            if index is None:
+                continue
+            if index < size:
+                neg_direction += ref.choice[index]
+                neg_links[ref.links[index]] += np.arcsinh(10 * ref.strengths[index])
+            else:
+                neg_direction += 0.5 * ref.choice[index]
+        direction = direction - NEGATIVE_SEED_WEIGHT * (neg_direction / len(negative_seeds))
+        links = links - NEGATIVE_SEED_WEIGHT * (neg_links / len(negative_seeds))
 
     scores = np.zeros(len(candidates))
     if not np.any(direction) and not np.any(links):
         return scores
+    has_negatives = bool(negative_seeds)
     for i, row in enumerate(candidates):
         index = match(row)
         if index is not None:
-            similarity = max(0.0, float(direction @ ref.choice[index]))
+            raw_similarity = float(direction @ ref.choice[index])
+            similarity = raw_similarity if has_negatives else max(0.0, raw_similarity)
             scores[i] = (
                 0.5 * similarity + 0.25 * links[index] if index < size else 0.25 * similarity
             )
@@ -67,7 +96,10 @@ def _community_scores(seeds: Sequence[Book], candidates: Sequence[Book], ref: Bo
 
 
 def local_similarities(
-    seeds: Sequence[Book], candidates: Sequence[Book], reference: BookReference | None,
+    seeds: Sequence[Book],
+    candidates: Sequence[Book],
+    reference: BookReference | None,
+    negative_seeds: Sequence[Book] = (),
 ) -> np.ndarray:
     """Compute the mean without allocating a candidates-by-list-sized matrix."""
     if not seeds:
@@ -75,18 +107,27 @@ def local_similarities(
     center: dict[tuple[str, str], float] = defaultdict(float)
     scores = np.zeros(len(candidates))
     in_worker = threading.current_thread() is not threading.main_thread()
+    pos_scale = 1.0 / len(seeds)
     for i, seed in enumerate(seeds):
         if in_worker and i and i % 32 == 0:
             time.sleep(0.0002)
         for key, weight in _features(seed):
-            center[key] += weight
+            center[key] += weight * pos_scale
+    if negative_seeds:
+        neg_scale = NEGATIVE_SEED_WEIGHT / len(negative_seeds)
+        for i, seed in enumerate(negative_seeds):
+            if in_worker and i and i % 32 == 0:
+                time.sleep(0.0002)
+            for key, weight in _features(seed):
+                center[key] -= weight * neg_scale
     for i, row in enumerate(candidates):
         if in_worker and i and i % 32 == 0:
             time.sleep(0.0002)
         scores[i] = sum(weight * center.get(key, 0.0) for key, weight in _features(row))
     if reference is not None:
-        scores += _community_scores(seeds, candidates, reference)
-    return scores / len(seeds)
+        scores += _community_scores(seeds, candidates, reference, negative_seeds=negative_seeds)
+    scores = np.nan_to_num(scores, nan=0.0, posinf=0.0, neginf=0.0)
+    return np.maximum(scores, 0.0)
 
 
 def adjust_for_fit(similarities: np.ndarray, candidates: Sequence[Book]) -> np.ndarray:

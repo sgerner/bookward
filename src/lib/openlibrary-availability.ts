@@ -27,6 +27,11 @@ export type OpenLibraryAvailabilityBadge = {
 export const MAX_OPENLIBRARY_AVAILABILITY_BATCH = 24;
 
 const ALLOWED_ITEM_HOSTS = new Set(["openlibrary.org", "archive.org"]);
+const ALLOWED_PREVIEW_HOSTS = new Set([
+  "openlibrary.org",
+  "archive.org",
+  "books.google.com",
+]);
 const CONTROL_OR_SPACE_RE = /[\s\u0000-\u001f\u007f]/;
 
 export function resolveBookCanonicalIsbn(book: {
@@ -41,7 +46,10 @@ export function resolveBookCanonicalIsbn(book: {
   return "";
 }
 
-export function isSafeOpenLibraryItemUrl(value: unknown): value is string {
+function isSafeHttpsUrlOnHosts(
+  value: unknown,
+  allowedHosts: ReadonlySet<string>,
+): value is string {
   if (typeof value !== "string") return false;
   const trimmed = value.trim();
   if (!trimmed || trimmed.length > 2048 || CONTROL_OR_SPACE_RE.test(trimmed)) {
@@ -57,7 +65,37 @@ export function isSafeOpenLibraryItemUrl(value: unknown): value is string {
   if (parsed.username !== "" || parsed.password !== "") return false;
   if (parsed.port !== "" && parsed.port !== "443") return false;
   const host = parsed.hostname.toLowerCase().replace(/\.$/, "");
-  return ALLOWED_ITEM_HOSTS.has(host);
+  return allowedHosts.has(host);
+}
+
+export function isSafeOpenLibraryItemUrl(value: unknown): value is string {
+  return isSafeHttpsUrlOnHosts(value, ALLOWED_ITEM_HOSTS);
+}
+
+export function isSafePreviewUrl(value: unknown): value is string {
+  return isSafeHttpsUrlOnHosts(value, ALLOWED_PREVIEW_HOSTS);
+}
+
+function normalizeTextForOpeningLineDedup(value: string): string {
+  return value
+    .trim()
+    .replace(/^["'“”‘’]+|["'“”‘’]+$/g, "")
+    .replace(/\s+/g, " ")
+    .toLowerCase();
+}
+
+export function shouldShowOpeningLine(
+  openingSentence: string | null | undefined,
+  synopsis: string | null | undefined,
+): boolean {
+  const opening = (openingSentence ?? "").trim();
+  if (!opening) return false;
+  const syn = (synopsis ?? "").trim();
+  if (!syn) return true;
+  return (
+    normalizeTextForOpeningLineDedup(opening) !==
+    normalizeTextForOpeningLineDedup(syn)
+  );
 }
 
 export function getOpenLibraryAvailabilityBadge(

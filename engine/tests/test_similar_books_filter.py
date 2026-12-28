@@ -313,7 +313,7 @@ def test_similar_filter_rejects_both_params_with_400_and_handles_uncached_anchor
     with TestClient(main.app) as client:
         headers = authenticated_headers()
         bad = client.get(
-            f"/api/recommendations?status=recommended&similar_to_read={read_id}&similar_to_candidate={cand_id}",
+            f"/api/recommendations?status=recommended&similar_to_read={read_id}&similar_to_list=1",
             headers=headers,
         )
         assert bad.status_code == 400
@@ -852,3 +852,145 @@ def test_local_centroid_averages_evidence_and_fit_cannot_create_a_match():
     assert adjusted[1] > adjusted[0]
     np.testing.assert_allclose(adjusted, raw * [0.6, 1.4, 0.92, 1.4, 1.0])
     assert candidates[0]["score"] == 1
+
+
+def test_local_similarities_contrastive_negative_seeds_lower_scores_and_clamp_non_negative():
+    from afterword_engine.similar_books import local_similarities
+
+    pos_seeds = [
+        {"title": "Polar Expedition", "catalog_subjects": ["Antarctica", "Survival"]},
+        {"title": "Ice Ship", "catalog_subjects": ["Antarctica", "Maritime"]},
+    ]
+    neg_seeds = [
+        {"title": "Space Opera Romance", "catalog_subjects": ["Romance", "Space"]},
+    ]
+    candidates = [
+        {"title": "Antarctica Survival", "genres": ["Antarctica", "Survival"]},
+        {"title": "Antarctica Romance", "genres": ["Antarctica", "Romance", "Space"]},
+        {"title": "Space Opera Romance", "genres": ["Romance", "Space"]},
+        {"title": "Gardening Basics", "genres": ["Gardening"]},
+    ]
+    base_scores = local_similarities(pos_seeds, candidates, None)
+    contrast_scores = local_similarities(
+        pos_seeds,
+        candidates,
+        None,
+        negative_seeds=neg_seeds,
+    )
+    assert np.all(np.isfinite(contrast_scores))
+    assert np.all(contrast_scores >= 0.0)
+    assert contrast_scores[0] == base_scores[0]
+    assert contrast_scores[0] > contrast_scores[1]
+    assert contrast_scores[1] < base_scores[1]
+    assert contrast_scores[2] == 0.0
+    assert contrast_scores[3] == 0.0
+
+
+def test_multi_seed_and_contrastive_embeddings_rank_and_exclude_all_anchors():
+    initialize(seed_demo=False)
+    with transaction() as con:
+        _set_embedding_target(con, backend="openai", model="text-embedding-3-small")
+        source_id = _insert_source(con, "Blend Feed", "https://example.com/blend.xml")
+        pos_read_id = _insert_read(con, title="Ocean Mystery", author="Author One")
+        pos_cand_id = _insert_candidate(
+            con,
+            title="Coastal Sleuth",
+            author="Author Two",
+            source_id=source_id,
+            score=70.0,
+        )
+        neg_read_id = _insert_read(con, title="Grimdark War", author="Author Three")
+        neg_cand_id = _insert_candidate(
+            con,
+            title="Dark Battlefield",
+            author="Author Four",
+            source_id=source_id,
+            score=75.0,
+        )
+        ideal_cand_id = _insert_candidate(
+            con,
+            title="Harbor Detective",
+            author="Author Five",
+            source_id=source_id,
+            score=60.0,
+        )
+        dark_cand_id = _insert_candidate(
+            con,
+            title="Ocean Battlefield",
+            author="Author Six",
+            source_id=source_id,
+            score=95.0,
+        )
+        # Positive anchors point along +x; negative anchors point along +y.
+        _insert_embedding(con, entity_type="read", entity_id=pos_read_id, vector=[1.0, 0.0, 0.0], backend="openai", model="text-embedding-3-small")
+        _insert_embedding(con, entity_type="candidate", entity_id=pos_cand_id, vector=[0.9, 0.0, 0.4359], backend="openai", model="text-embedding-3-small")
+        _insert_embedding(con, entity_type="read", entity_id=neg_read_id, vector=[0.0, 1.0, 0.0], backend="openai", model="text-embedding-3-small")
+        _insert_embedding(con, entity_type="candidate", entity_id=neg_cand_id, vector=[0.0, 1.0, 0.0], backend="openai", model="text-embedding-3-small")
+        # Harbor Detective is aligned with positive centroid and orthogonal to negative.
+        _insert_embedding(con, entity_type="candidate", entity_id=ideal_cand_id, vector=[0.95, 0.0, 0.312], backend="openai", model="text-embedding-3-small")
+        # Ocean Battlefield shares positive axis but also heavily matches negative axis.
+        _insert_embedding(con, entity_type="candidate", entity_id=dark_cand_id, vector=[0.7, 0.714, 0.0], backend="openai", model="text-embedding-3-small")
+
+    with TestClient(main.app) as client:
+        headers = authenticated_headers()
+        resp = client.get(
+            f"/api/recommendations?status=recommended"
+            f"&similar_to_read={pos_read_id}&similar_to_candidate={pos_cand_id}"
+            f"&not_similar_to_read={neg_read_id}&not_similar_to_candidate={neg_cand_id}",
+            headers=headers,
+        )
+        assert resp.status_code == 200
+        items = resp.json()
+        returned_ids = [item["id"] for item in items]
+        assert pos_cand_id not in returned_ids
+        assert neg_cand_id not in returned_ids
+        assert returned_ids == [ideal_cand_id, dark_cand_id]
+        anchor = json.loads(resp.headers["X-Bookward-Similar-Anchor"])
+        assert anchor["entity_type"] == "blend"
+        assert anchor["cache_status"] == "cached"
+        assert len(anchor["positive_anchors"]) == 2
+        assert len(anchor["negative_anchors"]) == 2
+
+        token_resp = client.post(
+            "/api/tokens",
+            json={"name": "blend-test"},
+            headers=headers,
+        )
+        assert token_resp.status_code in (200, 201)
+        api_token = token_resp.json()["token"]
+        v1_resp = client.get(
+            f"/api/v1/recommendations?status=recommended"
+            f"&similar_to_read={pos_read_id}&similar_to_candidate={pos_cand_id}"
+            f"&not_similar_to_read={neg_read_id}",
+            headers={"Authorization": f"Bearer {api_token}"},
+        )
+        assert v1_resp.status_code == 200
+        assert [item["id"] for item in v1_resp.json()] == [ideal_cand_id, dark_cand_id, neg_cand_id]
+
+
+def test_multi_seed_similarity_validation_errors():
+    initialize(seed_demo=False)
+    with TestClient(main.app) as client:
+        headers = authenticated_headers()
+        invalid_queries = [
+            # Negative without positive
+            "/api/recommendations?status=recommended&not_similar_to_read=1",
+            "/api/recommendations?status=recommended&not_similar_to_candidate=2",
+            # > 3 positive seeds
+            "/api/recommendations?status=recommended&similar_to_read=1&similar_to_read=2&similar_to_candidate=3&similar_to_candidate=4",
+            # > 2 negative seeds
+            "/api/recommendations?status=recommended&similar_to_read=1&not_similar_to_read=2&not_similar_to_read=3&not_similar_to_candidate=4",
+            # Overlap between positive and negative
+            "/api/recommendations?status=recommended&similar_to_read=1&not_similar_to_read=1",
+            "/api/recommendations?status=recommended&similar_to_candidate=5&not_similar_to_candidate=5",
+            # Mixing similar_to_list with book seeds
+            "/api/recommendations?status=recommended&similar_to_list=1&similar_to_read=2",
+            "/api/recommendations?status=recommended&similar_to_list=1&not_similar_to_candidate=3",
+            # Mutually exclusive with semantic search and contrast sort
+            "/api/recommendations?status=recommended&search=ocean&search_mode=semantic&similar_to_read=1&similar_to_candidate=2",
+            "/api/recommendations?status=recommended&sort=contrast&similar_to_read=1&not_similar_to_candidate=2",
+        ]
+        for query in invalid_queries:
+            resp = client.get(query, headers=headers)
+            assert resp.status_code == 400, f"Expected 400 for {query}, got {resp.status_code}"
+

@@ -307,6 +307,7 @@
   import ExternalLookupControl from "./ExternalLookupControl.svelte";
   import BookLoanControls from "./BookLoanControls.svelte";
   import BookAwardControls from "./BookAwardControls.svelte";
+  import BookCompanionLinksControl from "./BookCompanionLinksControl.svelte";
   import BookComponentsControl from "./BookComponentsControl.svelte";
   import BookCoverPicker from "./BookCoverPicker.svelte";
   import StarRatingBadge from "#lib/components/StarRatingBadge.svelte";
@@ -467,6 +468,7 @@
     readingChallenges = [],
     challengeShortlistBooks = [],
     onReadingChallengesUpdated = undefined,
+    onSearchChallengePrompt = undefined,
     onOptimisticMuteSeries,
     externalLinkTemplates = [],
     onManageExternalLinks,
@@ -548,6 +550,10 @@
       challenges: ReadingChallenge[];
       shortlistBooks?: ChallengeShortlistOption[];
     }) => void;
+    onSearchChallengePrompt?: (
+      targetView: "saved" | "discover",
+      promptTitle: string,
+    ) => void;
     profileId?: string | null;
     activeView?: string;
     setPending?: SetPendingFn;
@@ -7196,6 +7202,7 @@
           {profileId}
           {activeView}
           onChallengesUpdated={onReadingChallengesUpdated}
+          onSearchPrompt={onSearchChallengePrompt}
           onSuccess={announceActionSuccess}
           onError={announceActionError}
         />
@@ -10616,6 +10623,17 @@
               onRelationshipsChanged={refreshHistoryBookRelationships}
               onNavigateToBook={(book) => leaveReadDetails(() => handleNavigateToLinkedBook(book))}
             />
+            <BookCompanionLinksControl
+              itemId={item.id}
+              scope="history"
+              bookTitle={item.title}
+              links={item.companion_links ?? []}
+              {profileHeaders}
+              onLinksChange={(nextLinks) =>
+                markCachedReadingHistoryMetadata(cacheKey, item.id, {
+                  companion_links: nextLinks,
+                })}
+            />
             <div class="flex flex-wrap items-center gap-2">
               <button
                 type="button"
@@ -11880,6 +11898,7 @@
           {profileId}
           {activeView}
           onChallengesUpdated={onReadingChallengesUpdated}
+          onSearchPrompt={onSearchChallengePrompt}
           onSuccess={announceActionSuccess}
           onError={announceActionError}
         />

@@ -8,9 +8,12 @@ import stat
 from pathlib import Path
 from cryptography.fernet import Fernet, InvalidToken
 from .file_permissions import chmod_private_file
-from .registry_keys import read_valid_fernet_key
+from .google_books_access import INSTALL_KEY_META
+from .registry_keys import auth_registry_key_path, read_valid_fernet_key
 from .secrets import (
+    auth_registry_key,
     configured_secret_key,
+    fallback_auth_registry_keys,
     fallback_profile_keys,
     installation_key,
     installation_key_path,
@@ -48,6 +51,7 @@ def resolve_snapshot_key_sidecar(
     backup_path: Path,
     *,
     error_cls: type[Exception] = SnapshotSecretError,
+    require_when_unconfigured: bool = True,
 ) -> Path | None:
     """Validate and return a snapshot's .secret.key sidecar when present."""
     sidecar = _key_sidecar_for_snapshot(backup_path)
@@ -55,7 +59,7 @@ def resolve_snapshot_key_sidecar(
         raise error_cls(
             "This backup has no generated encryption key. Restore it with the original data volume or configured key."
         )
-    if sidecar.is_file():
+    if sidecar.is_file() or sidecar.exists():
         try:
             target_stat = os.lstat(sidecar)
             if stat.S_ISLNK(target_stat.st_mode) or not stat.S_ISREG(target_stat.st_mode):
@@ -84,7 +88,7 @@ def resolve_snapshot_key_sidecar(
             include_error_in_warning=False,
         )
         return sidecar
-    if configured_secret_key() is not None:
+    if not require_when_unconfigured or configured_secret_key() is not None:
         return None
     raise error_cls(
         "This backup has no generated encryption key. Restore it with the original data volume or configured key."
@@ -310,6 +314,82 @@ def reseal_staged_database(
         force_reseal_all=source_key_sidecar is not None,
         allow_unreadable=allow_unreadable,
     )
+
+
+def reseal_staged_auth_database(
+    con: sqlite3.Connection,
+    source_key_sidecar: Path | None,
+    *,
+    error_cls: type[Exception] = SnapshotSecretError,
+) -> dict[str, bool]:
+    """Re-seal staged auth_meta.google_books_api_key under the active registry key."""
+    has_meta = con.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='auth_meta'"
+    ).fetchone()
+    if has_meta is None:
+        return {"resealed_install_key": False, "unreadable_install_key": False}
+    row = con.execute(
+        "SELECT value FROM auth_meta WHERE key=?",
+        (INSTALL_KEY_META,),
+    ).fetchone()
+    sealed = str(row[0]).strip() if row and row[0] is not None else ""
+    if not sealed:
+        return {"resealed_install_key": False, "unreadable_install_key": False}
+
+    target_key = auth_registry_key()
+    target_cipher = Fernet(target_key)
+    token = sealed.encode("utf-8")
+    try:
+        target_cipher.decrypt(token).decode("utf-8")
+        return {"resealed_install_key": False, "unreadable_install_key": False}
+    except (InvalidToken, UnicodeDecodeError):
+        pass
+
+    candidate_keys: list[bytes] = []
+    if source_key_sidecar is not None:
+        try:
+            if source_key_sidecar.is_symlink() or not source_key_sidecar.is_file():
+                raise error_cls("This backup's generated encryption key is invalid.")
+            sidecar_key = source_key_sidecar.read_bytes().strip()
+            Fernet(sidecar_key)
+        except error_cls:
+            raise
+        except (OSError, ValueError) as exc:
+            raise error_cls("This backup's generated encryption key is invalid.") from exc
+        if sidecar_key != target_key:
+            candidate_keys.append(sidecar_key)
+
+    generated_disk_key = read_valid_fernet_key(auth_registry_key_path())
+    if (
+        generated_disk_key is not None
+        and generated_disk_key != target_key
+        and generated_disk_key not in candidate_keys
+    ):
+        candidate_keys.append(generated_disk_key)
+
+    for fallback_key in fallback_auth_registry_keys():
+        if fallback_key != target_key and fallback_key not in candidate_keys:
+            candidate_keys.append(fallback_key)
+
+    plaintext: bytes | None = None
+    for candidate_key in candidate_keys:
+        try:
+            decrypted = Fernet(candidate_key).decrypt(token)
+            decrypted.decode("utf-8")
+            plaintext = decrypted
+            break
+        except (InvalidToken, UnicodeDecodeError):
+            continue
+
+    if plaintext is None:
+        return {"resealed_install_key": False, "unreadable_install_key": True}
+
+    resealed = target_cipher.encrypt(plaintext).decode("utf-8")
+    con.execute(
+        "UPDATE auth_meta SET value=? WHERE key=?",
+        (resealed, INSTALL_KEY_META),
+    )
+    return {"resealed_install_key": True, "unreadable_install_key": False}
 
 
 def _connect_migration_db(target_path: Path) -> sqlite3.Connection:

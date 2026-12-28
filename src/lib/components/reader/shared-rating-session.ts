@@ -21,6 +21,10 @@ import type { BookLoan } from "#lib/book-loans.js";
 import type { CopyCondition, InventoryStatus } from "#lib/shelf-acquisition.js";
 import { normalizeBookAwards, type BookAward } from "#lib/book-awards.js";
 import {
+  normalizeBookCompanionLinks,
+  type BookCompanionLink,
+} from "#lib/book-companion-links.js";
+import {
   normalizeBookComponents,
   type BookComponent,
 } from "#lib/book-components.js";
@@ -389,6 +393,7 @@ export function markCachedReadingHistoryMetadata(
     copies?: BookCopy[];
     copy_count?: number;
     components?: BookComponent[];
+    companion_links?: BookCompanionLink[];
     content_warnings?: string | null;
     cover_url?: string | null;
   },
@@ -517,6 +522,11 @@ export function markCachedReadingHistoryMetadata(
         ? normalizeBookComponents(patch.components)
         : normalizeBookComponents(item.components);
     const componentsUnchanged = patch.components === undefined;
+    const nextCompanionLinks =
+      patch.companion_links !== undefined
+        ? normalizeBookCompanionLinks(patch.companion_links)
+        : normalizeBookCompanionLinks(item.companion_links);
+    const companionLinksUnchanged = patch.companion_links === undefined;
     if (
       Boolean(item.owned) === nextOwned &&
       (item.book_format ?? null) === nextFormat &&
@@ -541,6 +551,7 @@ export function markCachedReadingHistoryMetadata(
       awardsUnchanged &&
       copiesUnchanged &&
       componentsUnchanged &&
+      companionLinksUnchanged &&
       (item.content_warnings ?? null) === nextContentWarnings &&
       (item.cover_url ?? null) === nextCoverUrl
     ) {
@@ -575,6 +586,7 @@ export function markCachedReadingHistoryMetadata(
       copies: nextCopies,
       copy_count: nextCopyCount,
       components: nextComponents,
+      companion_links: nextCompanionLinks,
       content_warnings: nextContentWarnings,
       cover_url: nextCoverUrl,
     };

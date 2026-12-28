@@ -1380,3 +1380,192 @@ def test_bingo_squares_preserve_shortlist_promotion_and_undo(client: TestClient)
     assert ch_after_promo["prompts"][0]["completed"] is True
 
 
+def test_shortlist_recommendations_challenge_filter_and_prompt_enrichment(
+    client: TestClient,
+) -> None:
+    headers = authenticated_headers()
+    cand_multi = _insert_candidate("The Glass Archipelago", "Nadia Vance", status="saved")
+    cand_archived_only = _insert_candidate("The Salt Observatory", "Maren Lind", status="saved")
+    cand_unassigned = _insert_candidate("The Amber Almanac", "Toby Chen", status="saved")
+    with transaction() as con:
+        cur = con.execute(
+            "INSERT INTO sources(name, url, enabled) VALUES(?, ?, 1)",
+            ("Challenge Test Source", "https://example.com/challenge-test.xml"),
+        )
+        src_id = int(cur.lastrowid or 0)
+        con.execute(
+            "UPDATE candidates SET source_id = ?, score = 90.0, "
+            "genres = '[\"Fantasy\"]', "
+            "description = 'A memorable speculative novel with rich atmosphere.', "
+            "page_count = 272, "
+            "source_url = 'https://example.com/book', "
+            "explanation = '[\"Great fit\"]' "
+            "WHERE id IN (?, ?, ?)",
+            (src_id, cand_multi, cand_archived_only, cand_unassigned),
+        )
+
+    active_a = client.post(
+        "/api/challenges",
+        headers=headers,
+        json={
+            "title": "2026 Bingo",
+            "year": "2026",
+            "prompts": ["Labyrinth setting", "Translated fiction"],
+        },
+    ).json()["challenge"]
+    active_b = client.post(
+        "/api/challenges",
+        headers=headers,
+        json={
+            "title": "Summer List",
+            "year": "2026",
+            "prompts": ["Under 300 pages"],
+        },
+    ).json()["challenge"]
+    archived_c = client.post(
+        "/api/challenges",
+        headers=headers,
+        json={
+            "title": "2024 Archive",
+            "year": "2024",
+            "prompts": ["Desert planet"],
+        },
+    ).json()["challenge"]
+
+    # Assign cand_multi to prompts in both active_a and active_b
+    for ch, prompt in (
+        (active_a, active_a["prompts"][0]),
+        (active_b, active_b["prompts"][0]),
+    ):
+        resp = client.patch(
+            f"/api/challenges/{ch['id']}/prompts/{prompt['id']}",
+            headers=headers,
+            json={"candidate_id": cand_multi},
+        )
+        assert resp.status_code == 200, resp.text
+
+    # Assign cand_archived_only to archived_c and then archive archived_c
+    resp = client.patch(
+        f"/api/challenges/{archived_c['id']}/prompts/{archived_c['prompts'][0]['id']}",
+        headers=headers,
+        json={"candidate_id": cand_archived_only},
+    )
+    assert resp.status_code == 200, resp.text
+    arch_resp = client.patch(
+        f"/api/challenges/{archived_c['id']}",
+        headers=headers,
+        json={"archived": True},
+    )
+    assert arch_resp.status_code == 200, arch_resp.text
+
+    # Unfiltered shortlist enriches active prompts only and excludes archived challenges
+    all_saved = client.get("/api/recommendations?status=saved", headers=headers)
+    assert all_saved.status_code == 200, all_saved.text
+    by_id = {int(item["id"]): item for item in all_saved.json()}
+    assert by_id[cand_multi]["challenge_prompts"] == [
+        {
+            "challenge_id": active_a["id"],
+            "challenge_title": "2026 Bingo",
+            "prompt_id": active_a["prompts"][0]["id"],
+            "prompt_title": "Labyrinth setting",
+        },
+        {
+            "challenge_id": active_b["id"],
+            "challenge_title": "Summer List",
+            "prompt_id": active_b["prompts"][0]["id"],
+            "prompt_title": "Under 300 pages",
+        },
+    ]
+    assert by_id[cand_archived_only]["challenge_prompts"] == []
+    assert by_id[cand_unassigned]["challenge_prompts"] == []
+
+    # challenge=any returns only books assigned to active challenges
+    any_res = client.get("/api/recommendations?status=saved&challenge=any", headers=headers)
+    assert any_res.status_code == 200
+    assert [int(item["id"]) for item in any_res.json()] == [cand_multi]
+
+    # challenge=none returns unassigned books plus books only in archived challenges
+    none_res = client.get("/api/recommendations?status=saved&challenge=none", headers=headers)
+    assert none_res.status_code == 200
+    assert {int(item["id"]) for item in none_res.json()} == {
+        cand_archived_only,
+        cand_unassigned,
+    }
+
+    # challenge=<active_id> matches only books in that active challenge
+    specific_res = client.get(
+        f"/api/recommendations?status=saved&challenge={active_b['id']}",
+        headers=headers,
+    )
+    assert specific_res.status_code == 200
+    assert [int(item["id"]) for item in specific_res.json()] == [cand_multi]
+
+    # challenge=<archived_id> matches nothing because archived challenges are excluded
+    archived_res = client.get(
+        f"/api/recommendations?status=saved&challenge={archived_c['id']}",
+        headers=headers,
+    )
+    assert archived_res.status_code == 200
+    assert archived_res.json() == []
+
+    # Invalid challenge query param returns 400
+    bad_res = client.get(
+        "/api/recommendations?status=saved&challenge=not-valid",
+        headers=headers,
+    )
+    assert bad_res.status_code == 400
+
+    # Saved Shortlist filter preset persists challenge_filter and forwards it to Atom feed kwargs
+    from afterword_engine.atom_feed import saved_view_query_kwargs
+    from afterword_engine.database import validate_saved_filter_preset
+
+    preset = validate_saved_filter_preset(
+        {
+            "id": "bingo-shortlist",
+            "name": "2026 Bingo Shortlist",
+            "view": "saved",
+            "filters": {"challenge_filter": str(active_a["id"])},
+        }
+    )
+    assert preset["filters"]["challenge_filter"] == str(active_a["id"])
+    preset_kwargs = saved_view_query_kwargs(preset, limit=25)[0]
+    assert preset_kwargs["challenge"] == str(active_a["id"])
+
+    empty_preset = validate_saved_filter_preset(
+        {
+            "id": "plain-shortlist",
+            "name": "All Shortlist",
+            "view": "saved",
+            "filters": {"challenge_filter": ""},
+        }
+    )
+    assert "challenge_filter" not in empty_preset["filters"]
+    empty_kwargs = saved_view_query_kwargs(empty_preset, limit=25)[0]
+    assert "challenge" not in empty_kwargs
+
+    # The filter survives the settings API round trip and narrows the Atom feed
+    saved = client.post(
+        "/api/settings/filter-presets",
+        headers=headers,
+        json={
+            "operation": "add",
+            "name": "Bingo Feed",
+            "view": "saved",
+            "filters": {"challenge_filter": str(active_a["id"])},
+        },
+    )
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["preset"]["filters"]["challenge_filter"] == str(active_a["id"])
+    preset_id = saved.json()["preset"]["id"]
+
+    token = client.post(
+        "/api/settings/feed-tokens", headers=headers, json={"name": "Reader"}
+    ).json()["token"]
+    feed = client.get(f"/feeds/{token}/views/{preset_id}.atom")
+    assert feed.status_code == 200, feed.text
+    assert "The Glass Archipelago" in feed.text
+    assert "The Amber Almanac" not in feed.text
+    assert "The Salt Observatory" not in feed.text
+
+
+

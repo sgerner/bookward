@@ -1,10 +1,14 @@
 import { describe, expect, it } from "vitest";
 import {
   findMemberInList,
+  formatSmartListRuleChips,
+  isSmartList,
   normalizeCustomListDetail,
   normalizeCustomLists,
+  normalizeSmartListRules,
   parseListPositionInput,
   parsePositiveRouteId,
+  parseTagInput,
 } from "./custom-lists";
 
 describe("custom-lists helpers", () => {
@@ -134,5 +138,54 @@ describe("custom-lists helpers", () => {
     expect(detail?.items[0].rating).toBe(5);
     expect(detail?.items[1].book_type).toBe("candidate");
     expect(detail?.items[1].status).toBe("saved");
+    expect(detail?.list_kind).toBe("manual");
+    expect(detail?.rules).toBeNull();
+  });
+
+  it("normalizes smart lists, parses tags, and formats rule summary chips", () => {
+    expect(parseTagInput(" sci-fi , Essays, SCI-FI, , autumn  reads ")).toEqual([
+      "sci-fi",
+      "Essays",
+      "autumn reads",
+    ]);
+
+    const rules = normalizeSmartListRules({
+      scope: "shortlist",
+      book_format: "ebook",
+      owned: true,
+      include_tags: ["sci-fi", "essays"],
+      exclude_tags: ["dnf"],
+      min_rating: 4,
+      year_min: 2010,
+      year_max: 2025,
+      sort: "score_high",
+    });
+
+    expect(formatSmartListRuleChips(rules)).toEqual([
+      "Scope: Shortlist",
+      "Format: Ebook",
+      "Owned only",
+      "Tags: sci-fi, essays",
+      "Exclude: dnf",
+      "Rating: 4.0+",
+      "Years: 2010–2025",
+      "Sort: Highest score",
+    ]);
+
+    const summaries = normalizeCustomLists([
+      {
+        id: 5,
+        name: "Unread Owned Ebooks",
+        description: "Owned ebooks on shortlist",
+        list_kind: "smart",
+        rules,
+        item_count: 14,
+        members: [],
+      },
+    ]);
+    expect(summaries).toHaveLength(1);
+    expect(isSmartList(summaries[0])).toBe(true);
+    expect(summaries[0].item_count).toBe(14);
+    expect(summaries[0].rules?.scope).toBe("shortlist");
   });
 });

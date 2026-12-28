@@ -63,6 +63,8 @@ from .covers import (
     _clean_metadata_text,
     _field_provenance,
     _isbn_identifier_evidence,
+    google_books_preview_url,
+    validate_preview_url,
     _isbn_provenance_values,
     _openlibrary_publication_date,
     _openlibrary_request,
@@ -619,6 +621,7 @@ def _provider_match(
     description_kind: str = "",
     description_source_field: str = "",
     opening_sentence: str = "",
+    preview_url: str = "",
     release_date: str = "",
     release_date_kind: str = "",
     release_date_source_field: str = "",
@@ -648,6 +651,8 @@ def _provider_match(
     if title_match >= 0.98 and author_match >= 0.98:
         confidence = 1.0
     cleaned_description = _clean_metadata_text(description, 4000)
+    cleaned_opening_sentence = _clean_metadata_text(opening_sentence, 1500)
+    validated_preview_url = validate_preview_url(preview_url)
     normalized_genres = _catalog_genres(genres, limit=METADATA_GENRE_LIMIT)
     normalized_series_tags = list(
         dict.fromkeys(str(tag).strip() for tag in (series_tags or []) if str(tag).strip())
@@ -714,7 +719,9 @@ def _provider_match(
         "description": cleaned_description,
         "description_kind": description_kind,
         "description_source_field": description_source_field,
-        "description_opening_sentence": _clean_metadata_text(opening_sentence, 1500),
+        "description_opening_sentence": cleaned_opening_sentence,
+        "opening_sentence": cleaned_opening_sentence,
+        "preview_url": validated_preview_url,
         "description_provider": provider if cleaned_description else "",
         "description_provider_id": provider_id if cleaned_description else "",
         "description_content_quality_heuristic": description_content_quality_heuristic,
@@ -1167,6 +1174,7 @@ async def _google_books_match(
         _parsed_release_date, release_date_kind = _publication_date(raw_release_date)
         release_date = raw_release_date if release_date_kind else ""
         page_count = parse_page_count(info.get("pageCount"))
+        preview_url = google_books_preview_url(item)
         source_payload: dict[str, Any] = {
             "id": provider_id,
             "title": _clean_metadata_text(info.get("title"), 500),
@@ -1180,6 +1188,8 @@ async def _google_books_match(
         }
         if page_count is not None:
             source_payload["page_count"] = page_count
+        if preview_url:
+            source_payload["preview_url"] = preview_url
         match = _provider_match(
             provider="google_books",
             provider_id=provider_id,
@@ -1193,6 +1203,7 @@ async def _google_books_match(
             description=description,
             description_kind="synopsis" if description else "",
             description_source_field="description" if description else "",
+            preview_url=preview_url,
             release_date=release_date,
             release_date_kind=release_date_kind or "",
             release_date_source_field="publishedDate" if release_date else "",
@@ -1987,6 +1998,32 @@ async def resolve_catalog_match(
         )
         resolved_ddc = normalize_ddc(ddc_record.get("ddc")) if ddc_record else None
         resolved_lcc = normalize_lcc(lcc_record.get("lcc")) if lcc_record else None
+        opening_candidates = (
+            [description_record, *(record for record in metadata_records if record is not description_record)]
+            if description_record
+            else list(metadata_records)
+        )
+        resolved_opening_sentence = next(
+            (
+                cleaned
+                for record in opening_candidates
+                if (
+                    cleaned := _clean_metadata_text(
+                        record.get("opening_sentence") or record.get("description_opening_sentence"),
+                        1500,
+                    )
+                )
+            ),
+            "",
+        )
+        resolved_preview_url = next(
+            (
+                validated
+                for record in metadata_records
+                if (validated := validate_preview_url(record.get("preview_url")))
+            ),
+            "",
+        )
 
         result = dict(identity_record)
         result.pop("_page_candidates", None)
@@ -2005,7 +2042,13 @@ async def resolve_catalog_match(
             "description": description,
             "description_kind": description_record.get("description_kind", "") if description_record else "",
             "description_source_field": description_record.get("description_source_field", "") if description_record else "",
-            "description_opening_sentence": description_record.get("description_opening_sentence", "") if description_record else "",
+            "description_opening_sentence": (
+                description_record.get("description_opening_sentence", "")
+                if description_record
+                else resolved_opening_sentence
+            ),
+            "opening_sentence": resolved_opening_sentence,
+            "preview_url": resolved_preview_url,
             "description_provider": description_record.get("provider", "") if description_record else "",
             "description_provider_id": description_record.get("provider_id", "") if description_record else "",
             "description_content_quality_heuristic": description_record.get("description_content_quality_heuristic", 0.0) if description_record else 0.0,
@@ -2015,7 +2058,7 @@ async def resolve_catalog_match(
                 "text": description,
                 "kind": description_record.get("description_kind", ""),
                 "source_field": description_record.get("description_source_field", ""),
-                "opening_sentence": description_record.get("description_opening_sentence", ""),
+                "opening_sentence": description_record.get("description_opening_sentence", "") or resolved_opening_sentence,
                 "content_quality_heuristic": description_record.get("description_content_quality_heuristic", 0.0),
                 "content_quality_note": "Heuristic from field type and normalized character length; not a calibrated probability.",
             } if description_record else {},
@@ -3520,6 +3563,30 @@ def _plan_store_result(con, candidate: dict[str, Any], result: dict[str, Any]) -
         store_description = bool(description and (not existing_description or can_upgrade_opening_sentence))
         next_description = description if store_description else existing_description
 
+    existing_opening_sentence = _clean_metadata_text(
+        prior_quality["opening_sentence"]
+        if prior_quality and "opening_sentence" in prior_quality.keys()
+        else "",
+        1500,
+    )
+    incoming_opening_sentence = _clean_metadata_text(
+        result.get("opening_sentence")
+        or result.get("description_opening_sentence")
+        or description_candidate.get("opening_sentence"),
+        1500,
+    )
+    if can_upgrade_opening_sentence and not incoming_opening_sentence:
+        incoming_opening_sentence = existing_description
+    next_opening_sentence = incoming_opening_sentence or existing_opening_sentence
+
+    existing_preview_url = validate_preview_url(
+        prior_quality["preview_url"]
+        if prior_quality and "preview_url" in prior_quality.keys()
+        else ""
+    )
+    incoming_preview_url = validate_preview_url(result.get("preview_url"))
+    next_preview_url = incoming_preview_url or existing_preview_url
+
     cover_url = str(result.get("cover_url") or "")
     if is_user_cover:
         store_cover = False
@@ -3657,6 +3724,8 @@ def _plan_store_result(con, candidate: dict[str, Any], result: dict[str, Any]) -
         "description": description,
         "store_description": store_description,
         "next_description": next_description,
+        "next_opening_sentence": next_opening_sentence,
+        "next_preview_url": next_preview_url,
         "store_cover": store_cover,
         "next_cover": next_cover,
         "store_release_date": store_release_date,
@@ -3950,13 +4019,22 @@ def _store_result(
             candidate_id,quality_status,quality_score,flags_json,provider,provider_id,
             work_id,openlibrary_work_id,isbn13,isbn10,isbn_verified,title_match,author_match,
             audit_version,metadata_provider,metadata_provider_id,metadata_retry_status,
-            metadata_checked_at,metadata_version,catalog_rating,ddc,lcc,audited_at,updated_at
-        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP)
+            metadata_checked_at,metadata_version,catalog_rating,ddc,lcc,
+            opening_sentence,preview_url,audited_at,updated_at
+        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP)
         ON CONFLICT(candidate_id) DO UPDATE SET
             quality_status=excluded.quality_status,
             catalog_rating=excluded.catalog_rating,
             ddc=COALESCE(excluded.ddc, candidate_quality.ddc),
             lcc=COALESCE(excluded.lcc, candidate_quality.lcc),
+            opening_sentence=CASE
+                WHEN excluded.opening_sentence!='' THEN excluded.opening_sentence
+                ELSE candidate_quality.opening_sentence
+            END,
+            preview_url=CASE
+                WHEN excluded.preview_url!='' THEN excluded.preview_url
+                ELSE candidate_quality.preview_url
+            END,
             quality_score=excluded.quality_score,
             flags_json=excluded.flags_json,
             provider=excluded.provider,
@@ -4030,6 +4108,8 @@ def _store_result(
             plan["catalog_rating"],
             normalize_ddc(result.get("ddc")),
             normalize_lcc(result.get("lcc")),
+            plan["next_opening_sentence"],
+            plan["next_preview_url"],
             audited_at,
             is_transient_outage,
             is_transient_outage,
