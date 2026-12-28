@@ -13,6 +13,7 @@ from .embeddings import (
     resolve_embedding_target_spec,
 )
 from .jobs import fenced_write_transaction
+from .source_fetch_state import mark_scores_stale
 
 SCORE_INPUT_REVISION_KEY = "score_input_revision"
 
@@ -31,7 +32,8 @@ def score_input_revision(con) -> int:
 
 
 def _advance_score_input_revision(con) -> None:
-    """Invalidate an in-flight score pass, even when its queued job is reused."""
+    """Retire published and in-flight scores even when the queued job is reused."""
+    mark_scores_stale(con)
     con.execute(
         "INSERT INTO settings(key,value,secret) VALUES(?, '1', 0) "
         "ON CONFLICT(key) DO UPDATE SET "

@@ -503,6 +503,106 @@ def test_deduplicated_rescore_schedulers_advance_input_revision(database):
     assert first_revision < second_revision < eager_revision
 
 
+@pytest.mark.parametrize("edit", ["rating", "exclude", "completion", "delete", "mark_read", "save"])
+def test_rescore_queue_failure_rolls_back_reader_edit(database, edit, monkeypatch):
+    import sqlite3
+
+    from afterword_engine import main, source_fetch_state
+    from afterword_engine.rebuild_scheduling import score_input_revision
+
+    rated, _, _, book = _create_production_shape(database)
+    with transaction() as con:
+        con.execute("UPDATE candidates SET status='recommended' WHERE id=?", (book,))
+        con.execute("DELETE FROM jobs")
+        source_fetch_state.mark_scores_fresh(con)
+        before = score_input_revision(con)
+        con.execute(
+            "CREATE TRIGGER refuse_rescore BEFORE INSERT ON jobs WHEN NEW.kind='score' BEGIN "
+            "SELECT RAISE(ABORT,'queue failure'); END"
+        )
+    clears = []
+    monkeypatch.setattr(main, "clear_llm_rerank_cache", clears.append)
+    with pytest.raises(sqlite3.IntegrityError, match="queue failure"):
+        if edit == "rating":
+            main.update_reading_history_rating(rated, main.ReadingHistoryRatingIn(rating=2))
+        elif edit == "exclude":
+            main.bulk_edit_reading_history(
+                main.BulkReadingHistoryEditIn(ids=[rated], exclude_from_recommendations=True)
+            )
+        elif edit == "completion":
+            main.create_reading_history_completion(
+                rated, main.ReadCompletionCreateIn(read_at="2025-01-01", rating=3)
+            )
+        elif edit == "delete":
+            main.delete_reading_history_entry(rated)
+        elif edit == "mark_read":
+            main.mark_recommendation_read(book, main.MarkReadIn(rating=4))
+        else:
+            main._apply_feedback(book, main.FeedbackIn(action="save"))
+
+    with connect() as con:
+        assert score_input_revision(con) == before
+        assert con.execute("SELECT COUNT(*) FROM reads").fetchone()[0] == 2
+        assert tuple(con.execute(
+            "SELECT rating,exclude_from_recommendations FROM reads WHERE id=?", (rated,)
+        ).fetchone()) == (5, 0)
+        assert not con.execute("SELECT 1 FROM read_completions WHERE read_id=?", (rated,)).fetchone()
+        assert con.execute("SELECT status FROM candidates WHERE id=?", (book,)).fetchone()[0] == "recommended"
+        assert not con.execute("SELECT 1 FROM feedback WHERE candidate_id=?", (book,)).fetchone()
+    assert source_fetch_state.scores_are_fresh()
+    assert clears == []
+
+
+def test_reratings_immediately_retire_fresh_scores_even_when_job_reused(database):
+    from afterword_engine import main, source_fetch_state
+    from afterword_engine.rebuild_scheduling import score_input_revision
+
+    rated, _, _, _ = _create_production_shape(database)
+    with transaction() as con:
+        source_fetch_state.mark_scores_fresh(con)
+        before = score_input_revision(con)
+    result = main.update_reading_history_rating(rated, main.ReadingHistoryRatingIn(review="Private note"))
+    assert result["job_id"] is None
+    assert source_fetch_state.scores_are_fresh()
+    with connect() as con:
+        assert score_input_revision(con) == before
+
+    first = main.update_reading_history_rating(rated, main.ReadingHistoryRatingIn(rating=2))
+    assert not source_fetch_state.scores_are_fresh()
+    with transaction() as con:
+        source_fetch_state.mark_scores_fresh(con)
+        assert score_input_revision(con) == before + 1
+    second = main.update_reading_history_rating(rated, main.ReadingHistoryRatingIn(rating=3))
+    assert first["job_id"] and first["job_id"] == second["job_id"]
+    assert not source_fetch_state.scores_are_fresh()
+    with connect() as con:
+        assert score_input_revision(con) == before + 2
+        assert con.execute("SELECT COUNT(*) FROM jobs WHERE kind='score' AND status='queued'").fetchone()[0] == 1
+
+
+def test_save_retires_scores_when_a_pending_rebuild_will_handle_the_edit(database):
+    from afterword_engine import main, source_fetch_state
+    from afterword_engine.rebuild_scheduling import enqueue_followup_job, score_input_revision
+
+    _, _, _, book = _create_production_shape(database)
+    with transaction() as con:
+        con.execute("UPDATE candidates SET status='recommended' WHERE id=?", (book,))
+        con.execute("DELETE FROM jobs")
+        source_fetch_state.mark_scores_fresh(con)
+        before = score_input_revision(con)
+        rebuild = enqueue_followup_job("rebuild_embeddings", connection=con)
+    assert source_fetch_state.scores_are_fresh()
+    main._apply_feedback(book, main.FeedbackIn(action="save"))
+    assert not source_fetch_state.scores_are_fresh()
+    with connect() as con:
+        assert score_input_revision(con) == before + 1
+        pending = con.execute(
+            "SELECT id FROM jobs WHERE kind IN ('score','rebuild_embeddings') AND status='queued'"
+        ).fetchall()
+        assert [job[0] for job in pending] == [rebuild]
+        assert con.execute("SELECT status FROM candidates WHERE id=?", (book,)).fetchone()[0] == "saved"
+
+
 def test_scoring_job_archives_and_replays_actual_scored_inputs(database):
     rated_id, unrated_id, excluded_id, eligible_id = _create_production_shape(database)
     assert asyncio.run(score_all(embedder=_CachedEmbedder())) == 1

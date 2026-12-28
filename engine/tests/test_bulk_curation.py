@@ -43,7 +43,7 @@ def test_reading_history_bulk_edit_tags_exclusion_single_score_job_and_undo(
     monkeypatch.setattr(
         main_module,
         "enqueue_followup_job",
-        lambda job_type: (score_jobs.append(job_type), f"score-job-{len(score_jobs)}")[1],
+        lambda job_type, connection=None: (score_jobs.append(job_type), f"score-job-{len(score_jobs)}")[1],
     )
 
     with TestClient(app) as client:
