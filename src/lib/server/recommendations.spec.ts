@@ -114,6 +114,11 @@ describe("toPageBook first_publication_year forwarding", () => {
 });
 
 describe("toPageBook structured series metadata", () => {
+  it("preserves the optional starter decision from the engine", () => {
+    expect(toPageBook(makeRecommendation({ is_series_starter: false })).is_series_starter).toBe(false);
+    expect(toPageBook(makeRecommendation({ is_series_starter: true })).is_series_starter).toBe(true);
+    expect(toPageBook(makeRecommendation()).is_series_starter).toBeUndefined();
+  });
   it("forwards structured series fields and continuity badge context from the engine", () => {
     const pageBook = toPageBook(
       makeRecommendation({

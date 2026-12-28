@@ -99,6 +99,7 @@ export type Recommendation = {
   series_name?: string | null;
   series_volume?: string | null;
   is_standalone?: boolean;
+  is_series_starter?: boolean;
   series_continuation?: boolean;
   series_context?: string | null;
   known_author?: boolean;
@@ -188,6 +189,7 @@ export type PageBook = {
   series_name: string | null;
   series_volume: string | null;
   is_standalone: boolean;
+  is_series_starter?: boolean;
   series_continuation: boolean;
   series_context: string | null;
   known_author: boolean;
@@ -661,6 +663,9 @@ export function toPageBook(book: Recommendation): PageBook {
     series_name,
     series_volume,
     is_standalone,
+    ...(typeof book.is_series_starter === "boolean"
+      ? { is_series_starter: book.is_series_starter }
+      : {}),
     series_continuation: book.series_continuation === true,
     series_context,
     known_author: book.known_author === true,
