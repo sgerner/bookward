@@ -1,8 +1,12 @@
 import { describe, expect, it } from "vitest";
 import {
+  buildChallengePromptSearchHref,
   isPromptInCompletedBingoLine,
+  matchesShortlistChallengeFilter,
+  normalizeCandidateChallengePrompts,
   normalizeChallengeShortlistOptions,
   normalizeReadingChallenges,
+  normalizeShortlistChallengeFilter,
   validateChallengeInput,
   validateChallengeLayoutInput,
   validatePromptTitleInput,
@@ -209,5 +213,49 @@ describe("reading-challenges helpers", () => {
       ok: false,
       error: "Layout mode must be 'list' or 'bingo'.",
     });
+  });
+
+  it("normalizes shortlist challenge filters, matches candidate prompts, and builds semantic search links", () => {
+    expect(normalizeShortlistChallengeFilter("")).toBe("");
+    expect(normalizeShortlistChallengeFilter(" ANY ")).toBe("any");
+    expect(normalizeShortlistChallengeFilter("none")).toBe("none");
+    expect(normalizeShortlistChallengeFilter(" 42 ")).toBe("42");
+    expect(normalizeShortlistChallengeFilter(7)).toBe("7");
+    expect(normalizeShortlistChallengeFilter("0")).toBe("");
+    expect(normalizeShortlistChallengeFilter("-3")).toBe("");
+    expect(normalizeShortlistChallengeFilter("invalid")).toBe("");
+
+    const prompts = normalizeCandidateChallengePrompts([
+      {
+        challenge_id: 10,
+        challenge_title: "2026 Bingo",
+        prompt_id: 101,
+        prompt_title: "Winter World",
+      },
+      {
+        challenge_id: 12,
+        challenge_title: "Summer Reads",
+        prompt_id: 201,
+        prompt_title: "Short Novel",
+      },
+      { challenge_id: 0, challenge_title: "", prompt_id: 0, prompt_title: "" },
+    ]);
+    expect(prompts).toHaveLength(2);
+
+    expect(matchesShortlistChallengeFilter(prompts, "")).toBe(true);
+    expect(matchesShortlistChallengeFilter(prompts, "any")).toBe(true);
+    expect(matchesShortlistChallengeFilter(prompts, "none")).toBe(false);
+    expect(matchesShortlistChallengeFilter(prompts, "10")).toBe(true);
+    expect(matchesShortlistChallengeFilter(prompts, "99")).toBe(false);
+    expect(matchesShortlistChallengeFilter([], "any")).toBe(false);
+    expect(matchesShortlistChallengeFilter([], "none")).toBe(true);
+    expect(matchesShortlistChallengeFilter([], "10")).toBe(false);
+
+    expect(buildChallengePromptSearchHref("saved", "  A novel set on an island  ")).toBe(
+      "/?view=saved&q=A+novel+set+on+an+island&search_mode=semantic",
+    );
+    expect(buildChallengePromptSearchHref("discover", "Translated sci-fi")).toBe(
+      "/?q=Translated+sci-fi&search_mode=semantic",
+    );
   });
 });

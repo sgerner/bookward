@@ -56,6 +56,10 @@ import type {
   ReadingHistoryRatingFilter,
   ReadingHistoryYearFilter,
 } from "./reading-history-taste-summary.js";
+import {
+  normalizeShortlistChallengeFilter,
+  type ShortlistChallengeFilter,
+} from "./reading-challenges.js";
 
 export type FilterPresetView = "discover" | "saved" | "history";
 export type ReadingHistoryExclusionFilter = "all" | "included" | "excluded";
@@ -78,6 +82,7 @@ export type SavedFilterPresetFilters = {
   exclude_tags?: string[];
   owned_only: boolean;
   book_format: BookFormatFilter;
+  challenge_filter?: ShortlistChallengeFilter;
   award?: string;
   honor_level?: HonorLevelFilter;
   search_mode: SearchMode;
@@ -320,6 +325,10 @@ export function normalizeFilterPresetFilters(
     view === "saved" || view === "history"
       ? normalizeBookFormatFilter(input.book_format)
       : "";
+  const challenge_filter: ShortlistChallengeFilter =
+    view === "saved"
+      ? normalizeShortlistChallengeFilter(input.challenge_filter)
+      : "";
   const award = cleanString(input.award).slice(0, MAX_AWARD_NAME_LENGTH);
   const honor_level: HonorLevelFilter = normalizeHonorLevelFilter(
     input.honor_level,
@@ -343,6 +352,7 @@ export function normalizeFilterPresetFilters(
     exclude_tags,
     owned_only,
     book_format,
+    ...(challenge_filter ? { challenge_filter } : {}),
     award,
     honor_level,
     search_mode,
@@ -677,6 +687,12 @@ export function doesPresetMatchCurrentFilters(
   } else {
     if (Boolean(a.owned_only) !== b.owned_only) return false;
     if (normalizeBookFormatFilter(a.book_format) !== b.book_format) return false;
+    if (
+      normalizeShortlistChallengeFilter(a.challenge_filter) !==
+      normalizeShortlistChallengeFilter(b.challenge_filter)
+    ) {
+      return false;
+    }
     if (normalizeShortlistSort(a.sort) !== normalizeShortlistSort(b.sort)) {
       return false;
     }

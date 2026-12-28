@@ -405,6 +405,7 @@ from .reading_challenges import (
     create_reading_challenge,
     delete_challenge_prompt,
     delete_reading_challenge,
+    fetch_active_challenge_prompts_by_candidate_ids,
     list_reading_challenges,
     list_shortlist_book_options,
     parse_cleared_challenge_prompt_ids,
@@ -5079,6 +5080,27 @@ def _validate_book_format_query(value: str | None) -> str | None:
     return cleaned
 
 
+def _validate_challenge_filter_query(value: str | None) -> str | None:
+    if value is None:
+        return None
+    cleaned = str(value).strip().lower()
+    if not cleaned or cleaned == "all":
+        return None
+    if cleaned in ("any", "none"):
+        return cleaned
+    if (
+        cleaned.isascii()
+        and cleaned.isdigit()
+        and not cleaned.startswith("0")
+        and 1 <= int(cleaned) <= 9_007_199_254_740_991
+    ):
+        return cleaned
+    raise HTTPException(
+        status_code=400,
+        detail="Invalid challenge filter. Choose all, any, none, or a challenge ID.",
+    )
+
+
 def _validate_award_query(value: str | None) -> str | None:
     if value is None:
         return None
@@ -8255,6 +8277,7 @@ def _prepare_tracked_recommendations(
     moods: Sequence[str] | None = None,
     pace: str | None = None,
     mood_strictness: str | None = None,
+    challenge: str | None = None,
     sort: str | None = None,
     connection=None,
     recommended_limit: int | None = None,
@@ -8345,6 +8368,7 @@ def _prepare_tracked_recommendations(
     clean_moods = _validate_mood_query(moods)
     clean_pace = _validate_pace_query(pace)
     clean_mood_strictness = _validate_mood_strictness_query(mood_strictness)
+    clean_challenge = _validate_challenge_filter_query(challenge)
     effective_mood_strictness = _resolve_effective_mood_strictness(
         clean_mood_strictness,
         moods=clean_moods,
@@ -8377,6 +8401,7 @@ def _prepare_tracked_recommendations(
         or clean_honor_level is not None
         or clean_moods
         or clean_pace is not None
+        or clean_challenge is not None
         or clean_sort != "score"
     )
     base_pool = personalized_pool = None
@@ -8802,6 +8827,7 @@ def _prepare_tracked_recommendations(
             moods=clean_moods,
             pace=clean_pace,
             mood_strictness=clean_mood_strictness,
+            challenge=clean_challenge,
             sort=clean_sort,
             recommended_limit=recommended_limit,
             identity_context=identity_context,
@@ -8870,6 +8896,7 @@ def _prepare_tracked_recommendations(
         "moods": clean_moods,
         "pace": clean_pace,
         "mood_strictness": effective_mood_strictness,
+        "challenge": clean_challenge,
         "is_filtered": is_filtered,
         "pool_summary": pool_summary,
         "page_summary": page_summary,
@@ -8969,6 +8996,7 @@ def _complete_tracked_recommendations(
     moods = prepared.get("moods") or ()
     pace = prepared.get("pace")
     mood_strictness = str(prepared.get("mood_strictness") or "exact")
+    challenge = prepared.get("challenge")
     soft_mood_ranking_active = mood_strictness != "exact" and bool(
         moods or pace is not None or length is not None
     )
@@ -9092,6 +9120,7 @@ def _complete_tracked_recommendations(
                 or honor_level is not None
                 or hard_moods_filter
                 or hard_pace_filter is not None
+                or challenge is not None
             ):
                 fallback_recommended = [
                     item
@@ -9117,6 +9146,7 @@ def _complete_tracked_recommendations(
                         honor_level=honor_level,
                         moods=hard_moods_filter,
                         pace=hard_pace_filter,
+                        challenge=challenge,
                     )
                 ]
                 fallback_other = [
@@ -9143,6 +9173,7 @@ def _complete_tracked_recommendations(
                         honor_level=honor_level,
                         moods=hard_moods_filter,
                         pace=hard_pace_filter,
+                        challenge=challenge,
                     )
                 ]
             if series_mode or (search and search.strip()):
@@ -9485,6 +9516,7 @@ def _complete_tracked_recommendations(
                     or honor_level is not None
                     or hard_moods_filter
                     or hard_pace_filter is not None
+                    or challenge is not None
                 ):
                     recommended = [
                         item
@@ -9510,6 +9542,7 @@ def _complete_tracked_recommendations(
                             honor_level=honor_level,
                             moods=hard_moods_filter,
                             pace=hard_pace_filter,
+                            challenge=challenge,
                         )
                     ]
                     non_recommended = [
@@ -9536,6 +9569,7 @@ def _complete_tracked_recommendations(
                             honor_level=honor_level,
                             moods=hard_moods_filter,
                             pace=hard_pace_filter,
+                            challenge=challenge,
                         )
                     ]
                 if series_mode or (search and search.strip()):
@@ -10129,6 +10163,7 @@ def tracked_recommendations_page(
     moods: Sequence[str] | None = None,
     pace: str | None = None,
     mood_strictness: str | None = None,
+    challenge: str | None = None,
     sort: str | None = None,
     connection=None,
     recommended_limit: int | None = None,
@@ -10181,6 +10216,7 @@ def tracked_recommendations_page(
         moods=moods,
         pace=pace,
         mood_strictness=mood_strictness,
+        challenge=challenge,
         sort=sort,
         connection=connection,
         recommended_limit=recommended_limit,
@@ -10238,6 +10274,7 @@ def tracked_recommendations(
     moods: Sequence[str] | None = None,
     pace: str | None = None,
     mood_strictness: str | None = None,
+    challenge: str | None = None,
     sort: str | None = None,
     connection=None,
     recommended_limit: int | None = None,
@@ -10293,6 +10330,7 @@ def tracked_recommendations(
             moods=moods,
             pace=pace,
             mood_strictness=mood_strictness,
+            challenge=challenge,
             sort=sort,
             connection=connection,
             recommended_limit=recommended_limit,
@@ -10354,6 +10392,7 @@ def tracked_recommendations(
             moods=moods,
             pace=pace,
             mood_strictness=mood_strictness,
+            challenge=challenge,
             sort=sort,
             connection=read_con,
             recommended_limit=recommended_limit,
@@ -18169,6 +18208,12 @@ def _eligible_recommendation_rows(
             visible_ids = [
                 int(item["id"]) for item in visible if item.get("id") is not None
             ]
+            shortlist_visible_ids = [
+                int(item["id"])
+                for item in visible
+                if item.get("id") is not None
+                and item.get("status") in {"saved", "imported"}
+            ]
             if connection is not None:
                 attach_publication_years(connection, [], visible)
                 active_loans_by_cid = fetch_active_loans_by_candidate_ids(
@@ -18182,6 +18227,13 @@ def _eligible_recommendation_rows(
                 )
                 components_by_cid = fetch_components_by_candidate_ids(
                     connection, visible_ids
+                )
+                challenge_prompts_by_cid = (
+                    fetch_active_challenge_prompts_by_candidate_ids(
+                        connection, shortlist_visible_ids
+                    )
+                    if shortlist_visible_ids
+                    else {}
                 )
                 undelivered_by_cid = _undelivered_librarr_handoffs(connection, visible)
             else:
@@ -18198,6 +18250,13 @@ def _eligible_recommendation_rows(
                     )
                     components_by_cid = fetch_components_by_candidate_ids(
                         pub_con, visible_ids
+                    )
+                    challenge_prompts_by_cid = (
+                        fetch_active_challenge_prompts_by_candidate_ids(
+                            pub_con, shortlist_visible_ids
+                        )
+                        if shortlist_visible_ids
+                        else {}
                     )
                     undelivered_by_cid = _undelivered_librarr_handoffs(pub_con, visible)
             for item in visible:
@@ -18227,6 +18286,12 @@ def _eligible_recommendation_rows(
                 item["components"] = (
                     components_by_cid.get(cid, []) if cid is not None else []
                 )
+                if item.get("status") in {"saved", "imported"}:
+                    item["challenge_prompts"] = (
+                        challenge_prompts_by_cid.get(cid, [])
+                        if cid is not None
+                        else []
+                    )
     return visible
 
 
@@ -18268,6 +18333,7 @@ def _recommendation_rows(
     moods: Sequence[str] | None = None,
     pace: str | None = None,
     mood_strictness: str | None = None,
+    challenge: str | None = None,
     sort: str | None = None,
     identity_context=None,
     decision_index: WorkIdentityIndex | None = None,
@@ -18353,6 +18419,7 @@ def _recommendation_rows(
     clean_moods = _validate_mood_query(moods)
     clean_pace = _validate_pace_query(pace)
     clean_mood_strictness = _validate_mood_strictness_query(mood_strictness)
+    clean_challenge = _validate_challenge_filter_query(challenge)
     effective_mood_strictness = _resolve_effective_mood_strictness(
         clean_mood_strictness,
         moods=clean_moods,
@@ -18398,6 +18465,7 @@ def _recommendation_rows(
         or clean_honor_level is not None
         or hard_moods_filter
         or hard_pace_filter is not None
+        or clean_challenge is not None
     )
     if has_filters:
         if clean_series_mode is not None or (search and search.strip()):
@@ -18457,6 +18525,7 @@ def _recommendation_rows(
                 honor_level=clean_honor_level,
                 moods=hard_moods_filter,
                 pace=hard_pace_filter,
+                challenge=clean_challenge,
             )
         ]
     if (
@@ -18746,6 +18815,7 @@ def recommendation_list(
     moods: Sequence[str] | None = None,
     pace: str | None = None,
     mood_strictness: str | None = None,
+    challenge: str | None = None,
     sort: str | None = None,
     recommended_limit: int | None = None,
     identity_context=None,
@@ -18813,6 +18883,7 @@ def recommendation_list(
             moods=moods,
             pace=pace,
             mood_strictness=mood_strictness,
+            challenge=challenge,
             sort=sort,
             identity_context=identity_context,
             decision_index=decision_index,
@@ -18855,6 +18926,7 @@ def recommendation_list(
                 moods=moods,
                 pace=pace,
                 mood_strictness=mood_strictness,
+                challenge=challenge,
                 identity_context=identity_context,
                 decision_index=decision_index,
                 suppressed_shelf_index=suppressed_shelf_index,
@@ -18912,6 +18984,7 @@ def recommendation_list(
             moods=moods,
             pace=pace,
             mood_strictness=mood_strictness,
+            challenge=challenge,
             sort=sort,
             identity_context=identity_context,
             decision_index=decision_index,
@@ -19035,6 +19108,7 @@ def recommendations(
     mood: Annotated[list[str] | None, Query()] = None,
     pace: Annotated[str | None, Query(max_length=32)] = None,
     mood_strictness: Annotated[str | None, Query(max_length=32)] = None,
+    challenge: Annotated[str | None, Query(max_length=32)] = None,
     sort: Annotated[str | None, Query()] = None,
     seed_run_id: Annotated[
         str | None,
@@ -19081,6 +19155,7 @@ def recommendations(
     clean_moods = _validate_mood_query(mood)
     clean_pace = _validate_pace_query(pace)
     clean_mood_strictness = _validate_mood_strictness_query(mood_strictness)
+    clean_challenge = _validate_challenge_filter_query(challenge)
     clean_original_language = normalize_original_language(original_language)
     clean_country = normalize_country(country)
     clean_setting_place = str(setting_place or "").strip()[:80] or None
@@ -19133,6 +19208,7 @@ def recommendations(
             moods=clean_moods,
             pace=clean_pace,
             mood_strictness=clean_mood_strictness,
+            challenge=clean_challenge,
             sort=clean_sort,
             include_imported=status in {"saved", "imported", "all"},
             page_summary=page_summary,

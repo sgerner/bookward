@@ -58,6 +58,10 @@ import {
   type SearchMode,
   type SemanticSearchMeta,
 } from "./semantic-search.js";
+import {
+  normalizeShortlistChallengeFilter,
+  type ShortlistChallengeFilter,
+} from "./reading-challenges.js";
 
 export type {
   SemanticSearchFallbackReason,
@@ -212,6 +216,8 @@ export type UrlViewState = {
   savedOnHoldOnly?: boolean;
   bookFormat?: BookFormatFilter;
   savedBookFormat?: BookFormatFilter;
+  challengeFilter?: ShortlistChallengeFilter;
+  savedChallengeFilter?: ShortlistChallengeFilter;
   moods?: BookMood[];
   discoverMoods?: BookMood[];
   savedMoods?: BookMood[];
@@ -865,6 +871,7 @@ export function buildDiscoverFilterKey(params: {
   sortKey?: string | null;
   ownedOnly?: boolean | null;
   bookFormat?: BookFormatFilter | string | null;
+  challengeFilter?: ShortlistChallengeFilter | string | null;
   onLoanOnly?: boolean | null;
   onHoldOnly?: boolean | null;
   translatedOnly?: boolean | null;
@@ -901,6 +908,7 @@ export function buildDiscoverFilterKey(params: {
   const sortKey = params.sortKey ?? "";
   const ownedKey = params.ownedOnly ? "1" : "";
   const formatKey = normalizeBookFormatFilter(params.bookFormat);
+  const challengeKey = normalizeShortlistChallengeFilter(params.challengeFilter);
   const translatedKey = params.translatedOnly ? "1" : "";
   const languageKey = (params.originalLanguage ?? "").trim().toLowerCase();
   const countryKey = (params.country ?? "").trim().toLowerCase();
@@ -924,7 +932,7 @@ export function buildDiscoverFilterKey(params: {
       ? `\u0000m:${moodsKey}\u0000p:${paceKey}\u0000ms:${strictnessKey}`
       : "";
   const baseKey = `${search}\u0000${genre}\u0000${sourceId}\u0000${similar}\u0000${excludeKey}\u0000${yearKey}\u0000${lengthKey}\u0000${seriesKey}\u0000${authorFamiliarityKey}\u0000${releaseStatusKey}\u0000${awardKey}\u0000${honorLevelKey}\u0000${sortKey}\u0000${ownedKey}\u0000${formatKey}${worldSuffix}${settingSuffix}${moodSuffix}`;
-  const loanSuffix = `${params.onLoanOnly ? "\u0000loan" : ""}${params.onHoldOnly ? "\u0000hold" : ""}`;
+  const loanSuffix = `${params.onLoanOnly ? "\u0000loan" : ""}${params.onHoldOnly ? "\u0000hold" : ""}${challengeKey ? `\u0000ch:${challengeKey}` : ""}`;
   return search && searchMode === "semantic"
     ? `${baseKey}${loanSuffix}\u0000semantic`
     : `${baseKey}${loanSuffix}`;
@@ -1078,6 +1086,10 @@ export function readUrlViewState(
     view === "saved"
       ? normalizeBookFormatFilter(url.searchParams.get("book_format"))
       : "";
+  const challengeFilter: ShortlistChallengeFilter =
+    view === "saved"
+      ? normalizeShortlistChallengeFilter(url.searchParams.get("challenge"))
+      : "";
   const onLoanOnly =
     view === "saved"
       ? parseOnLoanFlagQuery(url.searchParams.get("on_loan_only"))
@@ -1150,6 +1162,7 @@ export function readUrlViewState(
     ...(excludeTags.length > 0 ? { excludeTags } : {}),
     ...(ownedOnly ? { ownedOnly } : {}),
     ...(bookFormat ? { bookFormat } : {}),
+    ...(challengeFilter ? { challengeFilter } : {}),
     ...(onLoanOnly ? { onLoanOnly } : {}),
     ...(onHoldOnly ? { onHoldOnly } : {}),
     ...(moods.length > 0 ? { moods } : {}),
@@ -1192,6 +1205,7 @@ export function buildViewUrl(
     excludeTags?: readonly string[];
     ownedOnly?: boolean;
     bookFormat?: BookFormatFilter;
+    challengeFilter?: ShortlistChallengeFilter;
     onLoanOnly?: boolean;
     onHoldOnly?: boolean;
     moods?: readonly BookMood[];
@@ -1311,6 +1325,7 @@ export function buildViewUrl(
   url.searchParams.delete("exclude_tag");
   url.searchParams.delete("owned_only");
   url.searchParams.delete("book_format");
+  url.searchParams.delete("challenge");
   url.searchParams.delete("on_loan_only");
   url.searchParams.delete("on_hold_only");
   url.searchParams.delete("mood");
@@ -1409,6 +1424,12 @@ export function buildViewUrl(
       const normalizedBookFormat = normalizeBookFormatFilter(next.bookFormat);
       if (normalizedBookFormat) {
         url.searchParams.set("book_format", normalizedBookFormat);
+      }
+      const normalizedChallengeFilter = normalizeShortlistChallengeFilter(
+        next.challengeFilter,
+      );
+      if (normalizedChallengeFilter) {
+        url.searchParams.set("challenge", normalizedChallengeFilter);
       }
       if (next.onLoanOnly) {
         url.searchParams.set("on_loan_only", "1");
@@ -1541,6 +1562,7 @@ export function buildActiveWorkspaceReloadUrl(params: {
   excludeTags?: readonly string[];
   ownedOnly?: boolean;
   bookFormat?: BookFormatFilter;
+  challengeFilter?: ShortlistChallengeFilter;
   onLoanOnly?: boolean;
   onHoldOnly?: boolean;
   moods?: readonly BookMood[];
@@ -1579,6 +1601,7 @@ export function buildActiveWorkspaceReloadUrl(params: {
     excludeTags: params.excludeTags,
     ownedOnly: params.ownedOnly,
     bookFormat: params.bookFormat,
+    challengeFilter: params.challengeFilter,
     onLoanOnly: params.onLoanOnly,
     onHoldOnly: params.onHoldOnly,
     moods: params.moods,
@@ -1965,6 +1988,18 @@ export function createUrlNavigationController(
           options.setState({
             savedBookFormat: nextBookFormat,
             bookFormat: nextBookFormat,
+          });
+        }
+        const nextChallengeFilter = normalizeShortlistChallengeFilter(
+          nextUrlState.challengeFilter,
+        );
+        const previousChallengeFilter = normalizeShortlistChallengeFilter(
+          previous.savedChallengeFilter ?? previous.challengeFilter,
+        );
+        if (previousChallengeFilter !== nextChallengeFilter) {
+          options.setState({
+            savedChallengeFilter: nextChallengeFilter,
+            challengeFilter: nextChallengeFilter,
           });
         }
         const nextOnLoanOnly = Boolean(nextUrlState.onLoanOnly);
@@ -2531,6 +2566,10 @@ export function createUrlNavigationController(
             view === "saved"
               ? normalizeBookFormatFilter(current.savedBookFormat)
               : "",
+          challengeFilter:
+            view === "saved"
+              ? normalizeShortlistChallengeFilter(current.savedChallengeFilter)
+              : "",
           onLoanOnly:
             view === "saved" ? Boolean(current.savedOnLoanOnly) : false,
           onHoldOnly:
@@ -2802,6 +2841,7 @@ export type PagedRecommendationsQuery = {
   releaseStatus?: ReleaseStatus;
   ownedOnly?: boolean;
   bookFormat?: BookFormatFilter | string | null;
+  challenge?: ShortlistChallengeFilter | string | null;
   award?: string;
   honorLevel?: HonorLevelFilter | string | null;
   translatedOnly?: boolean;
@@ -2927,6 +2967,10 @@ export function buildRecommendationsSearchParams(
   const bookFormat = normalizeBookFormatFilter(query.bookFormat);
   if (bookFormat) {
     params.set("book_format", bookFormat);
+  }
+  const challenge = normalizeShortlistChallengeFilter(query.challenge);
+  if (challenge) {
+    params.set("challenge", challenge);
   }
   const award = query.award?.trim().slice(0, MAX_AWARD_NAME_LENGTH);
   if (award) {

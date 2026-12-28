@@ -31,6 +31,7 @@ export const SHORTLIST_FILTER_GROUPS = [
       { id: "shelf", label: "Shelf and condition" },
       { id: "acquired", label: "Acquired from" },
       { id: "recommended", label: "Recommended by" },
+      { id: "challenge", label: "Reading challenge" },
       { id: "missing", label: "Missing details" },
     ],
   },

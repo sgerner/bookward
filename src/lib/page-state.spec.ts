@@ -6760,4 +6760,44 @@ describe("mood, pace, and strictness URL persistence and navigation", () => {
     expect(state.savedPace).toBe("medium");
     expect(state.savedMoodStrictness).toBe("exact");
   });
+
+  it("round-trips Shortlist challenge query param and serializes challenge in recommendations search params", () => {
+    const savedUrl = buildViewUrl(new URL("http://bookward.test/"), {
+      view: "saved",
+      challengeFilter: "12",
+    });
+    expect(savedUrl.toString()).toBe("http://bookward.test/?view=saved&challenge=12");
+
+    const parsedSaved = readUrlViewState(savedUrl);
+    expect(parsedSaved.view).toBe("saved");
+    expect(parsedSaved.challengeFilter).toBe("12");
+
+    const anyUrl = buildViewUrl(new URL("http://bookward.test/"), {
+      view: "saved",
+      challengeFilter: "any",
+    });
+    expect(anyUrl.toString()).toBe("http://bookward.test/?view=saved&challenge=any");
+    expect(readUrlViewState(anyUrl).challengeFilter).toBe("any");
+
+    // Discover view omits challenge param
+    const discoverUrl = buildViewUrl(new URL("http://bookward.test/"), {
+      view: "discover",
+      challengeFilter: "any",
+    });
+    expect(discoverUrl.searchParams.has("challenge")).toBe(false);
+    expect(
+      readUrlViewState(new URL("http://bookward.test/?view=discover&challenge=any"))
+        .challengeFilter,
+    ).toBeUndefined();
+
+    // Recommendations API query params include challenge when present
+    expect(
+      buildRecommendationsSearchParams({
+        status: "saved",
+        limit: 24,
+        offset: 0,
+        challenge: "none",
+      }).toString(),
+    ).toBe("status=saved&limit=24&offset=0&challenge=none");
+  });
 });

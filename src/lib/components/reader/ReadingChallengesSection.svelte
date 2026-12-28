@@ -15,6 +15,7 @@
     Pencil,
     Plus,
     RefreshCw,
+    Search,
     Sparkles,
     Trash,
     Trophy,
@@ -30,6 +31,7 @@
     ReadingChallengePrompt,
   } from "#lib/reading-challenges.js";
   import {
+    buildChallengePromptSearchHref,
     isPromptInCompletedBingoLine,
     normalizeChallengeShortlistOptions,
     normalizeReadingChallenges,
@@ -44,6 +46,7 @@
     profileId,
     activeView,
     onChallengesUpdated,
+    onSearchPrompt,
     onSuccess,
     onError,
   }: {
@@ -57,9 +60,33 @@
       challenges: ReadingChallenge[];
       shortlistBooks?: ChallengeShortlistOption[];
     }) => void;
+    onSearchPrompt?: (
+      targetView: "saved" | "discover",
+      promptTitle: string,
+    ) => void;
     onSuccess?: (message: string) => void;
     onError?: (message: string) => void;
   } = $props();
+
+  function handlePromptSearchClick(
+    event: MouseEvent,
+    targetView: "saved" | "discover",
+    promptTitle: string,
+  ) {
+    if (
+      !onSearchPrompt ||
+      event.defaultPrevented ||
+      event.button !== 0 ||
+      event.metaKey ||
+      event.ctrlKey ||
+      event.shiftKey ||
+      event.altKey
+    ) {
+      return;
+    }
+    event.preventDefault();
+    onSearchPrompt(targetView, promptTitle);
+  }
 
   let sectionOpen = $state(false);
   let incompleteOnly = $state(false);
@@ -879,6 +906,32 @@
                               <p class="text-xs text-surface-500">
                                 Open square
                               </p>
+                              {#if !prompt.completed && prompt.title.trim().length > 0}
+                                <div class="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] leading-tight">
+                                  <a
+                                    href={buildChallengePromptSearchHref("saved", prompt.title)}
+                                    data-prompt-find-shortlist={prompt.id}
+                                    class="inline-flex items-center gap-0.5 rounded font-medium text-primary-700-300 underline decoration-primary-500/40 underline-offset-2 hover:text-primary-600-400 focus-ring"
+                                    aria-label={`Find in Shortlist: ${prompt.title}`}
+                                    title={`Find in Shortlist: ${prompt.title}`}
+                                    onclick={(event) => handlePromptSearchClick(event, "saved", prompt.title)}
+                                  >
+                                    <Search size={10} aria-hidden="true" />
+                                    <span>Shortlist</span>
+                                  </a>
+                                  <a
+                                    href={buildChallengePromptSearchHref("discover", prompt.title)}
+                                    data-prompt-find-discover={prompt.id}
+                                    class="inline-flex items-center gap-0.5 rounded font-medium text-primary-700-300 underline decoration-primary-500/40 underline-offset-2 hover:text-primary-600-400 focus-ring"
+                                    aria-label={`Find in Discover: ${prompt.title}`}
+                                    title={`Find in Discover: ${prompt.title}`}
+                                    onclick={(event) => handlePromptSearchClick(event, "discover", prompt.title)}
+                                  >
+                                    <Search size={10} aria-hidden="true" />
+                                    <span>Discover</span>
+                                  </a>
+                                </div>
+                              {/if}
                             {/if}
                           </div>
 
@@ -1209,6 +1262,31 @@
                                     <X size={11} aria-hidden="true" />
                                   </button>
                                 </form>
+                              </div>
+                            {/if}
+
+                            {#if !prompt.completed && !prompt.planned_book && !prompt.is_free_space && prompt.title.trim().length > 0}
+                              <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
+                                <a
+                                  href={buildChallengePromptSearchHref("saved", prompt.title)}
+                                  data-prompt-find-shortlist={prompt.id}
+                                  class="inline-flex items-center gap-1 rounded font-medium text-primary-700-300 underline decoration-primary-500/40 underline-offset-2 hover:text-primary-600-400 focus-ring"
+                                  aria-label={`Find in Shortlist: ${prompt.title}`}
+                                  onclick={(event) => handlePromptSearchClick(event, "saved", prompt.title)}
+                                >
+                                  <Search size={12} aria-hidden="true" />
+                                  <span>Find in Shortlist</span>
+                                </a>
+                                <a
+                                  href={buildChallengePromptSearchHref("discover", prompt.title)}
+                                  data-prompt-find-discover={prompt.id}
+                                  class="inline-flex items-center gap-1 rounded font-medium text-primary-700-300 underline decoration-primary-500/40 underline-offset-2 hover:text-primary-600-400 focus-ring"
+                                  aria-label={`Find in Discover: ${prompt.title}`}
+                                  onclick={(event) => handlePromptSearchClick(event, "discover", prompt.title)}
+                                >
+                                  <Search size={12} aria-hidden="true" />
+                                  <span>Find in Discover</span>
+                                </a>
                               </div>
                             {/if}
                           </div>
