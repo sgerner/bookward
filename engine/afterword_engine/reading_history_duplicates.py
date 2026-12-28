@@ -48,10 +48,12 @@ from .identity import (
     WorkIdentityIndex,
     book_canonical_author_key,
     book_catalog_title_identity_key,
+    book_openlibrary_work_id,
     book_row_exact_and_prefix_match_keys,
     read_metadata_identity_hash,
 )
-from .ingestion import read_identity_rows_with_current_verified_work_ids
+from .ingestion import read_identity_rows_with_current_verified_work_ids, verified_read_metadata_identity
+from .isbn import canonical_isbn
 from .mood_pace import (
     merge_moods,
     normalize_pace,
@@ -874,6 +876,85 @@ def _fold_complementary_copy_metadata(
         primary["last_verified_at"] = c_date
 
 
+def _shares_original_identity(source: Mapping[str, Any], keeper: Mapping[str, Any]) -> bool:
+    """Check a link established before the keeper inherited any identifiers."""
+    if source["id"] == keeper["id"]:
+        return True
+    source_work, keeper_work = book_openlibrary_work_id(source), book_openlibrary_work_id(keeper)
+    if source_work and keeper_work:
+        return source_work == keeper_work
+    isbn = canonical_isbn(source.get("isbn"))
+    return bool(isbn and isbn == canonical_isbn(keeper.get("isbn")))
+
+
+def _eligible_merged_metadata(
+    source: Mapping[str, Any],
+    keeper: Mapping[str, Any],
+    merged: Mapping[str, Any],
+    metadata: Mapping[str, Any],
+) -> bool:
+    """Do not promote a cached ISBN result to evidence for a different copy."""
+    work = book_openlibrary_work_id({"openlibrary_work_id": metadata.get("verified_work_id")})
+    merged_work = book_openlibrary_work_id(merged)
+    if work and merged_work and work != merged_work:
+        return False
+    if metadata.get("identity_evidence") == "{}":
+        # Legacy records and classification-only updates lack a field check.
+        # A user-confirmed merge may carry an explicit work ID across editions.
+        return bool(
+            _shares_original_identity(source, keeper)
+            or (work and book_openlibrary_work_id(source) == work == merged_work)
+            or not (source.get("isbn") or keeper.get("isbn") or merged_work)
+        )
+    if not _shares_original_identity(source, keeper):
+        return False
+    if not verified_read_metadata_identity(source, metadata):
+        return False
+    updated = {**metadata, "identity_hash": read_metadata_identity_hash(merged)}
+    return bool(verified_read_metadata_identity(merged, updated))
+
+
+def _transferable_metadata_fields(
+    merged: Mapping[str, Any], metadata: Mapping[str, Any],
+) -> set[tuple[str, str, str]]:
+    """Retain only evidence still attributed to the field being transferred."""
+    kind = verified_read_metadata_identity(merged, metadata)
+    if not kind:
+        return set()
+    work = metadata["verified_work_id"]
+    # The identity record can be from one provider while the field combines
+    # both ISBN lookups. The field's own exact source list is authoritative.
+    try:
+        provenance = json.loads(metadata.get("metadata_provenance") or "{}")
+    except (TypeError, ValueError):
+        return set()
+    fields = provenance.get("fields") if isinstance(provenance, dict) else None
+    if not isinstance(fields, dict):
+        return set()
+    pairs: set[tuple[str, str, str]] = set()
+    for field in ("description", "genres", "cover_url", "release_date"):
+        info = fields.get(field)
+        if not isinstance(info, dict):
+            continue
+        sources = info.get("sources")
+        if not isinstance(sources, list):
+            sources = [info]
+        for item in sources:
+            if not isinstance(item, dict):
+                continue
+            provider, provider_id = item.get("provider"), item.get("provider_id")
+            if provider not in ("openlibrary", "google_books") or not isinstance(provider_id, str) or not provider_id:
+                continue
+            if kind == "verified_work_id" and (provider, provider_id) != ("openlibrary", work):
+                continue
+            if provider == "openlibrary":
+                expected = work or book_openlibrary_work_id(merged)
+                if expected and book_openlibrary_work_id({"openlibrary_work_id": provider_id}) != expected:
+                    continue
+            pairs.add((field, provider, provider_id))
+    return pairs
+
+
 def merge_reading_history_entries(
     con: sqlite3.Connection,
     *,
@@ -1219,50 +1300,74 @@ def merge_reading_history_entries(
 
     # Snapshot read_metadata and openlibrary_work_id before any deletes (read_metadata has ON DELETE CASCADE).
     has_read_metadata = _table_exists(con, "read_metadata")
-    keeper_meta = None
-    absorbed_meta_source = None
+    current_meta: dict[int, dict[str, Any]] = {}
     if has_read_metadata:
-        keeper_meta_row = con.execute(
-            "SELECT * FROM read_metadata WHERE read_id=?",
-            (keeper_id,),
-        ).fetchone()
-        keeper_meta = dict(keeper_meta_row) if keeper_meta_row else None
-        if not keeper_meta or not str(keeper_meta.get("verified_work_id") or "").strip():
-            abs_meta_rows = [
-                dict(row)
-                for row in con.execute(
-                    f"SELECT * FROM read_metadata WHERE read_id IN ({abs_placeholders})",
-                    clean_absorbed,
-                ).fetchall()
-            ]
-            # Prefer a row with a non-empty verified_work_id
-            abs_meta_rows.sort(
-                key=lambda r: (
-                    0 if str(r.get("verified_work_id") or "").strip() else 1,
-                    clean_absorbed.index(int(r["read_id"])),
-                )
-            )
-            if abs_meta_rows:
-                absorbed_meta_source = abs_meta_rows[0]
+        for row in con.execute(
+            f"SELECT * FROM read_metadata WHERE read_id IN ({placeholders})", all_ids,
+        ):
+            source_id = int(row["read_id"])
+            # A merge must not make stale evidence current for work matching,
+            # publication year or subject preferences.
+            if row["identity_hash"] == read_metadata_identity_hash(rows_by_id[source_id]):
+                current_meta[source_id] = dict(row)
+    if "isbn" in overrides:
+        raw_isbn = overrides["isbn"]
+        next_isbn = str(raw_isbn).strip() or None if raw_isbn is not None else None
+    else:
+        next_isbn = next(
+            (
+                str(row.get("isbn") or "").strip()
+                for row in all_rows
+                if str(row.get("isbn") or "").strip()
+            ),
+            None,
+        )
 
-    target_meta = (
-        keeper_meta
-        if keeper_meta and str(keeper_meta.get("verified_work_id") or "").strip()
-        else (absorbed_meta_source or keeper_meta)
-    )
-    keeper_ol_work_id = str(keeper_row.get("openlibrary_work_id") or "").strip()
-    ol_work_id_candidates: list[dict[str, Any]] = []
-    if absorbed_meta_source is not None:
-        ol_work_id_candidates.append(rows_by_id[int(absorbed_meta_source["read_id"])])
-    ol_work_id_candidates.extend(absorbed_rows)
-    target_ol_work_id = keeper_ol_work_id or next(
-        (
-            str(row.get("openlibrary_work_id") or "").strip()
-            for row in ol_work_id_candidates
-            if str(row.get("openlibrary_work_id") or "").strip()
-        ),
-        "",
-    )
+    target_ol_work_id = next((
+        str(row["openlibrary_work_id"]).strip() for row in all_rows
+        if str(row.get("openlibrary_work_id") or "").strip()
+    ), "")
+    merged_identity = {
+        **keeper_row, "isbn": next_isbn, "openlibrary_work_id": target_ol_work_id,
+    }
+    # Pick a current field source before falling back to identity-only metadata.
+    # Recheck both the original evidence and the edition the keeper will have.
+    eligible = [
+        current_meta[rid] for rid in all_ids
+        if rid in current_meta
+        and _eligible_merged_metadata(rows_by_id[rid], keeper_row, merged_identity, current_meta[rid])
+    ]
+    target_meta = max(eligible, key=lambda record: (
+        bool(verified_read_metadata_identity(rows_by_id[record["read_id"]], record)),
+        bool(record["verified_work_id"]),
+    ), default=None)
+    # Classification can reside on a separate edition lookup. Keep the
+    # keeper's own codes and fill individual gaps only from linked copies.
+    codes: dict[str, Any] = {}
+    merged_isbn = canonical_isbn(next_isbn)
+    for rid in all_ids:
+        record = current_meta.get(rid)
+        if record is None:
+            continue
+        source = rows_by_id[rid]
+        if rid != keeper_id and not (
+            merged_isbn and canonical_isbn(source.get("isbn")) == merged_isbn
+            and _shares_original_identity(source, keeper_row)
+        ):
+            continue
+        for code in ("ddc", "lcc"):
+            if code in record and record[code]:
+                codes.setdefault(code, record[code])
+    # Deleting absorbed reads and updating keeper identity can delete their
+    # field-level provenance via triggers. Capture only the selected row's
+    # evidence; other absorbed records are not metadata sources for this merge.
+    target_provenance = []
+    if target_meta is not None and _table_exists(con, "metadata_field_provenance"):
+        target_provenance = [dict(row) for row in con.execute(
+            "SELECT field,provider,provider_id,confidence,source_payload,verified_at "
+            "FROM metadata_field_provenance WHERE entity_type='read' AND entity_id=?",
+            (target_meta["read_id"],),
+        )]
 
     summary: dict[str, int] = {
         "completions_moved": 0,
@@ -1647,19 +1752,6 @@ def merge_reading_history_entries(
         [row.get("additional_authors") for row in all_rows]
     )
 
-    if "isbn" in overrides:
-        raw_isbn = overrides["isbn"]
-        next_isbn = str(raw_isbn).strip() or None if raw_isbn is not None else None
-    else:
-        next_isbn = next(
-            (
-                str(row.get("isbn") or "").strip()
-                for row in all_rows
-                if str(row.get("isbn") or "").strip()
-            ),
-            None,
-        )
-
     if "page_count" in overrides:
         next_page_count = overrides["page_count"]
     else:
@@ -1800,7 +1892,7 @@ def merge_reading_history_entries(
                 (keeper_id,),
             ).fetchone()
             if (
-                absorbed_meta_source is not None
+                target_meta["read_id"] != keeper_id
                 or ol_updated
                 or existing_meta_now is None
             ):
@@ -1808,12 +1900,11 @@ def merge_reading_history_entries(
                     "SELECT * FROM reads WHERE id=?",
                     (keeper_id,),
                 ).fetchone()
-                recomputed_identity_hash = (
-                    read_metadata_identity_hash(dict(updated_keeper_row))
-                    if updated_keeper_row is not None
-                    else target_meta["identity_hash"]
-                )
-                target_meta_keys = set(target_meta.keys())
+                if updated_keeper_row is None:
+                    raise MergeNotFoundError("The selected book was removed.")
+                merged_read = dict(updated_keeper_row)
+                recomputed_identity_hash = read_metadata_identity_hash(merged_read)
+                target_meta_keys = set(target_meta)
                 con.execute(
                     "INSERT OR REPLACE INTO read_metadata "
                     "(read_id, verified_work_id, identity_provider, identity_provider_id, "
@@ -1840,6 +1931,31 @@ def merge_reading_history_entries(
                         target_meta["metadata_checked_at"],
                     ),
                 )
+                if target_provenance:
+                    allowed = _transferable_metadata_fields(
+                        merged_read, {**target_meta, "identity_hash": recomputed_identity_hash},
+                    )
+                    for item in target_provenance:
+                        key = (item["field"], item["provider"], item["provider_id"])
+                        if key not in allowed:
+                            continue
+                        con.execute(
+                            "INSERT OR IGNORE INTO metadata_field_provenance "
+                            "(entity_type,entity_id,field,provider,provider_id,confidence,source_payload,verified_at) "
+                            "VALUES('read',?,?,?,?,?,?,?)",
+                            (keeper_id, *key, item["confidence"], item["source_payload"], item["verified_at"]),
+                        )
+
+        # An ISBN-10 and its ISBN-13 identify the same edition, even when
+        # the original provider lookup digest cannot verify the other form.
+        if codes:
+            con.execute(
+                "INSERT INTO read_metadata(read_id,verified_work_id,identity_hash,ddc,lcc) "
+                "VALUES(?,'',?,?,?) ON CONFLICT(read_id) DO UPDATE SET "
+                "ddc=COALESCE(NULLIF(read_metadata.ddc,''),excluded.ddc),"
+                "lcc=COALESCE(NULLIF(read_metadata.lcc,''),excluded.lcc)",
+                (keeper_id, read_metadata_identity_hash(merged_identity), codes.get("ddc"), codes.get("lcc")),
+            )
 
     # 5. Resynchronize keeper summary read_at/rating/review from completions, then apply explicit overrides.
     synced = sync_read_from_completions(con, keeper_id)

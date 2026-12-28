@@ -141,6 +141,14 @@ the book when saved. Bookward discards duplicate prediction numbers. A new
 rating estimate made without enough save and pass history replaces any earlier
 save probability for that book.
 
+When you merge duplicate reads, Bookward checks the original catalog match
+before carrying verified subjects to the surviving entry. It keeps the
+entry's own classification codes and can fill gaps from a linked copy with
+the same ISBN. A different edition's ISBN match cannot verify the merged
+book's publication date. A single-book check and a full scoring pass use
+the original read details to check that date, even when a lookup has since
+identified the Open Library work.
+
 If you enable paid predictions, their influence can outweigh the local
 signals. Editing or excluding a read changes the local profile when scores
 refresh. Cached predictions can still reflect earlier preferences until

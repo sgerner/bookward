@@ -10,6 +10,7 @@ import pytest
 from afterword_engine.config import settings
 from afterword_engine.database import initialize, normalize_key, transaction
 from afterword_engine.identity import read_metadata_identity_hash
+from afterword_engine.ingestion import read_identity_rows_with_current_verified_work_ids
 from afterword_engine.publication_year_metadata import attach_publication_years
 
 
@@ -95,6 +96,105 @@ def _insert_read(con, title, work_id, *, read_at="2024-01-01", release_date="198
         (read_id, work_id, identity_hash, release_date, json.dumps(provenance)),
     )
     return read
+
+
+def _insert_projected_read(con):
+    work_id = "/works/OL765W"
+    read_id = con.execute(
+        "INSERT INTO reads(title,author,isbn,rating,read_at,source) "
+        "VALUES('Projected Read','A Reader','9780140328721',5,'2024-01-01','fixture')"
+    ).lastrowid
+    read = dict(con.execute("SELECT * FROM reads WHERE id=?", (read_id,)).fetchone())
+    provenance = {"fields": {"release_date": {
+        "provider": "openlibrary", "provider_id": work_id,
+        "source_field": "first_publish_year", "value_sha256": _hash("1984-01-01"),
+    }}}
+    con.execute(
+        "INSERT INTO read_metadata(read_id,verified_work_id,identity_provider,"
+        "identity_provider_id,identity_hash,release_date,metadata_provenance) "
+        "VALUES(?,?,'openlibrary',?,?,?,?)",
+        (read_id, work_id, work_id, read_metadata_identity_hash(read),
+         "1984-01-01", json.dumps(provenance)),
+    )
+    metadata = dict(con.execute("SELECT * FROM read_metadata WHERE read_id=?", (read_id,)).fetchone())
+    projected = read_identity_rows_with_current_verified_work_ids([read], [metadata])[0]
+    assert projected["quality_work_id"] == work_id
+    return read, metadata, projected
+
+
+def test_projected_metadata_work_identity_preserves_publication_year(database):
+    with transaction() as con:
+        read, _, projected = _insert_projected_read(con)
+        attach_publication_years(con, [read, projected], [])
+    assert [(r["first_publication_year"], r["publication_work_id"]) for r in (read, projected)] == [
+        (1984, "/works/OL765W"), (1984, "/works/OL765W"),
+    ]
+
+
+@pytest.mark.parametrize("change", [
+    {"title": "Changed title"},
+    {"isbn": "9780140328722"},
+    {"openlibrary_work_id": "/works/OL999W"},
+    {"quality_work_id": "/works/OL999W"},
+    {"work_id": "/works/OL999W"},
+    {"quality_openlibrary_work_id": "/works/OL999W"},
+    {"quality_provider": "google_books"},
+    {"read_metadata_work_id": "/works/OL999W"},
+    {"read_metadata_identity_provider": "google_books"},
+    {"read_metadata_identity_provider_id": "/works/OL999W"},
+    {"read_metadata_identity_hash": "stale"},
+])
+def test_projected_read_rejects_stale_or_conflicting_identity(database, change):
+    with transaction() as con:
+        _, _, projected = _insert_projected_read(con)
+        projected.update(change)
+        attach_publication_years(con, [projected], [])
+    assert projected["first_publication_year"] is None
+    assert projected["publication_work_id"] is None
+
+
+def test_projected_read_rejects_metadata_changed_after_projection(database):
+    with transaction() as con:
+        _, _, projected = _insert_projected_read(con)
+        con.execute("UPDATE read_metadata SET identity_hash='stale' WHERE read_id=?", (projected["id"],))
+        attach_publication_years(con, [projected], [])
+    assert projected["first_publication_year"] is None
+    assert projected["publication_work_id"] is None
+
+
+def test_raw_work_identity_does_not_mask_conflicting_projection(database):
+    with transaction() as con:
+        read = _insert_read(con, "Raw Work Read", "/works/OL123W")
+        read["quality_work_id"] = "/works/OL999W"
+        read["quality_provider"] = "openlibrary"
+        attach_publication_years(con, [read], [])
+    assert read["first_publication_year"] is None
+    assert read["publication_work_id"] is None
+
+
+def test_projected_read_rejects_changed_metadata_provider(database):
+    with transaction() as con:
+        _, _, projected = _insert_projected_read(con)
+        con.execute(
+            "UPDATE read_metadata SET identity_provider_id='/works/OL999W' WHERE read_id=?",
+            (projected["id"],),
+        )
+        attach_publication_years(con, [projected], [])
+    assert projected["first_publication_year"] is None
+    assert projected["publication_work_id"] is None
+
+
+def test_single_book_and_batch_read_year_projection_match(database):
+    from afterword_engine.scoring import _load_library_status_context, _prepare_single_book_scoring_item
+
+    with transaction() as con:
+        read, _, _ = _insert_projected_read(con)
+        batch_read = dict(read)
+        attach_publication_years(con, [batch_read], [])
+    projected = _load_library_status_context([read])["projected_reads"]
+    _prepare_single_book_scoring_item(projected, {"title": "New Book", "author": "A Writer"}, None)
+    assert projected[0]["first_publication_year"] == batch_read["first_publication_year"] == 1984
+    assert projected[0]["publication_work_id"] == batch_read["publication_work_id"] == "/works/OL765W"
 
 
 def test_loads_hash_verified_read_and_original_work_payload_candidate(database):

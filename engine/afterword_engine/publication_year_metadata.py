@@ -236,6 +236,41 @@ def _entity_ids(items: Sequence[Mapping[str, Any]]) -> list[int]:
     return sorted(found)
 
 
+def _read_metadata_identity_matches(
+    read: Mapping[str, Any], metadata: Mapping[str, Any]
+) -> bool:
+    # A projected catalog work is not part of the imported read identity used
+    # to create the metadata fingerprint. Check that identity independently,
+    # then reject any contradictory projections rather than silently ignoring
+    # them when a raw work ID happens to take precedence.
+    original = {key: read.get(key) for key in ("title", "author", "isbn", "openlibrary_work_id")}
+    if str(metadata.get("identity_hash") or "") != read_metadata_identity_hash(original):
+        return False
+    work_id = _strict_work_id(metadata.get("verified_work_id"))
+    if not work_id:
+        return False
+    for field in (
+        "openlibrary_work_id", "quality_openlibrary_work_id", "quality_work_id", "work_id",
+        "read_metadata_work_id", "read_metadata_identity_provider_id",
+    ):
+        value = read.get(field)
+        if value and book_openlibrary_work_id({"openlibrary_work_id": value}) != work_id:
+            return False
+    for field in ("quality_provider", "read_metadata_identity_provider"):
+        if read.get(field) and str(read[field]).strip().casefold() != "openlibrary":
+            return False
+    if (read.get("quality_provider") or read.get("read_metadata_identity_provider")) and (
+        str(metadata.get("identity_provider") or "").strip().casefold() != "openlibrary"
+    ):
+        return False
+    if read.get("read_metadata_identity_provider_id") and (
+        book_openlibrary_work_id({"openlibrary_work_id": metadata.get("identity_provider_id")}) != work_id
+    ):
+        return False
+    projected_hash = read.get("read_metadata_identity_hash")
+    return not projected_hash or str(projected_hash) == str(metadata.get("identity_hash") or "")
+
+
 def _verified_read_year(
     read: Mapping[str, Any],
     metadata: Mapping[str, Any] | None,
@@ -247,9 +282,7 @@ def _verified_read_year(
         return None
     if identity_verified is False:
         return None
-    if identity_verified is None and (
-        str(metadata.get("identity_hash") or "") != read_metadata_identity_hash(read)
-    ):
+    if identity_verified is None and not _read_metadata_identity_matches(read, metadata):
         return None
     work_id = _strict_work_id(metadata.get("verified_work_id"))
     current_work_id = book_openlibrary_work_id(read)
@@ -378,7 +411,7 @@ def attach_publication_years(
         metadata = read_metadata.get(read_id)
         identity_matches = bool(
             isinstance(metadata, Mapping)
-            and str(metadata.get("identity_hash") or "") == read_metadata_identity_hash(read)
+            and _read_metadata_identity_matches(read, metadata)
         )
         read[PUBLICATION_YEAR_FIELD] = _verified_read_year(
             read,
