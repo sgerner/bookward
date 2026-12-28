@@ -35,15 +35,16 @@ def panel(*, kindle: bool, total: int, other: int, earlier: int, later_listed: i
     return "books" if not kindle and other >= 6 else None
 
 
-def _select(path: Path, other_path: Path, excluded: set[bytes], phase: str):
+def _select(path: Path, other_path: Path, excluded: set[bytes], phase: str, *, partition=None):
     """Read only identifiers and dates until eligibility has been settled."""
+    partition = partition or amazon_phase
     kindle = path.name == Path(KINDLE).name
     possible = {}
     needed = set()
     for identifier, rows in _groups(path):
         if not 18 <= len(rows) <= 48 or identifier in excluded:
             continue
-        if amazon_phase(identifier.decode("ascii")) != phase:
+        if partition(identifier.decode("ascii")) != phase:
             continue
         later = [r.split(b",", 2)[1] for r in rows if int(r.rpartition(b",")[2]) >= CUTOFF]
         earlier = len(rows) - len(later)
@@ -77,16 +78,22 @@ def prepare(
     records: list[tuple[bytes, list[Event], list[tuple[int, str]]]],
     catalog: Catalog,
     other: Catalog,
+    *,
+    minimum_history: int = 10,
+    block_size: int = BLOCK,
+    targets: int = TARGETS,
 ):
-    """Take the last eight distinct works, with whole days out of history."""
+    """Take the last distinct works, with whole days out of history."""
+    if minimum_history < 1 or block_size < 2 or targets < 1:
+        raise ValueError("Invalid shared inventory dimensions")
     counts = Counter(raw_readers=len(records))
     selected = []
     for identifier, events, cross in records:
         distinct = _distinct_works(events, catalog)
-        if len(distinct) < 18:
+        if len(distinct) < minimum_history + targets:
             counts["too_few_works"] += 1
             continue
-        history, target = distinct[:-TARGETS], distinct[-TARGETS:]
+        history, target = distinct[:-targets], distinct[-targets:]
         cutoff = target[0][0] // DAY_MS
         if history[-1][0] // DAY_MS >= cutoff:
             counts["same_day"] += 1
@@ -133,9 +140,9 @@ def prepare(
             future_keys.add(key)
             future.add(catalog[key])
         block.append((history, target))
-        if len(block) == BLOCK:
+        if len(block) == block_size:
             pool = sorted(future_keys, key=reader_key)
-            if len(pool) != BLOCK * TARGETS:
+            if len(pool) != block_size * targets:
                 raise ValueError("Incomplete shared pool")
             trials.extend(Trial(h, t, pool) for h, t in block)
             block.clear()
@@ -144,7 +151,7 @@ def prepare(
             future_keys.clear()
     counts["incomplete"] = len(block)
     counts["readers"] = len(trials)
-    counts["blocks"] = len(trials) // BLOCK
+    counts["blocks"] = len(trials) // block_size
     return trials, counts
 
 

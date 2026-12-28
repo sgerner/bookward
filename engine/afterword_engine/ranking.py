@@ -4,7 +4,7 @@ import re
 import threading
 import time
 import unicodedata
-from collections.abc import Iterator, Mapping, Sequence, Set as AbstractSet
+from collections.abc import Callable, Iterator, Mapping, Sequence, Set as AbstractSet
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import lru_cache
@@ -750,6 +750,7 @@ def rank_candidates_with_profile(
     replay_reference_signals: bool = False,
     skip_missing_vectors: bool = False,
     era_fit: Any = _UNSET,
+    _observe_score: Callable[[dict[str, float]], None] | None = None,
 ) -> list[dict[str, Any]]:
     """Vectorized candidate ranker operating on a precomputed ``ReadProfile``."""
     if not isinstance(read_profile, ReadProfile):
@@ -1312,6 +1313,15 @@ def rank_candidates_with_profile(
             if era_adjustment:
                 # Validate and deploy the same one-decimal baseline scale.
                 score = round(max(0.0, min(100.0, score)), 1) + era_adjustment
+            if _observe_score is not None:
+                # Offline comparisons need the score before clipping and rounding.
+                _observe_score({
+                    "raw": score, "negative": negative_max, "global_mean": global_mean,
+                    "typical": float(row_all.mean()) if n_total else 0.0,
+                    "direct": preference_points + float((interest_signal or {}).get("points", 0.0)),
+                    "personal": preference_confidence, "reference": reference_points,
+                    "confidence": metadata_confidence, "matched": has_work,
+                })
             score += float(candidate.get("llm_adjustment") or 0.0)
             score = max(0.0, min(100.0, score))
             positive_reasons: list[str] = []
