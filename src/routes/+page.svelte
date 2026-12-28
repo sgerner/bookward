@@ -161,6 +161,7 @@
   } from "#lib/book-loans.js";
   import BookLoanControls from "#lib/components/reader/BookLoanControls.svelte";
   import BookAwardControls from "#lib/components/reader/BookAwardControls.svelte";
+  import BookCompanionLinksControl from "#lib/components/reader/BookCompanionLinksControl.svelte";
   import BookComponentsControl from "#lib/components/reader/BookComponentsControl.svelte";
   import BookCoverPicker from "#lib/components/reader/BookCoverPicker.svelte";
   import { normalizeCoverUrl } from "#lib/cover-url.js";
@@ -19395,6 +19396,12 @@
                     onNavigateToBook={(linked) => {
                       leaveBookDetails(() => navigateToLinkedBook(linked));
                     }}
+                  />
+                  <BookCompanionLinksControl
+                    itemId={book.id}
+                    scope="shortlist"
+                    bookTitle={book.title}
+                    {profileHeaders}
                   />
                 </div>
                     </section>

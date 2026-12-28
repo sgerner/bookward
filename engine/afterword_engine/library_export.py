@@ -18,6 +18,10 @@ from .book_awards import (
     format_award_display,
     format_awards_for_csv,
 )
+from .book_companion_links import (
+    fetch_companion_links_by_candidate_ids,
+    fetch_companion_links_by_read_ids,
+)
 from .book_components import (
     fetch_components_by_candidate_ids,
     fetch_components_by_read_ids,
@@ -244,6 +248,29 @@ def _format_export_awards(
     return formatted
 
 
+def _format_export_companion_links(
+    links: list[dict[str, Any]] | tuple[dict[str, Any], ...] | None,
+) -> list[dict[str, Any]]:
+    if not links:
+        return []
+    formatted: list[dict[str, Any]] = []
+    for link in links:
+        if not isinstance(link, Mapping):
+            continue
+        title = _clean_optional_str(link.get("title"))
+        url = _clean_optional_str(link.get("url"))
+        if not title or not url:
+            continue
+        formatted.append(
+            {
+                "title": title,
+                "url": url,
+                "note": str(link.get("note") or ""),
+            }
+        )
+    return formatted
+
+
 def _format_export_components(
     components: list[dict[str, Any]] | tuple[dict[str, Any], ...] | None,
 ) -> list[dict[str, Any]]:
@@ -414,6 +441,9 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
         read_awards_map = (
             fetch_awards_by_read_ids(con, read_ids) if read_ids else {}
         )
+        read_companion_links_map = (
+            fetch_companion_links_by_read_ids(con, read_ids) if read_ids else {}
+        )
         read_components_map = (
             fetch_components_by_read_ids(con, read_ids) if read_ids else {}
         )
@@ -540,6 +570,9 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
                         read_loans_map.get(read_id)
                     ),
                     "awards": _format_export_awards(read_awards_map.get(read_id)),
+                    "companion_links": _format_export_companion_links(
+                        read_companion_links_map.get(read_id)
+                    ),
                     "components": _format_export_components(
                         read_components_map.get(read_id)
                     ),
@@ -570,6 +603,11 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
         )
         shortlist_awards_map = (
             fetch_awards_by_candidate_ids(con, shortlist_ids)
+            if shortlist_ids
+            else {}
+        )
+        shortlist_companion_links_map = (
+            fetch_companion_links_by_candidate_ids(con, shortlist_ids)
             if shortlist_ids
             else {}
         )
@@ -675,6 +713,9 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
                         shortlist_loans_map.get(cid)
                     ),
                     "awards": _format_export_awards(shortlist_awards_map.get(cid)),
+                    "companion_links": _format_export_companion_links(
+                        shortlist_companion_links_map.get(cid)
+                    ),
                     "components": _format_export_components(
                         shortlist_components_map.get(cid)
                     ),
@@ -722,6 +763,11 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
         decision_ids = [int(item["id"]) for item in decision_rows]
         decision_awards_map = (
             fetch_awards_by_candidate_ids(con, decision_ids) if decision_ids else {}
+        )
+        decision_companion_links_map = (
+            fetch_companion_links_by_candidate_ids(con, decision_ids)
+            if decision_ids
+            else {}
         )
         decision_components_map = (
             fetch_components_by_candidate_ids(con, decision_ids) if decision_ids else {}
@@ -814,6 +860,9 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
                     ),
                     "awards": _format_export_awards(
                         decision_awards_map.get(int(item["id"]))
+                    ),
+                    "companion_links": _format_export_companion_links(
+                        decision_companion_links_map.get(int(item["id"]))
                     ),
                     "components": _format_export_components(
                         decision_components_map.get(int(item["id"]))
@@ -1530,6 +1579,34 @@ def _render_book_markdown(item: Mapping[str, Any], *, section: str) -> str:
     if award_labels:
         award_lines = [f"- {label}" for label in award_labels]
         body_sections.append("## Awards\n\n" + "\n".join(award_lines))
+
+    raw_companion_links = item.get("companion_links")
+    companion_links = (
+        raw_companion_links
+        if isinstance(raw_companion_links, (list, tuple))
+        else ()
+    )
+    companion_link_lines: list[str] = []
+    for link in companion_links:
+        if not isinstance(link, Mapping):
+            continue
+        link_title = _clean_optional_str(link.get("title"))
+        link_url = _clean_optional_str(link.get("url"))
+        if not link_title or not link_url:
+            continue
+        safe_title = link_title.replace("[", "\\[").replace("]", "\\]")
+        safe_url = link_url.replace("(", "%28").replace(")", "%29")
+        link_note = _normalize_multiline(link.get("note"))
+        if link_note:
+            companion_link_lines.append(
+                f"- [{safe_title}]({safe_url}) — {link_note.replace(chr(10), ' ')}"
+            )
+        else:
+            companion_link_lines.append(f"- [{safe_title}]({safe_url})")
+    if companion_link_lines:
+        body_sections.append(
+            "## Companion Links\n\n" + "\n".join(companion_link_lines)
+        )
 
     if list_notes:
         list_note_lines = [
