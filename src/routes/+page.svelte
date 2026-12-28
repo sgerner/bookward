@@ -14522,7 +14522,9 @@
   $effect(() => {
     const viewSliceHydrated =
       (activeView === "saved" && hydratedSlices.saved) ||
-      (activeView === "decisions" && hydratedSlices.decisions);
+      (activeView === "decisions" &&
+        // The Read tab shows challenges but never loads the decisions slice.
+        (hydratedSlices.decisions || decisionFilter === "read"));
     if (viewSliceHydrated && !readingChallengesHydrated) {
       untrack(() => {
         void hydrateReadingChallengesIfNeeded();
