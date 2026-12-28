@@ -10077,6 +10077,7 @@ def _complete_tracked_recommendations(
                             "series_name",
                             "series_volume",
                             "is_standalone",
+                            "is_series_starter",
                             "series_continuation",
                             "series_context",
                         )
@@ -10949,6 +10950,7 @@ def _overview_decision_archive_in_snapshot(
             page_rows.append(item)
         if page_rows:
             attach_publication_years(connection, [], page_rows)
+            _hydrate_recommendation_series_labels(page_rows, connection=connection)
         for item in _attach_enabled_candidate_cover_urls(
             _enrich_decision_archive_rows(page_rows, connection=connection),
             connection=connection,
@@ -19293,6 +19295,10 @@ def _recommendation_rows(
                 item
                 for item in visible
                 if "series_label" not in item or item["series_label"] == ""
+                or (
+                    clean_series_mode == "series_starter"
+                    and not isinstance(item.get("is_series_starter"), bool)
+                )
             ]
             if unhydrated_visible:
                 _hydrate_recommendation_series_labels(

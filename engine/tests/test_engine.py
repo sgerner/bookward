@@ -5624,15 +5624,18 @@ def test_tracked_recommendations_defers_provenance_hydration_until_after_paginat
     overview = main_module.overview_payload(recommendation_limit=4, decision_limit=1)
     assert len(overview["recommendations"]) == 6  # 4 recommended + 2 saved
     assert len(overview["decisions"]) == 1
+    assert overview["decisions"][0]["id"] == rejected_second_id
+    assert overview["decisions"][0]["series_label"] == "Second Rejected Trilogy"
     expected_overview_window_ids = sorted(
         ordered_recommended_ids[: 4 + main_module.DISCOVERY_SLATE_MAX_DISPLACEMENT]
     )
     assert provenance_batches == [
+        # Only the visible archive card needs its own catalog tags.
+        [rejected_second_id],
         expected_overview_window_ids,
         sorted([saved_first_id, saved_second_id]),
     ]
-    assert provenance_connections[0] is not None
-    assert provenance_connections[1] is not None
+    assert all(con is not None for con in provenance_connections)
     assert len(derive_calls) == len(expected_overview_window_ids) + 3  # 10 recommended + 2 saved + 1 decision card
     assert all("_raw_genres" not in item for item in overview["recommendations"])
     assert all("_raw_genres" not in item for item in overview["decisions"])

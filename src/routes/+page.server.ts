@@ -212,6 +212,7 @@ type Overview = {
     series_name?: string | null;
     series_volume?: string | null;
     is_standalone?: boolean;
+    is_series_starter?: boolean;
     series_continuation?: boolean;
     series_context?: string | null;
     known_author?: boolean;
