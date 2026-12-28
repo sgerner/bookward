@@ -467,6 +467,7 @@
     readingChallenges = [],
     challengeShortlistBooks = [],
     onReadingChallengesUpdated = undefined,
+    onSearchChallengePrompt = undefined,
     onOptimisticMuteSeries,
     externalLinkTemplates = [],
     onManageExternalLinks,
@@ -548,6 +549,10 @@
       challenges: ReadingChallenge[];
       shortlistBooks?: ChallengeShortlistOption[];
     }) => void;
+    onSearchChallengePrompt?: (
+      targetView: "saved" | "discover",
+      promptTitle: string,
+    ) => void;
     profileId?: string | null;
     activeView?: string;
     setPending?: SetPendingFn;
@@ -7196,6 +7201,7 @@
           {profileId}
           {activeView}
           onChallengesUpdated={onReadingChallengesUpdated}
+          onSearchPrompt={onSearchChallengePrompt}
           onSuccess={announceActionSuccess}
           onError={announceActionError}
         />
@@ -11880,6 +11886,7 @@
           {profileId}
           {activeView}
           onChallengesUpdated={onReadingChallengesUpdated}
+          onSearchPrompt={onSearchChallengePrompt}
           onSuccess={announceActionSuccess}
           onError={announceActionError}
         />

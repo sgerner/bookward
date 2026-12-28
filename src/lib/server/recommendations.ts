@@ -59,6 +59,10 @@ import {
   type BookPace,
 } from "#lib/mood-pace.js";
 import { normalizePersonalTags } from "#lib/personal-tags.js";
+import {
+  normalizeCandidateChallengePrompts,
+  type CandidateChallengePrompt,
+} from "#lib/reading-challenges.js";
 import { normalizeShortlistPosition } from "#lib/shortlist-picker.js";
 import {
   parseSemanticSearchMeta,
@@ -151,6 +155,7 @@ export type Recommendation = {
   defer_return_status?: DeferReturnStatus | null;
   series_held?: boolean;
   held_series_key?: string;
+  challenge_prompts?: CandidateChallengePrompt[];
 };
 
 export type PageBook = {
@@ -233,6 +238,7 @@ export type PageBook = {
   defer_return_status?: DeferReturnStatus | null;
   series_held?: boolean;
   held_series_key?: string;
+  challenge_prompts?: CandidateChallengePrompt[];
 };
 
 const SERIES_TAG_PREFIX = /^series\s*:\s*/i;
@@ -735,6 +741,13 @@ export function toPageBook(book: Recommendation): PageBook {
       : {}),
     ...(book.series_held === true ? { series_held: true } : {}),
     ...(book.held_series_key ? { held_series_key: book.held_series_key } : {}),
+    ...(book.challenge_prompts !== undefined
+      ? {
+          challenge_prompts: normalizeCandidateChallengePrompts(
+            book.challenge_prompts,
+          ),
+        }
+      : {}),
   };
 }
 

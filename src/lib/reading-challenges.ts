@@ -75,6 +75,15 @@ export type ChallengeShortlistOption = {
   status: string;
 };
 
+export type CandidateChallengePrompt = {
+  prompt_id: number;
+  challenge_id: number;
+  challenge_title: string;
+  prompt_title: string;
+};
+
+export type ShortlistChallengeFilter = "" | "any" | "none" | `${number}`;
+
 export const MAX_CHALLENGE_TITLE_LENGTH = 120;
 export const MAX_CHALLENGE_DESCRIPTION_LENGTH = 500;
 export const MAX_PROMPT_TITLE_LENGTH = 200;
@@ -511,4 +520,84 @@ export function validatePromptTitleInput(
     };
   }
   return { ok: true, title };
+}
+
+export function normalizeShortlistChallengeFilter(
+  value: unknown,
+): ShortlistChallengeFilter {
+  if (typeof value === "number") {
+    return Number.isSafeInteger(value) && value > 0
+      ? (`${value}` as `${number}`)
+      : "";
+  }
+  if (typeof value !== "string") return "";
+  const cleaned = value.trim().toLowerCase();
+  if (!cleaned || cleaned === "all") return "";
+  if (cleaned === "any" || cleaned === "none") return cleaned;
+  if (/^[1-9]\d*$/.test(cleaned)) {
+    const parsed = Number(cleaned);
+    if (Number.isSafeInteger(parsed) && parsed > 0) {
+      return `${parsed}` as `${number}`;
+    }
+  }
+  return "";
+}
+
+export function normalizeCandidateChallengePrompts(
+  raw: unknown,
+): CandidateChallengePrompt[] {
+  if (!Array.isArray(raw)) return [];
+  const prompts: CandidateChallengePrompt[] = [];
+  const seenPromptIds = new Set<number>();
+  for (const entry of raw) {
+    if (!entry || typeof entry !== "object") continue;
+    const record = entry as Record<string, unknown>;
+    const promptId = toPositiveIntOrNull(record.prompt_id);
+    const challengeId = toPositiveIntOrNull(record.challenge_id);
+    const promptTitle =
+      typeof record.prompt_title === "string" ? record.prompt_title.trim() : "";
+    const challengeTitle =
+      typeof record.challenge_title === "string"
+        ? record.challenge_title.trim()
+        : "";
+    if (!promptId || !challengeId || !promptTitle) continue;
+    if (seenPromptIds.has(promptId)) continue;
+    seenPromptIds.add(promptId);
+    prompts.push({
+      prompt_id: promptId,
+      challenge_id: challengeId,
+      challenge_title: challengeTitle,
+      prompt_title: promptTitle,
+    });
+  }
+  return prompts;
+}
+
+export function matchesShortlistChallengeFilter(
+  prompts: readonly CandidateChallengePrompt[] | null | undefined,
+  filter: ShortlistChallengeFilter,
+): boolean {
+  const normalized = normalizeShortlistChallengeFilter(filter);
+  if (!normalized) return true;
+  const list = prompts ?? [];
+  if (normalized === "any") return list.length > 0;
+  if (normalized === "none") return list.length === 0;
+  const targetId = Number(normalized);
+  return list.some((entry) => entry.challenge_id === targetId);
+}
+
+export function buildChallengePromptSearchHref(
+  targetView: "saved" | "discover",
+  promptTitle: string,
+): string {
+  const params = new URLSearchParams();
+  if (targetView === "saved") {
+    params.set("view", "saved");
+  }
+  const query = promptTitle.trim().slice(0, 200);
+  if (query) {
+    params.set("q", query);
+  }
+  params.set("search_mode", "semantic");
+  return `/?${params.toString()}`;
 }

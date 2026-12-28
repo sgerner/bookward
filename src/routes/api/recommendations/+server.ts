@@ -51,6 +51,28 @@ const publicationYearSchema = z
       .max(MAX_PUBLICATION_YEAR, { message: PUBLICATION_YEAR_RANGE_MESSAGE }),
   );
 
+const CHALLENGE_FILTER_VALIDATION_MESSAGE =
+  "Invalid challenge filter. Choose all, any, none, or a challenge ID.";
+
+const challengeFilterSchema = z.preprocess(
+  (value) =>
+    typeof value === "string"
+      ? value.trim().toLowerCase() || undefined
+      : value,
+  z
+    .string({ message: CHALLENGE_FILTER_VALIDATION_MESSAGE })
+    .refine(
+      (value) => {
+        if (value === "all" || value === "any" || value === "none") return true;
+        if (!/^[1-9]\d*$/.test(value)) return false;
+        const parsed = Number(value);
+        return Number.isSafeInteger(parsed) && parsed > 0;
+      },
+      { message: CHALLENGE_FILTER_VALIDATION_MESSAGE },
+    )
+    .optional(),
+);
+
 const querySchema = z
   .object({
     status: z
@@ -203,6 +225,7 @@ const querySchema = z
         })
         .optional(),
     ),
+    challenge: challengeFilterSchema,
     translated_only: z.preprocess(
       (value) => {
         if (value === undefined || value === null || value === "") return undefined;
@@ -347,6 +370,7 @@ export const GET: RequestHandler = async ({ url }) => {
         issue.path[0] === "mood" ||
         issue.path[0] === "pace" ||
         issue.path[0] === "mood_strictness" ||
+        issue.path[0] === "challenge" ||
         issue.path[0] === "sort",
     );
     return Response.json(
@@ -428,6 +452,9 @@ export const GET: RequestHandler = async ({ url }) => {
   }
   if (parsed.data.mood_strictness) {
     params.set("mood_strictness", parsed.data.mood_strictness);
+  }
+  if (parsed.data.challenge && parsed.data.challenge !== "all") {
+    params.set("challenge", parsed.data.challenge);
   }
   if (parsed.data.translated_only) {
     params.set("translated_only", "true");

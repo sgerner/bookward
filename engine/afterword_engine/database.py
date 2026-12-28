@@ -9370,6 +9370,46 @@ def validate_saved_filter_preset(
     normalized_filters["tags"] = tags
     normalized_filters["exclude_tags"] = exclude_tags
 
+    if view == "saved":
+        challenge_raw = filters_map.get("challenge_filter")
+        challenge_filter = ""
+        if challenge_raw is None or (
+            isinstance(challenge_raw, str)
+            and challenge_raw.strip().lower() in ("", "all")
+        ):
+            challenge_filter = ""
+        elif isinstance(challenge_raw, bool):
+            raise ValueError(
+                "Challenge filter must be all, any, none, or a challenge ID."
+            )
+        elif isinstance(challenge_raw, int):
+            if challenge_raw <= 0 or challenge_raw > 9_007_199_254_740_991:
+                raise ValueError(
+                    "Challenge filter must be all, any, none, or a challenge ID."
+                )
+            challenge_filter = str(challenge_raw)
+        elif isinstance(challenge_raw, str):
+            cleaned_challenge = challenge_raw.strip().lower()
+            if cleaned_challenge in ("any", "none"):
+                challenge_filter = cleaned_challenge
+            elif (
+                cleaned_challenge.isascii()
+                and cleaned_challenge.isdigit()
+                and not cleaned_challenge.startswith("0")
+                and 1 <= int(cleaned_challenge) <= 9_007_199_254_740_991
+            ):
+                challenge_filter = cleaned_challenge
+            else:
+                raise ValueError(
+                    "Challenge filter must be all, any, none, or a challenge ID."
+                )
+        else:
+            raise ValueError(
+                "Challenge filter must be all, any, none, or a challenge ID."
+            )
+        if challenge_filter:
+            normalized_filters["challenge_filter"] = challenge_filter
+
     if view == "history":
         rating_raw = filters_map.get("rating")
         if rating_raw is None or (isinstance(rating_raw, str) and not rating_raw.strip()):

@@ -46,6 +46,7 @@
     Tag,
     ThumbsDown,
     TriangleAlert,
+    Trophy,
     Upload,
     UserCheck,
     UserMinus,
@@ -513,9 +514,13 @@
   import type MarkReadModalType from "#lib/components/reader/MarkReadModal.svelte";
   import type ReadingHistoryPanelType from "#lib/components/reader/ReadingHistoryPanel.svelte";
   import AssignToPromptControl from "#lib/components/reader/AssignToPromptControl.svelte";
-  import type {
-    ChallengeShortlistOption,
-    ReadingChallenge,
+  import {
+    matchesShortlistChallengeFilter,
+    normalizeShortlistChallengeFilter,
+    type CandidateChallengePrompt,
+    type ChallengeShortlistOption,
+    type ReadingChallenge,
+    type ShortlistChallengeFilter,
   } from "#lib/reading-challenges.js";
   import type RemoveReadModalType from "#lib/components/reader/RemoveReadModal.svelte";
   import { SETTINGS_SECTION_TABS, type SettingsSectionId, type SettingsTab } from "#lib/settings-tabs.js";
@@ -631,6 +636,34 @@
     if (Array.isArray(payload.shortlistBooks)) {
       workspaceChallengeShortlistBooks = payload.shortlistBooks;
     }
+  }
+  const activeReadingChallenges = $derived(
+    workspaceReadingChallenges.filter((challenge) => !challenge.archived),
+  );
+  const activeChallengePromptsByCandidateId = $derived.by(() => {
+    const map = new Map<number, CandidateChallengePrompt[]>();
+    for (const challenge of activeReadingChallenges) {
+      for (const prompt of challenge.prompts) {
+        if (prompt.candidate_id === null || prompt.candidate_id <= 0) continue;
+        const list = map.get(prompt.candidate_id) ?? [];
+        list.push({
+          challenge_id: challenge.id,
+          challenge_title: challenge.title,
+          prompt_id: prompt.id,
+          prompt_title: prompt.title,
+        });
+        map.set(prompt.candidate_id, list);
+      }
+    }
+    return map;
+  });
+  function activeChallengePromptsForShortlistBook(
+    book: PageBook,
+  ): CandidateChallengePrompt[] {
+    if (readingChallengesHydrated) {
+      return activeChallengePromptsByCandidateId.get(book.id) ?? [];
+    }
+    return book.challenge_prompts ?? [];
   }
 
   async function hydrateReadingChallengesIfNeeded(options?: { force?: boolean }) {
@@ -1180,6 +1213,23 @@
         : "",
     ),
   );
+  let savedChallengeFilter = $state<ShortlistChallengeFilter>(
+    untrack(() =>
+      initialUrlState.view === "saved"
+        ? normalizeShortlistChallengeFilter(
+            initialUrlState.challengeFilter ?? initialUrlState.savedChallengeFilter,
+          )
+        : "",
+    ),
+  );
+  const savedChallengeFilterMissingId = $derived(
+    savedChallengeFilter !== "" &&
+      savedChallengeFilter !== "any" &&
+      savedChallengeFilter !== "none" &&
+      !activeReadingChallenges.some(
+        (challenge) => String(challenge.id) === savedChallengeFilter,
+      ),
+  );
   let savedOnLoanOnly = $state(
     untrack(() =>
       initialUrlState.view === "saved"
@@ -1321,6 +1371,7 @@
       finish: savedTimeBudget !== "",
       format: savedBookFormat !== "",
       availability: savedOwnedOnly || savedOnLoanOnly || savedOnHoldOnly,
+      challenge: savedChallengeFilter !== "",
       shelf:
         savedShelfLocationFilter !== "" ||
         savedInventoryStatusFilter !== "all" ||
@@ -2427,6 +2478,13 @@
     shortlistSort = nextSort;
     syncViewFilterUrl("saved", { shortlistSort: nextSort });
   }
+  function setSavedChallengeFilter(value: string) {
+    const next = normalizeShortlistChallengeFilter(value);
+    if (savedChallengeFilter === next) return;
+    recommendationsImmediate = false;
+    savedChallengeFilter = next;
+    syncViewFilterUrl("saved", { challengeFilter: next });
+  }
   const CONTRAST_REASON_PREFIXES = [
     "Unexplored genre:",
     "Rare genre for you:",
@@ -2608,6 +2666,7 @@
       excludeTags?: readonly string[];
       ownedOnly?: boolean;
       bookFormat?: BookFormatFilter;
+      challengeFilter?: ShortlistChallengeFilter;
       onLoanOnly?: boolean;
       onHoldOnly?: boolean;
       moods?: readonly BookMood[];
@@ -2739,6 +2798,14 @@
         : targetView === "saved"
           ? savedBookFormat
           : "";
+    const nextChallengeFilter =
+      overrides &&
+      "challengeFilter" in overrides &&
+      overrides.challengeFilter !== undefined
+        ? normalizeShortlistChallengeFilter(overrides.challengeFilter)
+        : targetView === "saved"
+          ? savedChallengeFilter
+          : "";
     const nextOnLoanOnly =
       overrides && "onLoanOnly" in overrides && overrides.onLoanOnly !== undefined
         ? Boolean(overrides.onLoanOnly)
@@ -2799,6 +2866,7 @@
       excludeTags: targetView === "saved" ? nextExcludeTags : [],
       ownedOnly: targetView === "saved" ? nextOwnedOnly : false,
       bookFormat: targetView === "saved" ? nextBookFormat : "",
+      challengeFilter: targetView === "saved" ? nextChallengeFilter : "",
       onLoanOnly: targetView === "saved" ? nextOnLoanOnly : false,
       onHoldOnly: targetView === "saved" ? nextOnHoldOnly : false,
       moods: nextMoods,
@@ -5061,6 +5129,7 @@
       honorLevelKey: savedHonorLevel,
       ownedOnly: savedOwnedOnly,
       bookFormat: savedBookFormat,
+      challengeFilter: savedChallengeFilter,
       onLoanOnly: savedOnLoanOnly,
       onHoldOnly: savedOnHoldOnly,
       translatedOnly: savedTranslatedOnly,
@@ -5200,6 +5269,12 @@
             : normalizeBookFormat(book.book_format) === savedBookFormat,
         )
         .filter((book) =>
+          matchesShortlistChallengeFilter(
+            activeChallengePromptsForShortlistBook(book),
+            savedChallengeFilter,
+          ),
+        )
+        .filter((book) =>
           matchesMetadataFilter(book.shelf_location, savedShelfLocationFilter),
         )
         .filter((book) =>
@@ -5259,6 +5334,10 @@
               savedAward,
               savedHonorLevel,
               savedExcludedTags,
+            ) &&
+            matchesShortlistChallengeFilter(
+              activeChallengePromptsForShortlistBook(book),
+              savedChallengeFilter,
             ) &&
             matchesMetadataFilter(book.shelf_location, savedShelfLocationFilter) &&
             matchesCopyConditionFilter(
@@ -5392,7 +5471,8 @@
         savedOriginalLanguage.trim() !== "" ||
         savedCountry.trim() !== "" ||
         savedSettingPlace.trim() !== "" ||
-        savedSettingPeriod.trim() !== "",
+        savedSettingPeriod.trim() !== "" ||
+        savedChallengeFilter !== "",
     }),
   );
   // Semantic search is paged; a checklist of one page would silently omit books.
@@ -7048,6 +7128,9 @@
         exclude_tags: [...savedExcludedTags],
         owned_only: savedOwnedOnly,
         book_format: savedBookFormat,
+        ...(savedChallengeFilter
+          ? { challenge_filter: savedChallengeFilter }
+          : {}),
         award: savedAward.trim(),
         honor_level: savedHonorLevel,
         search_mode: savedSearchMode,
@@ -7106,6 +7189,9 @@
       savedExcludedTags = presetTagFilters.excludeTags;
       savedOwnedOnly = Boolean(f.owned_only);
       savedBookFormat = normalizeBookFormatFilter(f.book_format);
+      savedChallengeFilter = normalizeShortlistChallengeFilter(
+        f.challenge_filter,
+      );
       shortlistSort = normalizeShortlistSort(f.sort);
       syncViewFilterUrl("saved", {
         searchQuery: f.q,
@@ -7125,6 +7211,7 @@
         excludeTags: savedExcludedTags,
         ownedOnly: savedOwnedOnly,
         bookFormat: savedBookFormat,
+        challengeFilter: savedChallengeFilter,
         shortlistSort: normalizeShortlistSort(f.sort),
       });
       notifications.announceSuccess(`Applied "${preset.name}" view.`);
@@ -7271,6 +7358,12 @@
     if (id === "setting") {
       return savedSettingPlaceOptions.length > 0 || savedSettingPeriodOptions.length > 0;
     }
+    if (id === "challenge") {
+      return (
+        activeReadingChallenges.length > 0 ||
+        savedBooks.some((book) => (book.challenge_prompts?.length ?? 0) > 0)
+      );
+    }
     return id !== "missing" || savedBooks.length > 0;
   }
 
@@ -7332,6 +7425,7 @@
         savedOnLoanOnly = false;
         savedOnHoldOnly = false;
       },
+      challenge: () => (savedChallengeFilter = ""),
       shelf: () => {
         savedShelfLocationFilter = "";
         savedInventoryStatusFilter = "all";
@@ -7362,6 +7456,7 @@
         savedExcludedTags.length > 0 ||
         savedOwnedOnly ||
         savedBookFormat !== "" ||
+        savedChallengeFilter !== "" ||
         savedOnLoanOnly ||
         savedOnHoldOnly ||
         savedMoods.length > 0 ||
@@ -7388,6 +7483,7 @@
       savedExcludedTags = [];
       savedOwnedOnly = false;
       savedBookFormat = "";
+      savedChallengeFilter = "";
       savedOnLoanOnly = false;
       savedOnHoldOnly = false;
       savedMoods = [];
@@ -7423,6 +7519,7 @@
           tag: "",
           ownedOnly: false,
           bookFormat: "",
+          challengeFilter: "",
           onLoanOnly: false,
           onHoldOnly: false,
           moods: [],
@@ -8320,6 +8417,8 @@
         ownedOnly: activeView === "saved" ? savedOwnedOnly : false,
         savedBookFormat,
         bookFormat: activeView === "saved" ? savedBookFormat : "",
+        savedChallengeFilter,
+        challengeFilter: activeView === "saved" ? savedChallengeFilter : "",
         savedOnLoanOnly,
         onLoanOnly: activeView === "saved" ? savedOnLoanOnly : false,
         savedOnHoldOnly,
@@ -8415,6 +8514,15 @@
         savedBookFormat = normalizeBookFormatFilter(patch.savedBookFormat);
       } else if (patch.bookFormat !== undefined) {
         savedBookFormat = normalizeBookFormatFilter(patch.bookFormat);
+      }
+      if (patch.savedChallengeFilter !== undefined) {
+        savedChallengeFilter = normalizeShortlistChallengeFilter(
+          patch.savedChallengeFilter,
+        );
+      } else if (patch.challengeFilter !== undefined) {
+        savedChallengeFilter = normalizeShortlistChallengeFilter(
+          patch.challengeFilter,
+        );
       }
       if (patch.savedOnLoanOnly !== undefined) {
         savedOnLoanOnly = Boolean(patch.savedOnLoanOnly);
@@ -8871,6 +8979,17 @@
     if (!cleaned) return;
     clearFiltersForView(targetView);
     go(targetView);
+    setSearchForView(targetView, cleaned);
+  }
+  function handleChallengePromptSearch(
+    targetView: "discover" | "saved",
+    promptTitle: string,
+  ) {
+    const cleaned = promptTitle.trim();
+    if (!cleaned) return;
+    clearFiltersForView(targetView);
+    go(targetView);
+    setSearchModeForView(targetView, "semantic");
     setSearchForView(targetView, cleaned);
   }
   function go(view: View, nextDecisionFilter?: DecisionFilter) {
@@ -12996,6 +13115,7 @@
     releaseStatus: ReleaseStatus;
     ownedOnly: boolean;
     bookFormat: BookFormatFilter;
+    challengeFilter: ShortlistChallengeFilter;
     award: string;
     honorLevel: HonorLevelFilter;
     onLoanOnly: boolean;
@@ -13021,6 +13141,7 @@
       releaseStatus: savedReleaseStatus,
       ownedOnly: savedOwnedOnly,
       bookFormat: savedBookFormat,
+      challengeFilter: savedChallengeFilter,
       award: savedAward.trim(),
       honorLevel: savedHonorLevel,
       onLoanOnly: savedOnLoanOnly,
@@ -13066,6 +13187,7 @@
         : {}),
       ...(snapshot.ownedOnly ? { ownedOnly: true } : {}),
       ...(snapshot.bookFormat ? { bookFormat: snapshot.bookFormat } : {}),
+      ...(snapshot.challengeFilter ? { challenge: snapshot.challengeFilter } : {}),
       ...(snapshot.award ? { award: snapshot.award } : {}),
       ...(snapshot.honorLevel ? { honorLevel: snapshot.honorLevel } : {}),
       ...(snapshot.onLoanOnly ? { onLoanOnly: true } : {}),
@@ -15207,6 +15329,7 @@
             savedExcludedTags.length > 0 ||
             savedOwnedOnly ||
             savedBookFormat !== "" ||
+            savedChallengeFilter !== "" ||
             savedOnLoanOnly ||
             savedOnHoldOnly ||
             savedMoods.length > 0 ||
@@ -16966,6 +17089,36 @@
                 </button>
                 </div>
               </FilterSlot>
+              <FilterSlot show={shortlistFilterShown("challenge")}>
+                <label class="block min-w-0 text-xs font-medium text-surface-700-300 sm:w-60">
+                  <span>Reading challenge</span>
+                  <select
+                    data-shortlist-challenge-filter
+                    aria-label="Filter shortlist by reading challenge"
+                    value={savedChallengeFilter}
+                    onchange={(event) => setSavedChallengeFilter(event.currentTarget.value)}
+                    class={`select mt-1 min-h-11 w-full rounded-lg px-2.5 py-1 text-xs ${
+                      savedChallengeFilter
+                        ? "ring-1 ring-primary-500/60 preset-tonal-primary"
+                        : "preset-tonal-surface"
+                    }`}
+                  >
+                    <option value="">All shortlist books</option>
+                    <option value="any">In any active challenge</option>
+                    <option value="none">Not in a challenge</option>
+                    {#each activeReadingChallenges as challenge (challenge.id)}
+                      <option value={String(challenge.id)}>
+                        {challenge.title}{#if challenge.year} ({challenge.year}){/if}
+                      </option>
+                    {/each}
+                    {#if savedChallengeFilterMissingId}
+                      <option value={savedChallengeFilter}>
+                        Challenge #{savedChallengeFilter} (inactive)
+                      </option>
+                    {/if}
+                  </select>
+                </label>
+              </FilterSlot>
               <FilterSlot show={shortlistFilterShown("shelf")}>
                 <div class="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-end">
                 <label class="block min-w-0 text-xs font-medium text-surface-700-300 sm:w-44">
@@ -18621,6 +18774,26 @@
                   </div>
                 {/if}
                 {@render bookMatchedMoodBadges()}
+                {#if view === "saved"}
+                  {const cardChallengePrompts = $derived(activeChallengePromptsForShortlistBook(book))}
+                  {#if cardChallengePrompts.length > 0}
+                    <div
+                      class="flex flex-wrap items-center gap-1.5"
+                      data-book-card-challenge-prompts={book.id}
+                    >
+                      <span
+                        class="inline-flex max-w-full items-center gap-1 rounded-container bg-primary-500/15 px-2 py-0.5 text-xs font-medium text-primary-800-200"
+                        title={cardChallengePrompts.map((entry) => `${entry.challenge_title}: ${entry.prompt_title}`).join(" · ")}
+                      >
+                        <Trophy size={12} class="shrink-0" aria-hidden="true" />
+                        <span class="truncate">{cardChallengePrompts[0].prompt_title}</span>
+                        {#if cardChallengePrompts.length > 1}
+                          <span class="shrink-0 font-semibold">+{cardChallengePrompts.length - 1}</span>
+                        {/if}
+                      </span>
+                    </div>
+                  {/if}
+                {/if}
                 {#if view === "saved" && (book.tags ?? []).length > 0}
                   <ul class="flex flex-wrap gap-1.5" aria-label={`Tags for ${book.title}`} data-book-card-tags={book.id}>
                     {#each book.tags ?? [] as tag (tag)}
@@ -20043,6 +20216,7 @@
             readingChallenges={workspaceReadingChallenges}
             challengeShortlistBooks={workspaceChallengeShortlistBooks}
             onReadingChallengesUpdated={handleReadingChallengesUpdated}
+            onSearchChallengePrompt={handleChallengePromptSearch}
             onOptimisticMuteSeries={optimisticMuteSeries}
             {externalLinkTemplates}
             onManageExternalLinks={goToExternalLinksSettings}
