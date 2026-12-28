@@ -231,8 +231,13 @@ def test_worker_loop_enforces_global_cap_and_round_robin_fairness(
             # worker. A slow database claim should not serialize the test.
             if active_total == 2:
                 first_pair.set()
-            await asyncio.wait_for(first_pair.wait(), timeout=5)
-            active_total -= 1
+            try:
+                await asyncio.wait_for(first_pair.wait(), timeout=5)
+            except TimeoutError:
+                stop.set()
+                raise
+            finally:
+                active_total -= 1
             completed += 1
             if completed >= total_jobs:
                 stop.set()
