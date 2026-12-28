@@ -1,0 +1,744 @@
+"""Read-only unified library search across books, quotes, notes, and custom lists."""
+
+from __future__ import annotations
+
+import re
+import sqlite3
+from typing import Any
+
+from .book_quotes import escape_like_pattern, format_quote_location
+
+ALLOWED_SEARCH_GROUPS: tuple[str, ...] = ("books", "quotes", "notes", "lists")
+MIN_QUERY_LENGTH = 2
+MAX_QUERY_LENGTH = 200
+DEFAULT_LIMIT = 20
+MAX_LIMIT = 50
+MAX_PER_GROUP = 10
+
+_ALLOWED_GROUP_SET = frozenset(ALLOWED_SEARCH_GROUPS)
+_WHITESPACE_RE = re.compile(r"\s+")
+
+_ENTITY_TYPE_LABELS: dict[str, str] = {
+    "author": "Author note",
+    "series": "Series note",
+    "narrator": "Narrator note",
+    "translator": "Translator note",
+}
+
+
+def parse_search_types(raw: str | None) -> tuple[str, ...]:
+    """Parse and validate optional comma-separated search group types."""
+    if raw is None or not raw.strip():
+        return ALLOWED_SEARCH_GROUPS
+    tokens = [part.strip().casefold() for part in raw.split(",")]
+    if any(not token or token not in _ALLOWED_GROUP_SET for token in tokens):
+        allowed = ", ".join(ALLOWED_SEARCH_GROUPS)
+        raise ValueError(f"types must be a comma-separated list of: {allowed}.")
+    ordered: list[str] = []
+    seen: set[str] = set()
+    for token in tokens:
+        if token not in seen:
+            seen.add(token)
+            ordered.append(token)
+    return tuple(ordered)
+
+
+def validate_search_limit(limit: int) -> int:
+    """Validate bounded result limit (1..50)."""
+    if isinstance(limit, bool) or limit < 1 or limit > MAX_LIMIT:
+        raise ValueError(f"limit must be between 1 and {MAX_LIMIT}.")
+    return limit
+
+
+def validate_search_query(raw: str | None) -> str:
+    """Trim and bound the raw search query."""
+    term = (raw or "").strip()
+    if len(term) > MAX_QUERY_LENGTH:
+        raise ValueError(f"q must be {MAX_QUERY_LENGTH} characters or fewer.")
+    return term
+
+
+def _collapse_ws(value: str | None) -> str:
+    if not value:
+        return ""
+    return _WHITESPACE_RE.sub(" ", value).strip()
+
+
+def extract_search_snippet(text: str | None, term: str, max_length: int = 140) -> str:
+    """Return a concise single-line excerpt centered around the first match."""
+    cleaned = _collapse_ws(text)
+    if not cleaned:
+        return ""
+    if len(cleaned) <= max_length:
+        return cleaned
+    needle = term.casefold()
+    idx = cleaned.casefold().find(needle) if needle else -1
+    if idx < 0:
+        return cleaned[: max_length - 1].rstrip() + "…"
+    half = max(20, (max_length - len(term)) // 2)
+    start = max(0, idx - half)
+    end = min(len(cleaned), start + max_length)
+    if end - start < max_length and start > 0:
+        start = max(0, end - max_length)
+    excerpt = cleaned[start:end].strip()
+    if start > 0:
+        excerpt = "…" + excerpt
+    if end < len(cleaned):
+        excerpt = excerpt + "…"
+    return excerpt
+
+
+def _candidate_target(candidate_id: int, status: str) -> dict[str, Any]:
+    normalized = (status or "").strip().casefold()
+    if normalized in ("saved", "imported"):
+        return {
+            "view": "saved",
+            "candidate_id": candidate_id,
+            "open_details": True,
+        }
+    if normalized in ("recommended", "new"):
+        return {
+            "view": "discover",
+            "candidate_id": candidate_id,
+            "open_details": True,
+        }
+    if normalized in ("waiting", "rejected", "dnf"):
+        return {
+            "view": "decisions",
+            "decision_filter": normalized,
+            "candidate_id": candidate_id,
+            "open_details": True,
+        }
+    return {
+        "view": "decisions",
+        "decision_filter": "all",
+        "candidate_id": candidate_id,
+        "open_details": True,
+    }
+
+
+def _first_matched_field(
+    term_lower: str,
+    candidates: list[tuple[str, str | None]],
+    fallback_field: str,
+) -> tuple[str, str]:
+    for field_name, raw_value in candidates:
+        cleaned = _collapse_ws(raw_value)
+        if cleaned and term_lower in cleaned.casefold():
+            return field_name, cleaned
+    for field_name, raw_value in candidates:
+        cleaned = _collapse_ws(raw_value)
+        if cleaned:
+            return field_name, cleaned
+    return fallback_field, ""
+
+
+def _search_books(
+    con: sqlite3.Connection,
+    term: str,
+    pattern: str,
+    per_group_cap: int,
+) -> tuple[list[dict[str, Any]], int]:
+    term_lower = term.casefold()
+
+    read_where = (
+        "(LOWER(title) LIKE ? ESCAPE '\\' "
+        "OR LOWER(author) LIKE ? ESCAPE '\\' "
+        "OR LOWER(COALESCE(additional_authors, '')) LIKE ? ESCAPE '\\' "
+        "OR LOWER(COALESCE(review, '')) LIKE ? ESCAPE '\\' "
+        "OR LOWER(COALESCE(tags, '')) LIKE ? ESCAPE '\\' "
+        "OR LOWER(COALESCE(isbn, '')) LIKE ? ESCAPE '\\' "
+        "OR LOWER(COALESCE(shelf_location, '')) LIKE ? ESCAPE '\\' "
+        "OR LOWER(COALESCE(acquisition_source, '')) LIKE ? ESCAPE '\\' "
+        "OR LOWER(COALESCE(recommended_by, '')) LIKE ? ESCAPE '\\')"
+    )
+    read_params = [pattern] * 9
+    read_total_row = con.execute(
+        f"SELECT COUNT(*) AS total FROM reads WHERE {read_where}",
+        read_params,
+    ).fetchone()
+    read_total = int(read_total_row["total"]) if read_total_row else 0
+
+    cand_where = (
+        "(LOWER(title) LIKE ? ESCAPE '\\' "
+        "OR LOWER(author) LIKE ? ESCAPE '\\' "
+        "OR LOWER(COALESCE(note, '')) LIKE ? ESCAPE '\\' "
+        "OR LOWER(COALESCE(description, '')) LIKE ? ESCAPE '\\' "
+        "OR LOWER(COALESCE(tags, '')) LIKE ? ESCAPE '\\' "
+        "OR LOWER(COALESCE(isbn13, '')) LIKE ? ESCAPE '\\' "
+        "OR LOWER(COALESCE(isbn10, '')) LIKE ? ESCAPE '\\' "
+        "OR LOWER(COALESCE(shelf_location, '')) LIKE ? ESCAPE '\\' "
+        "OR LOWER(COALESCE(recommended_by, '')) LIKE ? ESCAPE '\\')"
+    )
+    cand_params = [pattern] * 9
+    cand_total_row = con.execute(
+        f"SELECT COUNT(*) AS total FROM candidates WHERE {cand_where}",
+        cand_params,
+    ).fetchone()
+    cand_total = int(cand_total_row["total"]) if cand_total_row else 0
+
+    total = read_total + cand_total
+    if total == 0:
+        return [], 0
+
+    # Balance reads and candidates within the per-group cap so both appear when matching.
+    read_fetch_limit = per_group_cap
+    cand_fetch_limit = per_group_cap
+
+    read_rows = con.execute(
+        "SELECT id, title, author, additional_authors, review, tags, isbn, "
+        "shelf_location, acquisition_source, recommended_by, read_at, created_at "
+        f"FROM reads WHERE {read_where} "
+        "ORDER BY CASE WHEN LOWER(title) LIKE ? ESCAPE '\\' THEN 0 "
+        "WHEN LOWER(COALESCE(review, '')) LIKE ? ESCAPE '\\' THEN 1 ELSE 2 END, "
+        "COALESCE(read_at, created_at) DESC, id DESC "
+        "LIMIT ?",
+        [*read_params, pattern, pattern, read_fetch_limit],
+    ).fetchall()
+
+    cand_rows = con.execute(
+        "SELECT id, title, author, note, description, tags, isbn13, isbn10, "
+        "shelf_location, recommended_by, status, updated_at "
+        f"FROM candidates WHERE {cand_where} "
+        "ORDER BY CASE WHEN status IN ('saved', 'imported') THEN 0 "
+        "WHEN status = 'recommended' THEN 1 ELSE 2 END, "
+        "CASE WHEN LOWER(title) LIKE ? ESCAPE '\\' THEN 0 "
+        "WHEN LOWER(COALESCE(note, '')) LIKE ? ESCAPE '\\' THEN 1 ELSE 2 END, "
+        "updated_at DESC, id DESC "
+        "LIMIT ?",
+        [*cand_params, pattern, pattern, cand_fetch_limit],
+    ).fetchall()
+
+    read_items: list[dict[str, Any]] = []
+    for row in read_rows:
+        matched_field, matched_value = _first_matched_field(
+            term_lower,
+            [
+                ("review", row["review"]),
+                ("title", row["title"]),
+                ("author", row["author"]),
+                ("additional_authors", row["additional_authors"]),
+                ("tags", row["tags"]),
+                ("shelf_location", row["shelf_location"]),
+                ("acquisition_source", row["acquisition_source"]),
+                ("recommended_by", row["recommended_by"]),
+                ("isbn", row["isbn"]),
+            ],
+            "title",
+        )
+        snippet = (
+            extract_search_snippet(matched_value, term)
+            if matched_field not in ("title", "author")
+            else extract_search_snippet(row["review"] or "", term)
+        )
+        read_items.append(
+            {
+                "kind": "read",
+                "id": int(row["id"]),
+                "title": str(row["title"] or ""),
+                "subtitle": str(row["author"] or ""),
+                "matched_field": matched_field,
+                "snippet": snippet,
+                "target": {
+                    "view": "decisions",
+                    "decision_filter": "read",
+                    "read_id": int(row["id"]),
+                    "open_details": False,
+                },
+            }
+        )
+
+    cand_items: list[dict[str, Any]] = []
+    for row in cand_rows:
+        status = str(row["status"] or "")
+        matched_field, matched_value = _first_matched_field(
+            term_lower,
+            [
+                ("note", row["note"]),
+                ("title", row["title"]),
+                ("author", row["author"]),
+                ("description", row["description"]),
+                ("tags", row["tags"]),
+                ("shelf_location", row["shelf_location"]),
+                ("recommended_by", row["recommended_by"]),
+                ("isbn", row["isbn13"] or row["isbn10"]),
+            ],
+            "title",
+        )
+        snippet = (
+            extract_search_snippet(matched_value, term)
+            if matched_field not in ("title", "author")
+            else extract_search_snippet(row["note"] or row["description"] or "", term)
+        )
+        cand_items.append(
+            {
+                "kind": "candidate",
+                "id": int(row["id"]),
+                "title": str(row["title"] or ""),
+                "subtitle": str(row["author"] or ""),
+                "matched_field": matched_field,
+                "snippet": snippet,
+                "target": _candidate_target(int(row["id"]), status),
+            }
+        )
+
+    # Interleave reads and candidates so neither hides the other within per_group_cap.
+    merged: list[dict[str, Any]] = []
+    r_idx = 0
+    c_idx = 0
+    while len(merged) < per_group_cap and (
+        r_idx < len(read_items) or c_idx < len(cand_items)
+    ):
+        if r_idx < len(read_items):
+            merged.append(read_items[r_idx])
+            r_idx += 1
+        if len(merged) < per_group_cap and c_idx < len(cand_items):
+            merged.append(cand_items[c_idx])
+            c_idx += 1
+
+    return merged, total
+
+
+def _search_quotes(
+    con: sqlite3.Connection,
+    term: str,
+    pattern: str,
+    per_group_cap: int,
+) -> tuple[list[dict[str, Any]], int]:
+    term_lower = term.casefold()
+    where_sql = (
+        "(LOWER(q.quote_text) LIKE ? ESCAPE '\\' "
+        "OR LOWER(COALESCE(q.note, '')) LIKE ? ESCAPE '\\' "
+        "OR LOWER(COALESCE(q.tags, '')) LIKE ? ESCAPE '\\' "
+        "OR LOWER(r.title) LIKE ? ESCAPE '\\' "
+        "OR LOWER(r.author) LIKE ? ESCAPE '\\')"
+    )
+    params = [pattern] * 5
+    total_row = con.execute(
+        f"SELECT COUNT(*) AS total FROM book_quotes q "
+        f"JOIN reads r ON r.id = q.read_id WHERE {where_sql}",
+        params,
+    ).fetchone()
+    total = int(total_row["total"]) if total_row else 0
+    if total == 0:
+        return [], 0
+
+    rows = con.execute(
+        "SELECT q.id, q.read_id, q.quote_text, q.note, q.tags, "
+        "q.location_type, q.location_value, r.title AS book_title, r.author AS book_author "
+        "FROM book_quotes q "
+        "JOIN reads r ON r.id = q.read_id "
+        f"WHERE {where_sql} "
+        "ORDER BY q.created_at DESC, q.id DESC "
+        "LIMIT ?",
+        [*params, per_group_cap],
+    ).fetchall()
+
+    items: list[dict[str, Any]] = []
+    for row in rows:
+        matched_field, matched_value = _first_matched_field(
+            term_lower,
+            [
+                ("quote_text", row["quote_text"]),
+                ("note", row["note"]),
+                ("tags", row["tags"]),
+                ("book_title", row["book_title"]),
+                ("book_author", row["book_author"]),
+            ],
+            "quote_text",
+        )
+        quote_excerpt = extract_search_snippet(row["quote_text"], term, max_length=110)
+        location_label = format_quote_location(
+            row["location_type"], row["location_value"]
+        )
+        book_title = str(row["book_title"] or "")
+        subtitle = f"{book_title}, {location_label}" if location_label else book_title
+        snippet = (
+            extract_search_snippet(matched_value, term)
+            if matched_field == "note"
+            else ""
+        )
+        items.append(
+            {
+                "kind": "quote",
+                "id": int(row["id"]),
+                "title": f'"{quote_excerpt}"',
+                "subtitle": subtitle,
+                "matched_field": matched_field,
+                "snippet": snippet,
+                "target": {
+                    "view": "decisions",
+                    "decision_filter": "read",
+                    "read_id": int(row["read_id"]),
+                    "quote_id": int(row["id"]),
+                    "open_details": False,
+                },
+            }
+        )
+    return items, total
+
+
+def _search_notes(
+    con: sqlite3.Connection,
+    term: str,
+    pattern: str,
+    per_group_cap: int,
+) -> tuple[list[dict[str, Any]], int]:
+    term_lower = term.casefold()
+
+    entity_where = (
+        "(LOWER(COALESCE(display_name, '')) LIKE ? ESCAPE '\\' "
+        "OR LOWER(entity_key) LIKE ? ESCAPE '\\' "
+        "OR LOWER(COALESCE(note, '')) LIKE ? ESCAPE '\\')"
+    )
+    entity_params = [pattern] * 3
+    entity_total_row = con.execute(
+        f"SELECT COUNT(*) AS total FROM entity_notes WHERE {entity_where}",
+        entity_params,
+    ).fetchone()
+    entity_total = int(entity_total_row["total"]) if entity_total_row else 0
+
+    copy_where = "LOWER(COALESCE(bc.note, '')) LIKE ? ESCAPE '\\'"
+    copy_params = [pattern]
+    copy_total_row = con.execute(
+        f"SELECT COUNT(*) AS total FROM book_copies bc WHERE {copy_where}",
+        copy_params,
+    ).fetchone()
+    copy_total = int(copy_total_row["total"]) if copy_total_row else 0
+
+    total = entity_total + copy_total
+    if total == 0:
+        return [], 0
+
+    entity_rows = con.execute(
+        "SELECT id, entity_type, entity_key, display_name, note, updated_at "
+        f"FROM entity_notes WHERE {entity_where} "
+        "ORDER BY updated_at DESC, id DESC "
+        "LIMIT ?",
+        [*entity_params, per_group_cap],
+    ).fetchall()
+
+    copy_rows = con.execute(
+        "SELECT bc.id, bc.read_id, bc.candidate_id, bc.book_format, bc.note, bc.updated_at, "
+        "r.title AS read_title, r.author AS read_author, "
+        "c.title AS candidate_title, c.author AS candidate_author, c.status AS candidate_status "
+        "FROM book_copies bc "
+        "LEFT JOIN reads r ON r.id = bc.read_id "
+        "LEFT JOIN candidates c ON c.id = bc.candidate_id "
+        f"WHERE {copy_where} "
+        "ORDER BY bc.updated_at DESC, bc.id DESC "
+        "LIMIT ?",
+        [*copy_params, per_group_cap],
+    ).fetchall()
+
+    entity_items: list[dict[str, Any]] = []
+    for row in entity_rows:
+        entity_type = str(row["entity_type"] or "author")
+        entity_key = str(row["entity_key"] or "")
+        display_name = str(row["display_name"] or "").strip() or entity_key
+        matched_field, matched_value = _first_matched_field(
+            term_lower,
+            [
+                ("note", row["note"]),
+                ("display_name", display_name),
+            ],
+            "note",
+        )
+        snippet = extract_search_snippet(
+            row["note"] or matched_value,
+            term,
+        )
+        entity_items.append(
+            {
+                "kind": "entity_note",
+                "id": int(row["id"]),
+                "title": display_name,
+                "subtitle": _ENTITY_TYPE_LABELS.get(entity_type, "Entity note"),
+                "matched_field": matched_field,
+                "snippet": snippet,
+                "target": {
+                    "view": "decisions",
+                    "decision_filter": "read",
+                    "entity_type": entity_type,
+                    "entity_key": entity_key,
+                    "entity_name": display_name,
+                    "open_details": False,
+                },
+            }
+        )
+
+    copy_items: list[dict[str, Any]] = []
+    for row in copy_rows:
+        read_id = row["read_id"]
+        candidate_id = row["candidate_id"]
+        title = (
+            str(row["read_title"] or "").strip()
+            or str(row["candidate_title"] or "").strip()
+            or "Owned copy"
+        )
+        author = (
+            str(row["read_author"] or "").strip()
+            or str(row["candidate_author"] or "").strip()
+        )
+        if candidate_id is not None:
+            target = _candidate_target(
+                int(candidate_id), str(row["candidate_status"] or "")
+            )
+        elif read_id is not None:
+            target = {
+                "view": "decisions",
+                "decision_filter": "read",
+                "read_id": int(read_id),
+                "open_details": False,
+            }
+        else:
+            target = {
+                "view": "decisions",
+                "decision_filter": "read",
+                "open_details": False,
+            }
+        copy_items.append(
+            {
+                "kind": "copy_note",
+                "id": int(row["id"]),
+                "title": title,
+                "subtitle": author or "Copy note",
+                "matched_field": "copy_note",
+                "snippet": extract_search_snippet(row["note"], term),
+                "target": target,
+            }
+        )
+
+    merged: list[dict[str, Any]] = []
+    e_idx = 0
+    c_idx = 0
+    while len(merged) < per_group_cap and (
+        e_idx < len(entity_items) or c_idx < len(copy_items)
+    ):
+        if e_idx < len(entity_items):
+            merged.append(entity_items[e_idx])
+            e_idx += 1
+        if len(merged) < per_group_cap and c_idx < len(copy_items):
+            merged.append(copy_items[c_idx])
+            c_idx += 1
+
+    return merged, total
+
+
+def _search_lists(
+    con: sqlite3.Connection,
+    term: str,
+    pattern: str,
+    per_group_cap: int,
+) -> tuple[list[dict[str, Any]], int]:
+    term_lower = term.casefold()
+
+    list_where = (
+        "(LOWER(name) LIKE ? ESCAPE '\\' "
+        "OR LOWER(COALESCE(description, '')) LIKE ? ESCAPE '\\')"
+    )
+    list_params = [pattern, pattern]
+    list_total_row = con.execute(
+        f"SELECT COUNT(*) AS total FROM custom_lists WHERE {list_where}",
+        list_params,
+    ).fetchone()
+    list_total = int(list_total_row["total"]) if list_total_row else 0
+
+    item_where = "LOWER(COALESCE(cli.note, '')) LIKE ? ESCAPE '\\'"
+    item_params = [pattern]
+    item_total_row = con.execute(
+        f"SELECT COUNT(*) AS total FROM custom_list_items cli WHERE {item_where}",
+        item_params,
+    ).fetchone()
+    item_total = int(item_total_row["total"]) if item_total_row else 0
+
+    total = list_total + item_total
+    if total == 0:
+        return [], 0
+
+    list_rows = con.execute(
+        "SELECT id, name, description, updated_at "
+        f"FROM custom_lists WHERE {list_where} "
+        "ORDER BY updated_at DESC, id DESC "
+        "LIMIT ?",
+        [*list_params, per_group_cap],
+    ).fetchall()
+
+    item_rows = con.execute(
+        "SELECT cli.id, cli.list_id, cli.candidate_id, cli.read_id, cli.note, cli.updated_at, "
+        "cl.name AS list_name, "
+        "r.title AS read_title, c.title AS candidate_title "
+        "FROM custom_list_items cli "
+        "JOIN custom_lists cl ON cl.id = cli.list_id "
+        "LEFT JOIN reads r ON r.id = cli.read_id "
+        "LEFT JOIN candidates c ON c.id = cli.candidate_id "
+        f"WHERE {item_where} "
+        "ORDER BY cli.updated_at DESC, cli.id DESC "
+        "LIMIT ?",
+        [*item_params, per_group_cap],
+    ).fetchall()
+
+    list_items: list[dict[str, Any]] = []
+    for row in list_rows:
+        matched_field, matched_value = _first_matched_field(
+            term_lower,
+            [
+                ("description", row["description"]),
+                ("name", row["name"]),
+            ],
+            "name",
+        )
+        snippet = extract_search_snippet(
+            row["description"] or matched_value,
+            term,
+        )
+        list_items.append(
+            {
+                "kind": "custom_list",
+                "id": int(row["id"]),
+                "title": str(row["name"] or ""),
+                "subtitle": "Custom list",
+                "matched_field": matched_field,
+                "snippet": snippet,
+                "target": {
+                    "view": "saved",
+                    "list_id": int(row["id"]),
+                    "open_details": False,
+                },
+            }
+        )
+
+    list_entry_items: list[dict[str, Any]] = []
+    for row in item_rows:
+        book_title = (
+            str(row["read_title"] or "").strip()
+            or str(row["candidate_title"] or "").strip()
+        )
+        list_name = str(row["list_name"] or "")
+        target: dict[str, Any] = {
+            "view": "saved",
+            "list_id": int(row["list_id"]),
+            "open_details": False,
+        }
+        if row["candidate_id"] is not None:
+            target["candidate_id"] = int(row["candidate_id"])
+        if row["read_id"] is not None:
+            target["read_id"] = int(row["read_id"])
+        list_entry_items.append(
+            {
+                "kind": "custom_list_item",
+                "id": int(row["id"]),
+                "title": list_name,
+                "subtitle": book_title or "List item note",
+                "matched_field": "list_item_note",
+                "snippet": extract_search_snippet(row["note"], term),
+                "target": target,
+            }
+        )
+
+    merged: list[dict[str, Any]] = []
+    l_idx = 0
+    i_idx = 0
+    while len(merged) < per_group_cap and (
+        l_idx < len(list_items) or i_idx < len(list_entry_items)
+    ):
+        if l_idx < len(list_items):
+            merged.append(list_items[l_idx])
+            l_idx += 1
+        if len(merged) < per_group_cap and i_idx < len(list_entry_items):
+            merged.append(list_entry_items[i_idx])
+            i_idx += 1
+
+    return merged, total
+
+
+def _cap_groups_fairly(
+    group_items: dict[str, list[dict[str, Any]]],
+    selected_types: tuple[str, ...],
+    total_limit: int,
+) -> dict[str, list[dict[str, Any]]]:
+    """Ensure total returned items across groups <= total_limit without starving later groups."""
+    total_available = sum(len(group_items[g]) for g in selected_types)
+    if total_available <= total_limit:
+        return group_items
+
+    allocated: dict[str, int] = {g: 0 for g in selected_types}
+    remaining = total_limit
+    while remaining > 0:
+        progressed = False
+        for group_key in selected_types:
+            if remaining <= 0:
+                break
+            if allocated[group_key] < len(group_items[group_key]):
+                allocated[group_key] += 1
+                remaining -= 1
+                progressed = True
+        if not progressed:
+            break
+
+    return {
+        group_key: group_items[group_key][: allocated.get(group_key, 0)]
+        for group_key in ALLOWED_SEARCH_GROUPS
+    }
+
+
+def search_library(
+    con: sqlite3.Connection,
+    *,
+    query: str,
+    types: tuple[str, ...] = ALLOWED_SEARCH_GROUPS,
+    limit: int = DEFAULT_LIMIT,
+) -> dict[str, Any]:
+    """Run read-only grouped library search across requested groups."""
+    term = validate_search_query(query)
+    validated_limit = validate_search_limit(limit)
+
+    empty_groups: dict[str, dict[str, Any]] = {
+        group_key: {"items": [], "total": 0} for group_key in ALLOWED_SEARCH_GROUPS
+    }
+    if len(term) < MIN_QUERY_LENGTH:
+        return {
+            "query": term,
+            "min_query_length": MIN_QUERY_LENGTH,
+            "groups": empty_groups,
+            "total": 0,
+        }
+
+    pattern = f"%{escape_like_pattern(term.casefold())}%"
+    per_group_cap = min(validated_limit, MAX_PER_GROUP)
+
+    raw_items: dict[str, list[dict[str, Any]]] = {
+        group_key: [] for group_key in ALLOWED_SEARCH_GROUPS
+    }
+    group_totals: dict[str, int] = {
+        group_key: 0 for group_key in ALLOWED_SEARCH_GROUPS
+    }
+
+    searchers = {
+        "books": _search_books,
+        "quotes": _search_quotes,
+        "notes": _search_notes,
+        "lists": _search_lists,
+    }
+    for group_key in types:
+        items, count = searchers[group_key](con, term, pattern, per_group_cap)
+        raw_items[group_key] = items
+        group_totals[group_key] = count
+
+    capped_items = _cap_groups_fairly(raw_items, types, validated_limit)
+
+    groups_payload = {
+        group_key: {
+            "items": capped_items[group_key],
+            "total": group_totals[group_key],
+        }
+        for group_key in ALLOWED_SEARCH_GROUPS
+    }
+    total = sum(group_totals[group_key] for group_key in types)
+
+    return {
+        "query": term,
+        "min_query_length": MIN_QUERY_LENGTH,
+        "groups": groups_payload,
+        "total": total,
+    }

@@ -73,7 +73,12 @@
   import BookRelationshipsControl from "#lib/components/reader/BookRelationshipsControl.svelte";
   import CustomListPicker from "#lib/components/reader/CustomListPicker.svelte";
   import CustomListsPanel from "#lib/components/reader/CustomListsPanel.svelte";
+  import LibrarySearchModal from "#lib/components/reader/LibrarySearchModal.svelte";
   import PrintableChecklistSheet from "#lib/components/reader/PrintableChecklistSheet.svelte";
+  import {
+    canOpenQuickJumpShortcut,
+    type LibrarySearchItem,
+  } from "#lib/library-search.js";
   import {
     normalizeBookRelationships,
     type BookRelationshipBookRef,
@@ -2291,6 +2296,130 @@
     shortlistPanel = "lists";
     void loadCustomLists(true);
   }
+
+  let librarySearchOpen = $state(false);
+  let librarySearchOpener = $state.raw<Element | null>(null);
+  let pendingQuickJumpCandidate = $state<{
+    candidateId: number;
+    targetView: "discover" | "saved" | "decisions";
+    fallbackTitle: string;
+  } | null>(null);
+
+  function openLibrarySearch(opener?: Element | null) {
+    if (restoreFenced) return;
+    librarySearchOpener =
+      opener ?? (typeof document !== "undefined" ? document.activeElement : null);
+    librarySearchOpen = true;
+  }
+
+  function closeLibrarySearch() {
+    librarySearchOpen = false;
+  }
+
+  function handleLibrarySearchSelect(item: LibrarySearchItem) {
+    const opener = librarySearchOpener;
+    flushSync(() => {
+      librarySearchOpen = false;
+    });
+
+    const target = item.target;
+    if (
+      (item.kind === "custom_list" || item.kind === "custom_list_item") &&
+      typeof target.list_id === "number"
+    ) {
+      go("saved");
+      openCustomListDetail(target.list_id);
+      return;
+    }
+
+    if (item.kind === "entity_note") {
+      const entityName = (target.entity_name || item.title || "").trim();
+      const entityKey = (target.entity_key || "").trim();
+      const entityType = target.entity_type || "author";
+      if (
+        entityType === "author" ||
+        entityType === "narrator" ||
+        entityType === "translator"
+      ) {
+        openAuthorBacklistModal(
+          entityName,
+          opener,
+          entityKey || null,
+          entityType,
+        );
+        return;
+      }
+      if (entityName) {
+        setSearchForView("decisions", entityName);
+      }
+      go("decisions", "read");
+      return;
+    }
+
+    if (
+      (item.kind === "candidate" ||
+        (item.kind === "copy_note" && typeof target.candidate_id === "number")) &&
+      typeof target.candidate_id === "number"
+    ) {
+      const candidateId = target.candidate_id;
+      const targetView = target.view;
+      clearFiltersForView(targetView);
+      if (targetView === "decisions") {
+        go("decisions", target.decision_filter ?? "all");
+      } else {
+        go(targetView);
+      }
+      if (detailsBooks.some((book) => book.id === candidateId)) {
+        void openBookDetails(candidateId);
+      } else {
+        pendingQuickJumpCandidate = {
+          candidateId,
+          targetView,
+          fallbackTitle: item.title.trim(),
+        };
+      }
+      return;
+    }
+
+    if (typeof target.read_id === "number") {
+      focusReadId = target.read_id;
+      go("decisions", "read");
+      return;
+    }
+
+    if (target.view === "decisions") {
+      go("decisions", target.decision_filter ?? "read");
+    } else {
+      go(target.view);
+    }
+  }
+
+  $effect(() => {
+    const pending = pendingQuickJumpCandidate;
+    if (!pending) return;
+    if (activeView !== pending.targetView) {
+      pendingQuickJumpCandidate = null;
+      return;
+    }
+    const hydrated =
+      pending.targetView === "saved"
+        ? hydratedSlices.saved
+        : pending.targetView === "discover"
+          ? hydratedSlices.discover
+          : hydratedSlices.decisions;
+    if (!hydrated) return;
+    untrack(() => {
+      pendingQuickJumpCandidate = null;
+      void tick().then(() => {
+        if (activeView !== pending.targetView) return;
+        if (detailsBooks.some((book) => book.id === pending.candidateId)) {
+          void openBookDetails(pending.candidateId);
+        } else if (pending.fallbackTitle) {
+          setSearchForView(pending.targetView, pending.fallbackTitle);
+        }
+      });
+    });
+  });
 
   $effect(() => {
     const profileKey = data.user?.profile_id ?? "";
@@ -15015,6 +15144,16 @@
       syncFromUrl(new URL(window.location.href));
     };
     const onKeydown = (event: KeyboardEvent) => {
+      if (
+        canOpenQuickJumpShortcut(event, {
+          restoreFenced,
+          isOpen: librarySearchOpen,
+        })
+      ) {
+        event.preventDefault();
+        openLibrarySearch(document.activeElement);
+        return;
+      }
       if (!event.defaultPrevented && canDismissNotificationsOnEscape(event, { openReadMenuId })) {
         const focusWasInToast = Boolean(
           document.activeElement?.closest?.("[data-sticky-toast-stack]"),
@@ -15461,6 +15600,24 @@
       >{/each}
       </nav>
       <div class="ml-auto flex shrink-0 items-center gap-2">
+        {#if !restoreFenced}
+          <button
+            type="button"
+            data-library-search-trigger
+            class="btn min-h-11 min-w-11 shrink-0 items-center gap-2 rounded-full border border-surface-300-700/70 bg-surface-100-900/70 px-3 text-surface-800-200 transition-colors hover:border-surface-400-600 hover:bg-surface-200-800/80 hover:text-surface-950-50"
+            aria-label="Search library"
+            aria-keyshortcuts="Meta+K Control+K"
+            title="Search library (⌘K / Ctrl+K)"
+            onclick={(event) => openLibrarySearch(event.currentTarget)}
+          >
+            <Search size={17} strokeWidth={1.9} aria-hidden="true" />
+            <span class="hidden text-xs font-medium sm:inline">Search library</span>
+            <kbd
+              class="hidden rounded border border-surface-300-700/70 bg-surface-200-800/90 px-1.5 py-0.5 font-sans text-[11px] font-medium text-surface-600-400 sm:inline"
+              >⌘K</kbd
+            >
+          </button>
+        {/if}
         {#if !restoreFenced && (activeView === "discover" || activeView === "saved" || activeView === "sources")}<form
             method="POST"
             action="?/runSync"
@@ -20490,6 +20647,13 @@
       onClose={closeRemoveRead}
     />
   {/if}
+  <LibrarySearchModal
+    open={librarySearchOpen}
+    opener={librarySearchOpener}
+    {profileHeaders}
+    onClose={closeLibrarySearch}
+    onSelect={handleLibrarySearchSelect}
+  />
 </div>
 
 <style>

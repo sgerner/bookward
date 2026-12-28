@@ -371,6 +371,14 @@ from .book_quotes import (
     validate_quote_tags,
     validate_quote_text,
 )
+from .library_search import (
+    DEFAULT_LIMIT as LIBRARY_SEARCH_DEFAULT_LIMIT,
+    MAX_LIMIT as LIBRARY_SEARCH_MAX_LIMIT,
+    parse_search_types,
+    search_library,
+    validate_search_limit,
+    validate_search_query,
+)
 from .quote_import import (
     commit_quote_import,
     preview_quote_import,
@@ -13911,6 +13919,37 @@ def search_book_quotes(
         "quotes": [serialize_book_quote(dict(row_item)) for row_item in matched_rows],
         "total": total,
     }
+
+
+@app.get("/api/library/search")
+def unified_library_search(
+    q: str = "",
+    types: str = "",
+    limit: str | None = None,
+):
+    """Read-only grouped search across books, quotes, notes, and custom lists."""
+    try:
+        term = validate_search_query(q)
+        selected_types = parse_search_types(types)
+        if limit is None or not limit.strip():
+            parsed_limit = LIBRARY_SEARCH_DEFAULT_LIMIT
+        else:
+            trimmed_limit = limit.strip()
+            if not trimmed_limit.isdigit():
+                raise ValueError(
+                    f"limit must be between 1 and {LIBRARY_SEARCH_MAX_LIMIT}."
+                )
+            parsed_limit = validate_search_limit(int(trimmed_limit))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+    with connect() as con:
+        return search_library(
+            con,
+            query=term,
+            types=selected_types,
+            limit=parsed_limit,
+        )
 
 
 @app.get("/api/quotes/tags")
