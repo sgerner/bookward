@@ -2209,3 +2209,158 @@ def test_due_retry_with_nothing_to_score_ends_as_failed(library, monkeypatch):
 
     state = llm_scoring.safe_llm_scoring_settings()
     assert (state["last_status"], state["next_retry_at"]) == ("failed", "")
+
+
+@pytest.mark.parametrize("status", [400, 401, 403, 404])
+def test_permanent_client_errors_hold_ordinary_triggers_until_backoff_or_config_change(
+    library, monkeypatch, status
+):
+    from datetime import UTC, datetime, timedelta
+
+    configured_key = "test-anthropic-key-999"
+    monkeypatch.setattr(settings, "anthropic_api_key", configured_key)
+    clock = [datetime(2026, 12, 26, 12, 0, 0, tzinfo=UTC)]
+    monkeypatch.setattr(llm_scoring, "_utc_now", lambda: clock[0])
+
+    with pytest.raises(RuntimeError, match=f"HTTP {status}"):
+        refresh(api([], [], status=status))
+
+    stored = llm_scoring._load_llm_scoring_settings()
+    config_hash = stored.get(llm_scoring.FAILURE_CONFIG_HASH_SETTING_KEY, "")
+    assert len(config_hash) == 64
+    assert configured_key not in config_hash
+
+    # Ordinary triggers are held for the full longest backoff window; scheduled retries stay off.
+    assert queued_llm_job() is None
+    assert llm_scoring.queue_due_llm_scoring_retry() is None
+
+    # Whitespace-only edits to the API key keep the same config fingerprint and stay held.
+    monkeypatch.setattr(settings, "anthropic_api_key", f"  {configured_key}  ")
+    assert queued_llm_job() is None
+    monkeypatch.setattr(settings, "anthropic_api_key", configured_key)
+
+    clock[0] += timedelta(seconds=llm_scoring.RETRY_BACKOFF_SECONDS[-1] - 1)
+    assert queued_llm_job() is None
+    assert llm_scoring.queue_due_llm_scoring_retry() is None
+
+    # Rotating the API key or switching the model releases the hold immediately.
+    monkeypatch.setattr(settings, "anthropic_api_key", "test-anthropic-rotated-key-000")
+    assert queued_llm_job()
+    monkeypatch.setattr(settings, "anthropic_api_key", configured_key)
+    assert queued_llm_job() is None
+
+    monkeypatch.setattr(settings, "llm_scoring_model", "claude-opus-5-6")
+    assert queued_llm_job()
+    monkeypatch.setattr(settings, "llm_scoring_model", MODEL)
+    assert queued_llm_job() is None
+
+    # Once the 4-hour cooldown expires, ordinary triggers resume while due retries stay None.
+    clock[0] += timedelta(seconds=1)
+    assert llm_scoring.queue_due_llm_scoring_retry() is None
+    assert queued_llm_job()
+
+
+def test_permanent_failure_config_hash_clears_on_transient_failure_and_success(
+    library, monkeypatch
+):
+    from datetime import UTC, datetime
+
+    clock = [datetime(2026, 12, 26, 12, 0, 0, tzinfo=UTC)]
+    monkeypatch.setattr(llm_scoring, "_utc_now", lambda: clock[0])
+
+    with pytest.raises(RuntimeError, match="HTTP 401"):
+        refresh(api([], [], status=401))
+    assert llm_scoring._load_llm_scoring_settings()[llm_scoring.FAILURE_CONFIG_HASH_SETTING_KEY]
+
+    # A subsequent transient failure clears the permanent-failure config hash.
+    with pytest.raises(RuntimeError, match="HTTP 429"):
+        refresh(api([], [], status=429))
+    assert llm_scoring._load_llm_scoring_settings()[llm_scoring.FAILURE_CONFIG_HASH_SETTING_KEY] == ""
+
+    # A permanent failure followed by a successful scoring run also clears the hash.
+    with pytest.raises(RuntimeError, match="HTTP 400"):
+        refresh(api([], [], status=400))
+    assert llm_scoring._load_llm_scoring_settings()[llm_scoring.FAILURE_CONFIG_HASH_SETTING_KEY]
+
+    result = refresh(api([], [(1, 4.5), (2, 3.5), (3, 2.5)]))
+    assert result["scored"] == 3
+    assert llm_scoring._load_llm_scoring_settings()[llm_scoring.FAILURE_CONFIG_HASH_SETTING_KEY] == ""
+
+
+def test_permanent_failure_hold_legacy_db_and_unreadable_timestamp(library, monkeypatch):
+    from datetime import UTC, datetime, timedelta
+
+    clock = [datetime(2026, 12, 26, 12, 0, 0, tzinfo=UTC)]
+    monkeypatch.setattr(llm_scoring, "_utc_now", lambda: clock[0])
+
+    # Legacy DB state: last_status='failed' with no stored config hash still holds for 4 hours.
+    with transaction() as con:
+        upsert_settings(
+            {
+                llm_scoring.LAST_STATUS_SETTING_KEY: "failed",
+                llm_scoring.RETRY_COUNT_SETTING_KEY: "0",
+                llm_scoring.NEXT_RETRY_AT_SETTING_KEY: "",
+                llm_scoring.LAST_ATTEMPT_AT_SETTING_KEY: clock[0].isoformat(timespec="seconds"),
+            },
+            connection=con,
+        )
+        con.execute(
+            "DELETE FROM settings WHERE key=?",
+            (llm_scoring.FAILURE_CONFIG_HASH_SETTING_KEY,),
+        )
+    clock[0] += timedelta(seconds=llm_scoring.RETRY_BACKOFF_SECONDS[-1] - 1)
+    assert queued_llm_job() is None
+    clock[0] += timedelta(seconds=1)
+    assert queued_llm_job()
+
+    # Missing or unreadable last_attempt_at does not block ordinary triggers.
+    for bad_ts in ("", "not a time"):
+        with transaction() as con:
+            upsert_settings(
+                {
+                    llm_scoring.LAST_STATUS_SETTING_KEY: "failed",
+                    llm_scoring.RETRY_COUNT_SETTING_KEY: "0",
+                    llm_scoring.NEXT_RETRY_AT_SETTING_KEY: "",
+                    llm_scoring.LAST_ATTEMPT_AT_SETTING_KEY: bad_ts,
+                    llm_scoring.FAILURE_CONFIG_HASH_SETTING_KEY: llm_scoring._config_fingerprint(),
+                },
+                connection=con,
+            )
+        assert queued_llm_job()
+
+
+def test_permanent_failure_does_not_expose_key_or_config_hash_in_settings_api(
+    library, monkeypatch
+):
+    from datetime import UTC, datetime
+    from fastapi.testclient import TestClient
+    from afterword_engine.main import app, safe_settings
+    from auth_helpers import authenticated_headers
+
+    configured_key = "test-anthropic-key-67890"
+    monkeypatch.setattr(settings, "anthropic_api_key", configured_key)
+    clock = [datetime(2026, 12, 26, 14, 30, 0, tzinfo=UTC)]
+    monkeypatch.setattr(llm_scoring, "_utc_now", lambda: clock[0])
+
+    with pytest.raises(RuntimeError, match="HTTP 401"):
+        refresh(api([], [], status=401))
+
+    config_hash = llm_scoring._load_llm_scoring_settings()[
+        llm_scoring.FAILURE_CONFIG_HASH_SETTING_KEY
+    ]
+    assert config_hash
+
+    safe = safe_settings(include_api_tokens=False)
+    safe_json = json.dumps(safe)
+    assert configured_key not in safe_json
+    assert config_hash not in safe_json
+    assert llm_scoring.FAILURE_CONFIG_HASH_SETTING_KEY not in safe_json
+    assert "failure_config_hash" not in safe["llm_scoring"]
+
+    with TestClient(app) as client:
+        response = client.get("/api/settings", headers=authenticated_headers())
+    assert response.status_code == 200
+    assert configured_key not in response.text
+    assert config_hash not in response.text
+    assert llm_scoring.FAILURE_CONFIG_HASH_SETTING_KEY not in response.text
+
