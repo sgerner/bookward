@@ -1,6 +1,6 @@
 # Can the current embedding models use exact matches better?
 
-See the [BGE-small results](semantic-retrieval-results.md) for the decision after testing.
+See the [semantic retrieval results](semantic-retrieval-results.md) for the decision after testing.
 
 ## Question and scope
 
