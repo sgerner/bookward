@@ -218,6 +218,7 @@ def test_worker_loop_enforces_global_cap_and_round_robin_fairness(
         start_order: list[str] = []
         completed = 0
         total_jobs = sum(len(ids) for ids in job_ids.values())
+        first_pair = asyncio.Event()
 
         async def handler(_kind: str):
             nonlocal active_total, peak_total, completed
@@ -226,7 +227,11 @@ def test_worker_loop_enforces_global_cap_and_round_robin_fairness(
             active_total += 1
             peak_total = max(peak_total, active_total)
             start_order.append(pid)
-            await asyncio.sleep(0.06)
+            # Wait for the second profile to start before freeing either
+            # worker. A slow database claim should not serialize the test.
+            if active_total == 2:
+                first_pair.set()
+            await asyncio.wait_for(first_pair.wait(), timeout=5)
             active_total -= 1
             completed += 1
             if completed >= total_jobs:
