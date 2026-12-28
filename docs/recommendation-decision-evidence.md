@@ -212,3 +212,14 @@ Routine source refresh is not an intentional privacy deletion and leaves the
 run-linked evidence in place. This distinction keeps audit history available
 through catalog churn while preserving an explicit purge path for user-directed
 deletion.
+## Optional exploration
+
+Exploration is off by default. When enabled with a positive probability,
+it leaves the first eight ranked recommendations in place by default.
+Operators can change that number with `EXPLORATION_STABLE_TOP_K` in
+Compose or `AFTERWORD_EXPLORATION_STABLE_TOP_K` in the standalone engine.
+Zero makes the whole list eligible for shuffling.
+
+Replay and the production audit use the number recorded for that run.
+When an older record omits the number, both assume the original standalone
+default of four. A custom value missing from an old record cannot be recovered.

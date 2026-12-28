@@ -26,7 +26,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from afterword_engine.main import recommendation_list
 from afterword_engine.discovery_slate import diversify_discovery_slate, empty_diagnostics
 from afterword_engine.embeddings import content_hash
-from afterword_engine.exploration import epsilon_tail_explore
+from afterword_engine.exploration import epsilon_tail_explore, recorded_stable_top_k
 from afterword_engine.identity import (
     ReadIdentityIndex,
     book_identity,
@@ -390,7 +390,7 @@ def _apply_serving_stages(
     )
     result = epsilon_tail_explore(
         result, epsilon=epsilon,
-        stable_top_k=int(runtime.get("exploration_stable_top_k") or 4),
+        stable_top_k=recorded_stable_top_k(runtime),
         rng=random.Random(20261002),
     )
     return result, learning, slate
@@ -1048,7 +1048,7 @@ def _persisted_scope(
                 float(runtime.get("exploration_epsilon") or 0)
                 if runtime.get("exploration_enabled") else 0.0
             ),
-            stable_top_k=int(runtime.get("exploration_stable_top_k") or 4),
+            stable_top_k=recorded_stable_top_k(runtime),
             rng=random.Random(20261002),
         )
         generated = {
@@ -1099,7 +1099,7 @@ def _persisted_scope(
             corrected_final = corrected_personalized
         corrected_final = epsilon_tail_explore(
             corrected_final, epsilon=0,
-            stable_top_k=int(runtime.get("exploration_stable_top_k") or 4),
+            stable_top_k=recorded_stable_top_k(runtime),
             rng=random.Random(20261002),
         )
         return {
