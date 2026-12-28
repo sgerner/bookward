@@ -26,6 +26,11 @@ _ENTITY_TYPE_LABELS: dict[str, str] = {
 }
 
 
+def _casefold(value: Any) -> Any:
+    # SQLite's LOWER() folds ASCII only, so "Émile" never matched "émile".
+    return value.casefold() if isinstance(value, str) else value
+
+
 def parse_search_types(raw: str | None) -> tuple[str, ...]:
     """Parse and validate optional comma-separated search group types."""
     if raw is None or not raw.strip():
@@ -142,15 +147,15 @@ def _search_books(
     term_lower = term.casefold()
 
     read_where = (
-        "(LOWER(title) LIKE ? ESCAPE '\\' "
-        "OR LOWER(author) LIKE ? ESCAPE '\\' "
-        "OR LOWER(COALESCE(additional_authors, '')) LIKE ? ESCAPE '\\' "
-        "OR LOWER(COALESCE(review, '')) LIKE ? ESCAPE '\\' "
-        "OR LOWER(COALESCE(tags, '')) LIKE ? ESCAPE '\\' "
-        "OR LOWER(COALESCE(isbn, '')) LIKE ? ESCAPE '\\' "
-        "OR LOWER(COALESCE(shelf_location, '')) LIKE ? ESCAPE '\\' "
-        "OR LOWER(COALESCE(acquisition_source, '')) LIKE ? ESCAPE '\\' "
-        "OR LOWER(COALESCE(recommended_by, '')) LIKE ? ESCAPE '\\')"
+        "(casefold(title) LIKE ? ESCAPE '\\' "
+        "OR casefold(author) LIKE ? ESCAPE '\\' "
+        "OR casefold(COALESCE(additional_authors, '')) LIKE ? ESCAPE '\\' "
+        "OR casefold(COALESCE(review, '')) LIKE ? ESCAPE '\\' "
+        "OR casefold(COALESCE(tags, '')) LIKE ? ESCAPE '\\' "
+        "OR casefold(COALESCE(isbn, '')) LIKE ? ESCAPE '\\' "
+        "OR casefold(COALESCE(shelf_location, '')) LIKE ? ESCAPE '\\' "
+        "OR casefold(COALESCE(acquisition_source, '')) LIKE ? ESCAPE '\\' "
+        "OR casefold(COALESCE(recommended_by, '')) LIKE ? ESCAPE '\\')"
     )
     read_params = [pattern] * 9
     read_total_row = con.execute(
@@ -160,15 +165,15 @@ def _search_books(
     read_total = int(read_total_row["total"]) if read_total_row else 0
 
     cand_where = (
-        "(LOWER(title) LIKE ? ESCAPE '\\' "
-        "OR LOWER(author) LIKE ? ESCAPE '\\' "
-        "OR LOWER(COALESCE(note, '')) LIKE ? ESCAPE '\\' "
-        "OR LOWER(COALESCE(description, '')) LIKE ? ESCAPE '\\' "
-        "OR LOWER(COALESCE(tags, '')) LIKE ? ESCAPE '\\' "
-        "OR LOWER(COALESCE(isbn13, '')) LIKE ? ESCAPE '\\' "
-        "OR LOWER(COALESCE(isbn10, '')) LIKE ? ESCAPE '\\' "
-        "OR LOWER(COALESCE(shelf_location, '')) LIKE ? ESCAPE '\\' "
-        "OR LOWER(COALESCE(recommended_by, '')) LIKE ? ESCAPE '\\')"
+        "(casefold(title) LIKE ? ESCAPE '\\' "
+        "OR casefold(author) LIKE ? ESCAPE '\\' "
+        "OR casefold(COALESCE(note, '')) LIKE ? ESCAPE '\\' "
+        "OR casefold(COALESCE(description, '')) LIKE ? ESCAPE '\\' "
+        "OR casefold(COALESCE(tags, '')) LIKE ? ESCAPE '\\' "
+        "OR casefold(COALESCE(isbn13, '')) LIKE ? ESCAPE '\\' "
+        "OR casefold(COALESCE(isbn10, '')) LIKE ? ESCAPE '\\' "
+        "OR casefold(COALESCE(shelf_location, '')) LIKE ? ESCAPE '\\' "
+        "OR casefold(COALESCE(recommended_by, '')) LIKE ? ESCAPE '\\')"
     )
     cand_params = [pattern] * 9
     cand_total_row = con.execute(
@@ -189,8 +194,8 @@ def _search_books(
         "SELECT id, title, author, additional_authors, review, tags, isbn, "
         "shelf_location, acquisition_source, recommended_by, read_at, created_at "
         f"FROM reads WHERE {read_where} "
-        "ORDER BY CASE WHEN LOWER(title) LIKE ? ESCAPE '\\' THEN 0 "
-        "WHEN LOWER(COALESCE(review, '')) LIKE ? ESCAPE '\\' THEN 1 ELSE 2 END, "
+        "ORDER BY CASE WHEN casefold(title) LIKE ? ESCAPE '\\' THEN 0 "
+        "WHEN casefold(COALESCE(review, '')) LIKE ? ESCAPE '\\' THEN 1 ELSE 2 END, "
         "COALESCE(read_at, created_at) DESC, id DESC "
         "LIMIT ?",
         [*read_params, pattern, pattern, read_fetch_limit],
@@ -202,8 +207,8 @@ def _search_books(
         f"FROM candidates WHERE {cand_where} "
         "ORDER BY CASE WHEN status IN ('saved', 'imported') THEN 0 "
         "WHEN status = 'recommended' THEN 1 ELSE 2 END, "
-        "CASE WHEN LOWER(title) LIKE ? ESCAPE '\\' THEN 0 "
-        "WHEN LOWER(COALESCE(note, '')) LIKE ? ESCAPE '\\' THEN 1 ELSE 2 END, "
+        "CASE WHEN casefold(title) LIKE ? ESCAPE '\\' THEN 0 "
+        "WHEN casefold(COALESCE(note, '')) LIKE ? ESCAPE '\\' THEN 1 ELSE 2 END, "
         "updated_at DESC, id DESC "
         "LIMIT ?",
         [*cand_params, pattern, pattern, cand_fetch_limit],
@@ -307,11 +312,11 @@ def _search_quotes(
 ) -> tuple[list[dict[str, Any]], int]:
     term_lower = term.casefold()
     where_sql = (
-        "(LOWER(q.quote_text) LIKE ? ESCAPE '\\' "
-        "OR LOWER(COALESCE(q.note, '')) LIKE ? ESCAPE '\\' "
-        "OR LOWER(COALESCE(q.tags, '')) LIKE ? ESCAPE '\\' "
-        "OR LOWER(r.title) LIKE ? ESCAPE '\\' "
-        "OR LOWER(r.author) LIKE ? ESCAPE '\\')"
+        "(casefold(q.quote_text) LIKE ? ESCAPE '\\' "
+        "OR casefold(COALESCE(q.note, '')) LIKE ? ESCAPE '\\' "
+        "OR casefold(COALESCE(q.tags, '')) LIKE ? ESCAPE '\\' "
+        "OR casefold(r.title) LIKE ? ESCAPE '\\' "
+        "OR casefold(r.author) LIKE ? ESCAPE '\\')"
     )
     params = [pattern] * 5
     total_row = con.execute(
@@ -387,9 +392,9 @@ def _search_notes(
     term_lower = term.casefold()
 
     entity_where = (
-        "(LOWER(COALESCE(display_name, '')) LIKE ? ESCAPE '\\' "
-        "OR LOWER(entity_key) LIKE ? ESCAPE '\\' "
-        "OR LOWER(COALESCE(note, '')) LIKE ? ESCAPE '\\')"
+        "(casefold(COALESCE(display_name, '')) LIKE ? ESCAPE '\\' "
+        "OR casefold(entity_key) LIKE ? ESCAPE '\\' "
+        "OR casefold(COALESCE(note, '')) LIKE ? ESCAPE '\\')"
     )
     entity_params = [pattern] * 3
     entity_total_row = con.execute(
@@ -398,7 +403,7 @@ def _search_notes(
     ).fetchone()
     entity_total = int(entity_total_row["total"]) if entity_total_row else 0
 
-    copy_where = "LOWER(COALESCE(bc.note, '')) LIKE ? ESCAPE '\\'"
+    copy_where = "casefold(COALESCE(bc.note, '')) LIKE ? ESCAPE '\\'"
     copy_params = [pattern]
     copy_total_row = con.execute(
         f"SELECT COUNT(*) AS total FROM book_copies bc WHERE {copy_where}",
@@ -534,8 +539,8 @@ def _search_lists(
     term_lower = term.casefold()
 
     list_where = (
-        "(LOWER(name) LIKE ? ESCAPE '\\' "
-        "OR LOWER(COALESCE(description, '')) LIKE ? ESCAPE '\\')"
+        "(casefold(name) LIKE ? ESCAPE '\\' "
+        "OR casefold(COALESCE(description, '')) LIKE ? ESCAPE '\\')"
     )
     list_params = [pattern, pattern]
     list_total_row = con.execute(
@@ -544,7 +549,7 @@ def _search_lists(
     ).fetchone()
     list_total = int(list_total_row["total"]) if list_total_row else 0
 
-    item_where = "LOWER(COALESCE(cli.note, '')) LIKE ? ESCAPE '\\'"
+    item_where = "casefold(COALESCE(cli.note, '')) LIKE ? ESCAPE '\\'"
     item_params = [pattern]
     item_total_row = con.execute(
         f"SELECT COUNT(*) AS total FROM custom_list_items cli WHERE {item_where}",
@@ -713,6 +718,8 @@ def search_library(
     group_totals: dict[str, int] = {
         group_key: 0 for group_key in ALLOWED_SEARCH_GROUPS
     }
+
+    con.create_function("casefold", 1, _casefold, deterministic=True)
 
     searchers = {
         "books": _search_books,

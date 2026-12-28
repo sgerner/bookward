@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import inspect
+
 from fastapi.testclient import TestClient
 
 from auth_helpers import authenticated_headers
 from afterword_engine import profiles
 from afterword_engine.database import connect, initialize
 from afterword_engine.main import app
+from afterword_engine.tenancy import profile_scope
 
 
-def _seed_library_records() -> dict[str, int]:
+def _seed_library_records(word: str = "solitude") -> dict[str, int]:
     """Insert one searchable record in each of the seven library tables."""
     with connect() as con:
         read_cur = con.execute(
@@ -22,7 +25,7 @@ def _seed_library_records() -> dict[str, int]:
                 "Piranesi",
                 "Susanna Clarke",
                 5.0,
-                "Captures quiet solitude inside the endless House of statues.",
+                f"Captures quiet {word} inside the endless House of statues.",
                 "manual_history",
                 '["labyrinth"]',
             ),
@@ -40,7 +43,7 @@ def _seed_library_records() -> dict[str, int]:
                 "The Overstory",
                 "Richard Powers",
                 "Interlocking stories of people and trees.",
-                "Recommended for meditative solitude on winter evenings.",
+                f"Recommended for meditative {word} on winter evenings.",
                 "saved",
                 "the overstory::richard powers",
             ),
@@ -56,11 +59,11 @@ def _seed_library_records() -> dict[str, int]:
             """,
             (
                 read_id,
-                "The Beauty of the House is immeasurable; its Kindness infinite in solitude.",
+                f"The Beauty of the House is immeasurable; its Kindness infinite in {word}.",
                 "page",
                 "17",
                 "Favorite passage about stillness.",
-                '["solitude"]',
+                f'["{word}"]',
             ),
         )
         quote_id = int(quote_cur.lastrowid or 0)
@@ -74,7 +77,7 @@ def _seed_library_records() -> dict[str, int]:
                 "author",
                 "susanna clarke",
                 "Susanna Clarke",
-                "Writes atmospheric solitude and labyrinthine worlds.",
+                f"Writes atmospheric {word} and labyrinthine worlds.",
             ),
         )
         entity_note_id = int(entity_cur.lastrowid or 0)
@@ -88,7 +91,7 @@ def _seed_library_records() -> dict[str, int]:
                 read_id,
                 1,
                 "print",
-                "Signed hardcover kept on the solitude study shelf.",
+                f"Signed hardcover kept on the {word} study shelf.",
             ),
         )
         copy_id = int(copy_cur.lastrowid or 0)
@@ -100,7 +103,7 @@ def _seed_library_records() -> dict[str, int]:
             """,
             (
                 "Quiet Winter Reads",
-                "Books about solitude and slow reflection.",
+                f"Books about {word} and slow reflection.",
             ),
         )
         list_id = int(list_cur.lastrowid or 0)
@@ -114,7 +117,7 @@ def _seed_library_records() -> dict[str, int]:
                 list_id,
                 candidate_id,
                 1,
-                "Pair with tea for a weekend of solitude.",
+                f"Pair with tea for a weekend of {word}.",
             ),
         )
         list_item_id = int(list_item_cur.lastrowid or 0)
@@ -309,3 +312,76 @@ def test_unified_library_search_escapes_sql_like_wildcards() -> None:
             books = res.json()["groups"]["books"]
             assert books["total"] == 1
             assert books["items"][0]["title"] == "Literal Wildcards"
+
+
+def test_library_search_ignores_case_beyond_ascii() -> None:
+    initialize(seed_demo=False)
+    profiles.initialize_auth()
+    headers = authenticated_headers()
+    with connect() as con:
+        con.execute(
+            "INSERT INTO reads (title, author, source) VALUES (?, ?, ?)",
+            ("Germinal", "Émile Zola", "manual_history"),
+        )
+        con.execute(
+            "INSERT INTO candidates (title, author, status, normalized_key) "
+            "VALUES (?, ?, ?, ?)",
+            ("ØSTERBRO NIGHTS", "Åsa Straße", "saved", "osterbro::asa"),
+        )
+
+    with TestClient(app) as client:
+        for query, title in (
+            ("émile", "Germinal"),
+            ("ÉMILE", "Germinal"),
+            ("østerbro", "ØSTERBRO NIGHTS"),
+            ("STRASSE", "ØSTERBRO NIGHTS"),
+        ):
+            response = client.get(
+                "/api/library/search", params={"q": query}, headers=headers
+            )
+            assert response.status_code == 200, response.text
+            books = response.json()["groups"]["books"]["items"]
+            assert [item["title"] for item in books] == [title], query
+
+
+def test_library_search_runs_off_the_event_loop() -> None:
+    # A plain function is dispatched to FastAPI's worker threadpool.
+    route = next(
+        route
+        for route in app.routes
+        if getattr(route, "path", "") == "/api/library/search"
+    )
+    assert not inspect.iscoroutinefunction(route.endpoint)
+
+
+def test_library_search_never_returns_another_readers_records() -> None:
+    initialize(seed_demo=False)
+    profiles.initialize_auth()
+    reader_a = authenticated_headers()
+    _seed_library_records("solitude")
+
+    other = profiles.create_account("search-reader-b", "Another-Valid-Pass-99!")
+    profiles.update_password(other["id"], "Another-Valid-Pass-99!")
+    session, _ = profiles.create_session(other["id"])
+    reader_b = {"x-bookward-session": session}
+    with profile_scope(other["profile_id"]):
+        initialize(seed_demo=False)
+        _seed_library_records("zanzibar")
+
+    with TestClient(app) as client:
+        for headers, own, theirs in (
+            (reader_a, "solitude", "zanzibar"),
+            (reader_b, "zanzibar", "solitude"),
+        ):
+            mine = client.get("/api/library/search", params={"q": own}, headers=headers)
+            assert mine.status_code == 200, mine.text
+            assert all(group["total"] for group in mine.json()["groups"].values())
+
+            other_res = client.get(
+                "/api/library/search", params={"q": theirs}, headers=headers
+            )
+            assert other_res.status_code == 200, other_res.text
+            assert other_res.json()["total"] == 0
+            assert not any(
+                group["items"] for group in other_res.json()["groups"].values()
+            )
