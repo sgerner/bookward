@@ -1,5 +1,9 @@
 # Local prompt transfer on full prediction batches
 
+**[Validation results](prompt-transfer-results.md)** support keeping the
+compact prompt opt-in. It estimated stars more closely but ranked fewer
+highly rated books in the first eight on both primary samples.
+
 The [20-book study](reader-prompt-evaluation.md) used a separate prompt
 layout. With 21–100 candidates Bookward uses a shared table of earlier
 examples so each matching book can refer to both positive and negative
