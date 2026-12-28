@@ -222,6 +222,7 @@ LIBRARR_DELIVERY_MIGRATION_VERSION = 98
 OPENLIBRARY_AVAILABILITY_CACHE_MIGRATION_VERSION = 99
 CONTRIBUTOR_ENTITY_NOTES_MIGRATION_VERSION = 100
 RERANK_INPUT_GENERATION_MIGRATION_VERSION = 101
+OPENING_LINE_PREVIEW_MIGRATION_VERSION = 102
 CALIBRE_DB_EPUB_SHELF_SOURCES_MIGRATION_MARKER = (
     "-- DYNAMIC_CALIBRE_DB_EPUB_SHELF_SOURCES_V94"
 )
@@ -3736,6 +3737,15 @@ MIGRATIONS = [
             DELETE FROM llm_pairwise_cache;
             UPDATE llm_pairwise_cache_generation SET generation=generation+1 WHERE id=1;
         END;
+        """,
+    ),
+    (
+        OPENING_LINE_PREVIEW_MIGRATION_VERSION,
+        """
+        ALTER TABLE read_metadata ADD COLUMN opening_sentence TEXT NOT NULL DEFAULT '';
+        ALTER TABLE read_metadata ADD COLUMN preview_url TEXT NOT NULL DEFAULT '';
+        ALTER TABLE candidate_quality ADD COLUMN opening_sentence TEXT NOT NULL DEFAULT '';
+        ALTER TABLE candidate_quality ADD COLUMN preview_url TEXT NOT NULL DEFAULT '';
         """,
     ),
 ]

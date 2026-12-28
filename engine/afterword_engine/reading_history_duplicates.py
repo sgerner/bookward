@@ -1964,9 +1964,9 @@ def merge_reading_history_entries(
                     "INSERT OR REPLACE INTO read_metadata "
                     "(read_id, verified_work_id, identity_provider, identity_provider_id, "
                     "identity_evidence, metadata_provenance, identity_hash, description, "
-                    "description_kind, genres, setting_places, setting_periods, cover_url, "
-                    "release_date, date_kind, metadata_checked_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "description_kind, opening_sentence, preview_url, genres, setting_places, "
+                    "setting_periods, cover_url, release_date, date_kind, metadata_checked_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         keeper_id,
                         target_meta["verified_work_id"],
@@ -1977,6 +1977,8 @@ def merge_reading_history_entries(
                         recomputed_identity_hash,
                         target_meta["description"],
                         target_meta["description_kind"],
+                        target_meta["opening_sentence"] if "opening_sentence" in target_meta_keys else "",
+                        target_meta["preview_url"] if "preview_url" in target_meta_keys else "",
                         target_meta["genres"],
                         target_meta["setting_places"] if "setting_places" in target_meta_keys else "[]",
                         target_meta["setting_periods"] if "setting_periods" in target_meta_keys else "[]",

@@ -18,13 +18,17 @@ ALLOWED_ITEM_URL_HOSTS = frozenset({"openlibrary.org", "archive.org"})
 
 STATUS_FREE_TO_READ = "free_to_read"
 STATUS_BORROWABLE = "borrowable"
+STATUS_PREVIEW = "preview"
 STATUS_UNAVAILABLE = "unavailable"
 STATUS_ERROR = "error"
 
 STATUS_LABELS: dict[str, str] = {
     STATUS_FREE_TO_READ: "Free to read",
     STATUS_BORROWABLE: "Borrow on Open Library",
+    STATUS_PREVIEW: "Read preview",
 }
+
+_ACTIONABLE_STATUSES = (STATUS_FREE_TO_READ, STATUS_BORROWABLE, STATUS_PREVIEW)
 
 POSITIVE_TTL_SECONDS = 48 * 3600
 MISS_TTL_SECONDS = 6 * 3600
@@ -98,7 +102,8 @@ def parse_openlibrary_read_response(payload: object) -> tuple[str, str]:
     """Extract the best actionable reading status and validated itemURL.
 
     ``full access`` maps to ``free_to_read`` and is preferred over ``lendable``
-    (``borrowable``). ``restricted``, ``checked out``, invalid URLs, and other
+    (``borrowable``), which is preferred over previewable ``restricted`` items
+    (``preview``). ``checked out``, ``noview`` items, invalid URLs, and other
     statuses map to ``unavailable``.
     """
 
@@ -109,6 +114,7 @@ def parse_openlibrary_read_response(payload: object) -> tuple[str, str]:
         return (STATUS_UNAVAILABLE, "")
 
     borrowable_url = ""
+    preview_url = ""
     for entry in items:
         if not isinstance(entry, dict):
             continue
@@ -120,22 +126,26 @@ def parse_openlibrary_read_response(payload: object) -> tuple[str, str]:
             return (STATUS_FREE_TO_READ, item_url)
         if raw_status == "lendable" and not borrowable_url:
             borrowable_url = item_url
+        elif raw_status in ("restricted", "preview") and not preview_url:
+            raw_preview = str(entry.get("preview") or "").strip().casefold()
+            if raw_preview != "noview":
+                preview_url = item_url
 
     if borrowable_url:
         return (STATUS_BORROWABLE, borrowable_url)
+    if preview_url:
+        return (STATUS_PREVIEW, preview_url)
     return (STATUS_UNAVAILABLE, "")
 
 
 def _public_entry(isbn: str, status: str, item_url: str, *, cached: bool) -> dict[str, Any]:
-    normalized_status = (
-        status if status in (STATUS_FREE_TO_READ, STATUS_BORROWABLE) else STATUS_UNAVAILABLE
-    )
+    normalized_status = status if status in _ACTIONABLE_STATUSES else STATUS_UNAVAILABLE
     validated_url = (
         validate_openlibrary_item_url(item_url)
-        if normalized_status in (STATUS_FREE_TO_READ, STATUS_BORROWABLE)
+        if normalized_status in _ACTIONABLE_STATUSES
         else ""
     )
-    if normalized_status in (STATUS_FREE_TO_READ, STATUS_BORROWABLE) and not validated_url:
+    if normalized_status in _ACTIONABLE_STATUSES and not validated_url:
         normalized_status = STATUS_UNAVAILABLE
     return {
         "isbn": isbn,
@@ -269,7 +279,7 @@ async def _fetch_single_isbn_availability(
         return (STATUS_ERROR, "", ERROR_TTL_SECONDS)
 
     status, item_url = parse_openlibrary_read_response(payload)
-    if status in (STATUS_FREE_TO_READ, STATUS_BORROWABLE):
+    if status in _ACTIONABLE_STATUSES:
         return (status, item_url, POSITIVE_TTL_SECONDS)
     return (STATUS_UNAVAILABLE, "", MISS_TTL_SECONDS)
 

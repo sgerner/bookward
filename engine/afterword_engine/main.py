@@ -461,6 +461,7 @@ from .embeddings import (
 from .covers import (
     METADATA_SETTING_PERIOD_LIMIT,
     METADATA_SETTING_PLACE_LIMIT,
+    _clean_metadata_text,
     canonical_book_source_url,
     fallback_cover_url,
     normalize_setting_facets,
@@ -469,6 +470,7 @@ from .covers import (
     search_catalog_books,
     user_safe_cover_url,
     validate_google_books_api_key,
+    validate_preview_url,
     validate_user_cover_url,
 )
 from .openlibrary_availability import lookup_openlibrary_availability
@@ -7500,6 +7502,10 @@ def _format_recommendation_item(
     formatted["setting_periods"] = normalize_setting_facets(
         formatted.get("setting_periods"), limit=METADATA_SETTING_PERIOD_LIMIT
     )
+    formatted["opening_sentence"] = (
+        _clean_metadata_text(formatted.get("opening_sentence"), 1500) or None
+    )
+    formatted["preview_url"] = validate_preview_url(formatted.get("preview_url")) or None
     formatted["isbn13"] = str(formatted.get("isbn13") or "").strip() or None
     formatted["isbn10"] = str(formatted.get("isbn10") or "").strip() or None
     formatted["note"] = str(formatted.get("note") or "")
@@ -18010,11 +18016,15 @@ def _candidate_quality_setting_projection(con=None) -> str:
     periods_expr = "COALESCE(q.setting_periods, '[]')" if "setting_periods" in cols else "'[]'"
     ddc_expr = "q.ddc" if "ddc" in cols else "NULL"
     lcc_expr = "q.lcc" if "lcc" in cols else "NULL"
+    opening_expr = "COALESCE(q.opening_sentence, '')" if "opening_sentence" in cols else "''"
+    preview_expr = "COALESCE(q.preview_url, '')" if "preview_url" in cols else "''"
     return (
         f"{places_expr} AS setting_places,"
         f"{periods_expr} AS setting_periods,"
         f"{ddc_expr} AS work_ddc,"
-        f"{lcc_expr} AS work_lcc"
+        f"{lcc_expr} AS work_lcc,"
+        f"{opening_expr} AS opening_sentence,"
+        f"{preview_expr} AS preview_url"
     )
 
 
@@ -19230,6 +19240,10 @@ def recommendation_list(
         item["setting_periods"] = normalize_setting_facets(
             item.get("setting_periods"), limit=METADATA_SETTING_PERIOD_LIMIT
         )
+        item["opening_sentence"] = (
+            _clean_metadata_text(item.get("opening_sentence"), 1500) or None
+        )
+        item["preview_url"] = validate_preview_url(item.get("preview_url")) or None
         item["tags"] = normalize_personal_tags(_parse_json_list(item.get("tags")))
         item["owned"] = bool(item.get("owned"))
         item["book_format"] = normalize_book_format(item.get("book_format"))

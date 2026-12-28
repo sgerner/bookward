@@ -1,5 +1,6 @@
 import { normalizeAudioMinutes } from "#lib/audio-duration.js";
 import { normalizeBookFormat, type BookFormat } from "#lib/book-format.js";
+import { isSafePreviewUrl } from "#lib/openlibrary-availability.js";
 import { normalizeContributorCredit } from "#lib/reading-history-metadata.js";
 import {
   normalizeCountry,
@@ -121,6 +122,8 @@ export type Recommendation = {
   country?: string | null;
   setting_places?: string[];
   setting_periods?: string[];
+  opening_sentence?: string | null;
+  preview_url?: string | null;
   audio_minutes?: number | null;
   shelf_location?: string | null;
   work_ddc?: string | null;
@@ -203,6 +206,8 @@ export type PageBook = {
   country: string | null;
   setting_places: string[];
   setting_periods: string[];
+  opening_sentence?: string | null;
+  preview_url?: string | null;
   audio_minutes: number | null;
   shelf_location: string | null;
   work_ddc?: string | null;
@@ -688,6 +693,13 @@ export function toPageBook(book: Recommendation): PageBook {
     country: normalizeCountry(book.country),
     setting_places: normalizeSettingFacets(book.setting_places, MAX_SETTING_PLACES),
     setting_periods: normalizeSettingFacets(book.setting_periods, MAX_SETTING_PERIODS),
+    opening_sentence:
+      typeof book.opening_sentence === "string" && book.opening_sentence.trim()
+        ? book.opening_sentence.trim().slice(0, 1500)
+        : null,
+    preview_url: isSafePreviewUrl(book.preview_url)
+      ? book.preview_url.trim()
+      : null,
     audio_minutes: normalizeAudioMinutes(book.audio_minutes),
     shelf_location: normalizeShelfLocation(book.shelf_location),
     work_ddc: normalizeDdc(book.work_ddc),

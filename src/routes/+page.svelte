@@ -65,7 +65,9 @@
   import ExternalLookupControl from "#lib/components/reader/ExternalLookupControl.svelte";
   import {
     getOpenLibraryAvailabilityBadge,
+    isSafePreviewUrl,
     resolveBookCanonicalIsbn,
+    shouldShowOpeningLine,
     type OpenLibraryAvailabilityItem,
     type OpenLibraryAvailabilityResponse,
   } from "#lib/openlibrary-availability.js";
@@ -19350,6 +19352,13 @@
                   {const detailsOpenLibraryBadge = $derived(getOpenLibraryAvailabilityBadge(
                     openLibraryAvailabilityByIsbn[resolveBookCanonicalIsbn(book)],
                   ))}
+                  {const openingLineText = $derived((book.opening_sentence ?? "").trim())}
+                  {const showOpeningLine = $derived(shouldShowOpeningLine(openingLineText, synopsisText))}
+                  {const detailsFallbackPreviewUrl = $derived(
+                    !detailsOpenLibraryBadge && isSafePreviewUrl(book.preview_url)
+                      ? book.preview_url.trim()
+                      : "",
+                  )}
                   <BookDetailsModal
                     bookId={book.id}
                     title={book.title}
@@ -19365,6 +19374,15 @@
                 {@render bookBadges()}
                       </div>
                 {@render bookFacts()}
+                      {#if showOpeningLine}
+                        <blockquote
+                          data-book-details-opening-line
+                          class="rounded-r-container border-l-2 border-primary-500 bg-surface-100-900/70 px-4 py-3"
+                        >
+                          <p class="mb-1 text-[11px] font-semibold uppercase tracking-wider text-surface-700-300">Opening line</p>
+                          <p class="text-reflow font-serif text-base italic leading-6 text-surface-950-50">{openingLineText}</p>
+                        </blockquote>
+                      {/if}
                       {#if synopsisText}<p class="text-reflow text-sm leading-6 text-surface-800-200">{synopsisText}</p>{/if}
                 {@render bookRationale()}
                       <div class="flex flex-wrap items-center gap-2">
@@ -19434,13 +19452,25 @@
                         target="_blank"
                         rel="noreferrer"
                         data-openlibrary-availability-detail-link={detailsOpenLibraryBadge.status}
+                        data-book-details-preview-link={detailsOpenLibraryBadge.status === "preview" ? "openlibrary" : undefined}
                         class={`btn btn-sm btn-reflow min-h-10 no-underline ${
                           detailsOpenLibraryBadge.status === "free_to_read"
                             ? "preset-tonal-success"
-                            : "preset-tonal-secondary"
+                            : detailsOpenLibraryBadge.status === "borrowable"
+                              ? "preset-tonal-secondary"
+                              : "preset-tonal-surface"
                         }`}
                         aria-label={`${detailsOpenLibraryBadge.label}: ${book.title}`}
                       ><BookOpen size={15} aria-hidden="true" /> {detailsOpenLibraryBadge.label} <ExternalLink size={13} aria-hidden="true" /></a>
+                    {:else if detailsFallbackPreviewUrl}
+                      <a
+                        href={detailsFallbackPreviewUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        data-book-details-preview-link="stored"
+                        class="btn btn-sm btn-reflow min-h-10 no-underline preset-tonal-surface"
+                        aria-label={`Read preview: ${book.title}`}
+                      ><BookOpen size={15} aria-hidden="true" /> Read preview <ExternalLink size={13} aria-hidden="true" /></a>
                     {/if}
                     <ExternalLookupControl
                       book={book}
