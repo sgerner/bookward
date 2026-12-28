@@ -73,7 +73,6 @@
   import BookRelationshipsControl from "#lib/components/reader/BookRelationshipsControl.svelte";
   import CustomListPicker from "#lib/components/reader/CustomListPicker.svelte";
   import CustomListsPanel from "#lib/components/reader/CustomListsPanel.svelte";
-  import LibrarySearchModal from "#lib/components/reader/LibrarySearchModal.svelte";
   import PrintableChecklistSheet from "#lib/components/reader/PrintableChecklistSheet.svelte";
   import {
     canOpenQuickJumpShortcut,
@@ -515,6 +514,7 @@
   import type AuthorBacklistModalType from "#lib/components/reader/AuthorBacklistModal.svelte";
   import type { ProfileRole } from "./api/authors/summary/+server.js";
   import type LibrarrModalType from "#lib/components/reader/LibrarrModal.svelte";
+  import type LibrarySearchModalType from "#lib/components/reader/LibrarySearchModal.svelte";
   import type MarkReadModalType from "#lib/components/reader/MarkReadModal.svelte";
   import type ReadingHistoryPanelType from "#lib/components/reader/ReadingHistoryPanel.svelte";
   import AssignToPromptControl from "#lib/components/reader/AssignToPromptControl.svelte";
@@ -737,6 +737,7 @@
   let MarkReadModalComponent = $state<typeof MarkReadModalType | null>(null);
   let AuthorBacklistModalComponent = $state<typeof AuthorBacklistModalType | null>(null);
   let LibrarrModalComponent = $state<typeof LibrarrModalType | null>(null);
+  let LibrarySearchModalComponent = $state<typeof LibrarySearchModalType | null>(null);
   let RemoveReadModalComponent = $state<typeof RemoveReadModalType | null>(null);
   type AuthorModalTarget = { author: string; key?: string | null; role: ProfileRole };
   let authorModalTarget = $state<AuthorModalTarget | null>(null);
@@ -753,6 +754,7 @@
   let markReadModalPromise: Promise<typeof MarkReadModalType> | null = null;
   let authorBacklistModalPromise: Promise<typeof AuthorBacklistModalType> | null = null;
   let librarrModalPromise: Promise<typeof LibrarrModalType> | null = null;
+  let librarySearchModalPromise: Promise<typeof LibrarySearchModalType> | null = null;
 
   function loadSourcesView() {
     if (SourcesViewComponent) return Promise.resolve(SourcesViewComponent);
@@ -2299,20 +2301,57 @@
 
   let librarySearchOpen = $state(false);
   let librarySearchOpener = $state.raw<Element | null>(null);
+  let librarySearchOpenRequestId = 0;
   let pendingQuickJumpCandidate = $state<{
     candidateId: number;
     targetView: "discover" | "saved" | "decisions";
     fallbackTitle: string;
   } | null>(null);
 
+  function loadLibrarySearchModal() {
+    if (LibrarySearchModalComponent) {
+      return Promise.resolve(LibrarySearchModalComponent);
+    }
+    librarySearchModalPromise ??= import(
+      "#lib/components/reader/LibrarySearchModal.svelte"
+    )
+      .then((mod) => {
+        LibrarySearchModalComponent = mod.default;
+        return mod.default;
+      })
+      .catch((error) => {
+        librarySearchModalPromise = null;
+        throw error;
+      });
+    return librarySearchModalPromise;
+  }
+
   function openLibrarySearch(opener?: Element | null) {
     if (restoreFenced) return;
-    librarySearchOpener =
+    const resolvedOpener =
       opener ?? (typeof document !== "undefined" ? document.activeElement : null);
-    librarySearchOpen = true;
+    const requestId = ++librarySearchOpenRequestId;
+    if (LibrarySearchModalComponent) {
+      librarySearchOpener = resolvedOpener;
+      librarySearchOpen = true;
+      return;
+    }
+    void loadLibrarySearchModal()
+      .then(() => {
+        if (requestId !== librarySearchOpenRequestId || restoreFenced) return;
+        librarySearchOpener = resolvedOpener;
+        librarySearchOpen = true;
+      })
+      .catch(() => {
+        if (requestId !== librarySearchOpenRequestId) return;
+        librarySearchOpen = false;
+        librarySearchOpener = null;
+        announceActionError("Library search could not be loaded.");
+      });
   }
 
   function closeLibrarySearch() {
+    librarySearchOpenRequestId += 1;
     librarySearchOpen = false;
   }
 
@@ -20647,13 +20686,16 @@
       onClose={closeRemoveRead}
     />
   {/if}
-  <LibrarySearchModal
-    open={librarySearchOpen}
-    opener={librarySearchOpener}
-    {profileHeaders}
-    onClose={closeLibrarySearch}
-    onSelect={handleLibrarySearchSelect}
-  />
+  {#if LibrarySearchModalComponent}
+    {const LibrarySearchModal = $derived(LibrarySearchModalComponent)}
+    <LibrarySearchModal
+      open={librarySearchOpen}
+      opener={librarySearchOpener}
+      {profileHeaders}
+      onClose={closeLibrarySearch}
+      onSelect={handleLibrarySearchSelect}
+    />
+  {/if}
 </div>
 
 <style>
