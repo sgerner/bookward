@@ -7552,14 +7552,18 @@ def _validate_sort_query(sort: str | None) -> str:
 def _validate_contrast_sort_compatibility(
     clean_sort: str,
     *,
-    similar_to_read: int | None = None,
-    similar_to_candidate: int | None = None,
+    similar_to_read: int | Sequence[int] | None = None,
+    similar_to_candidate: int | Sequence[int] | None = None,
     similar_to_list: int | None = None,
+    not_similar_to_read: int | Sequence[int] | None = None,
+    not_similar_to_candidate: int | Sequence[int] | None = None,
 ) -> None:
-    if clean_sort == "contrast" and (
-        similar_to_read is not None
-        or similar_to_candidate is not None
-        or similar_to_list is not None
+    if clean_sort == "contrast" and _has_any_similarity_anchor(
+        similar_to_read=similar_to_read,
+        similar_to_candidate=similar_to_candidate,
+        similar_to_list=similar_to_list,
+        not_similar_to_read=not_similar_to_read,
+        not_similar_to_candidate=not_similar_to_candidate,
     ):
         raise HTTPException(
             status_code=400,
@@ -8534,9 +8538,11 @@ def _prepare_tracked_recommendations(
     length: str | None = None,
     series_mode: str | None = None,
     author_familiarity: str | None = None,
-    similar_to_read: int | None = None,
-    similar_to_candidate: int | None = None,
+    similar_to_read: int | Sequence[int] | None = None,
+    similar_to_candidate: int | Sequence[int] | None = None,
     similar_to_list: int | None = None,
+    not_similar_to_read: int | Sequence[int] | None = None,
+    not_similar_to_candidate: int | Sequence[int] | None = None,
     published_after: int | None = None,
     published_before: int | None = None,
     release_status: str | None = None,
@@ -8579,11 +8585,15 @@ def _prepare_tracked_recommendations(
         similar_to_read=similar_to_read,
         similar_to_candidate=similar_to_candidate,
         similar_to_list=similar_to_list,
+        not_similar_to_read=not_similar_to_read,
+        not_similar_to_candidate=not_similar_to_candidate,
     )
-    has_similarity_anchor = (
-        similar_to_read is not None
-        or similar_to_candidate is not None
-        or similar_to_list is not None
+    has_similarity_anchor = _has_any_similarity_anchor(
+        similar_to_read=similar_to_read,
+        similar_to_candidate=similar_to_candidate,
+        similar_to_list=similar_to_list,
+        not_similar_to_read=not_similar_to_read,
+        not_similar_to_candidate=not_similar_to_candidate,
     )
     has_active_semantic_search = (
         str(search_mode or "literal").strip().casefold() == "semantic"
@@ -8628,6 +8638,8 @@ def _prepare_tracked_recommendations(
         similar_to_read=similar_to_read,
         similar_to_candidate=similar_to_candidate,
         similar_to_list=similar_to_list,
+        not_similar_to_read=not_similar_to_read,
+        not_similar_to_candidate=not_similar_to_candidate,
     )
     clean_length = _validate_length_query(length)
     clean_series_mode = _normalize_series_mode(series_mode)
@@ -9112,6 +9124,8 @@ def _prepare_tracked_recommendations(
             similar_to_read=similar_to_read,
             similar_to_candidate=similar_to_candidate,
             similar_to_list=similar_to_list,
+            not_similar_to_read=not_similar_to_read,
+            not_similar_to_candidate=not_similar_to_candidate,
             published_after=clean_published_after,
             published_before=clean_published_before,
             release_status=clean_release_status,
@@ -10453,9 +10467,11 @@ def tracked_recommendations_page(
     length: str | None = None,
     series_mode: str | None = None,
     author_familiarity: str | None = None,
-    similar_to_read: int | None = None,
-    similar_to_candidate: int | None = None,
+    similar_to_read: int | Sequence[int] | None = None,
+    similar_to_candidate: int | Sequence[int] | None = None,
     similar_to_list: int | None = None,
+    not_similar_to_read: int | Sequence[int] | None = None,
+    not_similar_to_candidate: int | Sequence[int] | None = None,
     published_after: int | None = None,
     published_before: int | None = None,
     release_status: str | None = None,
@@ -10509,6 +10525,8 @@ def tracked_recommendations_page(
         similar_to_read=similar_to_read,
         similar_to_candidate=similar_to_candidate,
         similar_to_list=similar_to_list,
+        not_similar_to_read=not_similar_to_read,
+        not_similar_to_candidate=not_similar_to_candidate,
         published_after=published_after,
         published_before=published_before,
         release_status=release_status,
@@ -10564,9 +10582,11 @@ def tracked_recommendations(
     length: str | None = None,
     series_mode: str | None = None,
     author_familiarity: str | None = None,
-    similar_to_read: int | None = None,
-    similar_to_candidate: int | None = None,
+    similar_to_read: int | Sequence[int] | None = None,
+    similar_to_candidate: int | Sequence[int] | None = None,
     similar_to_list: int | None = None,
+    not_similar_to_read: int | Sequence[int] | None = None,
+    not_similar_to_candidate: int | Sequence[int] | None = None,
     published_after: int | None = None,
     published_before: int | None = None,
     release_status: str | None = None,
@@ -10623,6 +10643,8 @@ def tracked_recommendations(
             similar_to_read=similar_to_read,
             similar_to_candidate=similar_to_candidate,
             similar_to_list=similar_to_list,
+            not_similar_to_read=not_similar_to_read,
+            not_similar_to_candidate=not_similar_to_candidate,
             published_after=published_after,
             published_before=published_before,
             release_status=release_status,
@@ -10685,6 +10707,8 @@ def tracked_recommendations(
             similar_to_read=similar_to_read,
             similar_to_candidate=similar_to_candidate,
             similar_to_list=similar_to_list,
+            not_similar_to_read=not_similar_to_read,
+            not_similar_to_candidate=not_similar_to_candidate,
             published_after=published_after,
             published_before=published_before,
             release_status=release_status,
@@ -17543,43 +17567,140 @@ def _current_candidate_vectors(
     return vectors
 
 
+MAX_POSITIVE_SIMILAR_SEEDS = 3
+MAX_NEGATIVE_SIMILAR_SEEDS = 2
+NEGATIVE_SIMILAR_SEED_WEIGHT = 0.5
+
+
+def _normalize_similarity_seed_ids(
+    values: int | Sequence[int] | None,
+    *,
+    param_name: str,
+) -> list[int]:
+    if values is None:
+        return []
+    raw_list = [values] if isinstance(values, int) else list(values)
+    seen: set[int] = set()
+    normalized: list[int] = []
+    for raw in raw_list:
+        if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
+            raise HTTPException(
+                status_code=400,
+                detail=f"{param_name} must contain positive integer book IDs.",
+            )
+        if raw not in seen:
+            seen.add(raw)
+            normalized.append(raw)
+    return normalized
+
+
+def _has_any_similarity_anchor(
+    *,
+    similar_to_read: int | Sequence[int] | None = None,
+    similar_to_candidate: int | Sequence[int] | None = None,
+    similar_to_list: int | None = None,
+    not_similar_to_read: int | Sequence[int] | None = None,
+    not_similar_to_candidate: int | Sequence[int] | None = None,
+) -> bool:
+    if similar_to_list is not None:
+        return True
+    for param in (
+        similar_to_read,
+        similar_to_candidate,
+        not_similar_to_read,
+        not_similar_to_candidate,
+    ):
+        if param is None:
+            continue
+        if isinstance(param, int) or len(param) > 0:
+            return True
+    return False
+
+
 def _validate_similarity_anchor_params(
     *,
-    similar_to_read: int | None = None,
-    similar_to_candidate: int | None = None,
+    similar_to_read: int | Sequence[int] | None = None,
+    similar_to_candidate: int | Sequence[int] | None = None,
     similar_to_list: int | None = None,
-) -> None:
-    provided = sum(
-        param is not None
-        for param in (similar_to_read, similar_to_candidate, similar_to_list)
+    not_similar_to_read: int | Sequence[int] | None = None,
+    not_similar_to_candidate: int | Sequence[int] | None = None,
+) -> tuple[list[int], list[int], list[int], list[int]]:
+    pos_reads = _normalize_similarity_seed_ids(similar_to_read, param_name="similar_to_read")
+    pos_candidates = _normalize_similarity_seed_ids(
+        similar_to_candidate, param_name="similar_to_candidate"
     )
-    if provided > 1:
+    neg_reads = _normalize_similarity_seed_ids(
+        not_similar_to_read, param_name="not_similar_to_read"
+    )
+    neg_candidates = _normalize_similarity_seed_ids(
+        not_similar_to_candidate, param_name="not_similar_to_candidate"
+    )
+    if similar_to_list is not None and (
+        isinstance(similar_to_list, bool)
+        or not isinstance(similar_to_list, int)
+        or similar_to_list < 1
+    ):
         raise HTTPException(
             status_code=400,
-            detail=(
-                "Choose only one of similar_to_read, similar_to_candidate, "
-                "or similar_to_list."
-            ),
+            detail="similar_to_list must be a positive integer.",
         )
+    pos_count = len(pos_reads) + len(pos_candidates)
+    neg_count = len(neg_reads) + len(neg_candidates)
+    if similar_to_list is not None and (pos_count > 0 or neg_count > 0):
+        raise HTTPException(
+            status_code=400,
+            detail="Choose either similar_to_list or book similarity seeds, not both.",
+        )
+    if neg_count > 0 and pos_count == 0:
+        raise HTTPException(
+            status_code=400,
+            detail="Provide at least one positive similarity book before adding contrastive seeds.",
+        )
+    if pos_count > MAX_POSITIVE_SIMILAR_SEEDS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Choose up to {MAX_POSITIVE_SIMILAR_SEEDS} positive similarity books.",
+        )
+    if neg_count > MAX_NEGATIVE_SIMILAR_SEEDS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Choose up to {MAX_NEGATIVE_SIMILAR_SEEDS} contrastive similarity books.",
+        )
+    if (set(pos_reads) & set(neg_reads)) or (set(pos_candidates) & set(neg_candidates)):
+        raise HTTPException(
+            status_code=400,
+            detail="A book cannot be both a positive and a contrastive similarity seed.",
+        )
+    return pos_reads, pos_candidates, neg_reads, neg_candidates
 
 
 def _apply_similarity_filter_in_connection(
     con,
     items: list[dict[str, Any]],
     *,
-    similar_to_read: int | None = None,
-    similar_to_candidate: int | None = None,
+    similar_to_read: int | Sequence[int] | None = None,
+    similar_to_candidate: int | Sequence[int] | None = None,
     similar_to_list: int | None = None,
+    not_similar_to_read: int | Sequence[int] | None = None,
+    not_similar_to_candidate: int | Sequence[int] | None = None,
     candidate_match_keys: dict[
         int, tuple[set[tuple[str, ...]], set[tuple[str, ...]]]
     ]
     | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    pos_reads, pos_candidates, neg_reads, neg_candidates = _validate_similarity_anchor_params(
+        similar_to_read=similar_to_read,
+        similar_to_candidate=similar_to_candidate,
+        similar_to_list=similar_to_list,
+        not_similar_to_read=not_similar_to_read,
+        not_similar_to_candidate=not_similar_to_candidate,
+    )
     target_fence = read_embedding_target_fence(con)
     backend_name = target_fence.backend
     model_name = target_fence.model
     excluded_candidate_ids: set[int] = set()
     anchor_identity_index = WorkIdentityIndex()
+    negative_seeds: list[dict[str, Any]] = []
 
     if similar_to_list is not None:
         list_id = int(similar_to_list)
@@ -17735,13 +17856,9 @@ def _apply_similarity_filter_in_connection(
             "total_seed_count": total_seed_count,
         }
 
-    else:
-        entity_type: Literal["read", "candidate"] = (
-            "read" if similar_to_read is not None else "candidate"
-        )
-        entity_id = int(
-            similar_to_read if similar_to_read is not None else similar_to_candidate or 0
-        )
+    elif len(pos_reads) + len(pos_candidates) == 1 and not neg_reads and not neg_candidates:
+        entity_type: Literal["read", "candidate"] = "read" if pos_reads else "candidate"
+        entity_id = int(pos_reads[0] if pos_reads else pos_candidates[0])
         anchor_row, anchor_vec = _load_similarity_seeds(
             con, entity_type, [entity_id], backend_name, model_name,
         ).get(entity_id, (None, None))
@@ -17796,6 +17913,195 @@ def _apply_similarity_filter_in_connection(
 
         anchor_identity_index.add_keys(*book_row_exact_and_prefix_match_keys(anchor_row))
 
+    else:
+        all_read_ids = list(dict.fromkeys([*pos_reads, *neg_reads]))
+        all_candidate_ids = list(dict.fromkeys([*pos_candidates, *neg_candidates]))
+        loaded_reads = _load_similarity_seeds(
+            con, "read", all_read_ids, backend_name, model_name
+        )
+        loaded_candidates = _load_similarity_seeds(
+            con, "candidate", all_candidate_ids, backend_name, model_name
+        )
+        excluded_candidate_ids.update(all_candidate_ids)
+
+        positive_specs: list[tuple[Literal["read", "candidate"], int]] = [
+            *[("read", rid) for rid in pos_reads],
+            *[("candidate", cid) for cid in pos_candidates],
+        ]
+        negative_specs: list[tuple[Literal["read", "candidate"], int]] = [
+            *[("read", rid) for rid in neg_reads],
+            *[("candidate", cid) for cid in neg_candidates],
+        ]
+
+        positive_anchors: list[dict[str, Any]] = []
+        negative_anchors: list[dict[str, Any]] = []
+        raw_pos_vectors: list[np.ndarray] = []
+        raw_pos_rows: list[dict[str, Any]] = []
+        raw_neg_vectors: list[np.ndarray] = []
+        raw_neg_rows: list[dict[str, Any]] = []
+        expected_dims = None
+        found_positive_count = 0
+
+        for kind, sid in positive_specs:
+            loaded_map = loaded_reads if kind == "read" else loaded_candidates
+            row, vec = loaded_map.get(sid, (None, None))
+            if row is None:
+                positive_anchors.append(
+                    {
+                        "entity_type": kind,
+                        "entity_id": sid,
+                        "title": "",
+                        "author": "",
+                        "cache_status": "not_found",
+                    }
+                )
+                continue
+            found_positive_count += 1
+            anchor_identity_index.add_keys(*book_row_exact_and_prefix_match_keys(row))
+            title = str(row.get("title") or "").strip()
+            author = str(row.get("author") or "").strip()
+            vec_valid = vec is not None and len(vec) > 0 and bool(np.any(vec))
+            if vec_valid:
+                assert vec is not None
+                if expected_dims is None:
+                    expected_dims = int(len(vec))
+                elif int(len(vec)) != expected_dims:
+                    vec_valid = False
+            if vec_valid:
+                assert vec is not None
+                raw_pos_vectors.append(vec)
+                raw_pos_rows.append(row)
+                seed_status = "cached"
+            else:
+                seed_status = "uncached"
+            positive_anchors.append(
+                {
+                    "entity_type": kind,
+                    "entity_id": sid,
+                    "title": title,
+                    "author": author,
+                    "cache_status": seed_status,
+                }
+            )
+
+        for kind, sid in negative_specs:
+            loaded_map = loaded_reads if kind == "read" else loaded_candidates
+            row, vec = loaded_map.get(sid, (None, None))
+            if row is None:
+                negative_anchors.append(
+                    {
+                        "entity_type": kind,
+                        "entity_id": sid,
+                        "title": "",
+                        "author": "",
+                        "cache_status": "not_found",
+                    }
+                )
+                continue
+            anchor_identity_index.add_keys(*book_row_exact_and_prefix_match_keys(row))
+            title = str(row.get("title") or "").strip()
+            author = str(row.get("author") or "").strip()
+            vec_valid = (
+                vec is not None
+                and len(vec) > 0
+                and bool(np.any(vec))
+                and (expected_dims is None or int(len(vec)) == expected_dims)
+            )
+            if vec_valid:
+                assert vec is not None
+                raw_neg_vectors.append(vec)
+                raw_neg_rows.append(row)
+                seed_status = "cached"
+            else:
+                seed_status = "uncached"
+            negative_anchors.append(
+                {
+                    "entity_type": kind,
+                    "entity_id": sid,
+                    "title": title,
+                    "author": author,
+                    "cache_status": seed_status,
+                }
+            )
+
+        primary_anchor = positive_anchors[0]
+        blend_titles = [a["title"] for a in positive_anchors if a["title"]]
+        blend_title = " + ".join(blend_titles) if blend_titles else primary_anchor["title"]
+
+        def _blend_meta(status: Literal["cached", "uncached", "not_found"], cached_count: int) -> dict[str, Any]:
+            return {
+                "entity_type": "blend",
+                "entity_id": int(primary_anchor["entity_id"]),
+                "title": blend_title,
+                "author": "",
+                "cache_status": status,
+                "seed_count": cached_count,
+                "total_seed_count": len(positive_anchors),
+                "positive_anchors": positive_anchors,
+                "negative_anchors": negative_anchors,
+            }
+
+        if found_positive_count == 0:
+            return [], _blend_meta("not_found", 0)
+        if not raw_pos_vectors or expected_dims is None:
+            return [], _blend_meta("uncached", 0)
+
+        try:
+            pos_matrix = normalized_vector_matrix(
+                [vec.tolist() for vec in raw_pos_vectors],
+                dimensions=expected_dims,
+            )
+        except ValueError:
+            return [], _blend_meta("uncached", 0)
+        pos_mask = np.any(pos_matrix, axis=1)
+        valid_pos_matrix = pos_matrix[pos_mask]
+        seeds = [seed for seed, valid in zip(raw_pos_rows, pos_mask, strict=True) if valid]
+        pos_seed_count = int(valid_pos_matrix.shape[0])
+        if pos_seed_count == 0:
+            return [], _blend_meta("uncached", 0)
+
+        pos_centroid = np.mean(valid_pos_matrix.astype(np.float64), axis=0)
+        try:
+            pos_centroid_matrix = normalized_vector_matrix(
+                [pos_centroid.tolist()], dimensions=expected_dims
+            )
+        except ValueError:
+            return [], _blend_meta("uncached", 0)
+        if pos_centroid_matrix.shape[0] != 1 or not np.any(pos_centroid_matrix[0]):
+            return [], _blend_meta("uncached", 0)
+        pos_unit = pos_centroid_matrix[0].astype(np.float64)
+
+        anchor_vec_final = pos_unit
+        if raw_neg_vectors:
+            try:
+                neg_matrix = normalized_vector_matrix(
+                    [vec.tolist() for vec in raw_neg_vectors],
+                    dimensions=expected_dims,
+                )
+            except ValueError:
+                neg_matrix = np.zeros((0, expected_dims), dtype=np.float32)
+            if neg_matrix.shape[0] > 0:
+                neg_mask = np.any(neg_matrix, axis=1)
+                valid_neg_matrix = neg_matrix[neg_mask]
+                negative_seeds = [
+                    seed for seed, valid in zip(raw_neg_rows, neg_mask, strict=True) if valid
+                ]
+                if valid_neg_matrix.shape[0] > 0:
+                    neg_centroid = np.mean(valid_neg_matrix.astype(np.float64), axis=0)
+                    neg_norm = float(np.linalg.norm(neg_centroid))
+                    if np.isfinite(neg_norm) and neg_norm > 1e-12:
+                        neg_unit = neg_centroid / neg_norm
+                        combined = pos_unit - NEGATIVE_SIMILAR_SEED_WEIGHT * neg_unit
+                        combined_norm = float(np.linalg.norm(combined))
+                        if np.isfinite(combined_norm) and combined_norm > 1e-12:
+                            anchor_vec_final = combined / combined_norm
+
+        anchor_unit = np.nan_to_num(
+            anchor_vec_final, nan=0.0, posinf=0.0, neginf=0.0
+        ).astype(np.float32)
+        anchor_dims = int(expected_dims)
+        anchor_meta = _blend_meta("cached", pos_seed_count)
+
     eligible_items: list[dict[str, Any]] = []
     for item in items:
         raw_id = item.get("id")
@@ -17833,12 +18139,21 @@ def _apply_similarity_filter_in_connection(
         return [], anchor_meta
 
     if uses_local_words(backend_name, model_name):
-        attach_verified_read_subjects(con, [seed for seed in seeds if "rating" in seed])
-        similarities = local_similarities(seeds, scored_items, configured_book_reference())
+        attach_verified_read_subjects(
+            con,
+            [seed for seed in (*seeds, *negative_seeds) if "rating" in seed],
+        )
+        similarities = local_similarities(
+            seeds,
+            scored_items,
+            configured_book_reference(),
+            negative_seeds=negative_seeds,
+        )
         similarities = adjust_for_fit(similarities, scored_items)
     else:
         candidate_matrix = normalized_vector_matrix(scored_vectors, dimensions=anchor_dims)
         similarities = candidate_matrix @ anchor_unit
+        similarities = np.nan_to_num(similarities, nan=0.0, posinf=0.0, neginf=0.0)
     order = sorted(
         range(len(scored_items)),
         key=lambda idx: (
@@ -17855,9 +18170,11 @@ def _apply_similarity_filter(
     connection,
     items: list[dict[str, Any]],
     *,
-    similar_to_read: int | None = None,
-    similar_to_candidate: int | None = None,
+    similar_to_read: int | Sequence[int] | None = None,
+    similar_to_candidate: int | Sequence[int] | None = None,
     similar_to_list: int | None = None,
+    not_similar_to_read: int | Sequence[int] | None = None,
+    not_similar_to_candidate: int | Sequence[int] | None = None,
     candidate_match_keys: dict[
         int, tuple[set[tuple[str, ...]], set[tuple[str, ...]]]
     ]
@@ -17870,6 +18187,8 @@ def _apply_similarity_filter(
             similar_to_read=similar_to_read,
             similar_to_candidate=similar_to_candidate,
             similar_to_list=similar_to_list,
+            not_similar_to_read=not_similar_to_read,
+            not_similar_to_candidate=not_similar_to_candidate,
             candidate_match_keys=candidate_match_keys,
         )
     with connect() as read_con:
@@ -17879,6 +18198,8 @@ def _apply_similarity_filter(
             similar_to_read=similar_to_read,
             similar_to_candidate=similar_to_candidate,
             similar_to_list=similar_to_list,
+            not_similar_to_read=not_similar_to_read,
+            not_similar_to_candidate=not_similar_to_candidate,
             candidate_match_keys=candidate_match_keys,
         )
 
@@ -18790,9 +19111,11 @@ def _recommendation_rows(
     length: str | None = None,
     series_mode: str | None = None,
     author_familiarity: str | None = None,
-    similar_to_read: int | None = None,
-    similar_to_candidate: int | None = None,
+    similar_to_read: int | Sequence[int] | None = None,
+    similar_to_candidate: int | Sequence[int] | None = None,
     similar_to_list: int | None = None,
+    not_similar_to_read: int | Sequence[int] | None = None,
+    not_similar_to_candidate: int | Sequence[int] | None = None,
     published_after: int | None = None,
     published_before: int | None = None,
     release_status: str | None = None,
@@ -18832,6 +19155,8 @@ def _recommendation_rows(
         similar_to_read=similar_to_read,
         similar_to_candidate=similar_to_candidate,
         similar_to_list=similar_to_list,
+        not_similar_to_read=not_similar_to_read,
+        not_similar_to_candidate=not_similar_to_candidate,
     )
     if candidate_ids is not None:
         clean_candidate_ids = list(dict.fromkeys(int(cid) for cid in candidate_ids))
@@ -18878,6 +19203,8 @@ def _recommendation_rows(
         similar_to_read=similar_to_read,
         similar_to_candidate=similar_to_candidate,
         similar_to_list=similar_to_list,
+        not_similar_to_read=not_similar_to_read,
+        not_similar_to_candidate=not_similar_to_candidate,
     )
     clean_length = _validate_length_query(length)
     clean_series_mode = _normalize_series_mode(series_mode)
@@ -19007,10 +19334,12 @@ def _recommendation_rows(
                 challenge=clean_challenge,
             )
         ]
-    if (
-        similar_to_read is not None
-        or similar_to_candidate is not None
-        or similar_to_list is not None
+    if _has_any_similarity_anchor(
+        similar_to_read=similar_to_read,
+        similar_to_candidate=similar_to_candidate,
+        similar_to_list=similar_to_list,
+        not_similar_to_read=not_similar_to_read,
+        not_similar_to_candidate=not_similar_to_candidate,
     ):
         visible, anchor_meta = _apply_similarity_filter(
             connection,
@@ -19018,6 +19347,8 @@ def _recommendation_rows(
             similar_to_read=similar_to_read,
             similar_to_candidate=similar_to_candidate,
             similar_to_list=similar_to_list,
+            not_similar_to_read=not_similar_to_read,
+            not_similar_to_candidate=not_similar_to_candidate,
             candidate_match_keys=candidate_match_keys,
         )
         if page_summary is not None:
@@ -19272,9 +19603,11 @@ def recommendation_list(
     length: str | None = None,
     series_mode: str | None = None,
     author_familiarity: str | None = None,
-    similar_to_read: int | None = None,
-    similar_to_candidate: int | None = None,
+    similar_to_read: int | Sequence[int] | None = None,
+    similar_to_candidate: int | Sequence[int] | None = None,
     similar_to_list: int | None = None,
+    not_similar_to_read: int | Sequence[int] | None = None,
+    not_similar_to_candidate: int | Sequence[int] | None = None,
     published_after: int | None = None,
     published_before: int | None = None,
     release_status: str | None = None,
@@ -19343,6 +19676,8 @@ def recommendation_list(
             similar_to_read=similar_to_read,
             similar_to_candidate=similar_to_candidate,
             similar_to_list=similar_to_list,
+            not_similar_to_read=not_similar_to_read,
+            not_similar_to_candidate=not_similar_to_candidate,
             published_after=published_after,
             published_before=published_before,
             release_status=release_status,
@@ -19444,6 +19779,8 @@ def recommendation_list(
             similar_to_read=similar_to_read,
             similar_to_candidate=similar_to_candidate,
             similar_to_list=similar_to_list,
+            not_similar_to_read=not_similar_to_read,
+            not_similar_to_candidate=not_similar_to_candidate,
             published_after=published_after,
             published_before=published_before,
             release_status=release_status,
@@ -19569,9 +19906,11 @@ def recommendations(
     length: Annotated[str | None, Query(max_length=20)] = None,
     series_mode: Annotated[Literal["all", "standalone", "started_series", "series_starter"] | None, Query()] = None,
     author_familiarity: Annotated[Literal["all", "read_authors", "new_authors", "followed_authors"] | None, Query()] = None,
-    similar_to_read: Annotated[int | None, Query(ge=1)] = None,
-    similar_to_candidate: Annotated[int | None, Query(ge=1)] = None,
+    similar_to_read: Annotated[list[int] | None, Query()] = None,
+    similar_to_candidate: Annotated[list[int] | None, Query()] = None,
     similar_to_list: Annotated[int | None, Query(ge=1)] = None,
+    not_similar_to_read: Annotated[list[int] | None, Query()] = None,
+    not_similar_to_candidate: Annotated[list[int] | None, Query()] = None,
     published_after: Annotated[str | None, Query()] = None,
     published_before: Annotated[str | None, Query()] = None,
     release_status: Annotated[str | None, Query()] = None,
@@ -19603,15 +19942,21 @@ def recommendations(
     ] = None,
     background_tasks: BackgroundTasks = None,  # type: ignore[assignment]  # FastAPI injects it
 ):
-    _validate_similarity_anchor_params(
-        similar_to_read=similar_to_read,
-        similar_to_candidate=similar_to_candidate,
-        similar_to_list=similar_to_list,
+    clean_pos_reads, clean_pos_candidates, clean_neg_reads, clean_neg_candidates = (
+        _validate_similarity_anchor_params(
+            similar_to_read=similar_to_read,
+            similar_to_candidate=similar_to_candidate,
+            similar_to_list=similar_to_list,
+            not_similar_to_read=not_similar_to_read,
+            not_similar_to_candidate=not_similar_to_candidate,
+        )
     )
-    if search_mode == "semantic" and (
-        similar_to_read is not None
-        or similar_to_candidate is not None
-        or similar_to_list is not None
+    if search_mode == "semantic" and _has_any_similarity_anchor(
+        similar_to_read=clean_pos_reads,
+        similar_to_candidate=clean_pos_candidates,
+        similar_to_list=similar_to_list,
+        not_similar_to_read=clean_neg_reads,
+        not_similar_to_candidate=clean_neg_candidates,
     ):
         raise HTTPException(
             status_code=400,
@@ -19625,9 +19970,11 @@ def recommendations(
     clean_sort = _validate_sort_query(sort)
     _validate_contrast_sort_compatibility(
         clean_sort,
-        similar_to_read=similar_to_read,
-        similar_to_candidate=similar_to_candidate,
+        similar_to_read=clean_pos_reads,
+        similar_to_candidate=clean_pos_candidates,
         similar_to_list=similar_to_list,
+        not_similar_to_read=clean_neg_reads,
+        not_similar_to_candidate=clean_neg_candidates,
     )
     clean_length = _validate_length_query(length)
     clean_book_format = _validate_book_format_query(book_format)
@@ -19669,9 +20016,11 @@ def recommendations(
             length=clean_length,
             series_mode=series_mode,
             author_familiarity=author_familiarity,
-            similar_to_read=similar_to_read,
-            similar_to_candidate=similar_to_candidate,
+            similar_to_read=clean_pos_reads or None,
+            similar_to_candidate=clean_pos_candidates or None,
             similar_to_list=similar_to_list,
+            not_similar_to_read=clean_neg_reads or None,
+            not_similar_to_candidate=clean_neg_candidates or None,
             published_after=clean_published_after,
             published_before=clean_published_before,
             release_status=clean_release_status,
@@ -29977,9 +30326,11 @@ def api_recommendations(
     length: Annotated[str | None, Query(max_length=20)] = None,
     series_mode: Annotated[Literal["all", "standalone", "started_series", "series_starter"] | None, Query()] = None,
     author_familiarity: Annotated[Literal["all", "read_authors", "new_authors", "followed_authors"] | None, Query()] = None,
-    similar_to_read: Annotated[int | None, Query(ge=1)] = None,
-    similar_to_candidate: Annotated[int | None, Query(ge=1)] = None,
+    similar_to_read: Annotated[list[int] | None, Query()] = None,
+    similar_to_candidate: Annotated[list[int] | None, Query()] = None,
     similar_to_list: Annotated[int | None, Query(ge=1)] = None,
+    not_similar_to_read: Annotated[list[int] | None, Query()] = None,
+    not_similar_to_candidate: Annotated[list[int] | None, Query()] = None,
     published_after: Annotated[str | None, Query()] = None,
     published_before: Annotated[str | None, Query()] = None,
     release_status: Annotated[str | None, Query()] = None,
@@ -30022,6 +30373,8 @@ def api_recommendations(
         similar_to_read=similar_to_read,
         similar_to_candidate=similar_to_candidate,
         similar_to_list=similar_to_list,
+        not_similar_to_read=not_similar_to_read,
+        not_similar_to_candidate=not_similar_to_candidate,
         published_after=published_after,
         published_before=published_before,
         release_status=release_status,

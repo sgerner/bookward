@@ -1247,15 +1247,53 @@ describe("batched reading-history score buffering and sorting", () => {
       "http://bookward.test/?view=saved&similar_to_list=7",
       "http://bookward.test/?view=discover&digest=1&similar_to_read=42",
       "http://bookward.test/?view=discover&digest=1&similar_to_list=7",
-      "http://bookward.test/?similar_to_read=42&similar_to_candidate=99",
       "http://bookward.test/?similar_to_read=42&similar_to_list=7",
       "http://bookward.test/?similar_to_candidate=99&similar_to_list=7",
+      "http://bookward.test/?not_similar_to_read=11",
+      "http://bookward.test/?similar_to_read=42&not_similar_to_read=42",
     ]) {
       const parsed = readUrlViewState(new URL(raw));
       expect(parsed.similarToRead).toBeNull();
       expect(parsed.similarToCandidate).toBeNull();
       expect(parsed.similarToList).toBeNull();
     }
+
+    // Multi-book positive and contrastive seeds parse, deduplicate, and round-trip cleanly
+    const multiParsed = readUrlViewState(
+      new URL(
+        "http://bookward.test/?similar_to_read=42&similar_to_read=42&similar_to_candidate=99&not_similar_to_candidate=7",
+      ),
+    );
+    expect(multiParsed.similarToRead).toBe(42);
+    expect(multiParsed.similarToCandidate).toBe(99);
+    expect(multiParsed.similarToReads).toEqual([42]);
+    expect(multiParsed.similarToCandidates).toEqual([99]);
+    expect(multiParsed.notSimilarToReads).toBeUndefined();
+    expect(multiParsed.notSimilarToCandidates).toEqual([7]);
+
+    const multiBuilt = buildViewUrl(new URL("http://bookward.test/"), {
+      view: "discover",
+      similarToReads: [42, 42],
+      similarToCandidates: [99],
+      notSimilarToReads: [12],
+      notSimilarToCandidates: [7],
+    });
+    expect(multiBuilt.searchParams.getAll("similar_to_read")).toEqual(["42"]);
+    expect(multiBuilt.searchParams.getAll("similar_to_candidate")).toEqual(["99"]);
+    expect(multiBuilt.searchParams.getAll("not_similar_to_read")).toEqual(["12"]);
+    expect(multiBuilt.searchParams.getAll("not_similar_to_candidate")).toEqual(["7"]);
+
+    const recParams = buildRecommendationsSearchParams({
+      status: "recommended",
+      limit: 24,
+      offset: 0,
+      similarToReads: [42],
+      similarToCandidates: [99],
+      notSimilarToCandidates: [7],
+    });
+    expect(recParams.getAll("similar_to_read")).toEqual(["42"]);
+    expect(recParams.getAll("similar_to_candidate")).toEqual(["99"]);
+    expect(recParams.getAll("not_similar_to_candidate")).toEqual(["7"]);
 
     // Mutually exclusive with semantic search mode
     expect(

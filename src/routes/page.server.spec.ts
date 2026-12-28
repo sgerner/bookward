@@ -14205,4 +14205,102 @@ describe("page actions", () => {
       error: "Bookward's recommendation engine is unavailable.",
     });
   });
+
+  it("loads Discover multi-book and contrastive similarity slice on SSR", async () => {
+    const overview = {
+      recommendations: [],
+      decisions: [],
+      history: [],
+      sources: [],
+      settings: {
+        embedding_backend: "local",
+        embedding_model: "hashing-768",
+        embedding_url: "",
+        embedding_api_key_set: false,
+        librarr_url: "",
+        librarr_api_key_set: false,
+        librarr_media_type: "audiobook",
+        digest: {},
+      },
+    };
+    const blendAnchor = {
+      entity_type: "blend",
+      entity_id: 11,
+      title: "Piranesi + 1 more",
+      author: "",
+      cache_status: "cached",
+      positive_anchors: [
+        { entity_type: "read", entity_id: 11, title: "Piranesi", author: "Susanna Clarke", cache_status: "cached" },
+        { entity_type: "candidate", entity_id: 22, title: "The Starless Sea", author: "Erin Morgenstern", cache_status: "cached" },
+      ],
+      negative_anchors: [
+        { entity_type: "candidate", entity_id: 33, title: "Grimdark Siege", author: "Author X", cache_status: "cached" },
+      ],
+    };
+    let capturedRecUrl = "";
+    const fetchMock = vi.fn().mockImplementation((input: string | URL) => {
+      const target = String(input);
+      if (target.includes("/api/recommendations")) {
+        capturedRecUrl = target;
+        return new Response(
+          JSON.stringify([
+            {
+              id: 44,
+              title: "The Night Circus",
+              author: "Erin Morgenstern",
+              description: "A magical competition.",
+              cover_url: "",
+              source_url: "",
+              release_date: "2011-09-13",
+              date_kind: "published",
+              genres: ["Fantasy"],
+              score: 91,
+              explanation: ["Blend match"],
+              status: "recommended",
+              source_name: "Test Source",
+            },
+          ]),
+          {
+            status: 200,
+            headers: {
+              "content-type": "application/json",
+              "X-Bookward-Has-More": "false",
+              "X-Bookward-Similar-Anchor": JSON.stringify(blendAnchor),
+            },
+          },
+        );
+      }
+      return new Response(JSON.stringify(overview), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const result = (await load({
+      url: new URL(
+        "http://afterword.test/?similar_to_read=11&similar_to_candidate=22&not_similar_to_candidate=33",
+      ),
+      locals: { user: null },
+    } as never)) as {
+      discover_similar_slice: {
+        similar_to_reads: number[];
+        similar_to_candidates: number[];
+        not_similar_to_reads: number[];
+        not_similar_to_candidates: number[];
+        similar_anchor: typeof blendAnchor;
+        items: Array<{ id: number }>;
+      } | null;
+    };
+
+    expect(capturedRecUrl).toContain("similar_to_read=11");
+    expect(capturedRecUrl).toContain("similar_to_candidate=22");
+    expect(capturedRecUrl).toContain("not_similar_to_candidate=33");
+    expect(result.discover_similar_slice?.similar_to_reads).toEqual([11]);
+    expect(result.discover_similar_slice?.similar_to_candidates).toEqual([22]);
+    expect(result.discover_similar_slice?.not_similar_to_reads).toBeUndefined();
+    expect(result.discover_similar_slice?.not_similar_to_candidates).toEqual([33]);
+    expect(result.discover_similar_slice?.similar_anchor).toEqual(blendAnchor);
+    expect(result.discover_similar_slice?.items.map((item) => item.id)).toEqual([44]);
+  });
 });
