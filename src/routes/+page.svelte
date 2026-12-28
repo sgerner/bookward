@@ -8454,6 +8454,7 @@
       excludeTags: activeView === "saved" ? savedExcludedTags : [],
       ownedOnly: activeView === "saved" ? savedOwnedOnly : false,
       bookFormat: activeView === "saved" ? savedBookFormat : "",
+      challengeFilter: activeView === "saved" ? savedChallengeFilter : "",
       onLoanOnly: activeView === "saved" ? savedOnLoanOnly : false,
       onHoldOnly: activeView === "saved" ? savedOnHoldOnly : false,
       moods: activeView === "saved" ? savedMoods : discoverMoods,
@@ -15339,7 +15340,9 @@
   $effect(() => {
     const viewSliceHydrated =
       (activeView === "saved" && hydratedSlices.saved) ||
-      (activeView === "decisions" && hydratedSlices.decisions);
+      (activeView === "decisions" &&
+        // The Read tab shows challenges but never loads the decisions slice.
+        (hydratedSlices.decisions || decisionFilter === "read"));
     if (viewSliceHydrated && !readingChallengesHydrated) {
       untrack(() => {
         void hydrateReadingChallengesIfNeeded();

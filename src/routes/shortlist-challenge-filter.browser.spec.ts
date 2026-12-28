@@ -361,10 +361,10 @@ describe("Shortlist challenge filter, prompt badges, and open prompt search link
             target.innerHTML = "";
           }
 
-          function mountReader(initialHref: string) {
+          function mountReader(initialHref: string, overrides: Record<string, unknown> = {}) {
             unmountActive();
             const target = document.getElementById("app")!;
-            liveData.value = buildReaderData();
+            liveData.value = { ...buildReaderData(), ...overrides };
             window.history.replaceState({}, "", initialHref);
             setHarnessPage({
               url: new URL(initialHref, "http://bookward.test/"),
@@ -457,6 +457,13 @@ describe("Shortlist challenge filter, prompt badges, and open prompt search link
                   challengeShortlistBooks: makeShortlistBooks(),
                 },
               },
+            });
+          }
+          if (req.method === "POST" && req.url.search.includes("/runSync")) {
+            return jsonResponse({
+              type: "success",
+              status: 200,
+              data: { message: "Refreshed.", reloadWorkspace: true },
             });
           }
           return null;
@@ -584,6 +591,55 @@ describe("Shortlist challenge filter, prompt badges, and open prompt search link
       return document.querySelector('[data-book-card-challenge-prompts="203"]')?.textContent?.replace(/\\s+/g, " ").trim() ?? "";
     })()`);
     expect(badge203).toContain("Translated Novel");
+  });
+
+  it("keeps the challenge filter when the workspace reloads", async () => {
+    prompt203Assigned = false;
+
+    const reload = await session.evaluate<{
+      navigations: string[];
+      search: string;
+    }>(`(async () => {
+      const navigations = [];
+      let refreshed = 0;
+      window.__mockGoto = (url) => { navigations.push(String(url)); };
+      window.__mockRefreshAll = () => { refreshed += 1; };
+      window.__mountReader("http://bookward.test/?view=saved&challenge=any");
+      document.querySelector('button[aria-label="Refresh recommendations"]').click();
+      for (let i = 0; i < 200 && !refreshed && !navigations.length; i++) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      delete window.__mockGoto;
+      delete window.__mockRefreshAll;
+      if (!refreshed && !navigations.length) throw new Error("no reload");
+      return { navigations, search: window.location.search };
+    })()`);
+
+    // The reload target matches the current URL, so nothing navigates away.
+    expect(reload.navigations).toEqual([]);
+    expect(reload.search).toContain("challenge=any");
+  });
+
+  it("loads challenges when History opens on the Read tab", async () => {
+    const loaded = await session.evaluate<boolean>(`(async () => {
+      const requests = [];
+      const realFetch = window.fetch;
+      window.fetch = (input, init) => {
+        requests.push(String(input instanceof Request ? input.url : input));
+        return realFetch(input, init);
+      };
+      window.__mountReader("http://bookward.test/?view=decisions&filter=read", {
+        hydrated: { discover: false, saved: false, decisions: false, history: false },
+      });
+      for (let i = 0; i < 100; i++) {
+        if (requests.some((url) => url.includes("/api/challenges"))) break;
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      window.fetch = realFetch;
+      return requests.some((url) => url.includes("/api/challenges"));
+    })()`);
+
+    expect(loaded).toBe(true);
   });
 
   it("renders open prompt Find in Shortlist and Find in Discover links on bingo squares and list prompts", async () => {
