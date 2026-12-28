@@ -162,7 +162,6 @@ class ReadProfile:
     preferences: RatingPreferences | None = None
     words: WordHistory | None = None
     semantic_interests: bool = False
-    history_titles: tuple[str, ...] = ()
 
     @property
     def uses_local_topics(self) -> bool:
@@ -333,7 +332,6 @@ class ReadProfile:
             positive_titles=positive_titles,
             negative_titles=negative_titles,
             history_rows=history_rows,
-            history_titles=tuple(self.history_titles[i] for i in idx_list) if self.history_titles else (),
             history_read_ids=history_read_ids,
             history_row_keys=history_row_keys,
             history_matcher=subset_matcher,
@@ -827,7 +825,6 @@ def prepare_read_profile(
         positive_titles=positive_titles,
         negative_titles=negative_titles,
         history_rows=history_rows,
-        history_titles=tuple(str(entry[6].get("title") or "") for entry in history),
         history_read_ids=history_read_ids,
         history_row_keys=history_row_keys,
         history_matcher=history_matcher,
@@ -905,7 +902,6 @@ def rehydrate_read_profile_rows(
         positive_titles=profile.positive_titles,
         negative_titles=profile.negative_titles,
         history_rows=rows,
-        history_titles=profile.history_titles,
         history_read_ids=profile.history_read_ids,
         history_row_keys=profile.history_row_keys,
         history_matcher=profile.history_matcher,
