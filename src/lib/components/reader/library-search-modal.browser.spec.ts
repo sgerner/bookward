@@ -13,7 +13,8 @@ describe("Unified library search quick-jump modal in Chromium", () => {
       files: {
         "src/lib/components/reader/__virtual_LibrarySearchHost.svelte": `
           <script lang="ts">
-            import { onMount } from "svelte";
+            import { flushSync, onMount } from "svelte";
+            import ModalDialog from "#lib/components/ModalDialog.svelte";
             import LibrarySearchModal from "./LibrarySearchModal.svelte";
             import {
               canOpenQuickJumpShortcut,
@@ -22,6 +23,9 @@ describe("Unified library search quick-jump modal in Chromium", () => {
 
             let open = $state(false);
             let opener = $state.raw<Element | null>(null);
+            let detailsOpen = $state(false);
+            let detailsOpener = $state.raw<Element | null>(null);
+            let openDetailsOnSelect = $state(false);
             let restoreFenced = $state(false);
             let otherDialogOpen = $state(false);
             let otherDialogEl = $state<HTMLDialogElement | null>(null);
@@ -35,7 +39,14 @@ describe("Unified library search quick-jump modal in Chromium", () => {
 
             function handleSelect(item: LibrarySearchItem) {
               selectedItems.push(item);
-              open = false;
+              const savedOpener = opener;
+              flushSync(() => {
+                open = false;
+              });
+              if (openDetailsOnSelect && item.kind === "candidate") {
+                detailsOpener = savedOpener ?? document.activeElement;
+                detailsOpen = true;
+              }
             }
 
             onMount(() => {
@@ -61,6 +72,10 @@ describe("Unified library search quick-jump modal in Chromium", () => {
                 otherDialogEl?.close?.();
                 otherDialogOpen = false;
               },
+              setOpenDetailsOnSelect: (value: boolean) => {
+                openDetailsOnSelect = value;
+              },
+              isDetailsOpen: () => detailsOpen,
               getSelectedItems: () => [...selectedItems],
               isOpen: () => open,
             };
@@ -86,6 +101,23 @@ describe("Unified library search quick-jump modal in Chromium", () => {
               onClose={() => (open = false)}
               onSelect={handleSelect}
             />
+            <ModalDialog
+              open={detailsOpen}
+              ariaLabel="Book details"
+              opener={detailsOpener}
+              onClose={() => (detailsOpen = false)}
+            >
+              <div data-followup-details-modal class="p-4">
+                <h2>The Overstory</h2>
+                <button
+                  type="button"
+                  id="close-details-btn"
+                  onclick={() => (detailsOpen = false)}
+                >
+                  Close details
+                </button>
+              </div>
+            </ModalDialog>
           </main>
         `,
         "src/lib/components/reader/__virtual_library_search_entry.ts": `
@@ -94,12 +126,29 @@ describe("Unified library search quick-jump modal in Chromium", () => {
           import Host from "./__virtual_LibrarySearchHost.svelte";
 
           const fetchCalls: string[] = [];
+          let failNextSearchMessage: string | null = null;
           (window as unknown as Record<string, unknown>).__fetchCalls = fetchCalls;
+          (window as unknown as Record<string, unknown>).__searchControl = {
+            failNextSearch: (message: string) => {
+              failNextSearchMessage = message;
+            },
+            clearFetchCalls: () => {
+              fetchCalls.length = 0;
+            },
+          };
 
           window.fetch = async (input: RequestInfo | URL) => {
             const url = typeof input === "string" ? input : input.toString();
             fetchCalls.push(url);
             if (url.startsWith("/api/library/search")) {
+              if (failNextSearchMessage !== null) {
+                const message = failNextSearchMessage;
+                failNextSearchMessage = null;
+                return new Response(JSON.stringify({ message }), {
+                  status: 503,
+                  headers: { "content-type": "application/json" },
+                });
+              }
               return new Response(
                 JSON.stringify({
                   query: "solitude",
@@ -334,5 +383,130 @@ describe("Unified library search quick-jump modal in Chromium", () => {
       false,
     );
     await session.evaluate(`window.__searchHost.closeConflictingDialog()`);
+  });
+
+  it("renders a Retry button on failed search, keeps focus inside the dialog on click or Enter retry, and loads results on recovery", async () => {
+    // Trigger an error response on the next search
+    await session.evaluate(`(() => {
+      window.__searchControl.clearFetchCalls();
+      window.__searchControl.failNextSearch("Search temporarily unavailable.");
+      const btn = document.getElementById("header-search-btn");
+      btn.focus();
+      btn.click();
+    })()`);
+    await waitForExpr(
+      `document.activeElement?.getAttribute("aria-label") === "Search library"`,
+    );
+
+    // Clear and re-type query so a fresh search fires
+    await session.evaluate(`(() => {
+      const input = document.querySelector('dialog[open] input[aria-label="Search library"]');
+      input.value = "solitude";
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
+    await waitForExpr(
+      `Boolean(document.querySelector('dialog[open] [role="alert"]')?.textContent?.includes("Search temporarily unavailable."))`,
+    );
+
+    // Verify Retry button is rendered and clicking it keeps focus inside the dialog on the search input
+    const retryBtnText = await session.evaluate<string>(
+      `Array.from(document.querySelectorAll('dialog[open] button')).find((b) => b.textContent?.trim() === "Retry")?.textContent?.trim() ?? ""`,
+    );
+    expect(retryBtnText).toBe("Retry");
+
+    await session.evaluate(`(() => {
+      const retryBtn = Array.from(document.querySelectorAll('dialog[open] button')).find(
+        (b) => b.textContent?.trim() === "Retry",
+      );
+      retryBtn.focus();
+      retryBtn.click();
+    })()`);
+
+    // Focus must move synchronously to the search input before the Retry button unmounts
+    const activeAfterClick = await session.evaluate<string>(
+      `document.activeElement?.getAttribute("aria-label") ?? ""`,
+    );
+    expect(activeAfterClick).toBe("Search library");
+
+    // Results should load on recovery
+    await waitForExpr(
+      `document.querySelectorAll('dialog[open] [role="option"]').length === 5`,
+    );
+    expect(
+      await session.evaluate<number>(`window.__fetchCalls.length`),
+    ).toBe(2);
+
+    // Now test Enter-to-retry: trigger another error with a new query
+    await session.evaluate(`(() => {
+      window.__searchControl.failNextSearch("Gateway timeout.");
+      const input = document.querySelector('dialog[open] input[aria-label="Search library"]');
+      input.value = "labyrinth";
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
+    await waitForExpr(
+      `Boolean(document.querySelector('dialog[open] [role="alert"]')?.textContent?.includes("Gateway timeout."))`,
+    );
+
+    // Press Enter in the search input to retry
+    await session.evaluate(`(() => {
+      const input = document.querySelector('dialog[open] input[aria-label="Search library"]');
+      input.focus();
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    })()`);
+
+    const activeAfterEnter = await session.evaluate<string>(
+      `document.activeElement?.getAttribute("aria-label") ?? ""`,
+    );
+    expect(activeAfterEnter).toBe("Search library");
+
+    await waitForExpr(
+      `document.querySelectorAll('dialog[open] [role="option"]').length === 5`,
+    );
+    expect(
+      await session.evaluate<number>(`window.__fetchCalls.length`),
+    ).toBe(4);
+
+    // Close modal via Escape to reset state
+    await session.evaluate(`(() => {
+      const dlg = document.querySelector("dialog[open]");
+      dlg.dispatchEvent(new Event("cancel", { cancelable: true }));
+    })()`);
+    await waitForExpr(
+      `!window.__searchHost.isOpen() && document.activeElement?.id === "header-search-btn"`,
+    );
+  });
+
+  it("forwards the search opener to a follow-up book details dialog and restores focus to the trigger on close", async () => {
+    await session.evaluate(`(() => {
+      window.__searchHost.setOpenDetailsOnSelect(true);
+      const btn = document.getElementById("header-search-btn");
+      btn.focus();
+      btn.click();
+    })()`);
+    await waitForExpr(
+      `document.activeElement?.getAttribute("aria-label") === "Search library"`,
+    );
+    await waitForExpr(
+      `document.querySelectorAll('dialog[open] [role="option"]').length === 5`,
+    );
+
+    // Select the candidate book result ("The Overstory", id 22)
+    await session.evaluate(`(() => {
+      const opt = document.getElementById("library-search-opt-candidate-22");
+      opt.click();
+    })()`);
+    await waitForExpr(
+      `!window.__searchHost.isOpen() && window.__searchHost.isDetailsOpen() && Boolean(document.querySelector('dialog[open] [data-followup-details-modal]'))`,
+    );
+
+    // Close the follow-up book details dialog -> focus must return to #header-search-btn
+    await session.evaluate(`(() => {
+      document.getElementById("close-details-btn").click();
+    })()`);
+    await waitForExpr(
+      `!window.__searchHost.isDetailsOpen() && document.activeElement?.id === "header-search-btn"`,
+    );
+
+    await session.evaluate(`window.__searchHost.setOpenDetailsOnSelect(false)`);
   });
 });

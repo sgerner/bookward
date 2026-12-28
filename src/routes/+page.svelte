@@ -2434,10 +2434,11 @@
   let librarySearchOpen = $state(false);
   let librarySearchOpener = $state.raw<Element | null>(null);
   let librarySearchOpenRequestId = 0;
-  let pendingQuickJumpCandidate = $state<{
+  let pendingQuickJumpCandidate = $state.raw<{
     candidateId: number;
     targetView: "discover" | "saved" | "decisions";
     fallbackTitle: string;
+    opener?: Element | null;
   } | null>(null);
 
   function loadLibrarySearchModal() {
@@ -2541,12 +2542,13 @@
         go(targetView);
       }
       if (detailsBooks.some((book) => book.id === candidateId)) {
-        void openBookDetails(candidateId);
+        void openBookDetails(candidateId, opener);
       } else {
         pendingQuickJumpCandidate = {
           candidateId,
           targetView,
           fallbackTitle: item.title.trim(),
+          opener,
         };
       }
       return;
@@ -2584,7 +2586,7 @@
       void tick().then(() => {
         if (activeView !== pending.targetView) return;
         if (detailsBooks.some((book) => book.id === pending.candidateId)) {
-          void openBookDetails(pending.candidateId);
+          void openBookDetails(pending.candidateId, pending.opener);
         } else if (pending.fallbackTitle) {
           setSearchForView(pending.targetView, pending.fallbackTitle);
         }
@@ -9677,9 +9679,10 @@
       await import("#lib/components/reader/BookDetailsModal.svelte")
     ).default;
   }
-  async function openBookDetails(id: number) {
+  async function openBookDetails(id: number, opener?: Element | null) {
     expandedRecommendationDetails = new Set(expandedRecommendationDetails).add(id);
-    detailsOpener = document.activeElement;
+    detailsOpener =
+      opener ?? (typeof document !== "undefined" ? document.activeElement : null);
     detailsBookIndex = Math.max(0, detailsBooks.findIndex((book) => book.id === id));
     detailsBookId = id;
     try {
