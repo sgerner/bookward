@@ -1696,11 +1696,16 @@ def _queue_librarr_delivery_check(*, now: datetime | None = None) -> None:
         private, unreadable = _load_private_settings(con)
         if "librarr_api_key" in unreadable or not _has_configured_librarr_credentials(private):
             return
-        next_retry_at = _parse_iso_utc(private.get("librarr_delivery_next_retry_at"))
-        if next_retry_at is not None and current_time < next_retry_at:
-            return
         waiting = bool(librarr_deliveries.open_handoffs(con, now=current_time))
-    if waiting:
+    if not waiting:
+        # Nothing will poll again, so a recorded failure could never clear itself.
+        if private.get("librarr_delivery_last_status") == "failed":
+            with transaction() as con:
+                stored, _ = _load_private_settings(con)
+                _clear_librarr_delivery_status_on_connection(con, stored)
+        return
+    next_retry_at = _parse_iso_utc(private.get("librarr_delivery_next_retry_at"))
+    if next_retry_at is None or current_time >= next_retry_at:
         enqueue_job("librarr_deliveries", dedupe=True)
 
 
@@ -1737,6 +1742,11 @@ async def check_librarr_deliveries(
         def _record_failure() -> None:
             with transaction() as con:
                 stored, _ = _load_private_settings(con)
+                if any(
+                    str(stored.get(key) or "").strip() != str(config.get(key) or "").strip()
+                    for key in ("librarr_url", "librarr_api_key")
+                ):
+                    return
                 failure_count = (
                     _parse_non_negative_int(stored.get("librarr_delivery_failure_count")) + 1
                 )
