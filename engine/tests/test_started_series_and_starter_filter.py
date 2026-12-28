@@ -725,3 +725,122 @@ def test_omnibus_suggestion_and_excluded_reads_do_not_create_gaps():
     [series] = res.json()
     assert series["missing_volumes"] == []
     assert series["next_candidate_volume"] == "4"
+
+
+def test_starter_filter_rejects_conflicting_explicit_series_numbers_across_surfaces():
+    from afterword_engine.digest import _candidate_rows as digest_candidate_rows
+
+    initialize(seed_demo=False)
+    with connect() as con:
+        source_id = _insert_source(con, "Starter Evidence")
+        titles = {
+            "starter": "Genuine First (Genuine Saga, #1)",
+            "decimal": "2025 Guide (Genuine Cycle, #1.0)",
+            "multiple": "Equal Rites (Discworld, #3) (Witches, #1)",
+            "fraction": "Bridge (Parent Cycle, #0.5) (New Cycle, #1)",
+            "range": "Collected (Parent Cycle, #1-3) (New Saga, #1)",
+            "tag": "Tagged Start (Side Saga, #1)",
+            "saved": "Saved Start (Side Story, #1)",
+        }
+        ids = {
+            name: _insert_candidate(
+                con, source_id=source_id, title=title, author=f"Writer {name}",
+                status="saved" if name == "saved" else "recommended",
+            )
+            for name, title in titles.items()
+        }
+        for name in ("tag", "saved"):
+            con.execute(
+                "INSERT INTO metadata_field_provenance(entity_type,entity_id,field,provider,source_payload) "
+                "VALUES ('candidate',?,'genres','openlibrary',?)",
+                (ids[name], json.dumps({"payload": {"series_tags": ["series:Parent Saga #3"]}})),
+            )
+        con.commit()
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        all_recs = client.get("/api/recommendations", params={"status": "recommended"})
+        assert all_recs.status_code == 200
+        by_id = {item["id"]: item for item in all_recs.json()}
+        assert by_id[ids["multiple"]]["series_label"] == "Witches #1"
+        assert by_id[ids["multiple"]]["series_volume"] == "1"
+        assert by_id[ids["multiple"]]["is_series_starter"] is False
+        assert by_id[ids["tag"]]["is_series_starter"] is False
+        assert by_id[ids["starter"]]["is_series_starter"] is True
+
+        all_saved = client.get("/api/recommendations", params={"status": "saved"})
+        assert all_saved.status_code == 200
+        assert all_saved.json()[0]["is_series_starter"] is False
+
+        discover = client.get(
+            "/api/recommendations",
+            params={"status": "recommended", "series_mode": "series_starter"},
+        )
+        assert discover.status_code == 200
+        assert {item["id"] for item in discover.json()} == {ids["starter"], ids["decimal"]}
+        shortlist = client.get(
+            "/api/recommendations", params={"status": "saved", "series_mode": "series_starter"},
+        )
+        assert shortlist.status_code == 200
+        assert not shortlist.json()
+
+    digest = digest_candidate_rows(
+        {"minimum_score": 0, "maximum_books": 20, "only_new": False},
+        preset={"name": "Starters", "filters": {"series_mode": "series_starter"}},
+    )
+    assert {item["id"] for item in digest} == {ids["starter"], ids["decimal"]}
+
+    # Overview's decision archive has a separate formatting path.
+    with TestClient(app, headers=authenticated_headers()) as client:
+        assert client.post(
+            f"/api/recommendations/{ids['tag']}/feedback", json={"action": "reject"}
+        ).status_code == 200
+        overview = client.get("/api/overview")
+        assert overview.status_code == 200
+        decision = next(item for item in overview.json()["decisions"] if item["id"] == ids["tag"])
+        assert decision["series_label"] == "Side Saga #1"
+        assert decision["is_series_starter"] is False
+
+
+def test_starter_marker_checks_preserve_unrelated_numbers_and_earlier_tags():
+    from afterword_engine.identity import has_nonstarter_series_evidence
+
+    assert not has_nonstarter_series_evidence("2025 Bestseller (New Saga, #1)", ["science fiction"])
+    assert not has_nonstarter_series_evidence("First (New Saga, #1.0)", ["series:Parent #01"])
+    assert has_nonstarter_series_evidence("Entry (Parent, #2) (Child, #1)")
+    assert has_nonstarter_series_evidence("Entry (Parent #2, Child #1)")
+    assert has_nonstarter_series_evidence("Entry (Parent, #1-3) (Child, #1)")
+    assert has_nonstarter_series_evidence("Entry (Parent, Vol. II) (Child, #1)")
+    assert has_nonstarter_series_evidence("Entry: Book Three of the Parent Cycle (Child, #1)")
+    assert has_nonstarter_series_evidence("Entry (Parent, Books 1–3) (Child, #1)")
+    assert has_nonstarter_series_evidence("Entry (Parent ＃２) (Child, #1)")
+    assert not has_nonstarter_series_evidence("Best Books 2020 (Child, #1)")
+    assert not has_nonstarter_series_evidence("A #2 Bestseller (Child, #1)")
+    assert not has_nonstarter_series_evidence("Notebook II (Child, #1)")
+    assert has_nonstarter_series_evidence("Entry (Child, #1)", ["series:Child #1", "series:Parent #2"])
+    assert has_nonstarter_series_evidence("Entry (Child, #1)", ["series:Parent #2, Child #1"])
+    assert _matches_recommendation_filter(
+        {"title": "Entry (Child, #1)", "genres": '["series:Parent #2"]'},
+        series_mode="series_starter",
+    ) is False
+
+
+def test_precomputed_series_labels_check_provenance_only_for_possible_starters():
+    from afterword_engine.recommendation_filters import hydrate_recommendation_series_labels
+
+    items = [
+        {"id": 4, "title": "Fourth", "series_label": "Outer #4"},
+        {"id": 5, "title": "New beginnings", "series_label": "Inner #1"},
+        {"id": 6, "title": "Other book", "series_label": None},
+    ]
+    lookups = []
+
+    def provenance(ids, _connection):
+        lookups.append(ids)
+        return {5: ["series:Inner #1", "series:Outer #5"]}
+
+    for _ in range(2):
+        hydrate_recommendation_series_labels(items, provenance_loader=provenance)
+        assert [item["is_series_starter"] for item in items] == [False, False, False]
+    assert lookups == [[5]]
+    assert items[1]["series_label"] == "Inner #1"
+    assert not _matches_recommendation_filter(items[1], series_mode="series_starter")

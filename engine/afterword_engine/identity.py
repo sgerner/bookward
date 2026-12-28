@@ -909,6 +909,43 @@ def is_series_starter_volume(series_volume: object) -> bool:
     return value == 1.0
 
 
+# A title can end in the first volume of a subseries while an earlier
+# parenthesis or a catalog tag names another volume. Scan explicit
+# markers only, without altering the title used for work matching.
+_SERIES_VOLUME_MARKER = re.compile(
+    rf"(?<!\w)(?:#\s*(?P<hash_num>{_SERIES_NUMERIC_TOKEN})"
+    rf"|(?P<unit>{_SERIES_UNIT})\s+#?\s*(?P<unit_num>{_SERIES_NUMBER}))"
+    r"(?=\s*(?:$|[();,:]|\bof\b))",
+    re.IGNORECASE,
+)
+
+
+def _contains_later_or_special_volume(text: str) -> bool:
+    for marker in _SERIES_VOLUME_MARKER.finditer(unicodedata.normalize("NFKC", text)):
+        raw = marker["hash_num"] or marker["unit_num"]
+        if len(raw) > 120:
+            continue
+        volume = _normalize_series_number(raw)
+        if not volume:
+            continue
+        unit = (marker["unit"] or "").casefold().rstrip(".")
+        if unit in {"books", "vols", "volumes"} and "-" not in volume:
+            continue
+        if not is_series_starter_volume(volume):
+            return True
+    return False
+
+
+def has_nonstarter_series_evidence(title: object, raw_subjects: object = None) -> bool:
+    """Find conflicting explicit series numbers without changing the display label."""
+    from .subjects import extract_series_subjects
+
+    return _contains_later_or_special_volume(str(title or "")) or any(
+        _contains_later_or_special_volume(tag)
+        for tag in extract_series_subjects(raw_subjects, limit=None)
+    )
+
+
 def _series_volume_bounds(volume: str) -> tuple[float, float] | None:
     normalized = _normalize_series_number(volume)
     if not normalized:

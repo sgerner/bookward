@@ -74,10 +74,10 @@ def _iter_raw_subjects(value: object) -> list[str]:
     return cleaned
 
 
-def extract_series_subjects(value: object, limit: int = 4) -> list[str]:
+def extract_series_subjects(value: object, limit: int | None = 4) -> list[str]:
     """Return cleaned series tag values extracted from raw `series:` subjects."""
 
-    if limit <= 0:
+    if limit is not None and limit <= 0:
         return []
     found: list[str] = []
     seen: set[str] = set()
@@ -93,7 +93,7 @@ def extract_series_subjects(value: object, limit: int = 4) -> list[str]:
             continue
         seen.add(key)
         found.append(f"series:{series_clean}")
-        if len(found) >= limit:
+        if limit is not None and len(found) >= limit:
             break
     return found
 
