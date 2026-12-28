@@ -27,3 +27,24 @@ books remain unjudged. Accounts with exactly two reviews and retrospective
 metadata may behave differently from live users. Read searches use Amazon
 descriptions as proxies for verified catalog synopses. Live coverage varies.
 Reproduce both phases at the protocol commit before enabling any provider.
+
+## Ollama Qwen3 results
+
+Only the existing `qwen3-embedding:4b` configuration with 2,560 dimensions
+qualified. It passed validation and test on the same reader groups as BGE.
+The rule uses the configured model and cached vectors. It never installs
+a model or changes the reader's choice. A replacement behind the same
+model name and width cannot be distinguished at serving time.
+
+| Source | Starting book | Readers | Cosine → combined | Change [95% interval] | Extra high | Extra low |
+|---|---|---:|---:|---:|---:|---:|
+| Books | Listing | 29,520 | 0.20944 → 0.22650 | +0.01706 [0.01477, 0.01951] | 623 | 64 |
+| Books | Read | 29,520 | 0.17816 → 0.21951 | +0.04135 [0.03879, 0.04406] | 1,382 | 163 |
+| Kindle | Listing | 29,880 | 0.24194 → 0.26855 | +0.02661 [0.02407, 0.02911] | 1,152 | 60 |
+| Kindle | Read | 29,880 | 0.22008 → 0.26069 | +0.04062 [0.03799, 0.04349] | 1,898 | 108 |
+
+The 0.6B model passed validation but failed the test for read queries
+in 60-book Books inventories. Low-rated targets appeared 237 more times
+in 29,520 searches. The increase per search was 0.00803 [0.00644, 0.00959].
+The lower bound exceeded the predeclared limit of 0.006. Keep cosine
+for this model across all inventory sizes.
