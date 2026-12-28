@@ -738,6 +738,7 @@ describe("Saved Discover views reconcile load errors, source fallbacks, and simi
     for (const [query, title] of [
       ["similar_to_read=11", "Dune"],
       ["similar_to_candidate=102", "Starter SciFi"],
+      ["similar_to_read=11&not_similar_to_candidate=102", "Dune"],
     ]) {
       await session.evaluate(`window.__mountReader({}, "http://bookward.test/?view=discover&${query}")`);
       await waitForCondition(
@@ -752,6 +753,7 @@ describe("Saved Discover views reconcile load errors, source fallbacks, and simi
       expect(empty.more).toBe(false);
       expect(empty.text).not.toContain("Run scoring");
       expect(empty.text).not.toContain("Similar Nebula");
+      expect(empty.text.includes("Try removing a book")).toBe(query.includes("not_similar_to_"));
       await session.evaluate(`document.querySelector("[data-clear-similar-filter]").click()`);
       await waitForCondition(
         `!document.querySelector("[data-active-similar-strip]") &&

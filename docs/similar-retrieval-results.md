@@ -162,11 +162,16 @@ and plan SHA-256
 
 After the test, the serving implementation added a shortcut for terms
 absent from a query and integrated the separate multiple-anchor UI.
-Comparing the optimized implementation with the frozen code on 755
-development queries over 90,600 query–candidate pairs gave identical
-scores. The cases included bare, tagged, candidate, mixed and longer
-list queries with and without references. For a “less like” search,
-matching a negative group subtracts half its average similarity. An
-opposing vector from that group alone cannot create a local match.
+In a one-off local check, the optimized code gave the same scores as
+the frozen code on 755 development queries over 90,600 query–candidate
+pairs. These included bare, tagged, candidate, mixed and longer list
+queries with and without references. A [regression test](../engine/tests/test_similar_retrieval_study.py)
+also checks fixed scores from the frozen commit on a small public example.
+
+For a “Less like” search, matching a negative group subtracts half
+its average similarity. Each group's community similarity is clipped
+at zero before subtraction. An opposing vector from the negative group
+alone cannot create a local match. Removing nonpositive results can leave
+the page empty. The reader can remove a “Less like” book or clear the filter.
 The similarity search does not send new text to an embedding provider.
 The default Discover scoring policy remains v10.

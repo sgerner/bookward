@@ -111,6 +111,48 @@ def test_sparse_query_matches_complete_index_on_both_sides_of_cutoffs(title, poo
         assert expected[1] == 0
 
 
+def test_scores_match_frozen_67af08be_with_and_without_public_references():
+    from afterword_engine.book_reference import load_book_reference
+    from afterword_engine.open_catalog import load_open_catalog
+
+    # Golden values from the study commit, independent of the optimized analyzer.
+    read = {
+        "title": "1984", "author": "George Orwell", "rating": 4,
+        "catalog_subjects": ["Political fiction", "Dystopias"],
+        "catalog_synopsis": "A forbidden diary and secret surveillance.",
+    }
+    listing = {
+        "title": "ΣΟΣ Paperback 22", "author": "A. Example",
+        "description": "The sea and the Straße.", "genres": ["Kindle Store", "Oceanography"],
+    }
+    choices = [
+        {"title": "Animal Farm", "author": "George Orwell"},
+        {"title": "Brave New World", "author": "Aldous Huxley"},
+        {"title": "1984 edition 2", "author": "Other Writer"},
+        {"title": "The Diary", "author": "Someone", "description": "Secret surveillance chronicles."},
+        {"title": "Paperback 22", "author": "Nobody"},
+        {"title": "Sea Watch", "author": "S. Lee", "genres": ["Oceanography"]},
+        {"title": "ΣΟΣ", "author": "D. Chang"},
+        {"title": "A Road", "author": "A. Example", "description": "Straße edition"},
+    ]
+    reference, catalog = load_book_reference(), load_open_catalog()
+    assert reference is not None and catalog is not None
+    np.testing.assert_allclose(
+        local_similarities([read], choices, reference, catalog=catalog),
+        [1.3894652631, 0.8138160017, 0.6500786202, 0.401504651, 0, 0, 0, 0],
+        rtol=1e-6,
+    )
+    shared = [0.3250393101, 0.2007523255, 0, 0.2284312527, 0.3250393101, 0.3384057187]
+    np.testing.assert_allclose(
+        local_similarities([read, listing], choices, reference, catalog=catalog),
+        [0.6947326316, 0.4069080009, *shared],
+        rtol=1e-6,
+    )
+    np.testing.assert_allclose(
+        local_similarities([read, listing], choices, None), [0.25, 0.0, *shared], rtol=1e-6,
+    )
+
+
 def test_panel_exercises_fit_with_three_distinct_query_shapes(monkeypatch):
     monkeypatch.setattr(run, "BLOCK", 3)
     catalog = {

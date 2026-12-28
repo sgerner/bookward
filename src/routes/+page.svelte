@@ -21111,7 +21111,11 @@
                   {#if view === "discover" && hasActiveDiscoverSimilar && discoverSimilarAnchor?.cache_status === "cached" && !(viewAuthorFamiliarity === "followed_authors" && followedAuthors.length === 0)}
                     <h2 class="text-reflow text-lg font-semibold text-surface-950-50">No similar books found</h2>
                     <p class="mt-1 max-w-md text-sm leading-6 text-surface-700-300">
-                      Try a different book or list, or clear the filters to see more recommendations.
+                      {#if activeNegativeSimilarSeeds.length > 0}
+                        Try removing a book from “Less like” or clearing the filters.
+                      {:else}
+                        Try a different book or list, or clear the filters to see more recommendations.
+                      {/if}
                     </p>
                   {:else}
                     <h2 class="text-reflow text-lg font-semibold text-surface-950-50">{view === "saved" && shortlistTotalCount === 0 ? "Your shortlist is empty" : (view === "discover" || view === "saved") && viewAuthorFamiliarity === "followed_authors" && followedAuthors.length === 0 ? "No followed authors yet" : view === "saved" && viewHasFilter ? "No shortlist books match these filters" : view === "discover" && hasActiveDiscoverSimilar && discoverSimilarAnchor?.cache_status === "uncached" ? (discoverSimilarAnchor.entity_type === "list" && discoverSimilarAnchor.total_seed_count === 0 ? "Personal list is empty" : "Similarity data is not cached yet") : view === "discover" && hasActiveDiscoverSimilar && discoverSimilarAnchor?.cache_status === "not_found" ? (discoverSimilarAnchor.entity_type === "list" ? "Personal list not found" : "Anchor book not found") : viewHasFilter ? "No books match these filters" : view === "decisions" && decisionFilter === "waiting" ? "No books are waiting" : view === "decisions" && decisionFilter === "rejected" ? "No passed books" : view === "decisions" && decisionFilter === "dnf" ? "No did not finish books" : view === "decisions" ? "No past decisions" : digestPeriodRequested ? "No unread digest picks left" : digestVisible ? "No digest picks yet" : emptyDiscoverState === "preparing_score" ? "Preparing recommendations" : emptyDiscoverState === "preparing_scan" ? (hasPriorDiscoverActivity ? "Scanning your feeds" : "Scanning starter feeds") : emptyDiscoverState === "cold_start" ? "Set up your recommendations" : "You are all caught up"}</h2>
