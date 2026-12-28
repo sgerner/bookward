@@ -358,3 +358,199 @@ def test_a_problem_expires_when_checking_stops(database):
     assert _problem()["status"] == "failed"
     _age_handoff(24 * 15)
     assert _problem() is None
+
+
+def _insert_open_handoff():
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO librarr_imports("
+            "candidate_id,idempotency_key,status,delivery_status,tracking_id,result_title,sent_at,updated_at"
+            ") VALUES(1,'open-handoff-key','complete','waiting','job-1','A Book',datetime('now','-1 hour'),datetime('now'))"
+        )
+
+
+def _check_at(now: datetime):
+    return asyncio.run(check_librarr_deliveries(private_settings(), now=now))
+
+
+@pytest.mark.parametrize(
+    ("librarr_url", "librarr_api_key", "raw_secret"),
+    [
+        ("", "test-key", None),
+        (BASE, "", None),
+        (BASE, None, "fernet:not-a-valid-fernet-token"),
+    ],
+)
+def test_disconnected_or_unreadable_librarr_skips_queue_and_poll_without_outage(
+    database, librarr_url, librarr_api_key, raw_secret
+):
+    _insert_open_handoff()
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO settings(key,value,secret) VALUES('librarr_url',?,0) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value,secret=0",
+            (librarr_url,),
+        )
+        if raw_secret is not None:
+            con.execute(
+                "INSERT INTO settings(key,value,secret) VALUES('librarr_api_key',?,1) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value,secret=1",
+                (raw_secret,),
+            )
+        else:
+            stored_key = seal(librarr_api_key) if librarr_api_key else ""
+            con.execute(
+                "INSERT INTO settings(key,value,secret) VALUES('librarr_api_key',?,1) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value,secret=1",
+                (stored_key,),
+            )
+
+    _queue_librarr_delivery_check(now=NOW)
+    assert rows("SELECT id FROM jobs WHERE kind='librarr_deliveries'") == []
+
+    assert _check_at(NOW) == {"skipped": "not_configured"}
+    with TestClient(app, headers=authenticated_headers()) as client:
+        data = client.get("/api/settings").json()
+    assert data["librarr_delivery_last_status"] == ""
+    assert data["librarr_delivery_last_attempt_at"] == ""
+    assert data["librarr_delivery_last_error"] == ""
+    assert data["librarr_delivery_failure_count"] == 0
+    assert data["librarr_delivery_next_retry_at"] == ""
+
+
+@pytest.mark.parametrize(
+    "failure_effect",
+    [
+        httpx.Response(401, json={"detail": "Unauthorized X-Api-Key: test-key"}),
+        httpx.ConnectError("connection refused for test-key"),
+    ],
+)
+@respx.mock
+def test_delivery_poll_failure_persists_sanitized_error_and_exponential_backoff(
+    database, failure_effect
+):
+    _insert_open_handoff()
+    respx.get(f"{BASE}/api/downloads").mock(side_effect=failure_effect)
+    respx.get(f"{BASE}/api/activity").mock(return_value=httpx.Response(200, json={"events": []}))
+
+    expected_minutes = [10, 20, 40, 80, 160, 320, 360, 360]
+    current = NOW
+    with TestClient(app, headers=authenticated_headers()) as client:
+        for attempt, minutes in enumerate(expected_minutes, start=1):
+            assert _check_at(current) == {"skipped": "unavailable"}
+            data = client.get("/api/settings").json()
+            assert data["librarr_delivery_last_status"] == "failed"
+            assert data["librarr_delivery_last_attempt_at"] == current.isoformat(timespec="seconds")
+            assert data["librarr_delivery_last_error"]
+            assert "test-key" not in data["librarr_delivery_last_error"]
+            assert data["librarr_delivery_failure_count"] == attempt
+            expected_retry = current + timedelta(minutes=minutes)
+            assert data["librarr_delivery_next_retry_at"] == expected_retry.isoformat(
+                timespec="seconds"
+            )
+
+            # Ticks before next_retry_at must enqueue zero jobs.
+            with transaction() as con:
+                con.execute("DELETE FROM jobs WHERE kind='librarr_deliveries'")
+            _queue_librarr_delivery_check(now=expected_retry - timedelta(seconds=1))
+            assert rows("SELECT id FROM jobs WHERE kind='librarr_deliveries'") == []
+
+            # Once the backoff window expires, the next tick enqueues a retry.
+            _queue_librarr_delivery_check(now=expected_retry)
+            assert len(rows("SELECT id FROM jobs WHERE kind='librarr_deliveries'")) == 1
+            current = expected_retry
+
+
+@respx.mock
+def test_successful_poll_clears_error_and_backoff_and_records_ok(database):
+    _insert_open_handoff()
+    respx.get(f"{BASE}/api/downloads").mock(side_effect=httpx.ConnectError("temporarily down"))
+    assert _check_at(NOW) == {"skipped": "unavailable"}
+
+    recovered_at = NOW + timedelta(minutes=15)
+    _mock_state(downloads=[], events=[])
+    assert _check_at(recovered_at) == {"checked": 1, "updated": 0}
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        data = client.get("/api/settings").json()
+    assert data["librarr_delivery_last_status"] == "ok"
+    assert data["librarr_delivery_last_attempt_at"] == recovered_at.isoformat(timespec="seconds")
+    assert data["librarr_delivery_last_success_at"] == recovered_at.isoformat(timespec="seconds")
+    assert data["librarr_delivery_last_error"] == ""
+    assert data["librarr_delivery_failure_count"] == 0
+    assert data["librarr_delivery_next_retry_at"] == ""
+
+
+@respx.mock
+def test_settings_update_disconnect_and_saved_target_test_clear_delivery_error(database):
+    _insert_open_handoff()
+    respx.get(f"{BASE}/api/downloads").mock(return_value=httpx.Response(401, text="Unauthorized"))
+    respx.get(f"{BASE}/api/activity").mock(return_value=httpx.Response(200, json={"events": []}))
+    respx.get(f"{BASE}/api/search/audiobooks").mock(
+        return_value=httpx.Response(200, json={"results": []})
+    )
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        # 1. Passing test against a DIFFERENT key must not clear saved error state.
+        assert _check_at(NOW) == {"skipped": "unavailable"}
+        unsaved_key_test = client.post(
+            "/api/settings/librarr/test",
+            json={"url": BASE, "api_key": "other-unsaved-key", "media_type": "audiobook"},
+        )
+        assert unsaved_key_test.status_code == 200
+        assert "cleared_delivery_error" not in unsaved_key_test.json()
+        still_failed = client.get("/api/settings").json()
+        assert still_failed["librarr_delivery_last_status"] == "failed"
+        assert still_failed["librarr_delivery_failure_count"] == 1
+
+        # 2. Passing test against the saved target (reusing saved key) clears error/backoff.
+        saved_test = client.post(
+            "/api/settings/librarr/test",
+            json={"url": "http://LIBRARR:5050/", "api_key": "", "media_type": "audiobook"},
+        )
+        assert saved_test.status_code == 200
+        assert saved_test.json()["cleared_delivery_error"] is True
+        after_test = client.get("/api/settings").json()
+        assert after_test["librarr_delivery_last_status"] == ""
+        assert after_test["librarr_delivery_last_error"] == ""
+        assert after_test["librarr_delivery_failure_count"] == 0
+        assert after_test["librarr_delivery_next_retry_at"] == ""
+
+        # 3. Updating Librarr credentials via PUT /api/settings clears error/backoff.
+        assert _check_at(NOW + timedelta(minutes=1)) == {"skipped": "unavailable"}
+        updated = client.put(
+            "/api/settings",
+            json={
+                "librarr_url": BASE,
+                "librarr_api_key": "rotated-key",
+                "librarr_media_type": "ebook",
+            },
+        )
+        assert updated.status_code == 200
+        assert updated.json()["settings"]["librarr_delivery_last_status"] == ""
+        assert updated.json()["settings"]["librarr_delivery_failure_count"] == 0
+        after_update = client.get("/api/settings").json()
+        assert after_update["librarr_delivery_last_status"] == ""
+        assert after_update["librarr_delivery_last_error"] == ""
+        assert after_update["librarr_delivery_failure_count"] == 0
+        assert after_update["librarr_delivery_next_retry_at"] == ""
+
+        # 4. Disconnecting Librarr via PUT /api/settings clears all delivery status fields.
+        assert _check_at(NOW + timedelta(minutes=2)) == {"skipped": "unavailable"}
+        disconnected = client.put(
+            "/api/settings",
+            json={
+                "librarr_url": "",
+                "librarr_api_key": "",
+                "clear_librarr_api_key": True,
+            },
+        )
+        assert disconnected.status_code == 200
+        after_disconnect = client.get("/api/settings").json()
+        assert after_disconnect["librarr_delivery_last_status"] == ""
+        assert after_disconnect["librarr_delivery_last_attempt_at"] == ""
+        assert after_disconnect["librarr_delivery_last_success_at"] == ""
+        assert after_disconnect["librarr_delivery_last_error"] == ""
+        assert after_disconnect["librarr_delivery_failure_count"] == 0
+        assert after_disconnect["librarr_delivery_next_retry_at"] == ""
+

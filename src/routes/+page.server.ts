@@ -255,6 +255,12 @@ type Overview = {
     embedding_api_key_set: boolean;
     librarr_url: string;
     librarr_api_key_set: boolean;
+    librarr_delivery_last_status?: string;
+    librarr_delivery_last_attempt_at?: string;
+    librarr_delivery_last_success_at?: string;
+    librarr_delivery_last_error?: string;
+    librarr_delivery_failure_count?: number;
+    librarr_delivery_next_retry_at?: string;
     nyt_api_key_set?: boolean;
     goodreads_rss_url?: string;
     goodreads_rss_last_sync_at?: string;
@@ -5472,6 +5478,12 @@ export const actions: Actions = {
           librarr_url?: string;
           librarr_api_key_set?: boolean;
           librarr_media_type?: "ebook" | "audiobook";
+          librarr_delivery_last_status?: string;
+          librarr_delivery_last_attempt_at?: string;
+          librarr_delivery_last_success_at?: string;
+          librarr_delivery_last_error?: string;
+          librarr_delivery_failure_count?: number;
+          librarr_delivery_next_retry_at?: string;
         };
       }>("/api/settings", {
         method: "PUT",
@@ -5490,6 +5502,23 @@ export const actions: Actions = {
           : key.data
             ? true
             : undefined;
+      const deliveryDelta =
+        typeof saved?.settings?.librarr_delivery_last_status === "string"
+          ? {
+              librarr_delivery_last_status:
+                saved.settings.librarr_delivery_last_status,
+              librarr_delivery_last_attempt_at:
+                saved.settings.librarr_delivery_last_attempt_at ?? "",
+              librarr_delivery_last_success_at:
+                saved.settings.librarr_delivery_last_success_at ?? "",
+              librarr_delivery_last_error:
+                saved.settings.librarr_delivery_last_error ?? "",
+              librarr_delivery_failure_count:
+                saved.settings.librarr_delivery_failure_count ?? 0,
+              librarr_delivery_next_retry_at:
+                saved.settings.librarr_delivery_next_retry_at ?? "",
+            }
+          : {};
       return {
         message: `Librarr connection saved for ${mediaType.data === "ebook" ? "ebooks" : "audiobooks"}.`,
         delta: {
@@ -5503,6 +5532,7 @@ export const actions: Actions = {
                   librar_connected: apiKeySet ? 1 : 0,
                 }
               : {}),
+            ...deliveryDelta,
           },
         },
       };
@@ -6191,6 +6221,7 @@ export const actions: Actions = {
         checked?: boolean;
         media_type?: "ebook" | "audiobook";
         latency_ms?: number;
+        cleared_delivery_error?: boolean;
       }>(
         "/api/settings/librarr/test",
         {
@@ -6214,6 +6245,18 @@ export const actions: Actions = {
       }
       return {
         message: `Librarr connection verified (${metaParts.join(" · ")}).`,
+        ...(result.cleared_delivery_error
+          ? {
+              delta: {
+                profile: {
+                  librarr_delivery_last_status: "",
+                  librarr_delivery_last_error: "",
+                  librarr_delivery_failure_count: 0,
+                  librarr_delivery_next_retry_at: "",
+                },
+              },
+            }
+          : {}),
       };
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
@@ -6221,7 +6264,16 @@ export const actions: Actions = {
   },
   disconnectLibrar: async () => {
     try {
-      await engine("/api/settings", {
+      const saved = await engine<{
+        settings?: {
+          librarr_delivery_last_status?: string;
+          librarr_delivery_last_attempt_at?: string;
+          librarr_delivery_last_success_at?: string;
+          librarr_delivery_last_error?: string;
+          librarr_delivery_failure_count?: number;
+          librarr_delivery_next_retry_at?: string;
+        };
+      }>("/api/settings", {
         method: "PUT",
         body: JSON.stringify({
           librarr_url: "",
@@ -6229,6 +6281,23 @@ export const actions: Actions = {
           clear_librarr_api_key: true,
         }),
       });
+      const deliveryDelta =
+        typeof saved?.settings?.librarr_delivery_last_status === "string"
+          ? {
+              librarr_delivery_last_status:
+                saved.settings.librarr_delivery_last_status,
+              librarr_delivery_last_attempt_at:
+                saved.settings.librarr_delivery_last_attempt_at ?? "",
+              librarr_delivery_last_success_at:
+                saved.settings.librarr_delivery_last_success_at ?? "",
+              librarr_delivery_last_error:
+                saved.settings.librarr_delivery_last_error ?? "",
+              librarr_delivery_failure_count:
+                saved.settings.librarr_delivery_failure_count ?? 0,
+              librarr_delivery_next_retry_at:
+                saved.settings.librarr_delivery_next_retry_at ?? "",
+            }
+          : {};
       return {
         message: "Librarr disconnected.",
         delta: {
@@ -6237,6 +6306,7 @@ export const actions: Actions = {
             librar_url: "",
             librarr_api_key_set: false,
             librar_connected: 0,
+            ...deliveryDelta,
           },
         },
       };

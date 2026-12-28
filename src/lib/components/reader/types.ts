@@ -76,6 +76,12 @@ export type PageProfile = Omit<
   saved_filter_presets?: SavedFilterPreset[];
   reading_goals?: ReadingGoalsMap;
   feed_tokens?: FeedTokenEntry[];
+  librarr_delivery_last_status?: string;
+  librarr_delivery_last_attempt_at?: string;
+  librarr_delivery_last_success_at?: string;
+  librarr_delivery_last_error?: string;
+  librarr_delivery_failure_count?: number;
+  librarr_delivery_next_retry_at?: string;
 };
 export type PageBackupStatus = BackupStatus;
 export type ApiTokenEntry = PageProfile["api_tokens"][number];

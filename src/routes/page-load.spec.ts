@@ -4075,4 +4075,54 @@ describe("rejected lazy chunk imports across Reading History, Librarr, and view 
       "https://bookward.example/feeds/bkf_opds_test_token/shortlist.atom",
     );
   });
+
+  it("SSR-renders an inline alert in SettingsView when librarr_delivery_last_status is failed", async () => {
+    const settingsUrl = new URL("https://bookward.example/?view=settings");
+    mockPage.url = settingsUrl;
+    mockPage.shallow = null;
+
+    const resolved = await runLoad(settingsUrl.href);
+    const { body } = render(SettingsView as never, {
+      props: {
+        data: resolved as never,
+        profile: {
+          ...(resolved.profile as Record<string, unknown>),
+          librarr_url: "http://librarr:5050",
+          librarr_api_key_set: true,
+          librarr_delivery_last_status: "failed",
+          librarr_delivery_last_attempt_at: "2026-12-27T12:00:00+00:00",
+          librarr_delivery_last_error: "HTTP 401 Unauthorized",
+          librarr_delivery_failure_count: 2,
+          librarr_delivery_next_retry_at: "2026-12-27T12:20:00+00:00",
+        } as never,
+        history: [],
+        backupStatus: resolved.backupStatus as never,
+        catalogQuality: resolved.catalogQuality as never,
+        hasLoadedCatalogQuality: true,
+        historyHydrated: true,
+        activeView: "settings",
+        sessionKey: {},
+        readingHistoryCacheKey: {},
+        profileHeaders: {},
+        librarrUrl: "http://librarr:5050",
+        librarrConnected: true,
+        configuredLibrarrMediaType: "audiobook",
+        optimisticLibrarr: () => undefined,
+        revealedApiToken: null,
+        setPending: () => () => undefined,
+        isPending: () => false,
+        go: () => undefined,
+        announceActionSuccess: () => undefined,
+        announceActionError: () => undefined,
+        onCatalogAuditCompleted: () => undefined,
+        motionDuration: () => 0,
+        motionDelay: () => 0,
+      } as never,
+    });
+    expect(body).toContain('role="alert"');
+    expect(body).toContain("Librarr delivery check failed");
+    expect(body).toContain("2026-12-27T12:00:00+00:00");
+    expect(body).toContain("HTTP 401 Unauthorized");
+    expect(body).toContain("2026-12-27T12:20:00+00:00");
+  });
 });
