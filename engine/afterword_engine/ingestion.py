@@ -124,6 +124,7 @@ from .covers import (
     METADATA_NORMALIZATION_VERSION,
     METADATA_SETTING_PERIOD_LIMIT,
     METADATA_SETTING_PLACE_LIMIT,
+    _clean_metadata_text,
     _extract_openlibrary_author_refs,
     _publication_date,
     is_weak_cover_url,
@@ -134,6 +135,7 @@ from .covers import (
     resolve_openlibrary_work_metadata,
     safe_cover_url,
     user_safe_cover_url,
+    validate_preview_url,
 )
 from . import source_fetch_state
 from .database import (
@@ -8044,6 +8046,8 @@ def _persist_read_metadata_attempt(
     checked_timestamp: str,
     ddc: str | None = None,
     lcc: str | None = None,
+    opening_sentence: str = "",
+    preview_url: str = "",
 ) -> int:
     with transaction() as con:
         current = con.execute("SELECT * FROM reads WHERE id=?", (read_id,)).fetchone()
@@ -8109,8 +8113,22 @@ def _persist_read_metadata_attempt(
         previous_lcc = normalize_lcc(existing["lcc"]) if existing and "lcc" in existing.keys() else None
         new_ddc = normalize_ddc(ddc) or previous_ddc
         new_lcc = normalize_lcc(lcc) or previous_lcc
+        previous_opening_sentence = _clean_metadata_text(
+            existing["opening_sentence"] if existing and "opening_sentence" in existing.keys() else "",
+            1500,
+        )
+        incoming_opening_sentence = _clean_metadata_text(opening_sentence, 1500)
+        if description_upgrade and not incoming_opening_sentence and previous_description:
+            incoming_opening_sentence = _clean_metadata_text(previous_description, 1500)
+        new_opening_sentence = incoming_opening_sentence or previous_opening_sentence
+        previous_preview_url = validate_preview_url(
+            existing["preview_url"] if existing and "preview_url" in existing.keys() else ""
+        )
+        new_preview_url = validate_preview_url(preview_url) or previous_preview_url
         fields_added = {
             "description": bool(description and (not previous_description or description_upgrade)),
+            "opening_sentence": bool(new_opening_sentence and new_opening_sentence != previous_opening_sentence),
+            "preview_url": bool(new_preview_url and new_preview_url != previous_preview_url),
             "genres": merged_genres != previous_genres,
             "setting_places": merged_setting_places != previous_setting_places,
             "setting_periods": merged_setting_periods != previous_setting_periods,
@@ -8154,10 +8172,11 @@ def _persist_read_metadata_attempt(
             """INSERT INTO read_metadata(
                 read_id,verified_work_id,identity_provider,identity_provider_id,
                 identity_evidence,metadata_provenance,identity_hash,
-                description,description_kind,genres,setting_places,setting_periods,
+                description,description_kind,opening_sentence,preview_url,
+                genres,setting_places,setting_periods,
                 ddc,lcc,
                 cover_url,release_date,date_kind,metadata_checked_at
-            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             ON CONFLICT(read_id) DO UPDATE SET
                 verified_work_id=excluded.verified_work_id,
                 identity_provider=excluded.identity_provider,
@@ -8166,6 +8185,8 @@ def _persist_read_metadata_attempt(
                 metadata_provenance=excluded.metadata_provenance,
                 identity_hash=excluded.identity_hash,
                 description=excluded.description,description_kind=excluded.description_kind,
+                opening_sentence=excluded.opening_sentence,
+                preview_url=excluded.preview_url,
                 genres=excluded.genres,
                 setting_places=excluded.setting_places,
                 setting_periods=excluded.setting_periods,
@@ -8179,6 +8200,7 @@ def _persist_read_metadata_attempt(
                 json.dumps(stored_identity_evidence, ensure_ascii=False, separators=(",", ":")),
                 json.dumps(stored_provenance, ensure_ascii=False, separators=(",", ":")),
                 identity_hash, new_description, new_description_kind,
+                new_opening_sentence, new_preview_url,
                 json.dumps(merged_genres, ensure_ascii=False, separators=(",", ":")),
                 json.dumps(merged_setting_places, ensure_ascii=False, separators=(",", ":")),
                 json.dumps(merged_setting_periods, ensure_ascii=False, separators=(",", ":")),
@@ -8444,6 +8466,8 @@ async def refresh_read_metadata(
             date_kind = str(metadata.get("date_kind") or "")
             meta_ddc = normalize_ddc(metadata.get("ddc"))
             meta_lcc = normalize_lcc(metadata.get("lcc"))
+            opening_sentence = _clean_metadata_text(metadata.get("opening_sentence"), 1500)
+            preview_url = validate_preview_url(metadata.get("preview_url"))
 
             updated += await asyncio.to_thread(
                 _persist_read_metadata_attempt,
@@ -8467,6 +8491,8 @@ async def refresh_read_metadata(
                 checked_at(),
                 meta_ddc,
                 meta_lcc,
+                opening_sentence,
+                preview_url,
             )
 
     remaining = await asyncio.to_thread(read_metadata_refresh_remaining)
@@ -12967,6 +12993,10 @@ async def enrich_book_metadata(items, *, feed_url: str | Iterable[str] = ""):
                     enriched["isbn10"] = isbn10
                 if not enriched.get("description") and metadata["description"]:
                     enriched["description"] = metadata["description"]
+                if not enriched.get("opening_sentence") and metadata.get("opening_sentence"):
+                    enriched["opening_sentence"] = _clean_metadata_text(metadata.get("opening_sentence"), 1500)
+                if not enriched.get("preview_url") and metadata.get("preview_url"):
+                    enriched["preview_url"] = validate_preview_url(metadata.get("preview_url"))
                 if not enriched.get("release_date") and metadata["release_date"]:
                     enriched["release_date"] = metadata["release_date"]
                     enriched["date_kind"] = metadata.get("date_kind") or "day"
@@ -13961,7 +13991,9 @@ def _prepare_missing_candidate_metadata_inputs(
         "q.metadata_provider_id AS _legacy_metadata_provider_id,"
         "q.metadata_version AS _metadata_version,"
         "COALESCE(q.setting_places,'[]') AS _existing_setting_places,"
-        "COALESCE(q.setting_periods,'[]') AS _existing_setting_periods "
+        "COALESCE(q.setting_periods,'[]') AS _existing_setting_periods,"
+        "COALESCE(q.opening_sentence,'') AS _existing_opening_sentence,"
+        "COALESCE(q.preview_url,'') AS _existing_preview_url "
         "FROM candidates c "
         "LEFT JOIN sources s ON s.id=c.source_id "
         "JOIN candidate_quality q ON q.candidate_id=c.id "
@@ -14121,6 +14153,19 @@ def _persist_missing_candidate_metadata(
             setting_periods_json = json.dumps(
                 setting_periods, ensure_ascii=False, separators=(",", ":")
             )
+            previous_opening_sentence = _clean_metadata_text(
+                previous.get("_existing_opening_sentence", ""), 1500
+            )
+            incoming_opening_sentence = _clean_metadata_text(
+                item.get("opening_sentence")
+                or (candidate_description.get("opening_sentence") if isinstance(candidate_description, dict) else ""),
+                1500,
+            )
+            if description_upgrade and not incoming_opening_sentence and previous.get("description"):
+                incoming_opening_sentence = _clean_metadata_text(previous.get("description"), 1500)
+            opening_sentence = incoming_opening_sentence or previous_opening_sentence
+            previous_preview_url = validate_preview_url(previous.get("_existing_preview_url", ""))
+            preview_url = validate_preview_url(item.get("preview_url")) or previous_preview_url
             metadata_provider = str(item.get("_metadata_provider", "") or "")
             metadata_provider_id = str(item.get("_metadata_provider_id", "") or "")
             has_user_cover = candidate_has_user_cover(con, int(item["id"]))
@@ -14246,6 +14291,8 @@ def _persist_missing_candidate_metadata(
                     metadata_retry_status=?,
                     setting_places=?,
                     setting_periods=?,
+                    opening_sentence=?,
+                    preview_url=?,
                     ddc=COALESCE(?, ddc),
                     lcc=COALESCE(?, lcc),
                     metadata_provider=CASE WHEN ?=1 AND ?!='' THEN ? ELSE metadata_provider END,
@@ -14258,6 +14305,8 @@ def _persist_missing_candidate_metadata(
                     metadata_retry_status,
                     setting_places_json,
                     setting_periods_json,
+                    opening_sentence,
+                    preview_url,
                     normalize_ddc(item.get("ddc")),
                     normalize_lcc(item.get("lcc")),
                     int(description_changed),
@@ -14805,7 +14854,16 @@ def _persist_scanned_candidate_items(con, source, batch_items, *, checked_at: st
             )
             scan_ddc = normalize_ddc(item.get("ddc"))
             scan_lcc = normalize_lcc(item.get("lcc"))
-            if scan_setting_places or scan_setting_periods or scan_ddc or scan_lcc:
+            scan_opening_sentence = _clean_metadata_text(item.get("opening_sentence"), 1500)
+            scan_preview_url = validate_preview_url(item.get("preview_url"))
+            if (
+                scan_setting_places
+                or scan_setting_periods
+                or scan_ddc
+                or scan_lcc
+                or scan_opening_sentence
+                or scan_preview_url
+            ):
                 existing_quality = con.execute(
                     "SELECT setting_places, setting_periods FROM candidate_quality WHERE candidate_id=?",
                     (candidate["id"],),
@@ -14830,6 +14888,8 @@ def _persist_scanned_candidate_items(con, source, batch_items, *, checked_at: st
                     """UPDATE candidate_quality SET
                         setting_places=?,
                         setting_periods=?,
+                        opening_sentence=CASE WHEN ?!='' THEN ? ELSE opening_sentence END,
+                        preview_url=CASE WHEN ?!='' THEN ? ELSE preview_url END,
                         ddc=COALESCE(?, ddc),
                         lcc=COALESCE(?, lcc),
                         updated_at=CURRENT_TIMESTAMP
@@ -14837,6 +14897,10 @@ def _persist_scanned_candidate_items(con, source, batch_items, *, checked_at: st
                     (
                         json.dumps(merged_scan_places, ensure_ascii=False, separators=(",", ":")),
                         json.dumps(merged_scan_periods, ensure_ascii=False, separators=(",", ":")),
+                        scan_opening_sentence,
+                        scan_opening_sentence,
+                        scan_preview_url,
+                        scan_preview_url,
                         scan_ddc,
                         scan_lcc,
                         candidate["id"],

@@ -221,6 +221,7 @@ PREDICTION_POLICY_CACHE_MIGRATION_VERSION = 97
 LIBRARR_DELIVERY_MIGRATION_VERSION = 98
 OPENLIBRARY_AVAILABILITY_CACHE_MIGRATION_VERSION = 99
 CONTRIBUTOR_ENTITY_NOTES_MIGRATION_VERSION = 100
+OPENING_LINE_PREVIEW_MIGRATION_VERSION = 101
 CALIBRE_DB_EPUB_SHELF_SOURCES_MIGRATION_MARKER = (
     "-- DYNAMIC_CALIBRE_DB_EPUB_SHELF_SOURCES_V94"
 )
@@ -3637,6 +3638,15 @@ MIGRATIONS = [
         ALTER TABLE entity_notes_v100 RENAME TO entity_notes;
         CREATE INDEX IF NOT EXISTS idx_entity_notes_type_key
             ON entity_notes(entity_type, entity_key);
+        """,
+    ),
+    (
+        OPENING_LINE_PREVIEW_MIGRATION_VERSION,
+        """
+        ALTER TABLE read_metadata ADD COLUMN opening_sentence TEXT NOT NULL DEFAULT '';
+        ALTER TABLE read_metadata ADD COLUMN preview_url TEXT NOT NULL DEFAULT '';
+        ALTER TABLE candidate_quality ADD COLUMN opening_sentence TEXT NOT NULL DEFAULT '';
+        ALTER TABLE candidate_quality ADD COLUMN preview_url TEXT NOT NULL DEFAULT '';
         """,
     ),
 ]
