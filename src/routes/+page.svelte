@@ -7984,6 +7984,7 @@
       excludeTags: activeView === "saved" ? savedExcludedTags : [],
       ownedOnly: activeView === "saved" ? savedOwnedOnly : false,
       bookFormat: activeView === "saved" ? savedBookFormat : "",
+      challengeFilter: activeView === "saved" ? savedChallengeFilter : "",
       onLoanOnly: activeView === "saved" ? savedOnLoanOnly : false,
       onHoldOnly: activeView === "saved" ? savedOnHoldOnly : false,
       moods: activeView === "saved" ? savedMoods : discoverMoods,

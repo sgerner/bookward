@@ -1543,5 +1543,29 @@ def test_shortlist_recommendations_challenge_filter_and_prompt_enrichment(
     empty_kwargs = saved_view_query_kwargs(empty_preset, limit=25)[0]
     assert "challenge" not in empty_kwargs
 
+    # The filter survives the settings API round trip and narrows the Atom feed
+    saved = client.post(
+        "/api/settings/filter-presets",
+        headers=headers,
+        json={
+            "operation": "add",
+            "name": "Bingo Feed",
+            "view": "saved",
+            "filters": {"challenge_filter": str(active_a["id"])},
+        },
+    )
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["preset"]["filters"]["challenge_filter"] == str(active_a["id"])
+    preset_id = saved.json()["preset"]["id"]
+
+    token = client.post(
+        "/api/settings/feed-tokens", headers=headers, json={"name": "Reader"}
+    ).json()["token"]
+    feed = client.get(f"/feeds/{token}/views/{preset_id}.atom")
+    assert feed.status_code == 200, feed.text
+    assert "The Glass Archipelago" in feed.text
+    assert "The Amber Almanac" not in feed.text
+    assert "The Salt Observatory" not in feed.text
+
 
 

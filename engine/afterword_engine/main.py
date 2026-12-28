@@ -28590,6 +28590,7 @@ class SavedFilterPresetFiltersIn(BaseModel):
     exclude_tags: list[str] = Field(default_factory=list)
     owned_only: bool = False
     book_format: str = Field(default="", max_length=32)
+    challenge_filter: str | int | None = None
     award: str = Field(default="", max_length=200)
     honor_level: str = Field(default="", max_length=32)
     search_mode: str = Field(default="literal", max_length=32)
