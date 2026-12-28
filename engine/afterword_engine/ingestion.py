@@ -7790,26 +7790,25 @@ def _read_field_sources(provenance, field):
     return [source for source in sources if isinstance(source, dict)]
 
 
-def _verified_rating_subjects(read, metadata, providers):
-    """Accept only a current identity and the exact catalog field verified at ingestion."""
+def verified_read_metadata_identity(read, metadata) -> str | None:
+    """Return the identity check still supported by this read and the cached evidence."""
     # A single-book check can already carry a work ID projected from this
     # cache. Compare the fingerprint against the original imported identity.
     original = {key: read.get(key) for key in ("title", "author", "isbn", "openlibrary_work_id")}
     if metadata["identity_hash"] != read_metadata_identity_hash(original):
-        return []
+        return None
     try:
         evidence = json.loads(metadata["identity_evidence"])
-        field = json.loads(metadata["genre_provenance"])
     except (TypeError, ValueError):
-        return []
-    if not isinstance(evidence, dict) or not isinstance(field, dict):
-        return []
+        return None
+    if not isinstance(evidence, dict):
+        return None
     provider, provider_id = metadata["identity_provider"], metadata["identity_provider_id"]
     if (
         provider not in {"openlibrary", "google_books"} or not provider_id
         or evidence.get("provider") != provider or evidence.get("provider_id") != provider_id
     ):
-        return []
+        return None
     work = book_openlibrary_work_id(read)
     verified_work = metadata["verified_work_id"]
     if verified_work and (
@@ -7817,18 +7816,31 @@ def _verified_rating_subjects(read, metadata, providers):
         or book_openlibrary_work_id({"openlibrary_work_id": provider_id}) != verified_work
         or (work and work != verified_work)
     ):
-        return []
+        return None
     if evidence.get("kind") == "verified_work_id":
         if not work or work != verified_work:
-            return []
+            return None
     elif evidence.get("kind") == "isbn_record":
         parts = isbn_parts(read.get("isbn"))
         isbn_digest = hashlib.sha256("|".join(parts).encode()).hexdigest()
         if not any(parts) or evidence.get("isbn_sha256") != isbn_digest:
-            return []
+            return None
     else:
-        return []
+        return None
 
+    return evidence["kind"]
+
+
+def _verified_rating_subjects(read, metadata, providers):
+    """Accept only a current identity and the exact catalog field verified at ingestion."""
+    if not verified_read_metadata_identity(read, metadata):
+        return []
+    try:
+        field = json.loads(metadata["genre_provenance"])
+    except (TypeError, ValueError):
+        return []
+    if not isinstance(field, dict):
+        return []
     sources = field.get("sources", [field])
     if not isinstance(sources, list) or not sources or not all(
         isinstance(source, dict)

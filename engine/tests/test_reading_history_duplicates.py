@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import sqlite3
 from pathlib import Path
 
@@ -93,6 +94,391 @@ def _insert_read(
             (read_id, read_at, rating, review, source),
         )
     return read_id
+
+
+def _seed_verified_merge_metadata(con, read_id, work_id):
+    read = dict(con.execute("SELECT * FROM reads WHERE id=?", (read_id,)).fetchone())
+    genres = '["Science fiction"]'
+    source = {"provider": "openlibrary", "provider_id": work_id}
+    provenance = {"fields": {
+        "genres": {**source, "value_sha256": hashlib.sha256(genres.encode()).hexdigest(),
+                   "sources": [source]},
+        "description": {**source, "kind": "synopsis"},
+        "release_date": {**source, "source_field": "first_publish_year",
+                         "value_sha256": hashlib.sha256(b"2001-01-01").hexdigest()},
+    }}
+    evidence = {**source, "kind": "verified_work_id"}
+    con.execute(
+        "INSERT INTO read_metadata(read_id,verified_work_id,identity_provider,identity_provider_id,"
+        "identity_hash,identity_evidence,metadata_provenance,genres,description,description_kind,ddc,lcc,release_date) "
+        "VALUES(?,?,'openlibrary',?,?,?,?,?,'Synopsis','synopsis','813.6','PS3552','2001-01-01')",
+        (read_id, work_id, work_id, read_metadata_identity_hash(read), json.dumps(evidence),
+         json.dumps(provenance), genres),
+    )
+    for field in ("genres", "description", "release_date"):
+        con.execute(
+            "INSERT INTO metadata_field_provenance(entity_type,entity_id,field,provider,provider_id,"
+            "confidence,source_payload,verified_at) VALUES('read',?,?,'openlibrary',?,1,?,?)",
+            (read_id, field, work_id, json.dumps({"field": field}), "2026-01-01 00:00:00"),
+        )
+
+
+def _verified_subjects(con, read_id):
+    from afterword_engine.ingestion import attach_verified_read_subjects
+
+    read = dict(con.execute("SELECT * FROM reads WHERE id=?", (read_id,)).fetchone())
+    attach_verified_read_subjects(con, [read])
+    return read.get("catalog_subjects", [])
+
+
+def _verified_year(con, read_id):
+    from afterword_engine.publication_year_metadata import attach_publication_years
+
+    read = dict(con.execute("SELECT * FROM reads WHERE id=?", (read_id,)).fetchone())
+    attach_publication_years(con, [read], [])
+    return read['first_publication_year'], read['publication_work_id']
+
+
+@pytest.mark.parametrize("metadata_on", ["keeper", "absorbed"])
+def test_merge_preserves_selected_verified_provenance_and_classification(database, metadata_on):
+    work_id = "/works/OL456W"
+    with transaction() as con:
+        keeper = _insert_read(con, title="One Book", author="A Writer", rating=5, read_at="2025-01-01",
+                              openlibrary_work_id=work_id)
+        absorbed = _insert_read(con, title="One Book: Edition", author="A Writer", rating=4, read_at="2024-01-01",
+                                isbn="9780307474278", openlibrary_work_id=work_id)
+        source = keeper if metadata_on == "keeper" else absorbed
+        _seed_verified_merge_metadata(con, source, work_id)
+        assert _verified_subjects(con, source) == ["Science fiction"]
+        assert _verified_year(con, source) == (2001, work_id)
+        merge_reading_history_entries(con, keeper_id=keeper, absorbed_ids=[absorbed])
+        assert _verified_subjects(con, keeper) == ["Science fiction"]
+        assert _verified_year(con, keeper) == (2001, work_id)
+        meta = con.execute("SELECT ddc,lcc FROM read_metadata WHERE read_id=?", (keeper,)).fetchone()
+        assert tuple(meta) == ("813.6", "PS3552")
+        assert [tuple(row) for row in con.execute(
+            "SELECT field,provider,provider_id,confidence,verified_at FROM metadata_field_provenance "
+            "WHERE entity_type='read' AND entity_id=? ORDER BY field", (keeper,)
+        )] == [(field, 'openlibrary', work_id, 1.0, '2026-01-01 00:00:00')
+               for field in ('description', 'genres', 'release_date')]
+
+
+def test_merge_does_not_transfer_conflicting_or_unselected_provenance(database):
+    with transaction() as con:
+        keeper = _insert_read(con, title="One Book", author="A Writer", rating=5,
+                              openlibrary_work_id="/works/OL1W")
+        chosen = _insert_read(con, title="One Book: Edition", author="A Writer", rating=4,
+                              openlibrary_work_id="/works/OL2W")
+        other = _insert_read(con, title="One Book: Other", author="A Writer", rating=3,
+                             openlibrary_work_id="/works/OL3W")
+        _seed_verified_merge_metadata(con, chosen, "/works/OL2W")
+        _seed_verified_merge_metadata(con, other, "/works/OL3W")
+        merge_reading_history_entries(con, keeper_id=keeper, absorbed_ids=[chosen, other])
+        assert not con.execute("SELECT 1 FROM metadata_field_provenance WHERE entity_type='read' "
+                               "AND entity_id=?", (keeper,)).fetchone()
+        meta = con.execute("SELECT ddc,lcc FROM read_metadata WHERE read_id=?", (keeper,)).fetchone()
+        assert not meta or tuple(meta) == (None, None)
+
+
+def test_merge_does_not_transfer_provenance_on_identity_override(database):
+    with transaction() as con:
+        work_id = "/works/OL456W"
+        keeper = _insert_read(con, title="One Book", author="A Writer", rating=5,
+                              openlibrary_work_id=work_id)
+        absorbed = _insert_read(con, title="One Book: Edition", author="A Writer", rating=4,
+                                openlibrary_work_id=work_id)
+        _seed_verified_merge_metadata(con, keeper, work_id)
+        merge_reading_history_entries(con, keeper_id=keeper, absorbed_ids=[absorbed],
+                                      overrides={"title": "Different Book"})
+        assert not con.execute("SELECT 1 FROM read_metadata WHERE read_id=?", (keeper,)).fetchone()
+        assert not con.execute("SELECT 1 FROM metadata_field_provenance WHERE entity_type='read' "
+                               "AND entity_id=?", (keeper,)).fetchone()
+
+
+@pytest.mark.parametrize("mutation", [
+    "UPDATE read_metadata SET identity_hash='stale' WHERE read_id=?",
+    "UPDATE read_metadata SET identity_provider_id='/works/OL999W' WHERE read_id=?",
+    "UPDATE read_metadata SET identity_evidence='{}' WHERE read_id=?",
+    "UPDATE read_metadata SET verified_work_id='https://openlibrary.org/works/OL456W' WHERE read_id=?",
+])
+def test_merge_does_not_transfer_unverified_metadata_evidence(database, mutation):
+    work_id = "/works/OL456W"
+    with transaction() as con:
+        keeper = _insert_read(con, title="One Book", author="A Writer", rating=5, read_at="2024-01-01",
+                              openlibrary_work_id=work_id)
+        absorbed = _insert_read(con, title="One Book: Edition", author="A Writer", rating=4, read_at="2024-01-01",
+                                openlibrary_work_id=work_id)
+        _seed_verified_merge_metadata(con, absorbed, work_id)
+        con.execute(mutation, (absorbed,))
+        merge_reading_history_entries(con, keeper_id=keeper, absorbed_ids=[absorbed])
+        assert not con.execute("SELECT 1 FROM metadata_field_provenance WHERE entity_type='read' "
+                               "AND entity_id=?", (keeper,)).fetchone()
+        meta = con.execute("SELECT ddc,lcc FROM read_metadata WHERE read_id=?", (keeper,)).fetchone()
+        assert not meta or tuple(meta) == (None, None)
+        if "identity_hash=" in mutation:
+            assert _verified_year(con, keeper) == (None, None)
+
+
+@pytest.mark.parametrize("primary,mixed", [
+    ("openlibrary", False), ("google_books", False),
+    ("openlibrary", True), ("google_books", True),
+])
+def test_merge_preserves_isbn_subjects_without_a_projected_work_key(database, primary, mixed):
+    from afterword_engine.isbn import isbn_parts
+
+    work_id, isbn = "/works/OL456W", "9780307474278"
+    ids = {"openlibrary": work_id, "google_books": "verified-volume"}
+    with transaction() as con:
+        keeper = _insert_read(con, title="One Book", author="A Writer", rating=5, isbn=isbn)
+        absorbed = _insert_read(con, title="One Book: Edition", author="A Writer", rating=4, isbn=isbn)
+        _seed_verified_merge_metadata(con, absorbed, work_id)
+        providers = list(ids) if mixed else [primary]
+        evidence = {
+            "provider": primary, "provider_id": ids[primary], "kind": "isbn_record",
+            "isbn_sha256": hashlib.sha256("|".join(isbn_parts(isbn)).encode()).hexdigest(),
+        }
+        field = {
+            "sources": [{"provider": p, "provider_id": ids[p]} for p in providers],
+            "value_sha256": hashlib.sha256(b'["Science fiction"]').hexdigest(),
+        }
+        con.execute(
+            "UPDATE read_metadata SET verified_work_id=?,identity_provider=?,identity_provider_id=?,"
+            "identity_evidence=?,metadata_provenance=? WHERE read_id=?",
+            (work_id if primary == "openlibrary" else "", primary, ids[primary],
+             json.dumps(evidence), json.dumps({"fields": {"genres": field}}), absorbed),
+        )
+        con.execute("DELETE FROM metadata_field_provenance WHERE entity_type='read' AND entity_id=?", (absorbed,))
+        con.executemany(
+            "INSERT INTO metadata_field_provenance(entity_type,entity_id,field,provider,provider_id,confidence) "
+            "VALUES('read',?,'genres',?,?,1)",
+            [(absorbed, p, ids[p]) for p in providers],
+        )
+        assert _verified_subjects(con, absorbed) == ["Science fiction"]
+        merge_reading_history_entries(con, keeper_id=keeper, absorbed_ids=[absorbed])
+        assert _verified_subjects(con, keeper) == ["Science fiction"]
+        assert {r[0] for r in con.execute(
+            "SELECT provider FROM metadata_field_provenance WHERE entity_type='read' AND entity_id=?", (keeper,)
+        )} == set(providers)
+
+
+@pytest.mark.parametrize("source", ["keeper", "absorbed"])
+def test_merge_preserves_current_classification_without_description_evidence(database, source):
+    isbn = "9780307474278"
+    with transaction() as con:
+        keeper = _insert_read(con, title="One Book", author="A Writer", rating=5,
+                              isbn=None if source == "keeper" else isbn)
+        absorbed = _insert_read(con, title="One Book: Edition", author="A Writer", rating=4, isbn=isbn)
+        source_id = keeper if source == "keeper" else absorbed
+        row = dict(con.execute("SELECT * FROM reads WHERE id=?", (source_id,)).fetchone())
+        # Classification-only writes from the work identity job have no field evidence.
+        con.execute(
+            "INSERT INTO read_metadata(read_id,verified_work_id,identity_provider,identity_provider_id,"
+            "identity_hash,ddc,lcc) VALUES(?,'','','',?,'813.6','PS3552')",
+            (source_id, read_metadata_identity_hash(row)),
+        )
+        merge_reading_history_entries(con, keeper_id=keeper, absorbed_ids=[absorbed])
+        meta = con.execute("SELECT ddc,lcc FROM read_metadata WHERE read_id=?", (keeper,)).fetchone()
+        assert tuple(meta) == ("813.6", "PS3552")
+
+
+def test_merge_combines_keeper_classification_and_verified_work_subjects(database):
+    work_id = "/works/OL456W"
+    with transaction() as con:
+        keeper = _insert_read(con, title="One Book", author="A Writer", rating=5,
+                              isbn="9780061120084", openlibrary_work_id=work_id)
+        absorbed = _insert_read(con, title="One Book: Edition", author="A Writer", rating=4,
+                                isbn="9780307474278", openlibrary_work_id=work_id)
+        row = dict(con.execute("SELECT * FROM reads WHERE id=?", (keeper,)).fetchone())
+        con.execute(
+            "INSERT INTO read_metadata(read_id,verified_work_id,identity_provider,identity_provider_id,"
+            "identity_hash,ddc,lcc) VALUES(?,?,'openlibrary',?,?,'823.9','PR6001')",
+            (keeper, work_id, work_id, read_metadata_identity_hash(row)),
+        )
+        _seed_verified_merge_metadata(con, absorbed, work_id)
+        merge_reading_history_entries(con, keeper_id=keeper, absorbed_ids=[absorbed])
+        assert _verified_subjects(con, keeper) == ["Science fiction"]
+        meta = con.execute("SELECT ddc,lcc FROM read_metadata WHERE read_id=?", (keeper,)).fetchone()
+        assert tuple(meta) == ("823.9", "PR6001")
+
+
+@pytest.mark.parametrize("keeper_isbn", [None, "9780061120084"])
+def test_merge_does_not_reverify_unlinked_isbn_only_metadata(database, keeper_isbn):
+    from afterword_engine.isbn import isbn_parts
+
+    isbn, work_id = "9780307474278", "/works/OL456W"
+    with transaction() as con:
+        keeper = _insert_read(con, title="One Book", author="A Writer", rating=5, isbn=keeper_isbn,
+                              read_at="2025-01-01")
+        absorbed = _insert_read(con, title="One Book: Edition", author="A Writer", rating=4, isbn=isbn,
+                                read_at="2024-01-01")
+        _seed_verified_merge_metadata(con, absorbed, work_id)
+        evidence = {
+            "provider": "openlibrary", "provider_id": work_id, "kind": "isbn_record",
+            "isbn_sha256": hashlib.sha256("|".join(isbn_parts(isbn)).encode()).hexdigest(),
+        }
+        con.execute("UPDATE read_metadata SET identity_evidence=? WHERE read_id=?",
+                    (json.dumps(evidence), absorbed))
+        assert _verified_year(con, absorbed) == (2001, work_id)
+        merge_reading_history_entries(con, keeper_id=keeper, absorbed_ids=[absorbed])
+        assert _verified_subjects(con, keeper) == []
+        assert _verified_year(con, keeper) == (None, None)
+        assert not con.execute("SELECT 1 FROM read_metadata WHERE read_id=?", (keeper,)).fetchone()
+
+
+@pytest.mark.parametrize("with_own_metadata", [True, False])
+def test_classification_can_come_from_a_separate_linked_edition_row(database, with_own_metadata):
+    isbn, work_id = "9780307474278", "/works/OL456W"
+    with transaction() as con:
+        keeper = _insert_read(con, title="One Book", author="A Writer", rating=5, isbn=isbn,
+                              openlibrary_work_id=work_id)
+        metadata = keeper if with_own_metadata else _insert_read(
+            con, title="One Book: Edition", author="A Writer", rating=4, isbn=isbn,
+            openlibrary_work_id=work_id,
+        )
+        _seed_verified_merge_metadata(con, metadata, work_id)
+        con.execute("UPDATE read_metadata SET ddc=NULL WHERE read_id=?", (metadata,))
+        codes = _insert_read(con, title="One Book: Reprint", author="A Writer", rating=4, isbn=isbn)
+        read = dict(con.execute("SELECT * FROM reads WHERE id=?", (codes,)).fetchone())
+        con.execute("INSERT INTO read_metadata(read_id,verified_work_id,identity_hash,ddc,lcc) "
+                    "VALUES(?,'',?,'823.9','PR6001')", (codes, read_metadata_identity_hash(read)))
+        absorbed = [codes] if with_own_metadata else [metadata, codes]
+        merge_reading_history_entries(con, keeper_id=keeper, absorbed_ids=absorbed)
+        meta = con.execute("SELECT ddc,lcc FROM read_metadata WHERE read_id=?", (keeper,)).fetchone()
+        assert tuple(meta) == ("823.9", "PS3552")
+        assert _verified_subjects(con, keeper) == ["Science fiction"]
+
+
+@pytest.mark.parametrize("swap", [True, False])
+def test_equivalent_isbns_preserve_codes_without_rewriting_an_isbn_lookup(swap, database):
+    from afterword_engine.isbn import isbn_parts
+
+    short, long = "0307474275", "9780307474278"
+    keeper_isbn, source_isbn = (short, long) if swap else (long, short)
+    work_id = "/works/OL456W"
+    with transaction() as con:
+        keeper = _insert_read(con, title="One Book", author="A Writer", rating=5, isbn=keeper_isbn)
+        absorbed = _insert_read(con, title="One Book: Edition", author="A Writer", rating=4, isbn=source_isbn)
+        _seed_verified_merge_metadata(con, absorbed, work_id)
+        evidence = {
+            "provider": "openlibrary", "provider_id": work_id, "kind": "isbn_record",
+            "isbn_sha256": hashlib.sha256("|".join(isbn_parts(source_isbn)).encode()).hexdigest(),
+        }
+        con.execute("UPDATE read_metadata SET identity_evidence=? WHERE read_id=?",
+                    (json.dumps(evidence), absorbed))
+        assert _verified_subjects(con, absorbed) == ["Science fiction"]
+        merge_reading_history_entries(con, keeper_id=keeper, absorbed_ids=[absorbed])
+        row = dict(con.execute("SELECT * FROM reads WHERE id=?", (keeper,)).fetchone())
+        meta = con.execute("SELECT * FROM read_metadata WHERE read_id=?", (keeper,)).fetchone()
+        assert meta is not None and meta["identity_hash"] == read_metadata_identity_hash(row)
+        assert (meta["ddc"], meta["lcc"]) == ("813.6", "PS3552")
+        assert (meta["verified_work_id"], meta["identity_evidence"]) == ("", "{}")
+        assert _verified_subjects(con, keeper) == []
+
+
+def test_stale_metadata_cannot_become_current_by_matching_our_destination(database):
+    work_id = "/works/OL456W"
+    with transaction() as con:
+        keeper = _insert_read(con, title="One Book", author="A Writer", rating=5,
+                              openlibrary_work_id=work_id, read_at="2025-01-01")
+        absorbed = _insert_read(con, title="One Book: Edition", author="A Writer", rating=4,
+                                openlibrary_work_id=work_id, read_at="2024-01-01")
+        _seed_verified_merge_metadata(con, absorbed, work_id)
+        row = dict(con.execute("SELECT * FROM reads WHERE id=?", (keeper,)).fetchone())
+        con.execute("UPDATE read_metadata SET identity_hash=? WHERE read_id=?",
+                    (read_metadata_identity_hash(row), absorbed))
+        merge_reading_history_entries(con, keeper_id=keeper, absorbed_ids=[absorbed])
+        assert _verified_year(con, keeper) == (None, None)
+        assert _verified_subjects(con, keeper) == []
+        assert not con.execute("SELECT 1 FROM read_metadata WHERE read_id=?", (keeper,)).fetchone()
+
+
+def test_merge_preserves_existing_conflicting_ledger_row(database):
+    work_id = "/works/OL456W"
+    with transaction() as con:
+        keeper = _insert_read(con, title="One Book", author="A Writer", rating=5,
+                              openlibrary_work_id=work_id)
+        absorbed = _insert_read(con, title="One Book: Edition", author="A Writer", rating=4,
+                                openlibrary_work_id=work_id)
+        _seed_verified_merge_metadata(con, absorbed, work_id)
+        con.execute("INSERT INTO metadata_field_provenance(entity_type,entity_id,field,provider,"
+                    "provider_id,confidence,source_payload) VALUES('read',?,'genres','openlibrary',?,0.5,?)",
+                    (keeper, work_id, '{"existing":true}'))
+        merge_reading_history_entries(con, keeper_id=keeper, absorbed_ids=[absorbed])
+        row = con.execute("SELECT confidence,source_payload FROM metadata_field_provenance "
+                          "WHERE entity_type='read' AND entity_id=? AND field='genres'", (keeper,)).fetchone()
+        assert tuple(row) == (0.5, '{"existing":true}')
+        assert _verified_subjects(con, keeper) == []
+
+
+def test_merge_rolls_back_metadata_evidence_with_the_transaction(database):
+    work_id = "/works/OL456W"
+    with transaction() as con:
+        keeper = _insert_read(con, title="One Book", author="A Writer", rating=5,
+                              openlibrary_work_id=work_id)
+        absorbed = _insert_read(con, title="One Book: Edition", author="A Writer", rating=4,
+                                openlibrary_work_id=work_id)
+        _seed_verified_merge_metadata(con, absorbed, work_id)
+    with pytest.raises(RuntimeError, match="rollback"):
+        with transaction() as con:
+            merge_reading_history_entries(con, keeper_id=keeper, absorbed_ids=[absorbed])
+            raise RuntimeError("rollback")
+    with connect() as con:
+        assert _verified_subjects(con, absorbed) == ["Science fiction"]
+        assert not con.execute("SELECT 1 FROM read_metadata WHERE read_id=?", (keeper,)).fetchone()
+
+
+@pytest.mark.parametrize("shared_isbn", [False, True])
+def test_merge_requires_strong_link_before_transfer_to_keeper_without_work_id(database, shared_isbn):
+    work_id = "/works/OL456W"
+    with transaction() as con:
+        keeper = _insert_read(con, title="One Book", author="A Writer", rating=5,
+                              isbn="9780307474278" if shared_isbn else None)
+        absorbed = _insert_read(con, title="One Book: Edition", author="A Writer", rating=4,
+                                isbn="9780307474278", openlibrary_work_id=work_id)
+        _seed_verified_merge_metadata(con, absorbed, work_id)
+        merge_reading_history_entries(con, keeper_id=keeper, absorbed_ids=[absorbed])
+        assert _verified_subjects(con, keeper) == (["Science fiction"] if shared_isbn else [])
+        meta = con.execute("SELECT ddc,lcc FROM read_metadata WHERE read_id=?", (keeper,)).fetchone()
+        if shared_isbn:
+            assert tuple(meta) == ("813.6", "PS3552")
+        else:
+            assert meta is None
+
+
+def test_merge_transfers_only_the_selected_metadata_sources(database):
+    work_id = "/works/OL456W"
+    with transaction() as con:
+        keeper = _insert_read(con, title="One Book", author="A Writer", rating=5,
+                              openlibrary_work_id=work_id)
+        absorbed = _insert_read(con, title="One Book: Edition", author="A Writer", rating=4,
+                                isbn="9780307474278", openlibrary_work_id=work_id)
+        _seed_verified_merge_metadata(con, keeper, work_id)
+        _seed_verified_merge_metadata(con, absorbed, work_id)
+        con.execute("UPDATE metadata_field_provenance SET source_payload='other source' "
+                    "WHERE entity_type='read' AND entity_id=?", (absorbed,))
+        con.execute("INSERT INTO metadata_field_provenance(entity_type,entity_id,field,provider,provider_id,"
+                    "confidence,source_payload) VALUES('read',?,'cover_url','openlibrary',?,1,'stray')",
+                    (keeper, work_id))
+        merge_reading_history_entries(con, keeper_id=keeper, absorbed_ids=[absorbed])
+        ledger = [tuple(row) for row in con.execute(
+            "SELECT field,source_payload FROM metadata_field_provenance "
+            "WHERE entity_type='read' AND entity_id=? ORDER BY field", (keeper,))]
+        assert ledger == [('description', '{"field": "description"}'), ('genres', '{"field": "genres"}'),
+                          ('release_date', '{"field": "release_date"}')]
+
+
+def test_merge_does_not_move_classification_from_a_different_edition(database):
+    work_id = "/works/OL456W"
+    with transaction() as con:
+        keeper = _insert_read(con, title="One Book", author="A Writer", rating=5,
+                              isbn="9780061120084", openlibrary_work_id=work_id)
+        absorbed = _insert_read(con, title="One Book: Edition", author="A Writer", rating=4,
+                                isbn="9780307474278", openlibrary_work_id=work_id)
+        _seed_verified_merge_metadata(con, absorbed, work_id)
+        merge_reading_history_entries(con, keeper_id=keeper, absorbed_ids=[absorbed])
+        assert _verified_subjects(con, keeper) == ["Science fiction"]
+        meta = con.execute("SELECT ddc,lcc FROM read_metadata WHERE read_id=?", (keeper,)).fetchone()
+        assert tuple(meta) == (None, None)
 
 
 def test_duplicate_scan_empty_when_no_duplicates(database):
@@ -406,8 +792,9 @@ def test_atomic_merge_preserves_all_eight_child_tables_and_updates_export(databa
         )
 
         # 8. read_metadata (absent on keeper, present on absorbed)
+        # The cache belongs to the absorbed edition before the merge.
         id_hash = read_metadata_identity_hash(
-            {"title": "The Name of the Wind", "author": "Patrick Rothfuss", "isbn": None}
+            dict(con.execute("SELECT * FROM reads WHERE id=?", (absorbed_id,)).fetchone())
         )
         con.execute(
             "INSERT INTO read_metadata(read_id, verified_work_id, identity_provider, "
