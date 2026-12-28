@@ -40,6 +40,32 @@ one hour and four hours. Each attempt reserves its own budget. After
 the third retry, ordinary triggers wait at least four hours after the
 last failure. The provider SDK's own retries are disabled.
 
+### Changes while scoring
+
+A job plans up to 20 batches of 100 books. Before each request Bookward
+checks the planned books, ratings and decisions together in a fresh
+database snapshot. It drops books that are no longer eligible or whose
+title or author changed. It uses revised ratings, omits deleted or excluded
+reads, and stops if fewer than 20 of the original rated reads remain.
+An undone or superseded decision drops out. Decision history is used only
+when at least ten saves and ten rejections remain.
+
+New examples wait for a later job. A new save alone won't evict an older
+example from the current job's 1,000-decision limit or force a new prompt
+cache write. Editing or removing an example can change the cached prefix
+and increase the cost of the next request. If a reset takes away the job
+while Bookward is reserving budget, it releases the unsent reservation.
+
+Edits after the snapshot can still race that request. A reply already
+in flight can be billed and saved if the job and book identity are still
+valid. Individual history edits do not force another paid assessment of
+every book. A saved prediction becomes eligible for a history refresh
+when the total changes by at least 50 since that prediction, counting
+each rated read once and each included decision twice. Replacing an
+example without changing that total can leave a prediction cached.
+
+### Spending and saved predictions
+
 For either prompt the engine reserves the full output ceiling and estimates
 input conservatively from UTF-8 bytes, including the schema, extra framing
 space and a cache miss. A large history can therefore pause a run near the

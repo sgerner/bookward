@@ -288,13 +288,16 @@ def build_taste_profile(
     )
 
 
-def attach_verified_history_topics(history: list[dict[str, Any]]) -> None:
+def attach_verified_history_topics(history: list[dict[str, Any]], *, connection=None) -> None:
     """Attach only the existing verified subject feature, for local fitting."""
     from .database import connect
     from .ingestion import attach_verified_read_subjects
 
-    with connect() as con:
-        attach_verified_read_subjects(con, history)
+    if connection is not None:
+        attach_verified_read_subjects(connection, history)
+    else:
+        with connect() as con:
+            attach_verified_read_subjects(con, history)
 
 
 def render_profile(profile: ReaderTasteProfile) -> str:
