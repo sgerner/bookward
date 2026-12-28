@@ -11,6 +11,8 @@ from pydantic_settings import (
     SettingsConfigDict,
 )
 
+from .exploration import DEFAULT_STABLE_TOP_K
+
 FERNET_KEY_VALIDATION_MESSAGE = (
     "AFTERWORD_SECRET_KEY must be a valid URL-safe base64-encoded 32-byte Fernet key. "
     "Generate one with: openssl rand -base64 32 | tr '+/' '-_'"
@@ -123,7 +125,7 @@ class Settings(BaseSettings):
     exploration_enabled: bool = False
     community_ratings_enabled: bool = True
     exploration_epsilon: float = 0.0
-    exploration_stable_top_k: int = 4
+    exploration_stable_top_k: int = DEFAULT_STABLE_TOP_K
     impression_fatigue_enabled: bool = True
     impression_fatigue_window_days: int = 21
     impression_fatigue_grace_days: int = 3

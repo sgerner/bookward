@@ -4201,8 +4201,10 @@ def test_replay_decision_evidence_legacy_v3_and_v4_explanation_and_post_clamp_pa
     [
         (1.0, 2, 4, 1),
         (0.0, 2, 4, 1),
+        (1.0, 0, 4, 1),
+        (1.0, 4, 4, 1),
     ],
-    ids=["epsilon-1-paginated", "epsilon-0-paginated"],
+    ids=["epsilon-1-paginated", "epsilon-0-paginated", "no-stable-prefix", "legacy-prefix"],
 )
 def test_tail_exploration_replay_reproduces_order_propensities_and_pagination(
     database, monkeypatch, epsilon, stable_top_k, limit, offset
@@ -4243,6 +4245,10 @@ def test_tail_exploration_replay_reproduces_order_propensities_and_pagination(
     assert request_context["exploration_enabled"] is True
     assert request_context["exploration_epsilon"] == epsilon
     assert request_context["exploration_stable_top_k"] == stable_top_k
+    if stable_top_k == 4:
+        # Standalone archives without an explicit prefix used four.
+        del request_context["exploration_stable_top_k"]
+    monkeypatch.setattr(settings, "exploration_stable_top_k", 8)
     assert isinstance(request_context.get("exploration_seed"), str)
     assert request_context["exploration_seed"]
     assert isinstance(request_context.get("exploration_scope"), str)
