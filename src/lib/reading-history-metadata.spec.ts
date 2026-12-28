@@ -122,6 +122,19 @@ describe("reading-history-metadata", () => {
     expect(matchesReadingHistorySearch(translatedAudiobook, "Moira Quirk")).toBe(
       false,
     );
+
+    const reviewedRead = {
+      title: "Piranesi",
+      author: "Susanna Clarke",
+      isbn: null,
+      review: "Captures quiet solitude inside the endless House of statues.",
+      source: "manual_history",
+    };
+    expect(matchesReadingHistorySearch(reviewedRead, "solitude")).toBe(true);
+    expect(matchesReadingHistorySearch(reviewedRead, "ENDLESS HOUSE")).toBe(true);
+    expect(matchesReadingHistorySearch(reviewedRead, "nonexistent phrase")).toBe(
+      false,
+    );
   });
 
   it("identifies ISBN-like search queries without false positives on numeric titles", () => {
