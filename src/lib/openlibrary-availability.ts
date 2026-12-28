@@ -3,7 +3,6 @@ import { canonicalIsbn } from "./reading-history-metadata.js";
 export type OpenLibraryAvailabilityStatus =
   | "free_to_read"
   | "borrowable"
-  | "preview"
   | "unavailable";
 
 export type OpenLibraryAvailabilityItem = {
@@ -20,7 +19,7 @@ export type OpenLibraryAvailabilityResponse = {
 };
 
 export type OpenLibraryAvailabilityBadge = {
-  status: "free_to_read" | "borrowable" | "preview";
+  status: "free_to_read" | "borrowable";
   label: string;
   href: string;
 };
@@ -103,11 +102,7 @@ export function getOpenLibraryAvailabilityBadge(
   item: OpenLibraryAvailabilityItem | null | undefined,
 ): OpenLibraryAvailabilityBadge | null {
   if (!item) return null;
-  if (
-    item.status !== "free_to_read" &&
-    item.status !== "borrowable" &&
-    item.status !== "preview"
-  ) {
+  if (item.status !== "free_to_read" && item.status !== "borrowable") {
     return null;
   }
   if (!isSafeOpenLibraryItemUrl(item.item_url)) {
@@ -116,9 +111,7 @@ export function getOpenLibraryAvailabilityBadge(
   const label =
     item.status === "free_to_read"
       ? "Free to read"
-      : item.status === "borrowable"
-        ? "Borrow on Open Library"
-        : "Read preview";
+      : "Borrow on Open Library";
   return {
     status: item.status,
     label,

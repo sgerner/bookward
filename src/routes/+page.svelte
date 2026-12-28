@@ -20339,13 +20339,10 @@
                         target="_blank"
                         rel="noreferrer"
                         data-openlibrary-availability-detail-link={detailsOpenLibraryBadge.status}
-                        data-book-details-preview-link={detailsOpenLibraryBadge.status === "preview" ? "openlibrary" : undefined}
                         class={`btn btn-sm btn-reflow min-h-10 no-underline ${
                           detailsOpenLibraryBadge.status === "free_to_read"
                             ? "preset-tonal-success"
-                            : detailsOpenLibraryBadge.status === "borrowable"
-                              ? "preset-tonal-secondary"
-                              : "preset-tonal-surface"
+                            : "preset-tonal-secondary"
                         }`}
                         aria-label={`${detailsOpenLibraryBadge.label}: ${book.title}`}
                       ><BookOpen size={15} aria-hidden="true" /> {detailsOpenLibraryBadge.label} <ExternalLink size={13} aria-hidden="true" /></a>

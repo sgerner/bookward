@@ -123,9 +123,9 @@ describe("+page.svelte Opening line and Read preview in Book Details in Chromium
                     items: {
                       [isbn]: {
                         isbn,
-                        status: "preview",
-                        label: "Read preview",
-                        item_url: "https://archive.org/details/mobydick-preview",
+                        status: "borrowable",
+                        label: "Borrow on Open Library",
+                        item_url: "https://archive.org/details/mobydick-borrow",
                       },
                     },
                     truncated: false,
@@ -289,9 +289,9 @@ describe("+page.svelte Opening line and Read preview in Book Details in Chromium
         await close();
 
         await open(302);
-        await until(() => document.querySelector('[data-book-details-preview-link="openlibrary"]'));
+        await until(() => document.querySelector('[data-openlibrary-availability-detail-link]'));
         const duplicateHasOpeningLine = Boolean(document.querySelector('[data-book-details-opening-line]'));
-        const olPreviewEl = document.querySelector('[data-book-details-preview-link="openlibrary"]');
+        const olPreviewEl = document.querySelector('[data-openlibrary-availability-detail-link]');
         const duplicatePreviewHref = olPreviewEl ? olPreviewEl.getAttribute('href') : null;
         const duplicatePreviewStatus = olPreviewEl ? olPreviewEl.getAttribute('data-openlibrary-availability-detail-link') : null;
         await close();
@@ -324,8 +324,8 @@ describe("+page.svelte Opening line and Read preview in Book Details in Chromium
     expect(result.piranesiPreviewLabel).toBe("Read preview: Piranesi");
 
     expect(result.duplicateHasOpeningLine).toBe(false);
-    expect(result.duplicatePreviewHref).toBe("https://archive.org/details/mobydick-preview");
-    expect(result.duplicatePreviewStatus).toBe("preview");
+    expect(result.duplicatePreviewHref).toBe("https://archive.org/details/mobydick-borrow");
+    expect(result.duplicatePreviewStatus).toBe("borrowable");
 
     expect(result.emptyHasOpeningLine).toBe(false);
     expect(result.emptyHasPreviewLink).toBe(false);

@@ -111,6 +111,15 @@ def validate_google_books_preview_url(value: object) -> str:
     return _validate_allowed_preview_url(value, ALLOWED_GOOGLE_BOOKS_PREVIEW_HOSTS)
 
 
+def google_books_preview_url(item: dict) -> str:
+    """Return a volume's preview link only when Google says pages can be viewed."""
+
+    access = item.get("accessInfo")
+    if not isinstance(access, dict) or access.get("viewability") not in ("PARTIAL", "ALL_PAGES"):
+        return ""
+    return validate_google_books_preview_url((item.get("volumeInfo") or {}).get("previewLink"))
+
+
 def validate_preview_url(value: object) -> str:
     """Validate a stored or rendered preview URL against the strict HTTPS allowlist."""
 
@@ -1174,7 +1183,7 @@ async def _lookup_google_books_record(
         provider_id = str(item.get("id") or "")
         info_languages = sorted(catalog_language_codes(info.get("language")))
         page_count = parse_page_count(info.get("pageCount"))
-        preview_url = validate_google_books_preview_url(info.get("previewLink"))
+        preview_url = google_books_preview_url(item)
         raw_payload: dict[str, object] = {
             "id": provider_id,
             "title": _clean_metadata_text(info.get("title"), 500),
@@ -2553,7 +2562,7 @@ async def _search_google_books_matches(
             "title": catalog_title,
             "author": catalog_author,
             "description": _clean_metadata_text(info.get("description")),
-            "preview_url": validate_google_books_preview_url(info.get("previewLink")),
+            "preview_url": google_books_preview_url(item),
             "cover_url": _google_cover_url(info.get("imageLinks")),
             "genres": _catalog_genres(info.get("categories"), limit=METADATA_GENRE_LIMIT),
             "release_date": release_date or None,
