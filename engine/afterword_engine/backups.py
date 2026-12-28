@@ -26,6 +26,7 @@ from cryptography.fernet import Fernet, InvalidToken
 
 from . import scoring_archive
 from .config import settings
+from .librarr_deliveries import FAILED_ATTEMPT_STATUS_SQL
 from .database import (
     MIGRATIONS,
     RESTORE_EPOCH_KEY,
@@ -4241,6 +4242,31 @@ def _stage_restored_database(
                         f"UPDATE notification_deliveries SET {', '.join(delivery_assignments)} "
                         "WHERE status='pending'",
                         delivery_params,
+                    )
+            if "librarr_imports" in tables:
+                librarr_columns = {
+                    item[1]
+                    for item in con.execute("PRAGMA table_info(librarr_imports)")
+                }
+                if "status" in librarr_columns:
+                    status_expr = (
+                        FAILED_ATTEMPT_STATUS_SQL
+                        if "delivery_status" in librarr_columns
+                        else "'failed'"
+                    )
+                    librarr_assignments = [f"status={status_expr}"]
+                    librarr_params: list[object] = []
+                    if "error" in librarr_columns:
+                        librarr_assignments.append(
+                            "error=COALESCE(NULLIF(error, ''), ?)"
+                        )
+                        librarr_params.append("Interrupted before backup restore")
+                    if "updated_at" in librarr_columns:
+                        librarr_assignments.append("updated_at=CURRENT_TIMESTAMP")
+                    con.execute(
+                        f"UPDATE librarr_imports SET {', '.join(librarr_assignments)} "
+                        "WHERE status='pending'",
+                        librarr_params,
                     )
             con.execute(
                 "CREATE TABLE IF NOT EXISTS settings ("
