@@ -68,6 +68,13 @@ history:
    intervals must not overlap. This lets consistent behavior generalize to
    related books without requiring repeated catalog labels.
 
+For both the candidate and its neighbors, Bookward checks the model and
+the exact input used for the cached vector. If a description changes, the
+old vector no longer supplies a similarity match. The other books keep
+their usable vectors. Author and subject evidence can still apply while
+the next scoring pass updates the cache. This step makes no call to the
+embedding provider.
+
 Both tests use the same saved/read-positive versus rejected/poorly-rated
 outcomes. They produce additive movement on the existing 0–100 score: author
 effects are capped at four points, each subject at two, semantic movement at

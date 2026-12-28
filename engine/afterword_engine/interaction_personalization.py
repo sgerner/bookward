@@ -40,7 +40,7 @@ from .identity import (
     book_row_slate_author_keys_readonly,
 )
 from .ranking import _single_thread_blas, insert_ranked_explanation
-from .scoring import document
+from .scoring import _cached_vector_values, document
 from .subjects import (
     preference_subjects,
     subject_feature_key as _feature_key,
@@ -301,15 +301,34 @@ class _CachedCandidateVectorMap(dict[int, np.ndarray]):
 
 
 def load_cached_candidate_vectors(items, connection=None) -> dict[int, np.ndarray]:
-    """Load valid current-model vectors, retaining same-model fallbacks when text hashes lag."""
+    """Use vectors only for the exact candidate document supplied to this run.
 
-    item_by_id = {int(item["id"]): item for item in items if item.get("id") is not None}
-    item_by_id = {
-        item_id: item
-        for item_id, item in item_by_id.items()
-        if item.get("candidate_id") is None or int(item["candidate_id"]) == item_id
+    The same book can occur in both the pool and the reader's feedback.
+    They share one vector and provenance key, so both views must agree.
+    """
+    fields = ("title", "author", "description", "genres")
+    inputs: dict[int, dict[str, Any]] = {}
+    unavailable: set[int] = set()
+    for item in items:
+        if item.get("id") is None:
+            continue
+        item_id = int(item["id"])
+        if item.get("candidate_id") is not None and int(item["candidate_id"]) != item_id:
+            continue
+        if any(field not in item for field in fields):
+            unavailable.add(item_id)
+            continue
+        # A rating on an event must not select the read-document format.
+        projection = {field: item[field] for field in fields}
+        previous = inputs.setdefault(item_id, projection)
+        if previous != projection and document(previous) != document(projection):
+            unavailable.add(item_id)
+    hashes = {
+        item_id: content_hash(document(projection))
+        for item_id, projection in inputs.items()
+        if item_id not in unavailable
     }
-    if not item_by_id:
+    if not hashes:
         return _CachedCandidateVectorMap()
     if connection is not None:
         configured = {
@@ -325,7 +344,6 @@ def load_cached_candidate_vectors(items, connection=None) -> dict[int, np.ndarra
                 "SELECT key,value FROM settings WHERE key IN ('embedding_backend','embedding_model')"
             )
         }
-    hashes = {item_id: content_hash(document(item)) for item_id, item in item_by_id.items()}
     backend, model = resolve_embedding_target(
         configured.get("embedding_backend", settings.embedding_backend),
         configured.get("embedding_model", settings.embedding_model),
@@ -336,12 +354,11 @@ def load_cached_candidate_vectors(items, connection=None) -> dict[int, np.ndarra
             embedding_model=model,
             document_hashes=hashes,
             embedding_rows={},
-            queried_ids=frozenset(item_by_id),
+            queried_ids=frozenset(hashes),
         )
     embedding_rows: dict[int, tuple[str, int]] = {}
     fresh: dict[int, np.ndarray] = {}
-    fallback: dict[int, np.ndarray] = {}
-    item_ids = list(item_by_id)
+    item_ids = list(hashes)
     has_dimensions_column = True
     for start in range(0, len(item_ids), 500):
         batch = item_ids[start : start + 500]
@@ -386,80 +403,30 @@ def load_cached_candidate_vectors(items, connection=None) -> dict[int, np.ndarra
             )
         for item in cached:
             item_id = int(item["entity_id"])
-            raw_vector = item["vector"]
-            if has_dimensions_column:
-                stored_dims = int(item["dimensions"] or 0)
-            else:
-                stored_dims = (
-                    len(raw_vector) // 4
-                    if isinstance(raw_vector, (bytes, bytearray, memoryview))
-                    else 0
-                )
-            stored_hash = str(item["content_hash"] or "").strip()
-            embedding_rows[item_id] = (str(item["content_hash"] or ""), stored_dims)
-            if not stored_hash:
+            stored_hash = item["content_hash"]
+            if stored_hash != hashes.get(item_id):
                 continue
-            raw = bytes(raw_vector or b"")
-            if not raw or len(raw) % np.dtype(np.float32).itemsize:
+            raw = item["vector"]
+            if not isinstance(raw, (bytes, bytearray, memoryview)) or len(raw) > 8192 * 4:
                 continue
-            vector = np.frombuffer(raw, dtype=np.float32).copy()
-            vec_dims = int(vector.size)
-            if (
-                vec_dims <= 0
-                or vec_dims > 8192
-                or (has_dimensions_column and stored_dims != vec_dims)
-            ):
+            source = item if has_dimensions_column else {"dimensions": len(raw) // 4, "vector": raw}
+            vector = _cached_vector_values(source, as_numpy=True)
+            if vector is None:
                 continue
-            if np.isfinite(vector).all() and np.linalg.norm(vector) > 0:
-                if stored_hash == hashes.get(item_id):
-                    fresh[item_id] = vector
-                else:
-                    fallback[item_id] = vector
-    if fresh:
-        fresh_dims = {int(vec.size) for vec in fresh.values()}
-        if len(fresh_dims) != 1:
-            selected = {}
-        elif not fallback:
-            selected = fresh
-        else:
-            expected_dim = next(iter(fresh_dims))
-            compatible_fallback = {
-                item_id: vec
-                for item_id, vec in fallback.items()
-                if int(vec.size) == expected_dim
-            }
-            selected = {**compatible_fallback, **fresh}
-    elif fallback:
-        fallback_dims = {int(vec.size) for vec in fallback.values()}
-        if len(fallback_dims) != 1:
-            selected = {}
-        elif has_dimensions_column:
-            expected_dim = next(iter(fallback_dims))
-            dim_query = (
-                "SELECT DISTINCT dimensions FROM embeddings "
-                "WHERE entity_type IN ('read','candidate') "
-                "AND backend=? AND model=? AND dimensions > 0 LIMIT 2"
-            )
-            model_dims = {
-                int(row["dimensions"])
-                for row in (
-                    connection.execute(dim_query, (backend, model)).fetchall()
-                    if connection is not None
-                    else rows(dim_query, (backend, model))
-                )
-            }
-            selected = fallback if model_dims == {expected_dim} else {}
-        else:
-            selected = fallback
-    else:
-        selected = {}
+            norm = float(np.linalg.norm(vector))
+            if not math.isfinite(norm) or norm <= 0:
+                continue
+            fresh[item_id] = vector
+            embedding_rows[item_id] = (stored_hash, int(vector.size))
+    if len({vec.size for vec in fresh.values()}) > 1:
+        fresh.clear()
     return _CachedCandidateVectorMap(
-        selected,
+        fresh,
         embedding_backend=backend,
         embedding_model=model,
         document_hashes=hashes,
         embedding_rows=embedding_rows,
-        queried_ids=frozenset(item_by_id),
+        queried_ids=frozenset(hashes),
     )
 
 

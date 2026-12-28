@@ -35,8 +35,10 @@ malformed or dimension-mismatched vectors cannot trigger a similarity swap.
 Recommendation-run metadata includes the `discovery-slate-v4` policy version,
 the active bounds, and aggregate swap counts. It does not include author names,
 titles, vectors, or interaction text. The composite recommendation policy
-now uses `rating-kernel-recency-era-confidence-interaction-installation-slate-v5`.
-The diversity algorithm itself is unchanged.
+now uses `rating-kernel-recency-era-confidence-interaction-installation-slate-v6`.
+If a book appears in both the candidate pool and past feedback, both
+versions must give the same embedding input to use its vector. Contrast
+sorting also requires current vectors. The diversity limits are unchanged.
 
 Before diversification, Bookward counts the days a reader actually saw
 each recommendation. When a better listing replaces a hidden duplicate,
