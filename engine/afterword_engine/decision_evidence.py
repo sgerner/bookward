@@ -2661,7 +2661,7 @@ def replay_decision_evidence(record_or_decision: Mapping[str, Any]) -> dict[str,
         diversify_discovery_slate,
         empty_diagnostics as empty_slate_diagnostics,
     )
-    from .exploration import epsilon_tail_explore, exploration_rng
+    from .exploration import epsilon_tail_explore, exploration_rng, recorded_stable_top_k
     from .impression_fatigue import apply_impression_fatigue
     from .interaction_personalization import personalize_recommendations
     from .llm_reranker import (
@@ -2793,17 +2793,12 @@ def replay_decision_evidence(record_or_decision: Mapping[str, Any]) -> dict[str,
     exploration_seed = request_context.get("exploration_seed")
     exploration_scope = request_context.get("exploration_scope")
     exploration_epsilon_raw = request_context.get("exploration_epsilon")
-    exploration_stable_top_k_raw = request_context.get("exploration_stable_top_k")
     exploration_epsilon = (
         float(settings.exploration_epsilon)
         if exploration_epsilon_raw is None
         else float(exploration_epsilon_raw)
     )
-    exploration_stable_top_k = (
-        int(settings.exploration_stable_top_k)
-        if exploration_stable_top_k_raw is None
-        else int(exploration_stable_top_k_raw)
-    )
+    exploration_stable_top_k = recorded_stable_top_k(request_context)
     has_exploration_seed = isinstance(exploration_seed, str) and bool(exploration_seed.strip())
     has_exploration_scope = isinstance(exploration_scope, str) and bool(exploration_scope.strip())
     exploration_diag: dict[str, Any] = {

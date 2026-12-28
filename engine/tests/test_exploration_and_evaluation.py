@@ -23,7 +23,7 @@ from afterword_engine.evaluation import (
     temporal_split,
 )
 from afterword_engine.exploration import epsilon_tail_explore
-from afterword_engine.config import settings
+from afterword_engine.config import Settings, settings
 from afterword_engine.database import initialize
 from afterword_engine.main import recommendation_list, tracked_recommendations
 
@@ -192,17 +192,18 @@ def test_signal_diagnostics_and_promotion_gate_have_sample_guards():
     )["eligible"] is False
 
 
-def test_tail_exploration_keeps_top_four_and_logs_marginal_propensity():
-    recommendations = [{"id": number, "score": 100 - number} for number in range(1, 9)]
+def test_tail_exploration_protects_the_first_eight_by_default(monkeypatch):
+    monkeypatch.delenv("AFTERWORD_EXPLORATION_STABLE_TOP_K", raising=False)
+    assert Settings(_env_file=None).exploration_stable_top_k == 8
+    recommendations = [{"id": number, "score": 100 - number} for number in range(1, 13)]
     disabled = epsilon_tail_explore(recommendations, epsilon=0)
-    assert [item["id"] for item in disabled] == list(range(1, 9))
+    assert [item["id"] for item in disabled] == list(range(1, 13))
     assert all(item["propensity"] == 1 for item in disabled)
 
-    explored = epsilon_tail_explore(recommendations, epsilon=0.5, rng=random.Random(2))
-    assert [item["id"] for item in explored[:4]] == [1, 2, 3, 4]
-    assert all(item["propensity"] == 1 for item in explored[:4])
-    assert sorted(item["id"] for item in explored[4:]) == [5, 6, 7, 8]
-    assert all(0 < item["propensity"] <= 1 for item in explored[4:])
+    explored = epsilon_tail_explore(recommendations, epsilon=1, rng=random.Random(2))
+    assert explored[:8] == disabled[:8]
+    assert sorted(item["id"] for item in explored[8:]) == [9, 10, 11, 12]
+    assert all(item["propensity"] == 0.25 for item in explored[8:])
 
 
 def test_disabled_exploration_preserves_tracked_order(tmp_path: Path, monkeypatch):
