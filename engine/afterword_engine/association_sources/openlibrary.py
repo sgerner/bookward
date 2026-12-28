@@ -8,6 +8,7 @@ only and do not change the visible recommendation score.
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Mapping, Sequence
 import json
 import re
@@ -21,6 +22,7 @@ from ..associations import (
     AssociationCache,
     OPEN_LIBRARY_LISTS_PROVIDER,
     RateLimiter,
+    select_seed_reads,
 )
 from ..config import settings
 from ..identity import ReadIdentityIndex, book_identity
@@ -336,16 +338,17 @@ class OpenLibraryListProvider:
         values = payload.get("entries", []) if isinstance(payload, Mapping) else []
         return [entry for entry in values if isinstance(entry, Mapping)]
 
-    async def collect(self, reads: Sequence[Mapping[str, Any]]) -> list[Association]:
-        from ..associations import select_seed_reads
-
-        seeds = select_seed_reads(
+    def select_seeds(self, reads: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+        return select_seed_reads(
             reads,
             max_seeds=self.max_seeds,
             max_per_author=self.max_per_author,
         )
+
+    async def collect(self, reads: Sequence[Mapping[str, Any]]) -> list[Association]:
+        seeds = await asyncio.to_thread(self.select_seeds, reads)
         self._resolutions = 0
-        read_identity_index = ReadIdentityIndex.from_reads(reads)
+        read_identity_index = await asyncio.to_thread(ReadIdentityIndex.from_reads, reads)
         output: list[Association] = []
         seen: set[tuple[int, str]] = set()
         breaker = AssociationRunCircuitBreaker(
