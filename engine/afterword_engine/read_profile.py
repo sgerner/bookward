@@ -154,9 +154,6 @@ class ReadProfile:
     negative_titles: tuple[Any, ...]
     history_rows: tuple[Mapping[str, Any], ...] | None = None
     history_read_ids: tuple[Any, ...] = ()
-    # (Profile index, title) in reading order, newest first. Keep this in
-    # slim profiles as well. A leave-one-out score may need an older title.
-    recent_titles: tuple[tuple[int, str], ...] = ()
     history_row_keys: tuple[tuple[set[tuple[str, ...]], set[tuple[str, ...]]], ...] = ()
     history_matcher: BookRowIdentityMatcher | None = None
     contributor_keys: tuple[frozenset[str], ...] = ()
@@ -248,10 +245,6 @@ class ReadProfile:
         _freeze_array(neg_col_by_idx)
 
         identities = tuple(self.history_identities[i] for i in idx_list)
-        positions = {old: new for new, old in enumerate(idx_list)}
-        recent_titles = tuple(
-            (positions[i], title) for i, title in self.recent_titles if i in positions
-        )
         author_keys = tuple(self.author_keys[i] for i in idx_list)
         history_index_by_identity = MappingProxyType(
             {ident: pos for pos, ident in enumerate(identities)}
@@ -340,7 +333,6 @@ class ReadProfile:
             negative_titles=negative_titles,
             history_rows=history_rows,
             history_read_ids=history_read_ids,
-            recent_titles=recent_titles,
             history_row_keys=history_row_keys,
             history_matcher=subset_matcher,
             preferences=(
@@ -834,11 +826,6 @@ def prepare_read_profile(
         negative_titles=negative_titles,
         history_rows=history_rows,
         history_read_ids=history_read_ids,
-        recent_titles=tuple(
-            (i, str(history[i][6].get("title") or "")[:256])
-            for i in sorted(range(size), key=lambda j: history[j][0])
-            if not history[i][6].get("exclude_from_recommendations")
-        ) if not legacy_read_identity else (),
         history_row_keys=history_row_keys,
         history_matcher=history_matcher,
         preferences=RatingPreferences.from_reads(
@@ -916,7 +903,6 @@ def rehydrate_read_profile_rows(
         negative_titles=profile.negative_titles,
         history_rows=rows,
         history_read_ids=profile.history_read_ids,
-        recent_titles=profile.recent_titles,
         history_row_keys=profile.history_row_keys,
         history_matcher=profile.history_matcher,
         preferences=profile.preferences,

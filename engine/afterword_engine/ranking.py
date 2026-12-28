@@ -16,7 +16,6 @@ from .book_reference import BookReference, ReaderProjection
 from .catalog_ratings import rating_adjustment
 from .open_catalog import OpenCatalog
 from .reader_interests import InterestProfile, interest_explanation
-from .reader_response import ReaderResponse
 from .reader_model import CalibratedReader, ReaderModel
 from .identity import (
     _author_identity_keys_readonly,
@@ -747,7 +746,6 @@ def rank_candidates_with_profile(
     short_local_history: bool = False,
     short_local_history_through: int | None = None,
     first_local_history: Literal["word", "personal", "full"] | None = None,
-    reader_response: bool = False,
     exclude_store_labels: bool = False,
     replay_reference_signals: bool = False,
     skip_missing_vectors: bool = False,
@@ -819,14 +817,6 @@ def rank_candidates_with_profile(
         and (words is not None or read_profile.semantic_interests) and not replay_reference_signals
     ):
         interests = InterestProfile.fit(read_profile, open_catalog)
-
-    response = None
-    if (
-        reader_response and rating_preferences and not use_legacy_authors
-        and (words is not None or read_profile.semantic_interests)
-    ):
-        with _single_thread_blas():
-            response = ReaderResponse.fit(read_profile, (), semantic=words is None)
 
     results: list[dict[str, Any]] = []
     for start in range(0, len(resolved_candidates), _BATCH_SIZE):
@@ -1314,17 +1304,6 @@ def rank_candidates_with_profile(
             ):
                 catalog_points, catalog_reason = rating_adjustment(catalog_rating)
                 score += catalog_points
-            if response is not None and not has_work:
-                fitted: ReaderResponse | None = response
-                if any(idx in response.ids for idx in excluded_indices):
-                    # Remove the candidate before selecting the recent window,
-                    # centering ratings or fitting the similarity matrix.
-                    with _single_thread_blas():
-                        fitted = ReaderResponse.fit(
-                            read_profile, excluded_indices, semantic=words is None,
-                        )
-                if fitted is not None:
-                    score += metadata_confidence * fitted.points(candidate, author_keys, row_all)
             era_adjustment = (
                 era_fit.adjustment(candidate.get("first_publication_year"))
                 if era_fit is not None

@@ -5,7 +5,8 @@ that author poorly. Another has given high ratings to several books
 on the same subject by different authors. Can we use both patterns
 without letting a prolific author or a single title word dominate?
 
-This is the plan before validation. The [experiment](../engine/scripts/evaluate_reader_response.py)
+This is the [plan frozen before validation](https://github.com/sgerner/bookward/blob/71084a0bb15cf2fdefde853ee6febb6b17c1b4bc/docs/established-reader-study.md).
+Both backends [stopped at validation](established-reader-results.md). The [experiment](https://github.com/sgerner/bookward/blob/71084a0bb15cf2fdefde853ee6febb6b17c1b4bc/engine/scripts/evaluate_reader_response.py)
 uses public Amazon Books reviews. It compares the same inventory,
 ratings, base scores, public references, tie order and variety pass
 for each reader. There is no production tuning, paid model, new
@@ -15,7 +16,7 @@ The extra scoring rule is disabled by default during the study.
 ## What changes
 
 Compare [v10](reader-ranking.md) with one additional
-[per-reader fit](../engine/afterword_engine/reader_response.py).
+[per-reader fit](https://github.com/sgerner/bookward/blob/71084a0bb15cf2fdefde853ee6febb6b17c1b4bc/engine/afterword_engine/reader_response.py).
 Run independent decisions for the built-in exact-word matcher and
 FastEmbed `BAAI/bge-small-en-v1.5`. The small BGE model stays at 384
 dimensions. Other semantic backends are outside this comparison.
@@ -61,7 +62,7 @@ BGE. These are tuning results. They do not count toward adoption.
 Use the [pinned releases and account partitions](reader-ranking.md#reproduction).
 The first hash byte assigns 0–50 to development, 51–101 to
 validation and 102–255 to test. Run all complete groups within a
-partition. The [sampler](../engine/scripts/established_reader_data.py)
+partition. The [sampler](https://github.com/sgerner/bookward/blob/71084a0bb15cf2fdefde853ee6febb6b17c1b4bc/engine/scripts/established_reader_data.py)
 defines two separate panels.
 
 * **Earlier** uses the filtered Books release, 49–273 reviews, with
@@ -139,7 +140,7 @@ valid draws per required comparison. These intervals are conditional
 on the sampled books. They do not adjust for repeated books across
 groups, development tuning or multiple comparisons.
 
-Apply the [same gates](../engine/scripts/reader_response_decision.py)
+Apply the [same gates](https://github.com/sgerner/bookward/blob/71084a0bb15cf2fdefde853ee6febb6b17c1b4bc/engine/scripts/reader_response_decision.py)
 to validation and test independently. All differences below are the
 challenger minus v10 unless explicitly compared with shuffled ratings.
 
@@ -181,8 +182,9 @@ general improvement in predicting star ratings.
 
 ## Reproduction
 
-Run from the frozen study commit, with the engine lockfile and the
-[pinned BGE-small cache](../engine/scripts/semantic_embeddings.py)
+Run from commit `71084a0bb15cf2fdefde853ee6febb6b17c1b4bc`,
+with the engine lockfile and the
+[pinned BGE-small cache](https://github.com/sgerner/bookward/blob/71084a0bb15cf2fdefde853ee6febb6b17c1b4bc/engine/scripts/semantic_embeddings.py)
 already present for the semantic run. No model download is needed.
 Set `AMAZON` to the local release directory described in
 [the input instructions](reader-ranking.md#reproduction).
