@@ -215,7 +215,12 @@ def main(argv: list[str] | None = None):
             print("No identity-registry snapshots found.")
             return
         for path in sorted(directory.iterdir(), key=lambda item: item.name):
-            if path.is_file() and not path.is_symlink() and AUTH_BACKUP_ID.fullmatch(path.stem):
+            if (
+                path.is_file()
+                and not path.is_symlink()
+                and path.suffix == ".sqlite3"
+                and AUTH_BACKUP_ID.fullmatch(path.stem)
+            ):
                 print(f"{path.stem}\t{path.stat().st_size} bytes")
         return
     if args.command == "unlock":
@@ -540,12 +545,14 @@ def main(argv: list[str] | None = None):
     if not args.confirm:
         parser.error("Restoring replaces the account registry; pass --confirm after stopping the engine")
     try:
-        restore_auth_backup(args.snapshot_id)
+        result = restore_auth_backup(args.snapshot_id)
     except BackupError as exc:
         parser.error(str(exc))
     except sqlite3.Error as exc:
         parser.error(f"Identity registry restore failed: {_sanitize_log_field(exc)}")
     print("Identity registry restored. All sessions, API tokens, and feed tokens were revoked.")
+    for warning in result.get("warnings") or ():
+        print(f"Warning: {warning}")
 
 
 if __name__ == "__main__":
