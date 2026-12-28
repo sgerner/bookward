@@ -28,9 +28,10 @@ from .database import (
     transaction,
     upsert_candidate_source,
 )
-from .identity import book_identity
+from .identity import BookRowIdentityMatcher, book_identity
 from .isbn import isbn_parts
 from .jobs import run_fenced_write_stage
+from .read_profile import _duplicate_read_sort_key, parse_valid_read_rating
 from .security import safe_error_message
 from .tenancy import ProfileDeletedError
 
@@ -135,44 +136,64 @@ def select_seed_reads(
     *,
     max_seeds: int = 25,
     max_per_author: int = 2,
+    seed_key: Callable[[Mapping[str, Any]], str | None] | None = None,
 ) -> list[dict[str, Any]]:
     """Select a small, diverse set of highly rated read seeds.
 
     Three-star and unrated entries are intentionally excluded.  This method is
     deterministic so a provider run can be reproduced in an offline study.
+    A provider may require a distinct identifier by supplying ``seed_key``;
+    returning None excludes that canonical work before the seed and author caps.
     """
 
     if max_seeds < 1 or max_per_author < 1:
         return []
-    eligible = []
-    for read in reads:
+    # Resolve the latest non-excluded work before looking at its rating or a
+    # provider's required identifier. A later low or withdrawn rating must
+    # not revive an older favorite, even if only that older row has an ISBN.
+    ordered = []
+    for position, read in enumerate(reads):
         if bool(read.get("exclude_from_recommendations")):
             continue
         try:
-            rating = float(read.get("rating") or 0)
             read_id = int(read.get("id"))
         except (TypeError, ValueError):
             continue
-        if not 4 <= rating <= 5:
+        item = dict(read)
+        item["id"] = read_id
+        ordered.append((_duplicate_read_sort_key(item, position=position), item))
+    ordered.sort(key=lambda entry: entry[0])
+    matcher = BookRowIdentityMatcher()
+    eligible = []
+    for _, read in ordered:
+        if matcher.matches(read):
             continue
+        matcher.add(read)
+        # A newer row may identify a work by ISBN or work ID alone.
+        # Only complete titles and credits can become provider inputs.
         if not str(read.get("title") or "").strip() or not str(read.get("author") or "").strip():
             continue
-        eligible.append((
-            -rating,
-            str(read.get("read_at") or ""),
-            read_id,
-            dict(read),
-        ))
-    eligible.sort(key=lambda item: (item[0], item[1], item[2]))
-    selected: list[dict[str, Any]] = []
-    seen_works: set[str] = set()
-    author_counts: dict[str, int] = {}
-    for _rating, _date, _read_id, read in eligible:
-        work_key = book_identity(read.get("title", ""), read.get("author", ""))
-        author_key = book_identity("", read.get("author", ""))
-        if work_key in seen_works or author_counts.get(author_key, 0) >= max_per_author:
+        rating = parse_valid_read_rating(read.get("rating"))
+        if rating is None or rating < 4:
             continue
-        seen_works.add(work_key)
+        key = seed_key(read) if seed_key is not None else ""
+        if key is None:
+            continue
+        # The latest entry represents a work. Between different favorites
+        # keep the existing rating, date, ID priority of the list provider.
+        eligible.append((-rating, str(read.get("read_at") or ""), read["id"], key, read))
+    eligible.sort(key=lambda entry: entry[:3])
+    selected: list[dict[str, Any]] = []
+    seen_keys: set[str] = set()
+    author_counts: dict[str, int] = {}
+    for _rating, _date, _read_id, key, read in eligible:
+        author_key = book_identity("", read.get("author", ""))
+        if (
+            (seed_key is not None and key in seen_keys)
+            or author_counts.get(author_key, 0) >= max_per_author
+        ):
+            continue
+        seen_keys.add(key)
         author_counts[author_key] = author_counts.get(author_key, 0) + 1
         selected.append(read)
         if len(selected) >= max_seeds:
@@ -492,7 +513,9 @@ async def run_association_provider(
 ) -> AssociationRunResult:
     """Run, optionally persist, and audit a provider without scoring results."""
 
-    seeds = select_seed_reads(reads)
+    provider_seed_selector = getattr(provider, "select_seeds", None)
+    select = provider_seed_selector if callable(provider_seed_selector) else select_seed_reads
+    seeds = await asyncio.to_thread(select, reads)
     run_id = await run_fenced_write_stage(
         begin_association_run, provider.provider, seed_count=len(seeds)
     )
