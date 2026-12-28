@@ -63,7 +63,7 @@ from .covers import (
     _clean_metadata_text,
     _field_provenance,
     _isbn_identifier_evidence,
-    validate_google_books_preview_url,
+    google_books_preview_url,
     validate_preview_url,
     _isbn_provenance_values,
     _openlibrary_publication_date,
@@ -1174,7 +1174,7 @@ async def _google_books_match(
         _parsed_release_date, release_date_kind = _publication_date(raw_release_date)
         release_date = raw_release_date if release_date_kind else ""
         page_count = parse_page_count(info.get("pageCount"))
-        preview_url = validate_google_books_preview_url(info.get("previewLink"))
+        preview_url = google_books_preview_url(item)
         source_payload: dict[str, Any] = {
             "id": provider_id,
             "title": _clean_metadata_text(info.get("title"), 500),

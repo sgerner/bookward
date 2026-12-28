@@ -108,22 +108,12 @@ def test_parse_openlibrary_read_response_maps_statuses_and_prefers_full_access()
         "https://archive.org/details/valid-borrow",
     )
 
-    # restricted with valid URL -> preview (below free_to_read and borrowable)
+    # restricted / checked out / empty list -> unavailable
     assert ol_avail.parse_openlibrary_read_response(
         {
             "items": [
-                {"status": "checked out", "itemURL": "https://archive.org/details/c"},
+                # Open Library uses "restricted" for print-disabled access only.
                 {"status": "restricted", "itemURL": "https://archive.org/details/r"},
-            ]
-        }
-    ) == (ol_avail.STATUS_PREVIEW, "https://archive.org/details/r")
-
-    # restricted with preview=noview, invalid URL, or checked out only -> unavailable
-    assert ol_avail.parse_openlibrary_read_response(
-        {
-            "items": [
-                {"status": "restricted", "preview": "noview", "itemURL": "https://archive.org/details/r"},
-                {"status": "restricted", "itemURL": "https://evil.example/r"},
                 {"status": "checked out", "itemURL": "https://archive.org/details/c"},
             ]
         }

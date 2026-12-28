@@ -70,19 +70,6 @@ describe("openlibrary-availability helpers", () => {
     expect(
       getOpenLibraryAvailabilityBadge({
         isbn: "9780143127741",
-        status: "preview",
-        label: "Read preview",
-        item_url: "https://archive.org/details/sample-preview",
-      }),
-    ).toEqual({
-      status: "preview",
-      label: "Read preview",
-      href: "https://archive.org/details/sample-preview",
-    });
-
-    expect(
-      getOpenLibraryAvailabilityBadge({
-        isbn: "9780143127741",
         status: "unavailable",
         label: "",
         item_url: "",

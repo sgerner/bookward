@@ -106,6 +106,7 @@ async def test_covers_preserves_opening_sentence_and_google_preview_link():
                     "items": [
                         {
                             "id": "gb-piranesi",
+                            "accessInfo": {"viewability": "PARTIAL"},
                             "volumeInfo": {
                                 "title": "Piranesi",
                                 "authors": ["Susanna Clarke"],
@@ -293,3 +294,20 @@ def test_recommendations_api_projects_opening_sentence_and_preview_url():
         matched = next(item for item in payload if item["id"] == candidate_id)
         assert matched["opening_sentence"] == opening
         assert matched["preview_url"] == preview
+
+
+@pytest.mark.parametrize(
+    ("access", "kept"),
+    [
+        ({"viewability": "PARTIAL"}, True),
+        ({"viewability": "ALL_PAGES"}, True),
+        ({"viewability": "NO_PAGES"}, False),
+        ({"viewability": "UNKNOWN"}, False),
+        ({}, False),
+        (None, False),
+    ],
+)
+def test_google_preview_link_requires_viewable_pages(access, kept):
+    link = "https://books.google.com/books?id=gb1"
+    item = {"volumeInfo": {"previewLink": link}, "accessInfo": access}
+    assert covers.google_books_preview_url(item) == (link if kept else "")
