@@ -130,6 +130,11 @@ We also tested [a preference for page counts](length-results.md) with
 accuracy criteria. Page counts remain useful for filters. The scorer
 keeps the existing length buckets in the library subject index.
 
+For [longer histories](established-reader-results.md), fitting an extra
+model to the reader's most recent 128 ratings brought more highly rated
+books into the first eight. It missed the accuracy checks on both local
+word matching and BGE-small. The serving policy stays at v10.
+
 Catalog verification and later checks for missing book details can both
 supply an average from the verified provider. An older record may lack
 one until a matching check returns enough votes. Bookward makes no

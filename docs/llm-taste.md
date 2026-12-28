@@ -107,5 +107,7 @@ UV_PYTHON=3.12 uv run --project engine --locked pytest -q \
 These tests cover prompt bounds, rating contrasts, counterexamples, policy
 separation and spending reservations. The [20-book evaluation](reader-prompt-evaluation.md)
 and [shared table comparison](prompt-transfer.md) use public histories
-and a different local model. Their results cannot establish a quality
-gain for a hosted provider.
+and a different local model. In the [larger batches](prompt-transfer-results.md)
+the compact profile reduced star prediction error but put fewer highly rated
+books in the first eight. The results cannot establish a quality gain for a
+hosted provider.
