@@ -2294,6 +2294,7 @@ def test_sync_fetches_sources_concurrently_with_single_shared_client_and_semapho
     in_flight = 0
     max_in_flight = 0
     seen_hosts: list[str] = []
+    first_wave = asyncio.Event()
 
     async def feed_side_effect(request: httpx.Request) -> httpx.Response:
         nonlocal in_flight, max_in_flight
@@ -2302,7 +2303,11 @@ def test_sync_fetches_sources_concurrently_with_single_shared_client_and_semapho
         in_flight += 1
         max_in_flight = max(max_in_flight, in_flight)
         try:
-            await asyncio.sleep(0.08)
+            # Keep requests in flight until all slots are occupied, even
+            # when DNS or the test runner delays the last few requests.
+            if in_flight == ingestion.SOURCE_SYNC_CONCURRENCY:
+                first_wave.set()
+            await asyncio.wait_for(first_wave.wait(), timeout=10)
             rss = f"""<?xml version="1.0" encoding="UTF-8"?>
             <rss version="2.0"><channel>
               <item>
