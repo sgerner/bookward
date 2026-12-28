@@ -554,3 +554,43 @@ def test_settings_update_disconnect_and_saved_target_test_clear_delivery_error(d
         assert after_disconnect["librarr_delivery_failure_count"] == 0
         assert after_disconnect["librarr_delivery_next_retry_at"] == ""
 
+
+
+@pytest.mark.parametrize(
+    ("changed_key", "changed_value"),
+    [("librarr_url", "http://librarr-new:5050"), ("librarr_api_key", "rotated-key")],
+)
+def test_in_flight_poll_failure_is_dropped_when_credentials_changed(
+    database, monkeypatch, changed_key, changed_value
+):
+    _insert_open_handoff()
+
+    async def fail_after_credentials_change(config):
+        stored_value = seal(changed_value) if changed_key == "librarr_api_key" else changed_value
+        with transaction() as con:
+            con.execute("UPDATE settings SET value=? WHERE key=?", (stored_value, changed_key))
+        raise httpx.ConnectError("old target is down")
+
+    monkeypatch.setattr(
+        "afterword_engine.main.fetch_delivery_state", fail_after_credentials_change
+    )
+
+    assert _check_at(NOW) == {"skipped": "unavailable"}
+    assert rows("SELECT key FROM settings WHERE key GLOB 'librarr_delivery_*'") == []
+
+
+@respx.mock
+def test_failure_status_clears_once_no_open_handoffs_remain(database):
+    _insert_open_handoff()
+    respx.get(f"{BASE}/api/downloads").mock(side_effect=httpx.ConnectError("down"))
+    now = datetime.now(UTC)
+    assert _check_at(now) == {"skipped": "unavailable"}
+    assert private_settings()["librarr_delivery_last_status"] == "failed"
+
+    _queue_librarr_delivery_check(now=now + deliveries.STOP_CHECKING_AFTER + timedelta(days=1))
+
+    stored = private_settings()
+    assert stored["librarr_delivery_last_status"] == ""
+    assert stored["librarr_delivery_last_error"] == ""
+    assert stored["librarr_delivery_next_retry_at"] == ""
+    assert rows("SELECT id FROM jobs WHERE kind='librarr_deliveries'") == []

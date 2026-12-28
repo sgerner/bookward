@@ -322,3 +322,29 @@ def test_legacy_snapshot_without_sidecar_warns_clearly_on_unreadable_install_key
     assert install_api_key not in captured.err
     assert old_key_text not in captured.out
     assert old_key_text not in captured.err
+
+
+def test_prune_failure_keeps_newly_published_snapshot_and_sidecar(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _configure_isolated_env(tmp_path, monkeypatch)
+    _bootstrap_admin_and_legacy()
+    auth_dir = backups.auth_backup_directory()
+    old = backups.create_auth_backup()
+    monkeypatch.setattr(settings, "backup_retention_count", 1)
+    real_unlink = Path.unlink
+
+    def fail_old_unlink(self, *args, **kwargs):
+        if self.name.startswith(old["id"]):
+            raise PermissionError("simulated prune failure")
+        return real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", fail_old_unlink)
+
+    with pytest.raises(PermissionError, match="simulated prune failure"):
+        backups.create_auth_backup()
+
+    snapshots = {path.stem for path in auth_dir.glob("bookward-auth-*.sqlite3")}
+    new_ids = snapshots - {old["id"]}
+    assert len(new_ids) == 1
+    assert (auth_dir / f"{new_ids.pop()}.secret.key").is_file()
