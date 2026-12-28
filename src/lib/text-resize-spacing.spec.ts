@@ -1009,6 +1009,28 @@ describe("WCAG 1.4.4 resize text and 1.4.12 text spacing reflow", () => {
             coversMainBottom: false,
           });
 
+          // A wider system font and a large saved count must not push
+          // Settings onto its own row or clip the count inside the button.
+          const wideNav = await cdp.eval(`(() => {
+            const nav = document.querySelector('nav[aria-label="Mobile navigation"]');
+            const buttons = Array.from(nav.querySelectorAll('button'));
+            const count = nav.querySelector('.badge').firstChild;
+            const original = count.nodeValue;
+            const override = document.getElementById('mode-override');
+            try {
+              override.textContent = 'nav[aria-label="Mobile navigation"] button { font-family: "DejaVu Sans", sans-serif; letter-spacing: 0.04em; }';
+              count.nodeValue = '99999';
+              return {
+                rows: new Set(buttons.map(b => Math.round(b.getBoundingClientRect().top))).size,
+                overflow: buttons.filter(b => b.scrollWidth > b.clientWidth + 1 || b.scrollHeight > b.clientHeight + 1).length,
+              };
+            } finally {
+              count.nodeValue = original;
+              override.textContent = '';
+            }
+          })()`);
+          expect(wideNav).toEqual({ rows: 1, overflow: 0 });
+
           await cdp.eval(
             `document.getElementById('mode-override').textContent = 'html { font-size: 200% !important; }'`,
           );
