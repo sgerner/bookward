@@ -10621,7 +10621,12 @@
               itemId={item.id}
               scope="history"
               bookTitle={item.title}
+              links={item.companion_links ?? []}
               {profileHeaders}
+              onLinksChange={(nextLinks) =>
+                markCachedReadingHistoryMetadata(cacheKey, item.id, {
+                  companion_links: nextLinks,
+                })}
             />
             <div class="flex flex-wrap items-center gap-2">
               <button

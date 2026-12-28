@@ -239,6 +239,26 @@ def test_candidate_and_read_companion_links_rest_crud(database) -> None:
         assert patched["note"] == "Updated chapter notes."
         assert patched["url"] == "https://example.com/study-guide/"
 
+        # Verify list endpoints hydrate companion_links directly on items
+        if expected_owner_key == "read_id":
+            list_res = client.get("/api/reading-history", headers=headers)
+            assert list_res.status_code == 200
+            matched = [item for item in list_res.json() if item["id"] == read_id]
+            assert len(matched) == 1
+            assert [item["id"] for item in matched[0]["companion_links"]] == [
+                link["id"],
+                second_link["id"],
+            ]
+        else:
+            list_res = client.get("/api/recommendations", headers=headers)
+            assert list_res.status_code == 200
+            matched = [item for item in list_res.json() if item["id"] == cand_id]
+            assert len(matched) == 1
+            assert [item["id"] for item in matched[0]["companion_links"]] == [
+                link["id"],
+                second_link["id"],
+            ]
+
         # DELETE
         del_res = client.delete(f"{base_url}/{link['id']}", headers=headers)
         assert del_res.status_code == 200

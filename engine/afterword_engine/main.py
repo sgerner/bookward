@@ -159,6 +159,8 @@ from .book_awards import (
 from .book_companion_links import (
     create_book_companion_link,
     delete_book_companion_link,
+    fetch_companion_links_by_candidate_ids,
+    fetch_companion_links_by_read_ids,
     list_book_companion_links,
     normalize_companion_link_note,
     normalize_companion_link_title,
@@ -11395,6 +11397,10 @@ def reading_history():
             connection,
             [int(raw["id"]) for raw in raw_reads],
         )
+        companion_links_by_read_id = fetch_companion_links_by_read_ids(
+            connection,
+            [int(raw["id"]) for raw in raw_reads],
+        )
         preceding_impression_cache: dict[tuple[int, int], dict[str, Any] | None] = {}
         items = []
         for raw in raw_reads:
@@ -11554,6 +11560,7 @@ def reading_history():
                     "awards": awards_by_read_id.get(read_id, []),
                     "copies": read_copies,
                     "components": components_by_read_id.get(read_id, []),
+                    "companion_links": companion_links_by_read_id.get(read_id, []),
                     "copy_count": len(read_copies),
                     "content_warnings": _normalize_content_warnings_note(
                         raw.get("content_warnings")
@@ -18375,6 +18382,9 @@ def _eligible_recommendation_rows(
                 components_by_cid = fetch_components_by_candidate_ids(
                     connection, visible_ids
                 )
+                companion_links_by_cid = fetch_companion_links_by_candidate_ids(
+                    connection, visible_ids
+                )
                 undelivered_by_cid = _undelivered_librarr_handoffs(connection, visible)
             else:
                 with connect() as pub_con:
@@ -18389,6 +18399,9 @@ def _eligible_recommendation_rows(
                         pub_con, visible_ids
                     )
                     components_by_cid = fetch_components_by_candidate_ids(
+                        pub_con, visible_ids
+                    )
+                    companion_links_by_cid = fetch_companion_links_by_candidate_ids(
                         pub_con, visible_ids
                     )
                     undelivered_by_cid = _undelivered_librarr_handoffs(pub_con, visible)
@@ -18418,6 +18431,9 @@ def _eligible_recommendation_rows(
                 item["call_number"] = effective_classification["call_number"]
                 item["components"] = (
                     components_by_cid.get(cid, []) if cid is not None else []
+                )
+                item["companion_links"] = (
+                    companion_links_by_cid.get(cid, []) if cid is not None else []
                 )
     return visible
 

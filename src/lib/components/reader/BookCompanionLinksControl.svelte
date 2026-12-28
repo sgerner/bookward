@@ -29,6 +29,7 @@
       input: BookCompanionLinkInput,
     ) => Promise<boolean>;
     onDelete?: (linkId: number) => Promise<boolean>;
+    onLinksChange?: (links: BookCompanionLink[]) => void;
   };
 
   let {
@@ -42,6 +43,7 @@
     onCreate,
     onUpdate,
     onDelete,
+    onLinksChange,
   }: Props = $props();
 
   let loadedLinks = $state<BookCompanionLink[]>([]);
@@ -175,7 +177,9 @@
         );
         return false;
       }
-      loadedLinks = normalizeBookCompanionLinks(payload?.companion_links);
+      const nextLinks = normalizeBookCompanionLinks(payload?.companion_links);
+      loadedLinks = nextLinks;
+      onLinksChange?.(nextLinks);
       return true;
     } catch (err) {
       internalError = clientFetchErrorMessage(
@@ -215,7 +219,9 @@
         );
         return false;
       }
-      loadedLinks = normalizeBookCompanionLinks(payload?.companion_links);
+      const nextLinks = normalizeBookCompanionLinks(payload?.companion_links);
+      loadedLinks = nextLinks;
+      onLinksChange?.(nextLinks);
       return true;
     } catch (err) {
       internalError = clientFetchErrorMessage(
@@ -250,7 +256,9 @@
         );
         return false;
       }
-      loadedLinks = normalizeBookCompanionLinks(payload?.companion_links);
+      const nextLinks = normalizeBookCompanionLinks(payload?.companion_links);
+      loadedLinks = nextLinks;
+      onLinksChange?.(nextLinks);
       return true;
     } catch (err) {
       internalError = clientFetchErrorMessage(

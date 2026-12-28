@@ -43,6 +43,10 @@ import { normalizeBookLoan, type BookLoan } from "#lib/book-loans.js";
 import { normalizeLibrarrProblem, type LibrarrProblem } from "#lib/librarr.js";
 import { normalizeBookAwards, type BookAward } from "#lib/book-awards.js";
 import {
+  normalizeBookCompanionLinks,
+  type BookCompanionLink,
+} from "#lib/book-companion-links.js";
+import {
   normalizeBookComponents,
   type BookComponent,
 } from "#lib/book-components.js";
@@ -143,6 +147,7 @@ export type Recommendation = {
   copies?: BookCopy[];
   copy_count?: number;
   components?: BookComponent[];
+  companion_links?: BookCompanionLink[];
   shortlist_position?: number | null;
   dnf_reason?: DnfReason | null;
   affects_taste?: boolean | null;
@@ -224,6 +229,7 @@ export type PageBook = {
   copies?: BookCopy[];
   copy_count?: number;
   components?: BookComponent[];
+  companion_links?: BookCompanionLink[];
   saved_at?: string | null;
   shortlist_position?: number | null;
   dnf_reason?: DnfReason | null;
@@ -710,6 +716,7 @@ export function toPageBook(book: Recommendation): PageBook {
     copies: normalizeBookCopies(book.copies),
     copy_count: normalizeBookCopies(book.copies).length,
     components: normalizeBookComponents(book.components),
+    companion_links: normalizeBookCompanionLinks(book.companion_links),
     ...(book.shortlist_position !== undefined
       ? { shortlist_position: normalizeShortlistPosition(book.shortlist_position) }
       : {}),

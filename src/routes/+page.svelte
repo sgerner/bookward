@@ -162,6 +162,7 @@
   import BookLoanControls from "#lib/components/reader/BookLoanControls.svelte";
   import BookAwardControls from "#lib/components/reader/BookAwardControls.svelte";
   import BookCompanionLinksControl from "#lib/components/reader/BookCompanionLinksControl.svelte";
+  import type { BookCompanionLink } from "#lib/book-companion-links.js";
   import BookComponentsControl from "#lib/components/reader/BookComponentsControl.svelte";
   import BookCoverPicker from "#lib/components/reader/BookCoverPicker.svelte";
   import { normalizeCoverUrl } from "#lib/cover-url.js";
@@ -2155,6 +2156,7 @@
   let bookLoanOverrides = $state<Record<number, BookLoan | null>>({});
   let bookAwardOverrides = $state<Record<number, BookAward[]>>({});
   let bookComponentOverrides = $state<Record<number, BookComponent[]>>({});
+  let bookCompanionLinkOverrides = $state<Record<number, BookCompanionLink[]>>({});
   let bookCopyOverrides = $state<Record<number, BookCopy[]>>({});
   let pendingBookMetadataIds = $state<Set<number>>(new Set());
   let bookMetadataErrors = $state<Record<number, string>>({});
@@ -3408,6 +3410,10 @@
       book.id in bookComponentOverrides
         ? bookComponentOverrides[book.id]
         : undefined;
+    const companionLinkOverride =
+      book.id in bookCompanionLinkOverrides
+        ? bookCompanionLinkOverrides[book.id]
+        : undefined;
     const contentWarningsOverride =
       book.id in bookContentWarningsOverrides
         ? bookContentWarningsOverrides[book.id]
@@ -3438,6 +3444,7 @@
       awardOverride === undefined &&
       copyOverride === undefined &&
       componentOverride === undefined &&
+      companionLinkOverride === undefined &&
       contentWarningsOverride === undefined &&
       coverUrlOverride === undefined
         ? book
@@ -3493,6 +3500,9 @@
               : {}),
             ...(componentOverride !== undefined
               ? { components: componentOverride }
+              : {}),
+            ...(companionLinkOverride !== undefined
+              ? { companion_links: companionLinkOverride }
               : {}),
             ...(contentWarningsOverride !== undefined
               ? { content_warnings: contentWarningsOverride }
@@ -3558,6 +3568,10 @@
       book.id in bookComponentOverrides
         ? bookComponentOverrides[book.id]
         : undefined;
+    const companionLinkOverride =
+      book.id in bookCompanionLinkOverrides
+        ? bookCompanionLinkOverrides[book.id]
+        : undefined;
     const contentWarningsOverride =
       book.id in bookContentWarningsOverrides
         ? bookContentWarningsOverrides[book.id]
@@ -3588,6 +3602,7 @@
       awardOverride === undefined &&
       copyOverride === undefined &&
       componentOverride === undefined &&
+      companionLinkOverride === undefined &&
       contentWarningsOverride === undefined &&
       coverUrlOverride === undefined
         ? book
@@ -3643,6 +3658,9 @@
               : {}),
             ...(componentOverride !== undefined
               ? { components: componentOverride }
+              : {}),
+            ...(companionLinkOverride !== undefined
+              ? { companion_links: companionLinkOverride }
               : {}),
             ...(contentWarningsOverride !== undefined
               ? { content_warnings: contentWarningsOverride }
@@ -3732,6 +3750,7 @@
     bookLoanOverrides = {};
     bookAwardOverrides = {};
     bookComponentOverrides = {};
+    bookCompanionLinkOverrides = {};
     bookCopyOverrides = {};
     pendingBookMetadataIds = new Set();
     bookMetadataErrors = {};
@@ -19401,7 +19420,14 @@
                     itemId={book.id}
                     scope="shortlist"
                     bookTitle={book.title}
+                    links={book.companion_links ?? []}
                     {profileHeaders}
+                    onLinksChange={(nextLinks) => {
+                      bookCompanionLinkOverrides = {
+                        ...bookCompanionLinkOverrides,
+                        [book.id]: nextLinks,
+                      };
+                    }}
                   />
                 </div>
                     </section>
