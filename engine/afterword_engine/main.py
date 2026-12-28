@@ -113,8 +113,10 @@ from .custom_lists import (
     update_custom_list_item_in_connection,
     validate_item_note,
     validate_list_description,
+    validate_list_kind,
     validate_list_name,
     validate_positive_int,
+    validate_smart_list_rules,
 )
 from .calendar_export import (
     build_reading_calendar_ics,
@@ -155,6 +157,17 @@ from .book_awards import (
     normalize_award_year,
     normalize_honor_level,
     update_book_award,
+)
+from .book_companion_links import (
+    create_book_companion_link,
+    delete_book_companion_link,
+    fetch_companion_links_by_candidate_ids,
+    fetch_companion_links_by_read_ids,
+    list_book_companion_links,
+    normalize_companion_link_note,
+    normalize_companion_link_title,
+    normalize_companion_link_url,
+    update_book_companion_link,
 )
 from .book_components import (
     create_book_component,
@@ -371,6 +384,14 @@ from .book_quotes import (
     validate_quote_tags,
     validate_quote_text,
 )
+from .library_search import (
+    DEFAULT_LIMIT as LIBRARY_SEARCH_DEFAULT_LIMIT,
+    MAX_LIMIT as LIBRARY_SEARCH_MAX_LIMIT,
+    parse_search_types,
+    search_library,
+    validate_search_limit,
+    validate_search_query,
+)
 from .quote_import import (
     commit_quote_import,
     preview_quote_import,
@@ -405,6 +426,7 @@ from .reading_challenges import (
     create_reading_challenge,
     delete_challenge_prompt,
     delete_reading_challenge,
+    fetch_active_challenge_prompts_by_candidate_ids,
     list_reading_challenges,
     list_shortlist_book_options,
     parse_cleared_challenge_prompt_ids,
@@ -452,6 +474,7 @@ from .embeddings import (
 from .covers import (
     METADATA_SETTING_PERIOD_LIMIT,
     METADATA_SETTING_PLACE_LIMIT,
+    _clean_metadata_text,
     canonical_book_source_url,
     fallback_cover_url,
     normalize_setting_facets,
@@ -460,6 +483,7 @@ from .covers import (
     search_catalog_books,
     user_safe_cover_url,
     validate_google_books_api_key,
+    validate_preview_url,
     validate_user_cover_url,
 )
 from .openlibrary_availability import lookup_openlibrary_availability
@@ -1619,19 +1643,110 @@ def _poll_source_schedule_for_profile(
     _run_with_profile_scheduler_fence(profile_id, _poll)
 
 
-def _queue_librarr_delivery_check() -> None:
+LIBRARR_DELIVERY_BACKOFF_INITIAL_SECONDS = 10 * 60
+LIBRARR_DELIVERY_BACKOFF_MAX_SECONDS = 6 * 60 * 60
+
+
+def _has_configured_librarr_credentials(config: Mapping[str, Any]) -> bool:
+    return bool(
+        str(config.get("librarr_url") or "").strip()
+        and str(config.get("librarr_api_key") or "").strip()
+    )
+
+
+def _parse_iso_utc(raw: object) -> datetime | None:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
+
+
+def _parse_non_negative_int(raw: object) -> int:
+    try:
+        value = int(str(raw or "").strip() or "0")
+    except ValueError:
+        return 0
+    return max(0, value)
+
+
+def _librarr_delivery_backoff_seconds(failure_count: int) -> int:
+    exponent = min(max(failure_count - 1, 0), 20)
+    return min(
+        LIBRARR_DELIVERY_BACKOFF_MAX_SECONDS,
+        LIBRARR_DELIVERY_BACKOFF_INITIAL_SECONDS * (2**exponent),
+    )
+
+
+def _clear_librarr_delivery_status_on_connection(
+    con,
+    stored: Mapping[str, Any],
+    *,
+    clear_history: bool = False,
+) -> bool:
+    updates: dict[str, str] = {}
+    if clear_history:
+        for key in (
+            "librarr_delivery_last_status",
+            "librarr_delivery_last_attempt_at",
+            "librarr_delivery_last_success_at",
+            "librarr_delivery_last_error",
+            "librarr_delivery_failure_count",
+            "librarr_delivery_next_retry_at",
+        ):
+            if str(stored.get(key) or ""):
+                updates[key] = ""
+    else:
+        if str(stored.get("librarr_delivery_last_status") or "") == "failed":
+            updates["librarr_delivery_last_status"] = ""
+        for key in (
+            "librarr_delivery_last_error",
+            "librarr_delivery_failure_count",
+            "librarr_delivery_next_retry_at",
+        ):
+            if str(stored.get(key) or ""):
+                updates[key] = ""
+    if not updates:
+        return False
+    upsert_settings(updates, connection=con)
+    return True
+
+
+def _queue_librarr_delivery_check(*, now: datetime | None = None) -> None:
+    current_time = now or datetime.now(UTC)
     with connect() as con:
-        waiting = bool(librarr_deliveries.open_handoffs(con))
-    if waiting:
+        private, unreadable = _load_private_settings(con)
+        if "librarr_api_key" in unreadable or not _has_configured_librarr_credentials(private):
+            return
+        waiting = bool(librarr_deliveries.open_handoffs(con, now=current_time))
+    if not waiting:
+        # Nothing will poll again, so a recorded failure could never clear itself.
+        if private.get("librarr_delivery_last_status") == "failed":
+            with transaction() as con:
+                stored, _ = _load_private_settings(con)
+                _clear_librarr_delivery_status_on_connection(con, stored)
+        return
+    next_retry_at = _parse_iso_utc(private.get("librarr_delivery_next_retry_at"))
+    if next_retry_at is None or current_time >= next_retry_at:
         enqueue_job("librarr_deliveries", dedupe=True)
 
 
-async def check_librarr_deliveries(config: Mapping[str, Any]) -> dict[str, Any]:
+async def check_librarr_deliveries(
+    config: Mapping[str, Any],
+    *,
+    now: datetime | None = None,
+) -> dict[str, Any]:
     """Update sent books from Librarr. An unreachable Librarr changes nothing."""
+
+    if not _has_configured_librarr_credentials(config):
+        return {"skipped": "not_configured"}
 
     def _load() -> list[dict[str, Any]]:
         with connect() as con:
-            return librarr_deliveries.open_handoffs(con)
+            return librarr_deliveries.open_handoffs(con, now=now)
 
     handoffs = await asyncio.to_thread(_load)
     if not handoffs:
@@ -1642,19 +1757,52 @@ async def check_librarr_deliveries(config: Mapping[str, Any]) -> dict[str, Any]:
         )
     except (httpx.HTTPError, ValueError) as exc:
         api_key = str(config.get("librarr_api_key") or "")
+        sanitized_error = sanitize_librarr_error(exc, api_key=api_key)
         LOGGER.warning(
             "Could not check Librarr downloads: %s",
-            sanitize_librarr_error(exc, api_key=api_key),
+            sanitized_error,
         )
+        attempted_at = now or datetime.now(UTC)
+
+        def _record_failure() -> None:
+            with transaction() as con:
+                stored, _ = _load_private_settings(con)
+                if any(
+                    str(stored.get(key) or "").strip() != str(config.get(key) or "").strip()
+                    for key in ("librarr_url", "librarr_api_key")
+                ):
+                    return
+                failure_count = (
+                    _parse_non_negative_int(stored.get("librarr_delivery_failure_count")) + 1
+                )
+                next_retry_at = attempted_at + timedelta(
+                    seconds=_librarr_delivery_backoff_seconds(failure_count)
+                )
+                upsert_settings(
+                    {
+                        "librarr_delivery_last_status": "failed",
+                        "librarr_delivery_last_attempt_at": attempted_at.isoformat(
+                            timespec="seconds"
+                        ),
+                        "librarr_delivery_last_error": sanitized_error,
+                        "librarr_delivery_failure_count": str(failure_count),
+                        "librarr_delivery_next_retry_at": next_retry_at.isoformat(
+                            timespec="seconds"
+                        ),
+                    },
+                    connection=con,
+                )
+
+        await run_fenced_write_stage(_record_failure)
         return {"skipped": "unavailable"}
-    now = datetime.now(UTC)
+    checked_at = now or datetime.now(UTC)
 
     def _save() -> int:
         updated = 0
         with transaction() as con:
             for handoff in handoffs:
                 status, reason = librarr_deliveries.resolve_delivery(
-                    handoff, downloads, events, now=now
+                    handoff, downloads, events, now=checked_at
                 )
                 if reason:
                     reason = sanitize_librarr_error(
@@ -1663,6 +1811,18 @@ async def check_librarr_deliveries(config: Mapping[str, Any]) -> dict[str, Any]:
                 if (status, reason) == (handoff["delivery_status"], handoff["delivery_error"]):
                     continue
                 updated += librarr_deliveries.save_delivery(con, handoff, status, reason)
+            succeeded_at = checked_at.isoformat(timespec="seconds")
+            upsert_settings(
+                {
+                    "librarr_delivery_last_status": "ok",
+                    "librarr_delivery_last_attempt_at": succeeded_at,
+                    "librarr_delivery_last_success_at": succeeded_at,
+                    "librarr_delivery_last_error": "",
+                    "librarr_delivery_failure_count": "",
+                    "librarr_delivery_next_retry_at": "",
+                },
+                connection=con,
+            )
         return updated
 
     updated = await run_fenced_write_stage(_save)
@@ -2352,6 +2512,26 @@ def _finish_current_scores(scored: int, revision: int) -> str | None:
 def _queue_score_policy_upgrade() -> None:
     if not active_job("score") and source_fetch_state.stored_scores_need_new_policy():
         enqueue_job("score", dedupe=True)
+
+
+def _queue_post_upgrade_reconciliation() -> None:
+    _queue_score_policy_upgrade()
+    if not active_job("metadata") and candidate_metadata_refresh_remaining():
+        enqueue_job("metadata", dedupe=True)
+    if (
+        not active_job("candidate_quality")
+        and not active_job("candidate_quality_recovery")
+        and not _is_quality_recovery_deferred()
+        and _has_due_quality_recovery()
+    ):
+        enqueue_job("candidate_quality_recovery", dedupe=True)
+    if (
+        not active_job("read_work_identities")
+        and read_work_identities_refresh_remaining()
+    ):
+        enqueue_job("read_work_identities", dedupe=True)
+    if not active_job("read_metadata") and read_metadata_refresh_remaining():
+        enqueue_job("read_metadata", dedupe=True)
 
 
 @fenced_async
@@ -3099,29 +3279,7 @@ async def _engine_lifespan(app):
             continue
         try:
             with profile_scope(profile_id):
-                _queue_score_policy_upgrade()
-                if (
-                    not active_job("metadata")
-                    and candidate_metadata_refresh_remaining()
-                ):
-                    enqueue_job("metadata", dedupe=True)
-                if (
-                    not active_job("candidate_quality")
-                    and not active_job("candidate_quality_recovery")
-                    and not _is_quality_recovery_deferred()
-                    and _has_due_quality_recovery()
-                ):
-                    enqueue_job("candidate_quality_recovery", dedupe=True)
-                if (
-                    not active_job("read_work_identities")
-                    and read_work_identities_refresh_remaining()
-                ):
-                    enqueue_job("read_work_identities", dedupe=True)
-                if (
-                    not active_job("read_metadata")
-                    and read_metadata_refresh_remaining()
-                ):
-                    enqueue_job("read_metadata", dedupe=True)
+                _queue_post_upgrade_reconciliation()
         except Exception:
             LOGGER.exception("Could not queue startup work for profile %s", profile_id)
     try:
@@ -4696,9 +4854,19 @@ def update_evidence_rotation(payload: StorageRetentionIn):
 @app.post("/api/backups/{backup_id}/restore")
 def restore_database_backup(backup_id: str):
     try:
-        return {**restore_backup(backup_id), "status": backup_status()}
+        restored = restore_backup(backup_id)
     except BackupError as exc:
         raise HTTPException(400, str(exc)) from exc
+    try:
+        with unbind_restore_epoch(), bind_request_restore_epoch():
+            _queue_post_upgrade_reconciliation()
+    except Exception:
+        LOGGER.exception("Could not queue post-restore reconciliation work")
+    try:
+        status = backup_status()
+    except BackupError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {**restored, "status": status}
 
 class SourceFilters(BaseModel):
     include_genres: list[str] = Field(default_factory=list, max_length=12)
@@ -5080,6 +5248,27 @@ def _validate_book_format_query(value: str | None) -> str | None:
     return cleaned
 
 
+def _validate_challenge_filter_query(value: str | None) -> str | None:
+    if value is None:
+        return None
+    cleaned = str(value).strip().lower()
+    if not cleaned or cleaned == "all":
+        return None
+    if cleaned in ("any", "none"):
+        return cleaned
+    if (
+        cleaned.isascii()
+        and cleaned.isdigit()
+        and not cleaned.startswith("0")
+        and 1 <= int(cleaned) <= 9_007_199_254_740_991
+    ):
+        return cleaned
+    raise HTTPException(
+        status_code=400,
+        detail="Invalid challenge filter. Choose all, any, none, or a challenge ID.",
+    )
+
+
 def _validate_award_query(value: str | None) -> str | None:
     if value is None:
         return None
@@ -5398,6 +5587,78 @@ class BookAwardIn(BaseModel):
             return normalize_award_category(value)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
+
+
+class BookCompanionLinkIn(BaseModel):
+    title: str
+    url: str
+    note: str | None = ""
+
+    @field_validator("title", mode="before")
+    @classmethod
+    def validate_title(cls, value: Any) -> str:
+        try:
+            return normalize_companion_link_title(value)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @field_validator("url", mode="before")
+    @classmethod
+    def validate_url(cls, value: Any) -> str:
+        try:
+            return normalize_companion_link_url(value)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @field_validator("note", mode="before")
+    @classmethod
+    def validate_note(cls, value: Any) -> str:
+        try:
+            return normalize_companion_link_note(value)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+
+class BookCompanionLinkPatchIn(BaseModel):
+    title: str | None = None
+    url: str | None = None
+    note: str | None = None
+
+    @field_validator("title", mode="before")
+    @classmethod
+    def validate_title(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        try:
+            return normalize_companion_link_title(value)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @field_validator("url", mode="before")
+    @classmethod
+    def validate_url(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        try:
+            return normalize_companion_link_url(value)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @field_validator("note", mode="before")
+    @classmethod
+    def validate_note(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        try:
+            return normalize_companion_link_note(value)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @model_validator(mode="after")
+    def require_at_least_one_field(self) -> "BookCompanionLinkPatchIn":
+        if self.title is None and self.url is None and self.note is None:
+            raise HTTPException(400, "Provide at least one field to update.")
+        return self
 
 
 class BookComponentIn(BaseModel):
@@ -5792,6 +6053,8 @@ class TagRenameIn(BaseModel):
 class CustomListCreateIn(BaseModel):
     name: str
     description: str = ""
+    list_kind: str = "manual"
+    rules: dict[str, Any] | None = None
 
     @field_validator("name", mode="before")
     @classmethod
@@ -5806,6 +6069,24 @@ class CustomListCreateIn(BaseModel):
     def check_description(cls, value: Any) -> str:
         try:
             return validate_list_description(value)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @field_validator("list_kind", mode="before")
+    @classmethod
+    def check_list_kind(cls, value: Any) -> str:
+        try:
+            return validate_list_kind(value)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @field_validator("rules", mode="before")
+    @classmethod
+    def check_rules(cls, value: Any) -> dict[str, Any] | None:
+        if value is None:
+            return None
+        try:
+            return validate_smart_list_rules(value)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
 
@@ -5838,6 +6119,8 @@ class BookRelationshipCreateIn(BaseModel):
 class CustomListUpdateIn(BaseModel):
     name: str | None = None
     description: str | None = None
+    list_kind: str | None = None
+    rules: dict[str, Any] | None = None
 
     @field_validator("name", mode="before")
     @classmethod
@@ -5855,10 +6138,28 @@ class CustomListUpdateIn(BaseModel):
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
 
+    @field_validator("list_kind", mode="before")
+    @classmethod
+    def check_list_kind(cls, value: Any) -> str:
+        try:
+            return validate_list_kind(value)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @field_validator("rules", mode="before")
+    @classmethod
+    def check_rules(cls, value: Any) -> dict[str, Any] | None:
+        if value is None:
+            return None
+        try:
+            return validate_smart_list_rules(value)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
     @model_validator(mode="after")
     def require_update_field(self) -> "CustomListUpdateIn":
-        if not ({"name", "description"} & self.model_fields_set):
-            raise HTTPException(400, "Provide name or description to update.")
+        if not ({"name", "description", "list_kind", "rules"} & self.model_fields_set):
+            raise HTTPException(400, "Provide name, description, list_kind, or rules to update.")
         return self
 
 
@@ -7262,14 +7563,18 @@ def _validate_sort_query(sort: str | None) -> str:
 def _validate_contrast_sort_compatibility(
     clean_sort: str,
     *,
-    similar_to_read: int | None = None,
-    similar_to_candidate: int | None = None,
+    similar_to_read: int | Sequence[int] | None = None,
+    similar_to_candidate: int | Sequence[int] | None = None,
     similar_to_list: int | None = None,
+    not_similar_to_read: int | Sequence[int] | None = None,
+    not_similar_to_candidate: int | Sequence[int] | None = None,
 ) -> None:
-    if clean_sort == "contrast" and (
-        similar_to_read is not None
-        or similar_to_candidate is not None
-        or similar_to_list is not None
+    if clean_sort == "contrast" and _has_any_similarity_anchor(
+        similar_to_read=similar_to_read,
+        similar_to_candidate=similar_to_candidate,
+        similar_to_list=similar_to_list,
+        not_similar_to_read=not_similar_to_read,
+        not_similar_to_candidate=not_similar_to_candidate,
     ):
         raise HTTPException(
             status_code=400,
@@ -7337,6 +7642,10 @@ def _format_recommendation_item(
     formatted["setting_periods"] = normalize_setting_facets(
         formatted.get("setting_periods"), limit=METADATA_SETTING_PERIOD_LIMIT
     )
+    formatted["opening_sentence"] = (
+        _clean_metadata_text(formatted.get("opening_sentence"), 1500) or None
+    )
+    formatted["preview_url"] = validate_preview_url(formatted.get("preview_url")) or None
     formatted["isbn13"] = str(formatted.get("isbn13") or "").strip() or None
     formatted["isbn10"] = str(formatted.get("isbn10") or "").strip() or None
     formatted["note"] = str(formatted.get("note") or "")
@@ -8240,9 +8549,11 @@ def _prepare_tracked_recommendations(
     length: str | None = None,
     series_mode: str | None = None,
     author_familiarity: str | None = None,
-    similar_to_read: int | None = None,
-    similar_to_candidate: int | None = None,
+    similar_to_read: int | Sequence[int] | None = None,
+    similar_to_candidate: int | Sequence[int] | None = None,
     similar_to_list: int | None = None,
+    not_similar_to_read: int | Sequence[int] | None = None,
+    not_similar_to_candidate: int | Sequence[int] | None = None,
     published_after: int | None = None,
     published_before: int | None = None,
     release_status: str | None = None,
@@ -8262,6 +8573,7 @@ def _prepare_tracked_recommendations(
     moods: Sequence[str] | None = None,
     pace: str | None = None,
     mood_strictness: str | None = None,
+    challenge: str | None = None,
     sort: str | None = None,
     connection=None,
     recommended_limit: int | None = None,
@@ -8284,11 +8596,15 @@ def _prepare_tracked_recommendations(
         similar_to_read=similar_to_read,
         similar_to_candidate=similar_to_candidate,
         similar_to_list=similar_to_list,
+        not_similar_to_read=not_similar_to_read,
+        not_similar_to_candidate=not_similar_to_candidate,
     )
-    has_similarity_anchor = (
-        similar_to_read is not None
-        or similar_to_candidate is not None
-        or similar_to_list is not None
+    has_similarity_anchor = _has_any_similarity_anchor(
+        similar_to_read=similar_to_read,
+        similar_to_candidate=similar_to_candidate,
+        similar_to_list=similar_to_list,
+        not_similar_to_read=not_similar_to_read,
+        not_similar_to_candidate=not_similar_to_candidate,
     )
     has_active_semantic_search = (
         str(search_mode or "literal").strip().casefold() == "semantic"
@@ -8333,6 +8649,8 @@ def _prepare_tracked_recommendations(
         similar_to_read=similar_to_read,
         similar_to_candidate=similar_to_candidate,
         similar_to_list=similar_to_list,
+        not_similar_to_read=not_similar_to_read,
+        not_similar_to_candidate=not_similar_to_candidate,
     )
     clean_length = _validate_length_query(length)
     clean_series_mode = _normalize_series_mode(series_mode)
@@ -8353,6 +8671,7 @@ def _prepare_tracked_recommendations(
     clean_moods = _validate_mood_query(moods)
     clean_pace = _validate_pace_query(pace)
     clean_mood_strictness = _validate_mood_strictness_query(mood_strictness)
+    clean_challenge = _validate_challenge_filter_query(challenge)
     effective_mood_strictness = _resolve_effective_mood_strictness(
         clean_mood_strictness,
         moods=clean_moods,
@@ -8385,6 +8704,7 @@ def _prepare_tracked_recommendations(
         or clean_honor_level is not None
         or clean_moods
         or clean_pace is not None
+        or clean_challenge is not None
         or clean_sort != "score"
     )
     base_pool = personalized_pool = None
@@ -8815,6 +9135,8 @@ def _prepare_tracked_recommendations(
             similar_to_read=similar_to_read,
             similar_to_candidate=similar_to_candidate,
             similar_to_list=similar_to_list,
+            not_similar_to_read=not_similar_to_read,
+            not_similar_to_candidate=not_similar_to_candidate,
             published_after=clean_published_after,
             published_before=clean_published_before,
             release_status=clean_release_status,
@@ -8834,6 +9156,7 @@ def _prepare_tracked_recommendations(
             moods=clean_moods,
             pace=clean_pace,
             mood_strictness=clean_mood_strictness,
+            challenge=clean_challenge,
             sort=clean_sort,
             recommended_limit=recommended_limit,
             identity_context=identity_context,
@@ -8902,6 +9225,7 @@ def _prepare_tracked_recommendations(
         "moods": clean_moods,
         "pace": clean_pace,
         "mood_strictness": effective_mood_strictness,
+        "challenge": clean_challenge,
         "is_filtered": is_filtered,
         "pool_summary": pool_summary,
         "page_summary": page_summary,
@@ -9002,6 +9326,7 @@ def _complete_tracked_recommendations(
     moods = prepared.get("moods") or ()
     pace = prepared.get("pace")
     mood_strictness = str(prepared.get("mood_strictness") or "exact")
+    challenge = prepared.get("challenge")
     soft_mood_ranking_active = mood_strictness != "exact" and bool(
         moods or pace is not None or length is not None
     )
@@ -9125,6 +9450,7 @@ def _complete_tracked_recommendations(
                 or honor_level is not None
                 or hard_moods_filter
                 or hard_pace_filter is not None
+                or challenge is not None
             ):
                 fallback_recommended = [
                     item
@@ -9150,6 +9476,7 @@ def _complete_tracked_recommendations(
                         honor_level=honor_level,
                         moods=hard_moods_filter,
                         pace=hard_pace_filter,
+                        challenge=challenge,
                     )
                 ]
                 fallback_other = [
@@ -9176,6 +9503,7 @@ def _complete_tracked_recommendations(
                         honor_level=honor_level,
                         moods=hard_moods_filter,
                         pace=hard_pace_filter,
+                        challenge=challenge,
                     )
                 ]
             if series_mode or (search and search.strip()):
@@ -9524,6 +9852,7 @@ def _complete_tracked_recommendations(
                     or honor_level is not None
                     or hard_moods_filter
                     or hard_pace_filter is not None
+                    or challenge is not None
                 ):
                     recommended = [
                         item
@@ -9549,6 +9878,7 @@ def _complete_tracked_recommendations(
                             honor_level=honor_level,
                             moods=hard_moods_filter,
                             pace=hard_pace_filter,
+                            challenge=challenge,
                         )
                     ]
                     non_recommended = [
@@ -9575,6 +9905,7 @@ def _complete_tracked_recommendations(
                             honor_level=honor_level,
                             moods=hard_moods_filter,
                             pace=hard_pace_filter,
+                            challenge=challenge,
                         )
                     ]
                 if series_mode or (search and search.strip()):
@@ -10147,9 +10478,11 @@ def tracked_recommendations_page(
     length: str | None = None,
     series_mode: str | None = None,
     author_familiarity: str | None = None,
-    similar_to_read: int | None = None,
-    similar_to_candidate: int | None = None,
+    similar_to_read: int | Sequence[int] | None = None,
+    similar_to_candidate: int | Sequence[int] | None = None,
     similar_to_list: int | None = None,
+    not_similar_to_read: int | Sequence[int] | None = None,
+    not_similar_to_candidate: int | Sequence[int] | None = None,
     published_after: int | None = None,
     published_before: int | None = None,
     release_status: str | None = None,
@@ -10169,6 +10502,7 @@ def tracked_recommendations_page(
     moods: Sequence[str] | None = None,
     pace: str | None = None,
     mood_strictness: str | None = None,
+    challenge: str | None = None,
     sort: str | None = None,
     connection=None,
     recommended_limit: int | None = None,
@@ -10202,6 +10536,8 @@ def tracked_recommendations_page(
         similar_to_read=similar_to_read,
         similar_to_candidate=similar_to_candidate,
         similar_to_list=similar_to_list,
+        not_similar_to_read=not_similar_to_read,
+        not_similar_to_candidate=not_similar_to_candidate,
         published_after=published_after,
         published_before=published_before,
         release_status=release_status,
@@ -10221,6 +10557,7 @@ def tracked_recommendations_page(
         moods=moods,
         pace=pace,
         mood_strictness=mood_strictness,
+        challenge=challenge,
         sort=sort,
         connection=connection,
         recommended_limit=recommended_limit,
@@ -10256,9 +10593,11 @@ def tracked_recommendations(
     length: str | None = None,
     series_mode: str | None = None,
     author_familiarity: str | None = None,
-    similar_to_read: int | None = None,
-    similar_to_candidate: int | None = None,
+    similar_to_read: int | Sequence[int] | None = None,
+    similar_to_candidate: int | Sequence[int] | None = None,
     similar_to_list: int | None = None,
+    not_similar_to_read: int | Sequence[int] | None = None,
+    not_similar_to_candidate: int | Sequence[int] | None = None,
     published_after: int | None = None,
     published_before: int | None = None,
     release_status: str | None = None,
@@ -10278,6 +10617,7 @@ def tracked_recommendations(
     moods: Sequence[str] | None = None,
     pace: str | None = None,
     mood_strictness: str | None = None,
+    challenge: str | None = None,
     sort: str | None = None,
     connection=None,
     recommended_limit: int | None = None,
@@ -10314,6 +10654,8 @@ def tracked_recommendations(
             similar_to_read=similar_to_read,
             similar_to_candidate=similar_to_candidate,
             similar_to_list=similar_to_list,
+            not_similar_to_read=not_similar_to_read,
+            not_similar_to_candidate=not_similar_to_candidate,
             published_after=published_after,
             published_before=published_before,
             release_status=release_status,
@@ -10333,6 +10675,7 @@ def tracked_recommendations(
             moods=moods,
             pace=pace,
             mood_strictness=mood_strictness,
+            challenge=challenge,
             sort=sort,
             connection=connection,
             recommended_limit=recommended_limit,
@@ -10375,6 +10718,8 @@ def tracked_recommendations(
             similar_to_read=similar_to_read,
             similar_to_candidate=similar_to_candidate,
             similar_to_list=similar_to_list,
+            not_similar_to_read=not_similar_to_read,
+            not_similar_to_candidate=not_similar_to_candidate,
             published_after=published_after,
             published_before=published_before,
             release_status=release_status,
@@ -10394,6 +10739,7 @@ def tracked_recommendations(
             moods=moods,
             pace=pace,
             mood_strictness=mood_strictness,
+            challenge=challenge,
             sort=sort,
             connection=read_con,
             recommended_limit=recommended_limit,
@@ -11361,6 +11707,10 @@ def reading_history():
             connection,
             [int(raw["id"]) for raw in raw_reads],
         )
+        companion_links_by_read_id = fetch_companion_links_by_read_ids(
+            connection,
+            [int(raw["id"]) for raw in raw_reads],
+        )
         preceding_impression_cache: dict[tuple[int, int], dict[str, Any] | None] = {}
         items = []
         for raw in raw_reads:
@@ -11520,6 +11870,7 @@ def reading_history():
                     "awards": awards_by_read_id.get(read_id, []),
                     "copies": read_copies,
                     "components": components_by_read_id.get(read_id, []),
+                    "companion_links": companion_links_by_read_id.get(read_id, []),
                     "copy_count": len(read_copies),
                     "content_warnings": _normalize_content_warnings_note(
                         raw.get("content_warnings")
@@ -12316,6 +12667,117 @@ def delete_reading_history_award(read_id: int, award_id: int):
         "id": read_id,
         "deleted_id": award_id,
         "awards": awards,
+        "job_id": None,
+    }
+
+
+@app.get("/api/reading-history/{read_id}/companion-links")
+def list_reading_history_companion_links(read_id: int):
+    """List per-book companion web links attached to a read entry."""
+    if read_id <= 0:
+        raise HTTPException(404, "Read entry not found")
+    with connect() as con:
+        existing = con.execute(
+            "SELECT id FROM reads WHERE id=?",
+            (read_id,),
+        ).fetchone()
+        if not existing:
+            raise HTTPException(404, "Read entry not found")
+        companion_links = list_book_companion_links(con, read_id=read_id)
+    return {
+        "id": read_id,
+        "companion_links": companion_links,
+    }
+
+
+@app.post("/api/reading-history/{read_id}/companion-links")
+def create_reading_history_companion_link(read_id: int, payload: BookCompanionLinkIn):
+    """Add a companion web link to a read entry without rescoring."""
+    if read_id <= 0:
+        raise HTTPException(404, "Read entry not found")
+    with transaction() as con:
+        existing = con.execute(
+            "SELECT id FROM reads WHERE id=?",
+            (read_id,),
+        ).fetchone()
+        if not existing:
+            raise HTTPException(404, "Read entry not found")
+        link = create_book_companion_link(
+            con,
+            read_id=read_id,
+            title=payload.title,
+            url=payload.url,
+            note=payload.note or "",
+        )
+        companion_links = list_book_companion_links(con, read_id=read_id)
+    return {
+        "id": read_id,
+        "companion_link": link,
+        "companion_links": companion_links,
+        "job_id": None,
+    }
+
+
+@app.patch("/api/reading-history/{read_id}/companion-links/{link_id}")
+def update_reading_history_companion_link(
+    read_id: int, link_id: int, payload: BookCompanionLinkPatchIn
+):
+    """Update an existing companion web link on a read entry without rescoring."""
+    if read_id <= 0:
+        raise HTTPException(404, "Read entry not found")
+    if link_id <= 0:
+        raise HTTPException(404, "Companion link not found")
+    with transaction() as con:
+        existing = con.execute(
+            "SELECT id FROM reads WHERE id=?",
+            (read_id,),
+        ).fetchone()
+        if not existing:
+            raise HTTPException(404, "Read entry not found")
+        try:
+            updated = update_book_companion_link(
+                con,
+                link_id,
+                read_id=read_id,
+                title=payload.title,
+                url=payload.url,
+                note=payload.note,
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        if updated is None:
+            raise HTTPException(404, "Companion link not found")
+        companion_links = list_book_companion_links(con, read_id=read_id)
+    return {
+        "id": read_id,
+        "companion_link": updated,
+        "companion_links": companion_links,
+        "job_id": None,
+    }
+
+
+@app.delete("/api/reading-history/{read_id}/companion-links/{link_id}")
+def delete_reading_history_companion_link(read_id: int, link_id: int):
+    """Delete a companion web link from a read entry without rescoring."""
+    if read_id <= 0:
+        raise HTTPException(404, "Read entry not found")
+    if link_id <= 0:
+        raise HTTPException(404, "Companion link not found")
+    with transaction() as con:
+        existing = con.execute(
+            "SELECT id FROM reads WHERE id=?",
+            (read_id,),
+        ).fetchone()
+        if not existing:
+            raise HTTPException(404, "Read entry not found")
+        deleted = delete_book_companion_link(con, link_id, read_id=read_id)
+        if not deleted:
+            raise HTTPException(404, "Companion link not found")
+        companion_links = list_book_companion_links(con, read_id=read_id)
+    return {
+        "id": read_id,
+        "deleted_id": link_id,
+        "companion_links": companion_links,
         "job_id": None,
     }
 
@@ -13958,6 +14420,37 @@ def search_book_quotes(
         "quotes": [serialize_book_quote(dict(row_item)) for row_item in matched_rows],
         "total": total,
     }
+
+
+@app.get("/api/library/search")
+def unified_library_search(
+    q: str = "",
+    types: str = "",
+    limit: str | None = None,
+):
+    """Read-only grouped search across books, quotes, notes, and custom lists."""
+    try:
+        term = validate_search_query(q)
+        selected_types = parse_search_types(types)
+        if limit is None or not limit.strip():
+            parsed_limit = LIBRARY_SEARCH_DEFAULT_LIMIT
+        else:
+            trimmed_limit = limit.strip()
+            if not trimmed_limit.isdigit():
+                raise ValueError(
+                    f"limit must be between 1 and {LIBRARY_SEARCH_MAX_LIMIT}."
+                )
+            parsed_limit = validate_search_limit(int(trimmed_limit))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+    with connect() as con:
+        return search_library(
+            con,
+            query=term,
+            types=selected_types,
+            limit=parsed_limit,
+        )
 
 
 @app.get("/api/quotes/tags")
@@ -17085,43 +17578,140 @@ def _current_candidate_vectors(
     return vectors
 
 
+MAX_POSITIVE_SIMILAR_SEEDS = 3
+MAX_NEGATIVE_SIMILAR_SEEDS = 2
+NEGATIVE_SIMILAR_SEED_WEIGHT = 0.5
+
+
+def _normalize_similarity_seed_ids(
+    values: int | Sequence[int] | None,
+    *,
+    param_name: str,
+) -> list[int]:
+    if values is None:
+        return []
+    raw_list = [values] if isinstance(values, int) else list(values)
+    seen: set[int] = set()
+    normalized: list[int] = []
+    for raw in raw_list:
+        if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
+            raise HTTPException(
+                status_code=400,
+                detail=f"{param_name} must contain positive integer book IDs.",
+            )
+        if raw not in seen:
+            seen.add(raw)
+            normalized.append(raw)
+    return normalized
+
+
+def _has_any_similarity_anchor(
+    *,
+    similar_to_read: int | Sequence[int] | None = None,
+    similar_to_candidate: int | Sequence[int] | None = None,
+    similar_to_list: int | None = None,
+    not_similar_to_read: int | Sequence[int] | None = None,
+    not_similar_to_candidate: int | Sequence[int] | None = None,
+) -> bool:
+    if similar_to_list is not None:
+        return True
+    for param in (
+        similar_to_read,
+        similar_to_candidate,
+        not_similar_to_read,
+        not_similar_to_candidate,
+    ):
+        if param is None:
+            continue
+        if isinstance(param, int) or len(param) > 0:
+            return True
+    return False
+
+
 def _validate_similarity_anchor_params(
     *,
-    similar_to_read: int | None = None,
-    similar_to_candidate: int | None = None,
+    similar_to_read: int | Sequence[int] | None = None,
+    similar_to_candidate: int | Sequence[int] | None = None,
     similar_to_list: int | None = None,
-) -> None:
-    provided = sum(
-        param is not None
-        for param in (similar_to_read, similar_to_candidate, similar_to_list)
+    not_similar_to_read: int | Sequence[int] | None = None,
+    not_similar_to_candidate: int | Sequence[int] | None = None,
+) -> tuple[list[int], list[int], list[int], list[int]]:
+    pos_reads = _normalize_similarity_seed_ids(similar_to_read, param_name="similar_to_read")
+    pos_candidates = _normalize_similarity_seed_ids(
+        similar_to_candidate, param_name="similar_to_candidate"
     )
-    if provided > 1:
+    neg_reads = _normalize_similarity_seed_ids(
+        not_similar_to_read, param_name="not_similar_to_read"
+    )
+    neg_candidates = _normalize_similarity_seed_ids(
+        not_similar_to_candidate, param_name="not_similar_to_candidate"
+    )
+    if similar_to_list is not None and (
+        isinstance(similar_to_list, bool)
+        or not isinstance(similar_to_list, int)
+        or similar_to_list < 1
+    ):
         raise HTTPException(
             status_code=400,
-            detail=(
-                "Choose only one of similar_to_read, similar_to_candidate, "
-                "or similar_to_list."
-            ),
+            detail="similar_to_list must be a positive integer.",
         )
+    pos_count = len(pos_reads) + len(pos_candidates)
+    neg_count = len(neg_reads) + len(neg_candidates)
+    if similar_to_list is not None and (pos_count > 0 or neg_count > 0):
+        raise HTTPException(
+            status_code=400,
+            detail="Choose either similar_to_list or book similarity seeds, not both.",
+        )
+    if neg_count > 0 and pos_count == 0:
+        raise HTTPException(
+            status_code=400,
+            detail="Provide at least one positive similarity book before adding contrastive seeds.",
+        )
+    if pos_count > MAX_POSITIVE_SIMILAR_SEEDS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Choose up to {MAX_POSITIVE_SIMILAR_SEEDS} positive similarity books.",
+        )
+    if neg_count > MAX_NEGATIVE_SIMILAR_SEEDS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Choose up to {MAX_NEGATIVE_SIMILAR_SEEDS} contrastive similarity books.",
+        )
+    if (set(pos_reads) & set(neg_reads)) or (set(pos_candidates) & set(neg_candidates)):
+        raise HTTPException(
+            status_code=400,
+            detail="A book cannot be both a positive and a contrastive similarity seed.",
+        )
+    return pos_reads, pos_candidates, neg_reads, neg_candidates
 
 
 def _apply_similarity_filter_in_connection(
     con,
     items: list[dict[str, Any]],
     *,
-    similar_to_read: int | None = None,
-    similar_to_candidate: int | None = None,
+    similar_to_read: int | Sequence[int] | None = None,
+    similar_to_candidate: int | Sequence[int] | None = None,
     similar_to_list: int | None = None,
+    not_similar_to_read: int | Sequence[int] | None = None,
+    not_similar_to_candidate: int | Sequence[int] | None = None,
     candidate_match_keys: dict[
         int, tuple[set[tuple[str, ...]], set[tuple[str, ...]]]
     ]
     | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    pos_reads, pos_candidates, neg_reads, neg_candidates = _validate_similarity_anchor_params(
+        similar_to_read=similar_to_read,
+        similar_to_candidate=similar_to_candidate,
+        similar_to_list=similar_to_list,
+        not_similar_to_read=not_similar_to_read,
+        not_similar_to_candidate=not_similar_to_candidate,
+    )
     target_fence = read_embedding_target_fence(con)
     backend_name = target_fence.backend
     model_name = target_fence.model
     excluded_candidate_ids: set[int] = set()
     anchor_identity_index = WorkIdentityIndex()
+    negative_seeds: list[dict[str, Any]] = []
 
     if similar_to_list is not None:
         list_id = int(similar_to_list)
@@ -17277,13 +17867,9 @@ def _apply_similarity_filter_in_connection(
             "total_seed_count": total_seed_count,
         }
 
-    else:
-        entity_type: Literal["read", "candidate"] = (
-            "read" if similar_to_read is not None else "candidate"
-        )
-        entity_id = int(
-            similar_to_read if similar_to_read is not None else similar_to_candidate or 0
-        )
+    elif len(pos_reads) + len(pos_candidates) == 1 and not neg_reads and not neg_candidates:
+        entity_type: Literal["read", "candidate"] = "read" if pos_reads else "candidate"
+        entity_id = int(pos_reads[0] if pos_reads else pos_candidates[0])
         anchor_row, anchor_vec = _load_similarity_seeds(
             con, entity_type, [entity_id], backend_name, model_name,
         ).get(entity_id, (None, None))
@@ -17338,6 +17924,195 @@ def _apply_similarity_filter_in_connection(
 
         anchor_identity_index.add_keys(*book_row_exact_and_prefix_match_keys(anchor_row))
 
+    else:
+        all_read_ids = list(dict.fromkeys([*pos_reads, *neg_reads]))
+        all_candidate_ids = list(dict.fromkeys([*pos_candidates, *neg_candidates]))
+        loaded_reads = _load_similarity_seeds(
+            con, "read", all_read_ids, backend_name, model_name
+        )
+        loaded_candidates = _load_similarity_seeds(
+            con, "candidate", all_candidate_ids, backend_name, model_name
+        )
+        excluded_candidate_ids.update(all_candidate_ids)
+
+        positive_specs: list[tuple[Literal["read", "candidate"], int]] = [
+            *[("read", rid) for rid in pos_reads],
+            *[("candidate", cid) for cid in pos_candidates],
+        ]
+        negative_specs: list[tuple[Literal["read", "candidate"], int]] = [
+            *[("read", rid) for rid in neg_reads],
+            *[("candidate", cid) for cid in neg_candidates],
+        ]
+
+        positive_anchors: list[dict[str, Any]] = []
+        negative_anchors: list[dict[str, Any]] = []
+        raw_pos_vectors: list[np.ndarray] = []
+        raw_pos_rows: list[dict[str, Any]] = []
+        raw_neg_vectors: list[np.ndarray] = []
+        raw_neg_rows: list[dict[str, Any]] = []
+        expected_dims = None
+        found_positive_count = 0
+
+        for kind, sid in positive_specs:
+            loaded_map = loaded_reads if kind == "read" else loaded_candidates
+            row, vec = loaded_map.get(sid, (None, None))
+            if row is None:
+                positive_anchors.append(
+                    {
+                        "entity_type": kind,
+                        "entity_id": sid,
+                        "title": "",
+                        "author": "",
+                        "cache_status": "not_found",
+                    }
+                )
+                continue
+            found_positive_count += 1
+            anchor_identity_index.add_keys(*book_row_exact_and_prefix_match_keys(row))
+            title = str(row.get("title") or "").strip()
+            author = str(row.get("author") or "").strip()
+            vec_valid = vec is not None and len(vec) > 0 and bool(np.any(vec))
+            if vec_valid:
+                assert vec is not None
+                if expected_dims is None:
+                    expected_dims = int(len(vec))
+                elif int(len(vec)) != expected_dims:
+                    vec_valid = False
+            if vec_valid:
+                assert vec is not None
+                raw_pos_vectors.append(vec)
+                raw_pos_rows.append(row)
+                seed_status = "cached"
+            else:
+                seed_status = "uncached"
+            positive_anchors.append(
+                {
+                    "entity_type": kind,
+                    "entity_id": sid,
+                    "title": title,
+                    "author": author,
+                    "cache_status": seed_status,
+                }
+            )
+
+        for kind, sid in negative_specs:
+            loaded_map = loaded_reads if kind == "read" else loaded_candidates
+            row, vec = loaded_map.get(sid, (None, None))
+            if row is None:
+                negative_anchors.append(
+                    {
+                        "entity_type": kind,
+                        "entity_id": sid,
+                        "title": "",
+                        "author": "",
+                        "cache_status": "not_found",
+                    }
+                )
+                continue
+            anchor_identity_index.add_keys(*book_row_exact_and_prefix_match_keys(row))
+            title = str(row.get("title") or "").strip()
+            author = str(row.get("author") or "").strip()
+            vec_valid = (
+                vec is not None
+                and len(vec) > 0
+                and bool(np.any(vec))
+                and (expected_dims is None or int(len(vec)) == expected_dims)
+            )
+            if vec_valid:
+                assert vec is not None
+                raw_neg_vectors.append(vec)
+                raw_neg_rows.append(row)
+                seed_status = "cached"
+            else:
+                seed_status = "uncached"
+            negative_anchors.append(
+                {
+                    "entity_type": kind,
+                    "entity_id": sid,
+                    "title": title,
+                    "author": author,
+                    "cache_status": seed_status,
+                }
+            )
+
+        primary_anchor = positive_anchors[0]
+        blend_titles = [a["title"] for a in positive_anchors if a["title"]]
+        blend_title = " + ".join(blend_titles) if blend_titles else primary_anchor["title"]
+
+        def _blend_meta(status: Literal["cached", "uncached", "not_found"], cached_count: int) -> dict[str, Any]:
+            return {
+                "entity_type": "blend",
+                "entity_id": int(primary_anchor["entity_id"]),
+                "title": blend_title,
+                "author": "",
+                "cache_status": status,
+                "seed_count": cached_count,
+                "total_seed_count": len(positive_anchors),
+                "positive_anchors": positive_anchors,
+                "negative_anchors": negative_anchors,
+            }
+
+        if found_positive_count == 0:
+            return [], _blend_meta("not_found", 0)
+        if not raw_pos_vectors or expected_dims is None:
+            return [], _blend_meta("uncached", 0)
+
+        try:
+            pos_matrix = normalized_vector_matrix(
+                [vec.tolist() for vec in raw_pos_vectors],
+                dimensions=expected_dims,
+            )
+        except ValueError:
+            return [], _blend_meta("uncached", 0)
+        pos_mask = np.any(pos_matrix, axis=1)
+        valid_pos_matrix = pos_matrix[pos_mask]
+        seeds = [seed for seed, valid in zip(raw_pos_rows, pos_mask, strict=True) if valid]
+        pos_seed_count = int(valid_pos_matrix.shape[0])
+        if pos_seed_count == 0:
+            return [], _blend_meta("uncached", 0)
+
+        pos_centroid = np.mean(valid_pos_matrix.astype(np.float64), axis=0)
+        try:
+            pos_centroid_matrix = normalized_vector_matrix(
+                [pos_centroid.tolist()], dimensions=expected_dims
+            )
+        except ValueError:
+            return [], _blend_meta("uncached", 0)
+        if pos_centroid_matrix.shape[0] != 1 or not np.any(pos_centroid_matrix[0]):
+            return [], _blend_meta("uncached", 0)
+        pos_unit = pos_centroid_matrix[0].astype(np.float64)
+
+        anchor_vec_final = pos_unit
+        if raw_neg_vectors:
+            try:
+                neg_matrix = normalized_vector_matrix(
+                    [vec.tolist() for vec in raw_neg_vectors],
+                    dimensions=expected_dims,
+                )
+            except ValueError:
+                neg_matrix = np.zeros((0, expected_dims), dtype=np.float32)
+            if neg_matrix.shape[0] > 0:
+                neg_mask = np.any(neg_matrix, axis=1)
+                valid_neg_matrix = neg_matrix[neg_mask]
+                negative_seeds = [
+                    seed for seed, valid in zip(raw_neg_rows, neg_mask, strict=True) if valid
+                ]
+                if valid_neg_matrix.shape[0] > 0:
+                    neg_centroid = np.mean(valid_neg_matrix.astype(np.float64), axis=0)
+                    neg_norm = float(np.linalg.norm(neg_centroid))
+                    if np.isfinite(neg_norm) and neg_norm > 1e-12:
+                        neg_unit = neg_centroid / neg_norm
+                        combined = pos_unit - NEGATIVE_SIMILAR_SEED_WEIGHT * neg_unit
+                        combined_norm = float(np.linalg.norm(combined))
+                        if np.isfinite(combined_norm) and combined_norm > 1e-12:
+                            anchor_vec_final = combined / combined_norm
+
+        anchor_unit = np.nan_to_num(
+            anchor_vec_final, nan=0.0, posinf=0.0, neginf=0.0
+        ).astype(np.float32)
+        anchor_dims = int(expected_dims)
+        anchor_meta = _blend_meta("cached", pos_seed_count)
+
     eligible_items: list[dict[str, Any]] = []
     for item in items:
         raw_id = item.get("id")
@@ -17376,19 +18151,22 @@ def _apply_similarity_filter_in_connection(
 
     local_words = uses_local_words(backend_name, model_name)
     if local_words:
+        # Keep catalog text transient. Vector validity above uses the original rows.
         seeds = [dict(seed) for seed in seeds]
-        reads = [seed for seed in seeds if "rating" in seed]
+        negative_seeds = [dict(seed) for seed in negative_seeds]
+        reads = [seed for seed in (*seeds, *negative_seeds) if "rating" in seed]
         attach_verified_read_subjects(con, reads)
         attach_verified_read_synopses(con, reads)
         similarities = local_similarities(
-            seeds, scored_items, configured_book_reference(), configured_open_catalog(),
+            seeds, scored_items, configured_book_reference(),
+            negative_seeds=negative_seeds, catalog=configured_open_catalog(),
         )
         similarities = adjust_for_fit(similarities, scored_items)
     else:
         candidate_matrix = normalized_vector_matrix(scored_vectors, dimensions=anchor_dims)
         similarities = candidate_matrix @ anchor_unit
-    # An exact-word zero means no link to any seed. Ordinary Discover
-    # ranking can break ties between matches but cannot supply a link.
+        similarities = np.nan_to_num(similarities, nan=0.0, posinf=0.0, neginf=0.0)
+    # A zero score here means no positive local evidence after any exclusions.
     # Semantic cosines have no equivalent universal threshold.
     order = sorted(
         (i for i, similarity in enumerate(similarities) if not local_words or similarity > 0),
@@ -17406,9 +18184,11 @@ def _apply_similarity_filter(
     connection,
     items: list[dict[str, Any]],
     *,
-    similar_to_read: int | None = None,
-    similar_to_candidate: int | None = None,
+    similar_to_read: int | Sequence[int] | None = None,
+    similar_to_candidate: int | Sequence[int] | None = None,
     similar_to_list: int | None = None,
+    not_similar_to_read: int | Sequence[int] | None = None,
+    not_similar_to_candidate: int | Sequence[int] | None = None,
     candidate_match_keys: dict[
         int, tuple[set[tuple[str, ...]], set[tuple[str, ...]]]
     ]
@@ -17421,6 +18201,8 @@ def _apply_similarity_filter(
             similar_to_read=similar_to_read,
             similar_to_candidate=similar_to_candidate,
             similar_to_list=similar_to_list,
+            not_similar_to_read=not_similar_to_read,
+            not_similar_to_candidate=not_similar_to_candidate,
             candidate_match_keys=candidate_match_keys,
         )
     with connect() as read_con:
@@ -17430,6 +18212,8 @@ def _apply_similarity_filter(
             similar_to_read=similar_to_read,
             similar_to_candidate=similar_to_candidate,
             similar_to_list=similar_to_list,
+            not_similar_to_read=not_similar_to_read,
+            not_similar_to_candidate=not_similar_to_candidate,
             candidate_match_keys=candidate_match_keys,
         )
 
@@ -17808,11 +18592,15 @@ def _candidate_quality_setting_projection(con=None) -> str:
     periods_expr = "COALESCE(q.setting_periods, '[]')" if "setting_periods" in cols else "'[]'"
     ddc_expr = "q.ddc" if "ddc" in cols else "NULL"
     lcc_expr = "q.lcc" if "lcc" in cols else "NULL"
+    opening_expr = "COALESCE(q.opening_sentence, '')" if "opening_sentence" in cols else "''"
+    preview_expr = "COALESCE(q.preview_url, '')" if "preview_url" in cols else "''"
     return (
         f"{places_expr} AS setting_places,"
         f"{periods_expr} AS setting_periods,"
         f"{ddc_expr} AS work_ddc,"
-        f"{lcc_expr} AS work_lcc"
+        f"{lcc_expr} AS work_lcc,"
+        f"{opening_expr} AS opening_sentence,"
+        f"{preview_expr} AS preview_url"
     )
 
 
@@ -18225,6 +19013,12 @@ def _eligible_recommendation_rows(
             visible_ids = [
                 int(item["id"]) for item in visible if item.get("id") is not None
             ]
+            shortlist_visible_ids = [
+                int(item["id"])
+                for item in visible
+                if item.get("id") is not None
+                and item.get("status") in {"saved", "imported"}
+            ]
             if connection is not None:
                 attach_publication_years(connection, [], visible)
                 active_loans_by_cid = fetch_active_loans_by_candidate_ids(
@@ -18237,6 +19031,16 @@ def _eligible_recommendation_rows(
                     connection, visible_ids
                 )
                 components_by_cid = fetch_components_by_candidate_ids(
+                    connection, visible_ids
+                )
+                challenge_prompts_by_cid = (
+                    fetch_active_challenge_prompts_by_candidate_ids(
+                        connection, shortlist_visible_ids
+                    )
+                    if shortlist_visible_ids
+                    else {}
+                )
+                companion_links_by_cid = fetch_companion_links_by_candidate_ids(
                     connection, visible_ids
                 )
                 undelivered_by_cid = _undelivered_librarr_handoffs(connection, visible)
@@ -18253,6 +19057,16 @@ def _eligible_recommendation_rows(
                         pub_con, visible_ids
                     )
                     components_by_cid = fetch_components_by_candidate_ids(
+                        pub_con, visible_ids
+                    )
+                    challenge_prompts_by_cid = (
+                        fetch_active_challenge_prompts_by_candidate_ids(
+                            pub_con, shortlist_visible_ids
+                        )
+                        if shortlist_visible_ids
+                        else {}
+                    )
+                    companion_links_by_cid = fetch_companion_links_by_candidate_ids(
                         pub_con, visible_ids
                     )
                     undelivered_by_cid = _undelivered_librarr_handoffs(pub_con, visible)
@@ -18283,6 +19097,15 @@ def _eligible_recommendation_rows(
                 item["components"] = (
                     components_by_cid.get(cid, []) if cid is not None else []
                 )
+                if item.get("status") in {"saved", "imported"}:
+                    item["challenge_prompts"] = (
+                        challenge_prompts_by_cid.get(cid, [])
+                        if cid is not None
+                        else []
+                    )
+                item["companion_links"] = (
+                    companion_links_by_cid.get(cid, []) if cid is not None else []
+                )
     return visible
 
 
@@ -18302,9 +19125,11 @@ def _recommendation_rows(
     length: str | None = None,
     series_mode: str | None = None,
     author_familiarity: str | None = None,
-    similar_to_read: int | None = None,
-    similar_to_candidate: int | None = None,
+    similar_to_read: int | Sequence[int] | None = None,
+    similar_to_candidate: int | Sequence[int] | None = None,
     similar_to_list: int | None = None,
+    not_similar_to_read: int | Sequence[int] | None = None,
+    not_similar_to_candidate: int | Sequence[int] | None = None,
     published_after: int | None = None,
     published_before: int | None = None,
     release_status: str | None = None,
@@ -18324,6 +19149,7 @@ def _recommendation_rows(
     moods: Sequence[str] | None = None,
     pace: str | None = None,
     mood_strictness: str | None = None,
+    challenge: str | None = None,
     sort: str | None = None,
     identity_context=None,
     decision_index: WorkIdentityIndex | None = None,
@@ -18343,6 +19169,8 @@ def _recommendation_rows(
         similar_to_read=similar_to_read,
         similar_to_candidate=similar_to_candidate,
         similar_to_list=similar_to_list,
+        not_similar_to_read=not_similar_to_read,
+        not_similar_to_candidate=not_similar_to_candidate,
     )
     if candidate_ids is not None:
         clean_candidate_ids = list(dict.fromkeys(int(cid) for cid in candidate_ids))
@@ -18389,6 +19217,8 @@ def _recommendation_rows(
         similar_to_read=similar_to_read,
         similar_to_candidate=similar_to_candidate,
         similar_to_list=similar_to_list,
+        not_similar_to_read=not_similar_to_read,
+        not_similar_to_candidate=not_similar_to_candidate,
     )
     clean_length = _validate_length_query(length)
     clean_series_mode = _normalize_series_mode(series_mode)
@@ -18409,6 +19239,7 @@ def _recommendation_rows(
     clean_moods = _validate_mood_query(moods)
     clean_pace = _validate_pace_query(pace)
     clean_mood_strictness = _validate_mood_strictness_query(mood_strictness)
+    clean_challenge = _validate_challenge_filter_query(challenge)
     effective_mood_strictness = _resolve_effective_mood_strictness(
         clean_mood_strictness,
         moods=clean_moods,
@@ -18454,6 +19285,7 @@ def _recommendation_rows(
         or clean_honor_level is not None
         or hard_moods_filter
         or hard_pace_filter is not None
+        or clean_challenge is not None
     )
     if has_filters:
         if clean_series_mode is not None or (search and search.strip()):
@@ -18513,12 +19345,15 @@ def _recommendation_rows(
                 honor_level=clean_honor_level,
                 moods=hard_moods_filter,
                 pace=hard_pace_filter,
+                challenge=clean_challenge,
             )
         ]
-    if (
-        similar_to_read is not None
-        or similar_to_candidate is not None
-        or similar_to_list is not None
+    if _has_any_similarity_anchor(
+        similar_to_read=similar_to_read,
+        similar_to_candidate=similar_to_candidate,
+        similar_to_list=similar_to_list,
+        not_similar_to_read=not_similar_to_read,
+        not_similar_to_candidate=not_similar_to_candidate,
     ):
         visible, anchor_meta = _apply_similarity_filter(
             connection,
@@ -18526,6 +19361,8 @@ def _recommendation_rows(
             similar_to_read=similar_to_read,
             similar_to_candidate=similar_to_candidate,
             similar_to_list=similar_to_list,
+            not_similar_to_read=not_similar_to_read,
+            not_similar_to_candidate=not_similar_to_candidate,
             candidate_match_keys=candidate_match_keys,
         )
         if page_summary is not None:
@@ -18780,9 +19617,11 @@ def recommendation_list(
     length: str | None = None,
     series_mode: str | None = None,
     author_familiarity: str | None = None,
-    similar_to_read: int | None = None,
-    similar_to_candidate: int | None = None,
+    similar_to_read: int | Sequence[int] | None = None,
+    similar_to_candidate: int | Sequence[int] | None = None,
     similar_to_list: int | None = None,
+    not_similar_to_read: int | Sequence[int] | None = None,
+    not_similar_to_candidate: int | Sequence[int] | None = None,
     published_after: int | None = None,
     published_before: int | None = None,
     release_status: str | None = None,
@@ -18802,6 +19641,7 @@ def recommendation_list(
     moods: Sequence[str] | None = None,
     pace: str | None = None,
     mood_strictness: str | None = None,
+    challenge: str | None = None,
     sort: str | None = None,
     recommended_limit: int | None = None,
     identity_context=None,
@@ -18850,6 +19690,8 @@ def recommendation_list(
             similar_to_read=similar_to_read,
             similar_to_candidate=similar_to_candidate,
             similar_to_list=similar_to_list,
+            not_similar_to_read=not_similar_to_read,
+            not_similar_to_candidate=not_similar_to_candidate,
             published_after=published_after,
             published_before=published_before,
             release_status=release_status,
@@ -18869,6 +19711,7 @@ def recommendation_list(
             moods=moods,
             pace=pace,
             mood_strictness=mood_strictness,
+            challenge=challenge,
             sort=sort,
             identity_context=identity_context,
             decision_index=decision_index,
@@ -18911,6 +19754,7 @@ def recommendation_list(
                 moods=moods,
                 pace=pace,
                 mood_strictness=mood_strictness,
+                challenge=challenge,
                 identity_context=identity_context,
                 decision_index=decision_index,
                 suppressed_shelf_index=suppressed_shelf_index,
@@ -18949,6 +19793,8 @@ def recommendation_list(
             similar_to_read=similar_to_read,
             similar_to_candidate=similar_to_candidate,
             similar_to_list=similar_to_list,
+            not_similar_to_read=not_similar_to_read,
+            not_similar_to_candidate=not_similar_to_candidate,
             published_after=published_after,
             published_before=published_before,
             release_status=release_status,
@@ -18968,6 +19814,7 @@ def recommendation_list(
             moods=moods,
             pace=pace,
             mood_strictness=mood_strictness,
+            challenge=challenge,
             sort=sort,
             identity_context=identity_context,
             decision_index=decision_index,
@@ -18994,6 +19841,10 @@ def recommendation_list(
         item["setting_periods"] = normalize_setting_facets(
             item.get("setting_periods"), limit=METADATA_SETTING_PERIOD_LIMIT
         )
+        item["opening_sentence"] = (
+            _clean_metadata_text(item.get("opening_sentence"), 1500) or None
+        )
+        item["preview_url"] = validate_preview_url(item.get("preview_url")) or None
         item["tags"] = normalize_personal_tags(_parse_json_list(item.get("tags")))
         item["owned"] = bool(item.get("owned"))
         item["book_format"] = normalize_book_format(item.get("book_format"))
@@ -19069,9 +19920,11 @@ def recommendations(
     length: Annotated[str | None, Query(max_length=20)] = None,
     series_mode: Annotated[Literal["all", "standalone", "started_series", "series_starter"] | None, Query()] = None,
     author_familiarity: Annotated[Literal["all", "read_authors", "new_authors", "followed_authors"] | None, Query()] = None,
-    similar_to_read: Annotated[int | None, Query(ge=1)] = None,
-    similar_to_candidate: Annotated[int | None, Query(ge=1)] = None,
+    similar_to_read: Annotated[list[int] | None, Query()] = None,
+    similar_to_candidate: Annotated[list[int] | None, Query()] = None,
     similar_to_list: Annotated[int | None, Query(ge=1)] = None,
+    not_similar_to_read: Annotated[list[int] | None, Query()] = None,
+    not_similar_to_candidate: Annotated[list[int] | None, Query()] = None,
     published_after: Annotated[str | None, Query()] = None,
     published_before: Annotated[str | None, Query()] = None,
     release_status: Annotated[str | None, Query()] = None,
@@ -19091,6 +19944,7 @@ def recommendations(
     mood: Annotated[list[str] | None, Query()] = None,
     pace: Annotated[str | None, Query(max_length=32)] = None,
     mood_strictness: Annotated[str | None, Query(max_length=32)] = None,
+    challenge: Annotated[str | None, Query(max_length=32)] = None,
     sort: Annotated[str | None, Query()] = None,
     seed_run_id: Annotated[
         str | None,
@@ -19102,15 +19956,21 @@ def recommendations(
     ] = None,
     background_tasks: BackgroundTasks = None,  # type: ignore[assignment]  # FastAPI injects it
 ):
-    _validate_similarity_anchor_params(
-        similar_to_read=similar_to_read,
-        similar_to_candidate=similar_to_candidate,
-        similar_to_list=similar_to_list,
+    clean_pos_reads, clean_pos_candidates, clean_neg_reads, clean_neg_candidates = (
+        _validate_similarity_anchor_params(
+            similar_to_read=similar_to_read,
+            similar_to_candidate=similar_to_candidate,
+            similar_to_list=similar_to_list,
+            not_similar_to_read=not_similar_to_read,
+            not_similar_to_candidate=not_similar_to_candidate,
+        )
     )
-    if search_mode == "semantic" and (
-        similar_to_read is not None
-        or similar_to_candidate is not None
-        or similar_to_list is not None
+    if search_mode == "semantic" and _has_any_similarity_anchor(
+        similar_to_read=clean_pos_reads,
+        similar_to_candidate=clean_pos_candidates,
+        similar_to_list=similar_to_list,
+        not_similar_to_read=clean_neg_reads,
+        not_similar_to_candidate=clean_neg_candidates,
     ):
         raise HTTPException(
             status_code=400,
@@ -19124,9 +19984,11 @@ def recommendations(
     clean_sort = _validate_sort_query(sort)
     _validate_contrast_sort_compatibility(
         clean_sort,
-        similar_to_read=similar_to_read,
-        similar_to_candidate=similar_to_candidate,
+        similar_to_read=clean_pos_reads,
+        similar_to_candidate=clean_pos_candidates,
         similar_to_list=similar_to_list,
+        not_similar_to_read=clean_neg_reads,
+        not_similar_to_candidate=clean_neg_candidates,
     )
     clean_length = _validate_length_query(length)
     clean_book_format = _validate_book_format_query(book_format)
@@ -19137,6 +19999,7 @@ def recommendations(
     clean_moods = _validate_mood_query(mood)
     clean_pace = _validate_pace_query(pace)
     clean_mood_strictness = _validate_mood_strictness_query(mood_strictness)
+    clean_challenge = _validate_challenge_filter_query(challenge)
     clean_original_language = normalize_original_language(original_language)
     clean_country = normalize_country(country)
     clean_setting_place = str(setting_place or "").strip()[:80] or None
@@ -19167,9 +20030,11 @@ def recommendations(
             length=clean_length,
             series_mode=series_mode,
             author_familiarity=author_familiarity,
-            similar_to_read=similar_to_read,
-            similar_to_candidate=similar_to_candidate,
+            similar_to_read=clean_pos_reads or None,
+            similar_to_candidate=clean_pos_candidates or None,
             similar_to_list=similar_to_list,
+            not_similar_to_read=clean_neg_reads or None,
+            not_similar_to_candidate=clean_neg_candidates or None,
             published_after=clean_published_after,
             published_before=clean_published_before,
             release_status=clean_release_status,
@@ -19189,6 +20054,7 @@ def recommendations(
             moods=clean_moods,
             pace=clean_pace,
             mood_strictness=clean_mood_strictness,
+            challenge=clean_challenge,
             sort=clean_sort,
             include_imported=status in {"saved", "imported", "all"},
             page_summary=page_summary,
@@ -20966,6 +21832,125 @@ def delete_candidate_award(candidate_id: int, award_id: int):
     }
 
 
+@app.get("/api/recommendations/{candidate_id}/companion-links")
+def list_candidate_companion_links(candidate_id: int):
+    """List per-book companion web links attached to a candidate."""
+    if candidate_id <= 0:
+        raise HTTPException(404, "Candidate not found")
+    with connect() as con:
+        existing = con.execute(
+            "SELECT id, status FROM candidates WHERE id=?",
+            (candidate_id,),
+        ).fetchone()
+        if not existing:
+            raise HTTPException(404, "Candidate not found")
+        companion_links = list_book_companion_links(con, candidate_id=candidate_id)
+        status = str(existing["status"] or "")
+    return {
+        "id": candidate_id,
+        "companion_links": companion_links,
+        "status": status,
+    }
+
+
+@app.post("/api/recommendations/{candidate_id}/companion-links")
+def create_candidate_companion_link(candidate_id: int, payload: BookCompanionLinkIn):
+    """Add a companion web link to a candidate without rescoring."""
+    if candidate_id <= 0:
+        raise HTTPException(404, "Candidate not found")
+    with transaction() as con:
+        existing = con.execute(
+            "SELECT id, status FROM candidates WHERE id=?",
+            (candidate_id,),
+        ).fetchone()
+        if not existing:
+            raise HTTPException(404, "Candidate not found")
+        link = create_book_companion_link(
+            con,
+            candidate_id=candidate_id,
+            title=payload.title,
+            url=payload.url,
+            note=payload.note or "",
+        )
+        companion_links = list_book_companion_links(con, candidate_id=candidate_id)
+        status = str(existing["status"] or "")
+    return {
+        "id": candidate_id,
+        "companion_link": link,
+        "companion_links": companion_links,
+        "status": status,
+        "job_id": None,
+    }
+
+
+@app.patch("/api/recommendations/{candidate_id}/companion-links/{link_id}")
+def update_candidate_companion_link(
+    candidate_id: int, link_id: int, payload: BookCompanionLinkPatchIn
+):
+    """Update a companion web link on a candidate without rescoring."""
+    if candidate_id <= 0:
+        raise HTTPException(404, "Candidate not found")
+    if link_id <= 0:
+        raise HTTPException(404, "Companion link not found")
+    with transaction() as con:
+        existing = con.execute(
+            "SELECT id, status FROM candidates WHERE id=?",
+            (candidate_id,),
+        ).fetchone()
+        if not existing:
+            raise HTTPException(404, "Candidate not found")
+        try:
+            updated = update_book_companion_link(
+                con,
+                link_id,
+                candidate_id=candidate_id,
+                title=payload.title,
+                url=payload.url,
+                note=payload.note,
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        if updated is None:
+            raise HTTPException(404, "Companion link not found")
+        companion_links = list_book_companion_links(con, candidate_id=candidate_id)
+        status = str(existing["status"] or "")
+    return {
+        "id": candidate_id,
+        "companion_link": updated,
+        "companion_links": companion_links,
+        "status": status,
+        "job_id": None,
+    }
+
+
+@app.delete("/api/recommendations/{candidate_id}/companion-links/{link_id}")
+def delete_candidate_companion_link(candidate_id: int, link_id: int):
+    """Delete a companion web link from a candidate without rescoring."""
+    if candidate_id <= 0:
+        raise HTTPException(404, "Candidate not found")
+    if link_id <= 0:
+        raise HTTPException(404, "Companion link not found")
+    with transaction() as con:
+        existing = con.execute(
+            "SELECT id, status FROM candidates WHERE id=?",
+            (candidate_id,),
+        ).fetchone()
+        if not existing:
+            raise HTTPException(404, "Candidate not found")
+        deleted = delete_book_companion_link(con, link_id, candidate_id=candidate_id)
+        if not deleted:
+            raise HTTPException(404, "Companion link not found")
+        companion_links = list_book_companion_links(con, candidate_id=candidate_id)
+        status = str(existing["status"] or "")
+    return {
+        "id": candidate_id,
+        "deleted_id": link_id,
+        "companion_links": companion_links,
+        "status": status,
+        "job_id": None,
+    }
+
+
 @app.get("/api/recommendations/{candidate_id}/components")
 def list_candidate_components(candidate_id: int):
     """List anthology/collection components attached to a candidate."""
@@ -21549,7 +22534,11 @@ def create_custom_list_endpoint(payload: CustomListCreateIn):
     try:
         with transaction() as con:
             return create_custom_list_in_connection(
-                con, payload.name, payload.description
+                con,
+                payload.name,
+                payload.description,
+                list_kind=payload.list_kind,
+                rules=payload.rules,
             )
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
@@ -21569,7 +22558,7 @@ def get_custom_list_endpoint(list_id: int):
 
 @app.put("/api/lists/{list_id}")
 def update_custom_list_endpoint(list_id: int, payload: CustomListUpdateIn):
-    """Rename or update the description of a curated personal list."""
+    """Rename or update the description or rules of a curated personal list."""
     if list_id <= 0:
         raise HTTPException(404, "Custom list not found.")
     try:
@@ -21581,6 +22570,10 @@ def update_custom_list_endpoint(list_id: int, payload: CustomListUpdateIn):
                 name_provided="name" in payload.model_fields_set,
                 description=payload.description,
                 description_provided="description" in payload.model_fields_set,
+                list_kind=payload.list_kind,
+                list_kind_provided="list_kind" in payload.model_fields_set,
+                rules=payload.rules,
+                rules_provided="rules" in payload.model_fields_set,
             )
     except CustomListNotFoundError as exc:
         raise HTTPException(404, str(exc)) from exc
@@ -21739,6 +22732,8 @@ def remove_custom_list_item_endpoint(list_id: int, item_id: int):
             return remove_custom_list_item_in_connection(con, list_id, item_id)
     except CustomListNotFoundError as exc:
         raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
 
 
 def _find_preserved_pre_dnf_shortlist_event(
@@ -26600,7 +27595,7 @@ async def test_librarr_settings(payload: LibrarrTestIn = LibrarrTestIn()):
         ) from exc
 
     try:
-        return await librarr_test_connection(
+        result = await librarr_test_connection(
             {
                 "librarr_url": raw_url,
                 "librarr_api_key": resolved_key,
@@ -26623,6 +27618,24 @@ async def test_librarr_settings(payload: LibrarrTestIn = LibrarrTestIn()):
             502,
             f"Librarr connection test failed: {sanitize_librarr_error(exc, api_key=resolved_key)}",
         ) from exc
+
+    saved_key = str(current.get("librarr_api_key") or "").strip()
+    if same_saved_target and saved_key and resolved_key == saved_key:
+        def _clear_saved_delivery_error() -> bool:
+            with transaction() as con:
+                stored_tx, _ = _load_private_settings(con)
+                if (
+                    not _saved_librarr_target_matches(stored_tx, target_url=raw_url)
+                    or str(stored_tx.get("librarr_api_key") or "").strip() != resolved_key
+                ):
+                    return False
+                return _clear_librarr_delivery_status_on_connection(
+                    con, stored_tx, clear_history=False
+                )
+
+        if await asyncio.to_thread(_clear_saved_delivery_error):
+            return {**result, "cleared_delivery_error": True}
+    return result
 
 
 def _validate_source_update_guardrails(source: dict[str, Any] | sqlite3.Row, payload: SourceUpdateIn):
@@ -27472,6 +28485,20 @@ def safe_settings(
         "embedding_api_key_set": bool(private.get("embedding_api_key")),
         "librarr_url": private.get("librarr_url", ""),
         "librarr_api_key_set": bool(private.get("librarr_api_key")),
+        "librarr_delivery_last_status": private.get("librarr_delivery_last_status", ""),
+        "librarr_delivery_last_attempt_at": private.get(
+            "librarr_delivery_last_attempt_at", ""
+        ),
+        "librarr_delivery_last_success_at": private.get(
+            "librarr_delivery_last_success_at", ""
+        ),
+        "librarr_delivery_last_error": private.get("librarr_delivery_last_error", ""),
+        "librarr_delivery_failure_count": _parse_non_negative_int(
+            private.get("librarr_delivery_failure_count")
+        ),
+        "librarr_delivery_next_retry_at": private.get(
+            "librarr_delivery_next_retry_at", ""
+        ),
         "goodreads_rss_url": private.get("goodreads_rss_url", ""),
         "goodreads_rss_last_sync_at": private.get("goodreads_rss_last_sync_at", ""),
         "goodreads_rss_last_status": private.get("goodreads_rss_last_status", ""),
@@ -28570,6 +29597,7 @@ class SavedFilterPresetFiltersIn(BaseModel):
     exclude_tags: list[str] = Field(default_factory=list)
     owned_only: bool = False
     book_format: str = Field(default="", max_length=32)
+    challenge_filter: str | int | None = None
     award: str = Field(default="", max_length=200)
     honor_level: str = Field(default="", max_length=32)
     search_mode: str = Field(default="literal", max_length=32)
@@ -29090,6 +30118,12 @@ async def update_settings(payload: EngineSettings, request: Request):
                 final_values, unreadable_tx, untouched_engine_secrets
             )
             upsert_settings(to_write, connection=con)
+            if has_librarr_fields:
+                _clear_librarr_delivery_status_on_connection(
+                    con,
+                    stored_before,
+                    clear_history=not _has_configured_librarr_credentials(final_values),
+                )
             safe_final_settings: dict[str, object] = {
                 "embedding_backend": final_values["embedding_backend"],
                 "embedding_model": final_values["embedding_model"],
@@ -29099,6 +30133,30 @@ async def update_settings(payload: EngineSettings, request: Request):
                 "librarr_api_key_set": bool(final_values["librarr_api_key"]),
                 "librarr_media_type": final_values["librarr_media_type"],
             }
+            if has_librarr_fields:
+                refreshed_tx, _ = _load_private_settings(con)
+                safe_final_settings.update(
+                    {
+                        "librarr_delivery_last_status": refreshed_tx.get(
+                            "librarr_delivery_last_status", ""
+                        ),
+                        "librarr_delivery_last_attempt_at": refreshed_tx.get(
+                            "librarr_delivery_last_attempt_at", ""
+                        ),
+                        "librarr_delivery_last_success_at": refreshed_tx.get(
+                            "librarr_delivery_last_success_at", ""
+                        ),
+                        "librarr_delivery_last_error": refreshed_tx.get(
+                            "librarr_delivery_last_error", ""
+                        ),
+                        "librarr_delivery_failure_count": _parse_non_negative_int(
+                            refreshed_tx.get("librarr_delivery_failure_count")
+                        ),
+                        "librarr_delivery_next_retry_at": refreshed_tx.get(
+                            "librarr_delivery_next_retry_at", ""
+                        ),
+                    }
+                )
             rebuild_job_id = (
                 schedule_embedding_rebuild_for_target_change(
                     con,
@@ -29283,9 +30341,11 @@ def api_recommendations(
     length: Annotated[str | None, Query(max_length=20)] = None,
     series_mode: Annotated[Literal["all", "standalone", "started_series", "series_starter"] | None, Query()] = None,
     author_familiarity: Annotated[Literal["all", "read_authors", "new_authors", "followed_authors"] | None, Query()] = None,
-    similar_to_read: Annotated[int | None, Query(ge=1)] = None,
-    similar_to_candidate: Annotated[int | None, Query(ge=1)] = None,
+    similar_to_read: Annotated[list[int] | None, Query()] = None,
+    similar_to_candidate: Annotated[list[int] | None, Query()] = None,
     similar_to_list: Annotated[int | None, Query(ge=1)] = None,
+    not_similar_to_read: Annotated[list[int] | None, Query()] = None,
+    not_similar_to_candidate: Annotated[list[int] | None, Query()] = None,
     published_after: Annotated[str | None, Query()] = None,
     published_before: Annotated[str | None, Query()] = None,
     release_status: Annotated[str | None, Query()] = None,
@@ -29328,6 +30388,8 @@ def api_recommendations(
         similar_to_read=similar_to_read,
         similar_to_candidate=similar_to_candidate,
         similar_to_list=similar_to_list,
+        not_similar_to_read=not_similar_to_read,
+        not_similar_to_candidate=not_similar_to_candidate,
         published_after=published_after,
         published_before=published_before,
         release_status=release_status,

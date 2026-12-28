@@ -19,6 +19,10 @@ import {
 import { MAX_COUNTRY_LENGTH, MAX_ORIGINAL_LANGUAGE_LENGTH } from "#lib/world-coverage.js";
 import { MAX_SETTING_FACET_LENGTH } from "#lib/setting-facets.js";
 import {
+  hasAnySimilarSeeds,
+  readUrlSimilarSeeds,
+} from "#lib/similar-seeds.js";
+import {
   MAX_AWARD_NAME_LENGTH,
   normalizeHonorLevelFilter,
   type HonorLevelFilter,
@@ -255,6 +259,12 @@ type Overview = {
     embedding_api_key_set: boolean;
     librarr_url: string;
     librarr_api_key_set: boolean;
+    librarr_delivery_last_status?: string;
+    librarr_delivery_last_attempt_at?: string;
+    librarr_delivery_last_success_at?: string;
+    librarr_delivery_last_error?: string;
+    librarr_delivery_failure_count?: number;
+    librarr_delivery_next_retry_at?: string;
     nyt_api_key_set?: boolean;
     goodreads_rss_url?: string;
     goodreads_rss_last_sync_at?: string;
@@ -652,29 +662,24 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
   const requestedDiscoverSourceId = isDiscoverFilterEligible
     ? readDiscoverSourceId(url.searchParams.get("source"))
     : null;
-  const parsedSimilarToRead = isDiscoverFilterEligible
-    ? readDiscoverSourceId(url.searchParams.get("similar_to_read"))
-    : null;
-  const parsedSimilarToCandidate = isDiscoverFilterEligible
-    ? readDiscoverSourceId(url.searchParams.get("similar_to_candidate"))
-    : null;
-  const parsedSimilarToList = isDiscoverFilterEligible
-    ? readDiscoverSourceId(url.searchParams.get("similar_to_list"))
-    : null;
-  const requestedSimilarParamCount =
-    Number(parsedSimilarToRead !== null) +
-    Number(parsedSimilarToCandidate !== null) +
-    Number(parsedSimilarToList !== null);
-  const requestedSimilarToRead =
-    requestedSimilarParamCount > 1 ? null : parsedSimilarToRead;
-  const requestedSimilarToCandidate =
-    requestedSimilarParamCount > 1 ? null : parsedSimilarToCandidate;
-  const requestedSimilarToList =
-    requestedSimilarParamCount > 1 ? null : parsedSimilarToList;
-  const hasRequestedSimilarFilter =
-    requestedSimilarToRead !== null ||
-    requestedSimilarToCandidate !== null ||
-    requestedSimilarToList !== null;
+  const requestedSimilarSeeds = isDiscoverFilterEligible
+    ? readUrlSimilarSeeds(url.searchParams)
+    : {
+        similarToReads: [],
+        similarToCandidates: [],
+        notSimilarToReads: [],
+        notSimilarToCandidates: [],
+        similarToList: null,
+      };
+  const requestedSimilarToReads = requestedSimilarSeeds.similarToReads;
+  const requestedSimilarToCandidates = requestedSimilarSeeds.similarToCandidates;
+  const requestedNotSimilarToReads = requestedSimilarSeeds.notSimilarToReads;
+  const requestedNotSimilarToCandidates =
+    requestedSimilarSeeds.notSimilarToCandidates;
+  const requestedSimilarToRead = requestedSimilarToReads[0] ?? null;
+  const requestedSimilarToCandidate = requestedSimilarToCandidates[0] ?? null;
+  const requestedSimilarToList = requestedSimilarSeeds.similarToList;
+  const hasRequestedSimilarFilter = hasAnySimilarSeeds(requestedSimilarSeeds);
   const requestedDiscoverExcludeGenres = isDiscoverFilterEligible
     ? readExcludeGenres(url.searchParams)
     : [];
@@ -801,12 +806,21 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
         if (requestedDiscoverSourceId !== null && hasRequestedSimilarFilter) {
           params.set("source_id", String(requestedDiscoverSourceId));
         }
-        if (requestedSimilarToRead !== null) {
-          params.set("similar_to_read", String(requestedSimilarToRead));
-        } else if (requestedSimilarToCandidate !== null) {
-          params.set("similar_to_candidate", String(requestedSimilarToCandidate));
-        } else if (requestedSimilarToList !== null) {
+        if (requestedSimilarToList !== null) {
           params.set("similar_to_list", String(requestedSimilarToList));
+        } else {
+          for (const readId of requestedSimilarToReads) {
+            params.append("similar_to_read", String(readId));
+          }
+          for (const candidateId of requestedSimilarToCandidates) {
+            params.append("similar_to_candidate", String(candidateId));
+          }
+          for (const readId of requestedNotSimilarToReads) {
+            params.append("not_similar_to_read", String(readId));
+          }
+          for (const candidateId of requestedNotSimilarToCandidates) {
+            params.append("not_similar_to_candidate", String(candidateId));
+          }
         }
         for (const genre of requestedDiscoverExcludeGenres) {
           params.append("exclude_genre", genre);
@@ -1245,6 +1259,10 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
     similar_to_read: number | null;
     similar_to_candidate: number | null;
     similar_to_list: number | null;
+    similar_to_reads?: number[];
+    similar_to_candidates?: number[];
+    not_similar_to_reads?: number[];
+    not_similar_to_candidates?: number[];
     source_id: number | null;
     q: string;
     genre: string;
@@ -1280,6 +1298,18 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
       similar_to_read: requestedSimilarToRead,
       similar_to_candidate: requestedSimilarToCandidate,
       similar_to_list: requestedSimilarToList,
+      ...(requestedSimilarToReads.length > 0
+        ? { similar_to_reads: requestedSimilarToReads }
+        : {}),
+      ...(requestedSimilarToCandidates.length > 0
+        ? { similar_to_candidates: requestedSimilarToCandidates }
+        : {}),
+      ...(requestedNotSimilarToReads.length > 0
+        ? { not_similar_to_reads: requestedNotSimilarToReads }
+        : {}),
+      ...(requestedNotSimilarToCandidates.length > 0
+        ? { not_similar_to_candidates: requestedNotSimilarToCandidates }
+        : {}),
       source_id: discoverSourceNotice ? null : requestedDiscoverSourceId,
       q: requestedDiscoverSearch,
       genre: requestedDiscoverGenre,
@@ -5472,6 +5502,12 @@ export const actions: Actions = {
           librarr_url?: string;
           librarr_api_key_set?: boolean;
           librarr_media_type?: "ebook" | "audiobook";
+          librarr_delivery_last_status?: string;
+          librarr_delivery_last_attempt_at?: string;
+          librarr_delivery_last_success_at?: string;
+          librarr_delivery_last_error?: string;
+          librarr_delivery_failure_count?: number;
+          librarr_delivery_next_retry_at?: string;
         };
       }>("/api/settings", {
         method: "PUT",
@@ -5490,6 +5526,23 @@ export const actions: Actions = {
           : key.data
             ? true
             : undefined;
+      const deliveryDelta =
+        typeof saved?.settings?.librarr_delivery_last_status === "string"
+          ? {
+              librarr_delivery_last_status:
+                saved.settings.librarr_delivery_last_status,
+              librarr_delivery_last_attempt_at:
+                saved.settings.librarr_delivery_last_attempt_at ?? "",
+              librarr_delivery_last_success_at:
+                saved.settings.librarr_delivery_last_success_at ?? "",
+              librarr_delivery_last_error:
+                saved.settings.librarr_delivery_last_error ?? "",
+              librarr_delivery_failure_count:
+                saved.settings.librarr_delivery_failure_count ?? 0,
+              librarr_delivery_next_retry_at:
+                saved.settings.librarr_delivery_next_retry_at ?? "",
+            }
+          : {};
       return {
         message: `Librarr connection saved for ${mediaType.data === "ebook" ? "ebooks" : "audiobooks"}.`,
         delta: {
@@ -5503,6 +5556,7 @@ export const actions: Actions = {
                   librar_connected: apiKeySet ? 1 : 0,
                 }
               : {}),
+            ...deliveryDelta,
           },
         },
       };
@@ -6191,6 +6245,7 @@ export const actions: Actions = {
         checked?: boolean;
         media_type?: "ebook" | "audiobook";
         latency_ms?: number;
+        cleared_delivery_error?: boolean;
       }>(
         "/api/settings/librarr/test",
         {
@@ -6214,6 +6269,18 @@ export const actions: Actions = {
       }
       return {
         message: `Librarr connection verified (${metaParts.join(" · ")}).`,
+        ...(result.cleared_delivery_error
+          ? {
+              delta: {
+                profile: {
+                  librarr_delivery_last_status: "",
+                  librarr_delivery_last_error: "",
+                  librarr_delivery_failure_count: 0,
+                  librarr_delivery_next_retry_at: "",
+                },
+              },
+            }
+          : {}),
       };
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
@@ -6221,7 +6288,16 @@ export const actions: Actions = {
   },
   disconnectLibrar: async () => {
     try {
-      await engine("/api/settings", {
+      const saved = await engine<{
+        settings?: {
+          librarr_delivery_last_status?: string;
+          librarr_delivery_last_attempt_at?: string;
+          librarr_delivery_last_success_at?: string;
+          librarr_delivery_last_error?: string;
+          librarr_delivery_failure_count?: number;
+          librarr_delivery_next_retry_at?: string;
+        };
+      }>("/api/settings", {
         method: "PUT",
         body: JSON.stringify({
           librarr_url: "",
@@ -6229,6 +6305,23 @@ export const actions: Actions = {
           clear_librarr_api_key: true,
         }),
       });
+      const deliveryDelta =
+        typeof saved?.settings?.librarr_delivery_last_status === "string"
+          ? {
+              librarr_delivery_last_status:
+                saved.settings.librarr_delivery_last_status,
+              librarr_delivery_last_attempt_at:
+                saved.settings.librarr_delivery_last_attempt_at ?? "",
+              librarr_delivery_last_success_at:
+                saved.settings.librarr_delivery_last_success_at ?? "",
+              librarr_delivery_last_error:
+                saved.settings.librarr_delivery_last_error ?? "",
+              librarr_delivery_failure_count:
+                saved.settings.librarr_delivery_failure_count ?? 0,
+              librarr_delivery_next_retry_at:
+                saved.settings.librarr_delivery_next_retry_at ?? "",
+            }
+          : {};
       return {
         message: "Librarr disconnected.",
         delta: {
@@ -6237,6 +6330,7 @@ export const actions: Actions = {
             librar_url: "",
             librarr_api_key_set: false,
             librar_connected: 0,
+            ...deliveryDelta,
           },
         },
       };

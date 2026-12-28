@@ -1,5 +1,9 @@
 import { clientFetchErrorMessage } from "./client-errors.js";
 import {
+  hasAnySimilarSeeds,
+  resolveNormalizedSimilarSeeds,
+} from "./similar-seeds.js";
+import {
   matchedContentWarnings,
   normalizeContentWarningMode,
   type ContentWarningMode,
@@ -967,6 +971,10 @@ export type DiscoverSessionContext = {
   similarToRead?: number | null;
   similarToCandidate?: number | null;
   similarToList?: number | null;
+  similarToReads?: readonly number[];
+  similarToCandidates?: readonly number[];
+  notSimilarToReads?: readonly number[];
+  notSimilarToCandidates?: readonly number[];
   publishedAfter?: number | null;
   publishedBefore?: number | null;
   releaseStatus?: ReleaseStatus;
@@ -1102,6 +1110,10 @@ export type DiscoverSessionController<T extends ReconcilableBook> = {
     selectedMoods?: readonly BookMood[],
     selectedPace?: BookPaceFilter,
     selectedMoodStrictness?: MoodStrictness,
+    selectedSimilarToReads?: readonly number[],
+    selectedSimilarToCandidates?: readonly number[],
+    selectedNotSimilarToReads?: readonly number[],
+    selectedNotSimilarToCandidates?: readonly number[],
   ) => Promise<PagedRecommendationsOutcome<T>>;
   reloadFiltered: () => Promise<PagedRecommendationsOutcome<T> | undefined>;
   loadMore: () => Promise<PagedRecommendationsOutcome<T> | undefined>;
@@ -1723,6 +1735,10 @@ export function createDiscoverSessionController<
     selectedMoods: readonly BookMood[] = [],
     selectedPace: BookPaceFilter = "",
     selectedMoodStrictness?: MoodStrictness,
+    selectedSimilarToReads?: readonly number[],
+    selectedSimilarToCandidates?: readonly number[],
+    selectedNotSimilarToReads?: readonly number[],
+    selectedNotSimilarToCandidates?: readonly number[],
   ): Promise<PagedRecommendationsOutcome<T>> {
     const ctx = options.getContext();
     const slices = options.getSlices();
@@ -1735,31 +1751,16 @@ export function createDiscoverSessionController<
       selectedSourceId > 0
         ? selectedSourceId
         : null;
-    const normalizedSimilarToRead =
-      typeof selectedSimilarToRead === "number" &&
-      Number.isSafeInteger(selectedSimilarToRead) &&
-      selectedSimilarToRead > 0
-        ? selectedSimilarToRead
-        : null;
-    const normalizedSimilarToCandidate =
-      normalizedSimilarToRead === null &&
-      typeof selectedSimilarToCandidate === "number" &&
-      Number.isSafeInteger(selectedSimilarToCandidate) &&
-      selectedSimilarToCandidate > 0
-        ? selectedSimilarToCandidate
-        : null;
-    const normalizedSimilarToList =
-      normalizedSimilarToRead === null &&
-      normalizedSimilarToCandidate === null &&
-      typeof selectedSimilarToList === "number" &&
-      Number.isSafeInteger(selectedSimilarToList) &&
-      selectedSimilarToList > 0
-        ? selectedSimilarToList
-        : null;
-    const hasSimilarityFilter =
-      normalizedSimilarToRead !== null ||
-      normalizedSimilarToCandidate !== null ||
-      normalizedSimilarToList !== null;
+    const resolvedSimilar = resolveNormalizedSimilarSeeds({
+      similarToRead: selectedSimilarToRead,
+      similarToCandidate: selectedSimilarToCandidate,
+      similarToList: selectedSimilarToList,
+      similarToReads: selectedSimilarToReads,
+      similarToCandidates: selectedSimilarToCandidates,
+      notSimilarToReads: selectedNotSimilarToReads,
+      notSimilarToCandidates: selectedNotSimilarToCandidates,
+    });
+    const hasSimilarityFilter = hasAnySimilarSeeds(resolvedSimilar);
     const isSemanticSearch =
       selectedSearchMode === "semantic" &&
       Boolean(searchQuery.trim()) &&
@@ -1797,14 +1798,20 @@ export function createDiscoverSessionController<
           ...(selectedAuthorFamiliarity && selectedAuthorFamiliarity !== "all"
             ? { authorFamiliarity: selectedAuthorFamiliarity }
             : {}),
-          ...(normalizedSimilarToRead !== null
-            ? { similarToRead: normalizedSimilarToRead }
+          ...(resolvedSimilar.similarToReads.length > 0
+            ? { similarToReads: resolvedSimilar.similarToReads }
             : {}),
-          ...(normalizedSimilarToCandidate !== null
-            ? { similarToCandidate: normalizedSimilarToCandidate }
+          ...(resolvedSimilar.similarToCandidates.length > 0
+            ? { similarToCandidates: resolvedSimilar.similarToCandidates }
             : {}),
-          ...(normalizedSimilarToList !== null
-            ? { similarToList: normalizedSimilarToList }
+          ...(resolvedSimilar.notSimilarToReads.length > 0
+            ? { notSimilarToReads: resolvedSimilar.notSimilarToReads }
+            : {}),
+          ...(resolvedSimilar.notSimilarToCandidates.length > 0
+            ? { notSimilarToCandidates: resolvedSimilar.notSimilarToCandidates }
+            : {}),
+          ...(resolvedSimilar.similarToList !== null
+            ? { similarToList: resolvedSimilar.similarToList }
             : {}),
           ...(selectedPublishedAfter !== null
             ? { publishedAfter: selectedPublishedAfter }
@@ -2020,6 +2027,10 @@ export function createDiscoverSessionController<
       ctx.moods ?? [],
       ctx.pace ?? "",
       ctx.moodStrictness,
+      ctx.similarToReads,
+      ctx.similarToCandidates,
+      ctx.notSimilarToReads,
+      ctx.notSimilarToCandidates,
     );
   }
 
@@ -2075,31 +2086,16 @@ export function createDiscoverSessionController<
       ctx.sourceId > 0
         ? ctx.sourceId
         : null;
-    const normalizedSimilarToRead =
-      typeof ctx.similarToRead === "number" &&
-      Number.isSafeInteger(ctx.similarToRead) &&
-      ctx.similarToRead > 0
-        ? ctx.similarToRead
-        : null;
-    const normalizedSimilarToCandidate =
-      normalizedSimilarToRead === null &&
-      typeof ctx.similarToCandidate === "number" &&
-      Number.isSafeInteger(ctx.similarToCandidate) &&
-      ctx.similarToCandidate > 0
-        ? ctx.similarToCandidate
-        : null;
-    const normalizedSimilarToList =
-      normalizedSimilarToRead === null &&
-      normalizedSimilarToCandidate === null &&
-      typeof ctx.similarToList === "number" &&
-      Number.isSafeInteger(ctx.similarToList) &&
-      ctx.similarToList > 0
-        ? ctx.similarToList
-        : null;
-    const hasSimilarityFilter =
-      normalizedSimilarToRead !== null ||
-      normalizedSimilarToCandidate !== null ||
-      normalizedSimilarToList !== null;
+    const resolvedSimilar = resolveNormalizedSimilarSeeds({
+      similarToRead: ctx.similarToRead,
+      similarToCandidate: ctx.similarToCandidate,
+      similarToList: ctx.similarToList,
+      similarToReads: ctx.similarToReads,
+      similarToCandidates: ctx.similarToCandidates,
+      notSimilarToReads: ctx.notSimilarToReads,
+      notSimilarToCandidates: ctx.notSimilarToCandidates,
+    });
+    const hasSimilarityFilter = hasAnySimilarSeeds(resolvedSimilar);
     const isSemanticSearch =
       ctx.searchMode === "semantic" &&
       Boolean(ctx.search.trim()) &&
@@ -2141,14 +2137,20 @@ export function createDiscoverSessionController<
               ...(ctx.authorFamiliarity && ctx.authorFamiliarity !== "all"
                 ? { authorFamiliarity: ctx.authorFamiliarity }
                 : {}),
-              ...(normalizedSimilarToRead !== null
-                ? { similarToRead: normalizedSimilarToRead }
+              ...(resolvedSimilar.similarToReads.length > 0
+                ? { similarToReads: resolvedSimilar.similarToReads }
                 : {}),
-              ...(normalizedSimilarToCandidate !== null
-                ? { similarToCandidate: normalizedSimilarToCandidate }
+              ...(resolvedSimilar.similarToCandidates.length > 0
+                ? { similarToCandidates: resolvedSimilar.similarToCandidates }
                 : {}),
-              ...(normalizedSimilarToList !== null
-                ? { similarToList: normalizedSimilarToList }
+              ...(resolvedSimilar.notSimilarToReads.length > 0
+                ? { notSimilarToReads: resolvedSimilar.notSimilarToReads }
+                : {}),
+              ...(resolvedSimilar.notSimilarToCandidates.length > 0
+                ? { notSimilarToCandidates: resolvedSimilar.notSimilarToCandidates }
+                : {}),
+              ...(resolvedSimilar.similarToList !== null
+                ? { similarToList: resolvedSimilar.similarToList }
                 : {}),
               ...(ctx.publishedAfter !== undefined && ctx.publishedAfter !== null
                 ? { publishedAfter: ctx.publishedAfter }

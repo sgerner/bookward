@@ -58,6 +58,18 @@ import {
   type SearchMode,
   type SemanticSearchMeta,
 } from "./semantic-search.js";
+import {
+  normalizeShortlistChallengeFilter,
+  type ShortlistChallengeFilter,
+} from "./reading-challenges.js";
+import {
+  formatSimilarSeedsKey,
+  hasAnySimilarSeeds,
+  isMultiSeedSimilar,
+  readUrlSimilarSeeds,
+  resolveNormalizedSimilarSeeds,
+  type NormalizedSimilarSeeds,
+} from "./similar-seeds.js";
 
 export type {
   SemanticSearchFallbackReason,
@@ -105,19 +117,37 @@ export type ReadingHistorySort =
   | "lcc"
   | "call_number";
 
+export type SimilarAnchorSeed = {
+  entity_type: "read" | "candidate";
+  entity_id: number;
+  title: string;
+  author: string;
+  cache_status: "cached" | "uncached" | "not_found";
+};
+
 export type SimilarAnchor = {
-  entity_type: "read" | "candidate" | "list";
+  entity_type: "read" | "candidate" | "list" | "blend";
   entity_id: number;
   title: string;
   author: string;
   cache_status: "cached" | "uncached" | "not_found";
   seed_count?: number;
   total_seed_count?: number;
+  positive_anchors?: SimilarAnchorSeed[];
+  negative_anchors?: SimilarAnchorSeed[];
 };
 
 export type DiscoverSimilarSelection = {
   entityType: "read" | "candidate" | "list";
   entityId: number;
+};
+
+export type DiscoverSimilarSeedPatch = {
+  similarToReads?: readonly number[];
+  similarToCandidates?: readonly number[];
+  notSimilarToReads?: readonly number[];
+  notSimilarToCandidates?: readonly number[];
+  similarToList?: number | null;
 };
 
 export type BookLengthBucket = "" | "short" | "medium" | "long";
@@ -163,6 +193,10 @@ export type UrlViewState = {
   similarToRead?: number | null;
   similarToCandidate?: number | null;
   similarToList?: number | null;
+  similarToReads?: number[];
+  similarToCandidates?: number[];
+  notSimilarToReads?: number[];
+  notSimilarToCandidates?: number[];
   searchQuery?: string;
   discoverSearch?: string;
   savedSearch?: string;
@@ -212,6 +246,8 @@ export type UrlViewState = {
   savedOnHoldOnly?: boolean;
   bookFormat?: BookFormatFilter;
   savedBookFormat?: BookFormatFilter;
+  challengeFilter?: ShortlistChallengeFilter;
+  savedChallengeFilter?: ShortlistChallengeFilter;
   moods?: BookMood[];
   discoverMoods?: BookMood[];
   savedMoods?: BookMood[];
@@ -853,6 +889,10 @@ export function buildDiscoverFilterKey(params: {
   similarToRead?: number | null;
   similarToCandidate?: number | null;
   similarToList?: number | null;
+  similarToReads?: readonly number[] | null;
+  similarToCandidates?: readonly number[] | null;
+  notSimilarToReads?: readonly number[] | null;
+  notSimilarToCandidates?: readonly number[] | null;
   similarKey?: string | null;
   excludeGenres?: readonly string[] | null;
   yearKey?: string | null;
@@ -865,6 +905,7 @@ export function buildDiscoverFilterKey(params: {
   sortKey?: string | null;
   ownedOnly?: boolean | null;
   bookFormat?: BookFormatFilter | string | null;
+  challengeFilter?: ShortlistChallengeFilter | string | null;
   onLoanOnly?: boolean | null;
   onHoldOnly?: boolean | null;
   translatedOnly?: boolean | null;
@@ -880,16 +921,19 @@ export function buildDiscoverFilterKey(params: {
   const searchMode = readSearchMode(params.searchMode);
   const genre = (params.genre ?? "").trim().toLowerCase();
   const sourceId = params.sourceId ?? "";
+  const resolvedSimilar = resolveNormalizedSimilarSeeds({
+    similarToRead: params.similarToRead,
+    similarToCandidate: params.similarToCandidate,
+    similarToList: params.similarToList,
+    similarToReads: params.similarToReads ?? undefined,
+    similarToCandidates: params.similarToCandidates ?? undefined,
+    notSimilarToReads: params.notSimilarToReads ?? undefined,
+    notSimilarToCandidates: params.notSimilarToCandidates ?? undefined,
+  });
   const similar =
     params.similarKey !== undefined && params.similarKey !== null
       ? params.similarKey
-      : params.similarToRead != null
-        ? `read:${params.similarToRead}`
-        : params.similarToCandidate != null
-          ? `candidate:${params.similarToCandidate}`
-          : params.similarToList != null
-            ? `list:${params.similarToList}`
-            : "";
+      : formatSimilarSeedsKey(resolvedSimilar);
   const excludeKey = buildDiscoverExcludeKey(params.excludeGenres);
   const yearKey = params.yearKey ?? ":";
   const lengthKey = params.lengthKey ?? "";
@@ -901,6 +945,7 @@ export function buildDiscoverFilterKey(params: {
   const sortKey = params.sortKey ?? "";
   const ownedKey = params.ownedOnly ? "1" : "";
   const formatKey = normalizeBookFormatFilter(params.bookFormat);
+  const challengeKey = normalizeShortlistChallengeFilter(params.challengeFilter);
   const translatedKey = params.translatedOnly ? "1" : "";
   const languageKey = (params.originalLanguage ?? "").trim().toLowerCase();
   const countryKey = (params.country ?? "").trim().toLowerCase();
@@ -924,7 +969,7 @@ export function buildDiscoverFilterKey(params: {
       ? `\u0000m:${moodsKey}\u0000p:${paceKey}\u0000ms:${strictnessKey}`
       : "";
   const baseKey = `${search}\u0000${genre}\u0000${sourceId}\u0000${similar}\u0000${excludeKey}\u0000${yearKey}\u0000${lengthKey}\u0000${seriesKey}\u0000${authorFamiliarityKey}\u0000${releaseStatusKey}\u0000${awardKey}\u0000${honorLevelKey}\u0000${sortKey}\u0000${ownedKey}\u0000${formatKey}${worldSuffix}${settingSuffix}${moodSuffix}`;
-  const loanSuffix = `${params.onLoanOnly ? "\u0000loan" : ""}${params.onHoldOnly ? "\u0000hold" : ""}`;
+  const loanSuffix = `${params.onLoanOnly ? "\u0000loan" : ""}${params.onHoldOnly ? "\u0000hold" : ""}${challengeKey ? `\u0000ch:${challengeKey}` : ""}`;
   return search && searchMode === "semantic"
     ? `${baseKey}${loanSuffix}\u0000semantic`
     : `${baseKey}${loanSuffix}`;
@@ -985,37 +1030,28 @@ export function readUrlViewState(
     view === "discover" && !digestMode
       ? readSourceId(url.searchParams.get("source"))
       : null;
-  const parsedSimilarToRead =
+  const normalizedSimilarSeeds: NormalizedSimilarSeeds =
     view === "discover" && !digestMode
-      ? readSourceId(url.searchParams.get("similar_to_read"))
-      : null;
-  const parsedSimilarToCandidate =
-    view === "discover" && !digestMode
-      ? readSourceId(url.searchParams.get("similar_to_candidate"))
-      : null;
-  const parsedSimilarToList =
-    view === "discover" && !digestMode
-      ? readSourceId(url.searchParams.get("similar_to_list"))
-      : null;
-  const similarParamCount =
-    Number(parsedSimilarToRead !== null) +
-    Number(parsedSimilarToCandidate !== null) +
-    Number(parsedSimilarToList !== null);
-  const multipleSimilarProvided = similarParamCount > 1;
-  const rawSimilarToRead = multipleSimilarProvided ? null : parsedSimilarToRead;
-  const rawSimilarToCandidate = multipleSimilarProvided
-    ? null
-    : parsedSimilarToCandidate;
-  const rawSimilarToList = multipleSimilarProvided ? null : parsedSimilarToList;
+      ? readUrlSimilarSeeds(url.searchParams)
+      : {
+          similarToReads: [],
+          similarToCandidates: [],
+          notSimilarToReads: [],
+          notSimilarToCandidates: [],
+          similarToList: null,
+        };
+  const rawSimilarToRead = normalizedSimilarSeeds.similarToReads[0] ?? null;
+  const rawSimilarToCandidate =
+    normalizedSimilarSeeds.similarToCandidates[0] ?? null;
+  const rawSimilarToList = normalizedSimilarSeeds.similarToList;
+  const hasSimilarAnchor = hasAnySimilarSeeds(normalizedSimilarSeeds);
+  const hasMultiSimilar = isMultiSeedSimilar(normalizedSimilarSeeds);
   const supportsViewFilters = (view === "discover" && !digestMode) || view === "saved";
   const searchQuery = supportsViewFilters
     ? (url.searchParams.get("q")?.trim() ?? "").slice(0, MAX_URL_SEARCH_QUERY_LENGTH)
     : "";
   const searchMode: SearchMode =
-    supportsViewFilters &&
-    rawSimilarToRead === null &&
-    rawSimilarToCandidate === null &&
-    rawSimilarToList === null
+    supportsViewFilters && !hasSimilarAnchor
       ? readSearchMode(url.searchParams.get("search_mode"))
       : "literal";
   const genre = supportsViewFilters
@@ -1026,10 +1062,7 @@ export function readUrlViewState(
       ? normalizeDiscoverSort(url.searchParams.get("sort"))
       : "score";
   const discoverSort: DiscoverSort =
-    rawDiscoverSort === "contrast" &&
-    (rawSimilarToRead !== null ||
-      rawSimilarToCandidate !== null ||
-      rawSimilarToList !== null)
+    rawDiscoverSort === "contrast" && hasSimilarAnchor
       ? "score"
       : rawDiscoverSort;
   const shortlistSort: ShortlistSort =
@@ -1077,6 +1110,10 @@ export function readUrlViewState(
   const bookFormat: BookFormatFilter =
     view === "saved"
       ? normalizeBookFormatFilter(url.searchParams.get("book_format"))
+      : "";
+  const challengeFilter: ShortlistChallengeFilter =
+    view === "saved"
+      ? normalizeShortlistChallengeFilter(url.searchParams.get("challenge"))
       : "";
   const onLoanOnly =
     view === "saved"
@@ -1131,6 +1168,18 @@ export function readUrlViewState(
     similarToRead: rawSimilarToRead,
     similarToCandidate: rawSimilarToCandidate,
     similarToList: rawSimilarToList,
+    ...(hasMultiSimilar && normalizedSimilarSeeds.similarToReads.length > 0
+      ? { similarToReads: normalizedSimilarSeeds.similarToReads }
+      : {}),
+    ...(hasMultiSimilar && normalizedSimilarSeeds.similarToCandidates.length > 0
+      ? { similarToCandidates: normalizedSimilarSeeds.similarToCandidates }
+      : {}),
+    ...(normalizedSimilarSeeds.notSimilarToReads.length > 0
+      ? { notSimilarToReads: normalizedSimilarSeeds.notSimilarToReads }
+      : {}),
+    ...(normalizedSimilarSeeds.notSimilarToCandidates.length > 0
+      ? { notSimilarToCandidates: normalizedSimilarSeeds.notSimilarToCandidates }
+      : {}),
     ...(searchQuery ? { searchQuery } : {}),
     ...(searchMode === "semantic" ? { searchMode } : {}),
     ...(genre ? { genre } : {}),
@@ -1150,6 +1199,7 @@ export function readUrlViewState(
     ...(excludeTags.length > 0 ? { excludeTags } : {}),
     ...(ownedOnly ? { ownedOnly } : {}),
     ...(bookFormat ? { bookFormat } : {}),
+    ...(challengeFilter ? { challengeFilter } : {}),
     ...(onLoanOnly ? { onLoanOnly } : {}),
     ...(onHoldOnly ? { onHoldOnly } : {}),
     ...(moods.length > 0 ? { moods } : {}),
@@ -1173,6 +1223,10 @@ export function buildViewUrl(
     similarToRead?: number | null;
     similarToCandidate?: number | null;
     similarToList?: number | null;
+    similarToReads?: readonly number[];
+    similarToCandidates?: readonly number[];
+    notSimilarToReads?: readonly number[];
+    notSimilarToCandidates?: readonly number[];
     searchQuery?: string;
     searchMode?: SearchMode;
     genre?: string;
@@ -1192,6 +1246,7 @@ export function buildViewUrl(
     excludeTags?: readonly string[];
     ownedOnly?: boolean;
     bookFormat?: BookFormatFilter;
+    challengeFilter?: ShortlistChallengeFilter;
     onLoanOnly?: boolean;
     onHoldOnly?: boolean;
     moods?: readonly BookMood[];
@@ -1249,49 +1304,47 @@ export function buildViewUrl(
     url.searchParams.delete("source");
   }
 
-  const similarToRead =
-    next.view === "discover" &&
-    !digestMode &&
-    typeof next.similarToRead === "number" &&
-    Number.isSafeInteger(next.similarToRead) &&
-    next.similarToRead > 0
-      ? next.similarToRead
-      : null;
-  const similarToCandidate =
-    next.view === "discover" &&
-    !digestMode &&
-    similarToRead === null &&
-    typeof next.similarToCandidate === "number" &&
-    Number.isSafeInteger(next.similarToCandidate) &&
-    next.similarToCandidate > 0
-      ? next.similarToCandidate
-      : null;
-  const similarToList =
-    next.view === "discover" &&
-    !digestMode &&
-    similarToRead === null &&
-    similarToCandidate === null &&
-    typeof next.similarToList === "number" &&
-    Number.isSafeInteger(next.similarToList) &&
-    next.similarToList > 0
-      ? next.similarToList
-      : null;
-  if (similarToRead !== null) {
-    url.searchParams.set("similar_to_read", String(similarToRead));
-    url.searchParams.delete("similar_to_candidate");
-    url.searchParams.delete("similar_to_list");
-  } else if (similarToCandidate !== null) {
-    url.searchParams.set("similar_to_candidate", String(similarToCandidate));
-    url.searchParams.delete("similar_to_read");
-    url.searchParams.delete("similar_to_list");
-  } else if (similarToList !== null) {
+  const resolvedSimilar =
+    next.view === "discover" && !digestMode
+      ? resolveNormalizedSimilarSeeds({
+          similarToRead: next.similarToRead,
+          similarToCandidate: next.similarToCandidate,
+          similarToList: next.similarToList,
+          similarToReads: next.similarToReads,
+          similarToCandidates: next.similarToCandidates,
+          notSimilarToReads: next.notSimilarToReads,
+          notSimilarToCandidates: next.notSimilarToCandidates,
+        })
+      : {
+          similarToReads: [],
+          similarToCandidates: [],
+          notSimilarToReads: [],
+          notSimilarToCandidates: [],
+          similarToList: null,
+        };
+  const similarToRead = resolvedSimilar.similarToReads[0] ?? null;
+  const similarToCandidate = resolvedSimilar.similarToCandidates[0] ?? null;
+  const similarToList = resolvedSimilar.similarToList;
+  url.searchParams.delete("similar_to_read");
+  url.searchParams.delete("similar_to_candidate");
+  url.searchParams.delete("similar_to_list");
+  url.searchParams.delete("not_similar_to_read");
+  url.searchParams.delete("not_similar_to_candidate");
+  if (similarToList !== null) {
     url.searchParams.set("similar_to_list", String(similarToList));
-    url.searchParams.delete("similar_to_read");
-    url.searchParams.delete("similar_to_candidate");
   } else {
-    url.searchParams.delete("similar_to_read");
-    url.searchParams.delete("similar_to_candidate");
-    url.searchParams.delete("similar_to_list");
+    for (const readId of resolvedSimilar.similarToReads) {
+      url.searchParams.append("similar_to_read", String(readId));
+    }
+    for (const candidateId of resolvedSimilar.similarToCandidates) {
+      url.searchParams.append("similar_to_candidate", String(candidateId));
+    }
+    for (const readId of resolvedSimilar.notSimilarToReads) {
+      url.searchParams.append("not_similar_to_read", String(readId));
+    }
+    for (const candidateId of resolvedSimilar.notSimilarToCandidates) {
+      url.searchParams.append("not_similar_to_candidate", String(candidateId));
+    }
   }
 
   url.searchParams.delete("q");
@@ -1311,6 +1364,7 @@ export function buildViewUrl(
   url.searchParams.delete("exclude_tag");
   url.searchParams.delete("owned_only");
   url.searchParams.delete("book_format");
+  url.searchParams.delete("challenge");
   url.searchParams.delete("on_loan_only");
   url.searchParams.delete("on_hold_only");
   url.searchParams.delete("mood");
@@ -1409,6 +1463,12 @@ export function buildViewUrl(
       const normalizedBookFormat = normalizeBookFormatFilter(next.bookFormat);
       if (normalizedBookFormat) {
         url.searchParams.set("book_format", normalizedBookFormat);
+      }
+      const normalizedChallengeFilter = normalizeShortlistChallengeFilter(
+        next.challengeFilter,
+      );
+      if (normalizedChallengeFilter) {
+        url.searchParams.set("challenge", normalizedChallengeFilter);
       }
       if (next.onLoanOnly) {
         url.searchParams.set("on_loan_only", "1");
@@ -1523,6 +1583,10 @@ export function buildActiveWorkspaceReloadUrl(params: {
   similarToRead?: number | null;
   similarToCandidate?: number | null;
   similarToList?: number | null;
+  similarToReads?: readonly number[];
+  similarToCandidates?: readonly number[];
+  notSimilarToReads?: readonly number[];
+  notSimilarToCandidates?: readonly number[];
   searchQuery?: string;
   genre?: string;
   discoverSort?: DiscoverSort;
@@ -1541,6 +1605,7 @@ export function buildActiveWorkspaceReloadUrl(params: {
   excludeTags?: readonly string[];
   ownedOnly?: boolean;
   bookFormat?: BookFormatFilter;
+  challengeFilter?: ShortlistChallengeFilter;
   onLoanOnly?: boolean;
   onHoldOnly?: boolean;
   moods?: readonly BookMood[];
@@ -1561,6 +1626,10 @@ export function buildActiveWorkspaceReloadUrl(params: {
     similarToRead: params.similarToRead,
     similarToCandidate: params.similarToCandidate,
     similarToList: params.similarToList,
+    similarToReads: params.similarToReads,
+    similarToCandidates: params.similarToCandidates,
+    notSimilarToReads: params.notSimilarToReads,
+    notSimilarToCandidates: params.notSimilarToCandidates,
     searchQuery: params.searchQuery,
     genre: params.genre,
     discoverSort: params.discoverSort,
@@ -1579,6 +1648,7 @@ export function buildActiveWorkspaceReloadUrl(params: {
     excludeTags: params.excludeTags,
     ownedOnly: params.ownedOnly,
     bookFormat: params.bookFormat,
+    challengeFilter: params.challengeFilter,
     onLoanOnly: params.onLoanOnly,
     onHoldOnly: params.onHoldOnly,
     moods: params.moods,
@@ -1658,15 +1728,59 @@ export function createUrlNavigationController(
       if ((previous.discoverSourceId ?? null) !== nextUrlState.discoverSourceId) {
         options.setState({ discoverSourceId: nextUrlState.discoverSourceId });
       }
-      if ((previous.similarToRead ?? null) !== nextUrlState.similarToRead) {
-        options.setState({ similarToRead: nextUrlState.similarToRead });
+      const prevSimilar = resolveNormalizedSimilarSeeds(previous);
+      const nextSimilar = resolveNormalizedSimilarSeeds(nextUrlState);
+      const sameIdList = (a: readonly number[], b: readonly number[]) =>
+        a.length === b.length && a.every((v, idx) => v === b[idx]);
+      if (
+        (previous.similarToRead ?? null) !== nextUrlState.similarToRead ||
+        !sameIdList(prevSimilar.similarToReads, nextSimilar.similarToReads)
+      ) {
+        options.setState({
+          similarToRead: nextUrlState.similarToRead,
+          ...(previous.similarToReads !== undefined ||
+          isMultiSeedSimilar(nextSimilar)
+            ? { similarToReads: nextSimilar.similarToReads }
+            : {}),
+        });
       }
       if (
         (previous.similarToCandidate ?? null) !==
-        nextUrlState.similarToCandidate
+          nextUrlState.similarToCandidate ||
+        !sameIdList(
+          prevSimilar.similarToCandidates,
+          nextSimilar.similarToCandidates,
+        )
       ) {
         options.setState({
           similarToCandidate: nextUrlState.similarToCandidate,
+          ...(previous.similarToCandidates !== undefined ||
+          isMultiSeedSimilar(nextSimilar)
+            ? { similarToCandidates: nextSimilar.similarToCandidates }
+            : {}),
+        });
+      }
+      if (
+        !sameIdList(prevSimilar.notSimilarToReads, nextSimilar.notSimilarToReads)
+      ) {
+        options.setState({
+          ...(previous.notSimilarToReads !== undefined ||
+          nextSimilar.notSimilarToReads.length > 0
+            ? { notSimilarToReads: nextSimilar.notSimilarToReads }
+            : {}),
+        });
+      }
+      if (
+        !sameIdList(
+          prevSimilar.notSimilarToCandidates,
+          nextSimilar.notSimilarToCandidates,
+        )
+      ) {
+        options.setState({
+          ...(previous.notSimilarToCandidates !== undefined ||
+          nextSimilar.notSimilarToCandidates.length > 0
+            ? { notSimilarToCandidates: nextSimilar.notSimilarToCandidates }
+            : {}),
         });
       }
       if ((previous.similarToList ?? null) !== nextUrlState.similarToList) {
@@ -1967,6 +2081,18 @@ export function createUrlNavigationController(
             bookFormat: nextBookFormat,
           });
         }
+        const nextChallengeFilter = normalizeShortlistChallengeFilter(
+          nextUrlState.challengeFilter,
+        );
+        const previousChallengeFilter = normalizeShortlistChallengeFilter(
+          previous.savedChallengeFilter ?? previous.challengeFilter,
+        );
+        if (previousChallengeFilter !== nextChallengeFilter) {
+          options.setState({
+            savedChallengeFilter: nextChallengeFilter,
+            challengeFilter: nextChallengeFilter,
+          });
+        }
         const nextOnLoanOnly = Boolean(nextUrlState.onLoanOnly);
         const previousOnLoanOnly = Boolean(
           previous.savedOnLoanOnly ?? previous.onLoanOnly,
@@ -2068,19 +2194,20 @@ export function createUrlNavigationController(
       const current = options.getState();
       const viewChanged = current.view !== "discover";
       const exitingDigest = current.digestMode;
-      const preservedSimilarToRead =
-        !viewChanged && !exitingDigest ? (current.similarToRead ?? null) : null;
+      const preservedSimilar =
+        !viewChanged && !exitingDigest
+          ? resolveNormalizedSimilarSeeds(current)
+          : {
+              similarToReads: [],
+              similarToCandidates: [],
+              notSimilarToReads: [],
+              notSimilarToCandidates: [],
+              similarToList: null,
+            };
+      const preservedSimilarToRead = preservedSimilar.similarToReads[0] ?? null;
       const preservedSimilarToCandidate =
-        !viewChanged && !exitingDigest && preservedSimilarToRead === null
-          ? (current.similarToCandidate ?? null)
-          : null;
-      const preservedSimilarToList =
-        !viewChanged &&
-        !exitingDigest &&
-        preservedSimilarToRead === null &&
-        preservedSimilarToCandidate === null
-          ? (current.similarToList ?? null)
-          : null;
+        preservedSimilar.similarToCandidates[0] ?? null;
+      const preservedSimilarToList = preservedSimilar.similarToList;
       const preservedSearch =
         !viewChanged && !exitingDigest
           ? (current.discoverSearch ?? current.searchQuery ?? "").trim()
@@ -2160,6 +2287,22 @@ export function createUrlNavigationController(
         similarToRead: preservedSimilarToRead,
         similarToCandidate: preservedSimilarToCandidate,
         similarToList: preservedSimilarToList,
+        ...(current.similarToReads !== undefined ||
+        isMultiSeedSimilar(preservedSimilar)
+          ? { similarToReads: preservedSimilar.similarToReads }
+          : {}),
+        ...(current.similarToCandidates !== undefined ||
+        isMultiSeedSimilar(preservedSimilar)
+          ? { similarToCandidates: preservedSimilar.similarToCandidates }
+          : {}),
+        ...(current.notSimilarToReads !== undefined ||
+        preservedSimilar.notSimilarToReads.length > 0
+          ? { notSimilarToReads: preservedSimilar.notSimilarToReads }
+          : {}),
+        ...(current.notSimilarToCandidates !== undefined ||
+        preservedSimilar.notSimilarToCandidates.length > 0
+          ? { notSimilarToCandidates: preservedSimilar.notSimilarToCandidates }
+          : {}),
       });
       if (viewChanged) {
         options.onViewChange?.("discover", current.view);
@@ -2177,6 +2320,10 @@ export function createUrlNavigationController(
           similarToRead: preservedSimilarToRead,
           similarToCandidate: preservedSimilarToCandidate,
           similarToList: preservedSimilarToList,
+          similarToReads: preservedSimilar.similarToReads,
+          similarToCandidates: preservedSimilar.similarToCandidates,
+          notSimilarToReads: preservedSimilar.notSimilarToReads,
+          notSimilarToCandidates: preservedSimilar.notSimilarToCandidates,
           searchQuery: preservedSearch,
           genre: preservedGenre,
           discoverSort: preservedDiscoverSort,
@@ -2216,18 +2363,36 @@ export function createUrlNavigationController(
         next.entityId > 0
           ? next.entityId
           : null;
-      const nextSimilarToRead =
-        normalizedId !== null && next?.entityType === "read"
-          ? normalizedId
-          : null;
-      const nextSimilarToCandidate =
-        normalizedId !== null && next?.entityType === "candidate"
-          ? normalizedId
-          : null;
-      const nextSimilarToList =
-        normalizedId !== null && next?.entityType === "list"
-          ? normalizedId
-          : null;
+      this.setDiscoverSimilarSeeds(
+        normalizedId === null
+          ? null
+          : next?.entityType === "read"
+            ? { similarToReads: [normalizedId] }
+            : next?.entityType === "candidate"
+              ? { similarToCandidates: [normalizedId] }
+              : { similarToList: normalizedId },
+      );
+    },
+
+    setDiscoverSimilarSeeds(next: DiscoverSimilarSeedPatch | null) {
+      const normalized = next
+        ? resolveNormalizedSimilarSeeds({
+            similarToReads: next.similarToReads ?? [],
+            similarToCandidates: next.similarToCandidates ?? [],
+            notSimilarToReads: next.notSimilarToReads ?? [],
+            notSimilarToCandidates: next.notSimilarToCandidates ?? [],
+            similarToList: next.similarToList ?? null,
+          })
+        : {
+            similarToReads: [],
+            similarToCandidates: [],
+            notSimilarToReads: [],
+            notSimilarToCandidates: [],
+            similarToList: null,
+          };
+      const nextSimilarToRead = normalized.similarToReads[0] ?? null;
+      const nextSimilarToCandidate = normalized.similarToCandidates[0] ?? null;
+      const nextSimilarToList = normalized.similarToList;
       const current = options.getState();
       const viewChanged = current.view !== "discover";
       const exitingDigest = current.digestMode;
@@ -2312,6 +2477,21 @@ export function createUrlNavigationController(
         similarToRead: nextSimilarToRead,
         similarToCandidate: nextSimilarToCandidate,
         similarToList: nextSimilarToList,
+        ...(current.similarToReads !== undefined || isMultiSeedSimilar(normalized)
+          ? { similarToReads: normalized.similarToReads }
+          : {}),
+        ...(current.similarToCandidates !== undefined ||
+        isMultiSeedSimilar(normalized)
+          ? { similarToCandidates: normalized.similarToCandidates }
+          : {}),
+        ...(current.notSimilarToReads !== undefined ||
+        normalized.notSimilarToReads.length > 0
+          ? { notSimilarToReads: normalized.notSimilarToReads }
+          : {}),
+        ...(current.notSimilarToCandidates !== undefined ||
+        normalized.notSimilarToCandidates.length > 0
+          ? { notSimilarToCandidates: normalized.notSimilarToCandidates }
+          : {}),
       });
       if (viewChanged) {
         options.onViewChange?.("discover", current.view);
@@ -2329,6 +2509,10 @@ export function createUrlNavigationController(
           similarToRead: nextSimilarToRead,
           similarToCandidate: nextSimilarToCandidate,
           similarToList: nextSimilarToList,
+          similarToReads: normalized.similarToReads,
+          similarToCandidates: normalized.similarToCandidates,
+          notSimilarToReads: normalized.notSimilarToReads,
+          notSimilarToCandidates: normalized.notSimilarToCandidates,
           searchQuery: preservedSearch,
           genre: preservedGenre,
           discoverSort: preservedDiscoverSort,
@@ -2442,6 +2626,22 @@ export function createUrlNavigationController(
             view === "discover" && !keepDigestMode
               ? (current.similarToList ?? null)
               : null,
+          similarToReads:
+            view === "discover" && !keepDigestMode
+              ? resolveNormalizedSimilarSeeds(current).similarToReads
+              : [],
+          similarToCandidates:
+            view === "discover" && !keepDigestMode
+              ? resolveNormalizedSimilarSeeds(current).similarToCandidates
+              : [],
+          notSimilarToReads:
+            view === "discover" && !keepDigestMode
+              ? resolveNormalizedSimilarSeeds(current).notSimilarToReads
+              : [],
+          notSimilarToCandidates:
+            view === "discover" && !keepDigestMode
+              ? resolveNormalizedSimilarSeeds(current).notSimilarToCandidates
+              : [],
           searchQuery:
             view === "discover" && !keepDigestMode
               ? (current.discoverSearch ?? "")
@@ -2531,6 +2731,10 @@ export function createUrlNavigationController(
             view === "saved"
               ? normalizeBookFormatFilter(current.savedBookFormat)
               : "",
+          challengeFilter:
+            view === "saved"
+              ? normalizeShortlistChallengeFilter(current.savedChallengeFilter)
+              : "",
           onLoanOnly:
             view === "saved" ? Boolean(current.savedOnLoanOnly) : false,
           onHoldOnly:
@@ -2598,6 +2802,16 @@ export function createUrlNavigationController(
         similarToRead: null,
         similarToCandidate: null,
         similarToList: null,
+        ...(current.similarToReads !== undefined ? { similarToReads: [] } : {}),
+        ...(current.similarToCandidates !== undefined
+          ? { similarToCandidates: [] }
+          : {}),
+        ...(current.notSimilarToReads !== undefined
+          ? { notSimilarToReads: [] }
+          : {}),
+        ...(current.notSimilarToCandidates !== undefined
+          ? { notSimilarToCandidates: [] }
+          : {}),
         ...(current.discoverSearch !== undefined ? { discoverSearch: "" } : {}),
         ...(current.searchQuery !== undefined ? { searchQuery: "" } : {}),
         ...(current.discoverGenre !== undefined ? { discoverGenre: "" } : {}),
@@ -2797,11 +3011,16 @@ export type PagedRecommendationsQuery = {
   similarToRead?: number | null;
   similarToCandidate?: number | null;
   similarToList?: number | null;
+  similarToReads?: readonly number[];
+  similarToCandidates?: readonly number[];
+  notSimilarToReads?: readonly number[];
+  notSimilarToCandidates?: readonly number[];
   publishedAfter?: number | null;
   publishedBefore?: number | null;
   releaseStatus?: ReleaseStatus;
   ownedOnly?: boolean;
   bookFormat?: BookFormatFilter | string | null;
+  challenge?: ShortlistChallengeFilter | string | null;
   award?: string;
   honorLevel?: HonorLevelFilter | string | null;
   translatedOnly?: boolean;
@@ -2888,24 +3107,30 @@ export function buildRecommendationsSearchParams(
   if (authorFamiliarity !== "all") {
     params.set("author_familiarity", authorFamiliarity);
   }
-  if (
-    typeof query.similarToRead === "number" &&
-    Number.isSafeInteger(query.similarToRead) &&
-    query.similarToRead > 0
-  ) {
-    params.set("similar_to_read", String(query.similarToRead));
-  } else if (
-    typeof query.similarToCandidate === "number" &&
-    Number.isSafeInteger(query.similarToCandidate) &&
-    query.similarToCandidate > 0
-  ) {
-    params.set("similar_to_candidate", String(query.similarToCandidate));
-  } else if (
-    typeof query.similarToList === "number" &&
-    Number.isSafeInteger(query.similarToList) &&
-    query.similarToList > 0
-  ) {
-    params.set("similar_to_list", String(query.similarToList));
+  const resolvedQuerySimilar = resolveNormalizedSimilarSeeds({
+    similarToRead: query.similarToRead,
+    similarToCandidate: query.similarToCandidate,
+    similarToList: query.similarToList,
+    similarToReads: query.similarToReads,
+    similarToCandidates: query.similarToCandidates,
+    notSimilarToReads: query.notSimilarToReads,
+    notSimilarToCandidates: query.notSimilarToCandidates,
+  });
+  if (resolvedQuerySimilar.similarToList !== null) {
+    params.set("similar_to_list", String(resolvedQuerySimilar.similarToList));
+  } else {
+    for (const readId of resolvedQuerySimilar.similarToReads) {
+      params.append("similar_to_read", String(readId));
+    }
+    for (const candidateId of resolvedQuerySimilar.similarToCandidates) {
+      params.append("similar_to_candidate", String(candidateId));
+    }
+    for (const readId of resolvedQuerySimilar.notSimilarToReads) {
+      params.append("not_similar_to_read", String(readId));
+    }
+    for (const candidateId of resolvedQuerySimilar.notSimilarToCandidates) {
+      params.append("not_similar_to_candidate", String(candidateId));
+    }
   }
   const { publishedAfter, publishedBefore } = normalizePublicationYearBounds(
     query.publishedAfter,
@@ -2927,6 +3152,10 @@ export function buildRecommendationsSearchParams(
   const bookFormat = normalizeBookFormatFilter(query.bookFormat);
   if (bookFormat) {
     params.set("book_format", bookFormat);
+  }
+  const challenge = normalizeShortlistChallengeFilter(query.challenge);
+  if (challenge) {
+    params.set("challenge", challenge);
   }
   const award = query.award?.trim().slice(0, MAX_AWARD_NAME_LENGTH);
   if (award) {
@@ -2978,6 +3207,42 @@ export function buildRecommendationsSearchParams(
   return params;
 }
 
+function parseClientSimilarAnchorSeedList(
+  raw: unknown,
+): SimilarAnchorSeed[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const parsed: SimilarAnchorSeed[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== "object") continue;
+    const obj = entry as Record<string, unknown>;
+    const entityType =
+      obj.entity_type === "read" || obj.entity_type === "candidate"
+        ? obj.entity_type
+        : null;
+    const entityId =
+      typeof obj.entity_id === "number" &&
+      Number.isSafeInteger(obj.entity_id) &&
+      obj.entity_id > 0
+        ? obj.entity_id
+        : null;
+    const cacheStatus =
+      obj.cache_status === "cached" ||
+      obj.cache_status === "uncached" ||
+      obj.cache_status === "not_found"
+        ? obj.cache_status
+        : null;
+    if (!entityType || entityId === null || !cacheStatus) continue;
+    parsed.push({
+      entity_type: entityType,
+      entity_id: entityId,
+      title: typeof obj.title === "string" ? obj.title : "",
+      author: typeof obj.author === "string" ? obj.author : "",
+      cache_status: cacheStatus,
+    });
+  }
+  return parsed;
+}
+
 function parseClientSimilarAnchor(raw: unknown): SimilarAnchor | null {
   let candidate: unknown = raw;
   if (typeof candidate === "string") {
@@ -2994,7 +3259,8 @@ function parseClientSimilarAnchor(raw: unknown): SimilarAnchor | null {
   const entityType =
     obj.entity_type === "read" ||
     obj.entity_type === "candidate" ||
-    obj.entity_type === "list"
+    obj.entity_type === "list" ||
+    obj.entity_type === "blend"
       ? obj.entity_type
       : null;
   const entityId =
@@ -3022,6 +3288,8 @@ function parseClientSimilarAnchor(raw: unknown): SimilarAnchor | null {
     obj.total_seed_count >= 0
       ? obj.total_seed_count
       : undefined;
+  const positiveAnchors = parseClientSimilarAnchorSeedList(obj.positive_anchors);
+  const negativeAnchors = parseClientSimilarAnchorSeedList(obj.negative_anchors);
   return {
     entity_type: entityType,
     entity_id: entityId,
@@ -3031,6 +3299,12 @@ function parseClientSimilarAnchor(raw: unknown): SimilarAnchor | null {
     ...(seedCount !== undefined ? { seed_count: seedCount } : {}),
     ...(totalSeedCount !== undefined
       ? { total_seed_count: totalSeedCount }
+      : {}),
+    ...(positiveAnchors !== undefined
+      ? { positive_anchors: positiveAnchors }
+      : {}),
+    ...(negativeAnchors !== undefined
+      ? { negative_anchors: negativeAnchors }
       : {}),
   };
 }

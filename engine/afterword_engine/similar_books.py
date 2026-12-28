@@ -19,6 +19,7 @@ from .subjects import preference_subjects
 
 Book = Mapping[str, Any]
 Feature = tuple[str, str | int]
+NEGATIVE_SEED_WEIGHT = 0.5
 
 
 _FORMAT_WORDS = frozenset(
@@ -70,7 +71,7 @@ def _features(row: Book, catalog: OpenCatalog | None) -> Iterator[tuple[Feature,
 
 
 def _community_scores(seeds: Sequence[Book], candidates: Sequence[Book], ref: BookReference) -> np.ndarray:
-    """Mean affinity to the anchors, with no popularity or book quality prior."""
+    """Sum community affinity before averaging over this group of anchors."""
     size = len(ref.books)
 
     def match(row):
@@ -117,6 +118,8 @@ def _overlap_scores(
 
 def local_similarities(
     seeds: Sequence[Book], candidates: Sequence[Book], reference: BookReference | None,
+    negative_seeds: Sequence[Book] = (),
+    *,
     catalog: OpenCatalog | None = None,
 ) -> np.ndarray:
     """Compute the mean without allocating a candidates-by-list-sized matrix."""
@@ -129,6 +132,15 @@ def local_similarities(
             time.sleep(0.0002)
         for key, weight in _features(seed, catalog):
             center[key] += weight
+    # Keep the two groups equally weighted per book within each group.
+    # Only evidence shared with a positive anchor can earn a match.
+    if negative_seeds:
+        penalty = NEGATIVE_SEED_WEIGHT * len(seeds) / len(negative_seeds)
+        for i, seed in enumerate(negative_seeds):
+            if in_worker and i and i % 32 == 0:
+                time.sleep(0.0002)
+            for key, weight in _features(seed, catalog):
+                center[key] -= penalty * weight
     # Retain only shared terms. A word repeated in every book should
     # contribute less than an uncommon one, even for a long custom list.
     shared: dict[Feature, list[tuple[int, float]]] = defaultdict(list)
@@ -141,7 +153,10 @@ def local_similarities(
     scores = _overlap_scores(len(candidates), center, shared)
     if reference is not None:
         scores += _community_scores(seeds, candidates, reference)
-    return scores / len(seeds)
+        if negative_seeds:
+            scores -= penalty * _community_scores(negative_seeds, candidates, reference)
+    scores = np.nan_to_num(scores, nan=0.0, posinf=0.0, neginf=0.0)
+    return np.maximum(scores, 0.0) / len(seeds)
 
 
 def adjust_for_fit(similarities: np.ndarray, candidates: Sequence[Book]) -> np.ndarray:

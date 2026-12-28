@@ -7086,3 +7086,321 @@ def test_profile_snapshot_checks_use_a_large_page_cache(database, monkeypatch):
     assert len(checks) >= 2
     for index in checks:
         assert statements[index - 1] == backups._INTEGRITY_CHECK_CACHE_PRAGMA
+
+
+def test_stage_restored_database_reconciles_pending_librarr_imports(
+    database, tmp_path: Path
+):
+    import shutil
+
+    snapshot = tmp_path / "pending_librarr_snapshot.sqlite3"
+    old_ts = "2026-01-01 00:00:00"
+    with db_module.transaction() as con:
+        candidate_id = con.execute(
+            "INSERT INTO candidates(title,author,status,normalized_key) "
+            "VALUES('Librarr Staging Book','Staging Author','saved','librarr-staging-book')"
+        ).lastrowid
+        con.execute(
+            "INSERT INTO librarr_imports("
+            "candidate_id,idempotency_key,status,delivery_status,error,created_at,updated_at"
+            ") VALUES"
+            "(?,'key-pending-fresh','pending','',NULL,?,?),"
+            "(?,'key-pending-delivery-failed','pending','failed','',?,?),"
+            "(?,'key-pending-delivery-missing','pending','missing','Prior timeout',?,?),"
+            "(?,'key-complete','complete','waiting',NULL,?,?),"
+            "(?,'key-failed','failed','','Upstream 500',?,?)",
+            (
+                candidate_id,
+                old_ts,
+                old_ts,
+                candidate_id,
+                old_ts,
+                old_ts,
+                candidate_id,
+                old_ts,
+                old_ts,
+                candidate_id,
+                old_ts,
+                old_ts,
+                candidate_id,
+                old_ts,
+                old_ts,
+            ),
+        )
+    shutil.copy2(settings.db, snapshot)
+
+    staged, _ = backups._stage_restored_database(
+        snapshot,
+        tmp_path,
+        minimum_epoch=1,
+        migrate=False,
+    )
+    try:
+        con = sqlite3.connect(staged)
+        con.row_factory = sqlite3.Row
+        try:
+            by_key = {
+                item["idempotency_key"]: dict(item)
+                for item in con.execute(
+                    "SELECT idempotency_key,status,delivery_status,error,updated_at "
+                    "FROM librarr_imports"
+                ).fetchall()
+            }
+            assert by_key["key-pending-fresh"]["status"] == "failed"
+            assert (
+                by_key["key-pending-fresh"]["error"]
+                == "Interrupted before backup restore"
+            )
+            assert by_key["key-pending-fresh"]["updated_at"] != old_ts
+
+            assert by_key["key-pending-delivery-failed"]["status"] == "complete"
+            assert (
+                by_key["key-pending-delivery-failed"]["error"]
+                == "Interrupted before backup restore"
+            )
+            assert by_key["key-pending-delivery-failed"]["updated_at"] != old_ts
+
+            assert by_key["key-pending-delivery-missing"]["status"] == "complete"
+            assert by_key["key-pending-delivery-missing"]["error"] == "Prior timeout"
+            assert by_key["key-pending-delivery-missing"]["updated_at"] != old_ts
+
+            assert by_key["key-complete"] == {
+                "idempotency_key": "key-complete",
+                "status": "complete",
+                "delivery_status": "waiting",
+                "error": None,
+                "updated_at": old_ts,
+            }
+            assert by_key["key-failed"] == {
+                "idempotency_key": "key-failed",
+                "status": "failed",
+                "delivery_status": "",
+                "error": "Upstream 500",
+                "updated_at": old_ts,
+            }
+        finally:
+            con.close()
+    finally:
+        staged.unlink(missing_ok=True)
+
+
+def test_stage_restored_database_handles_legacy_librarr_imports_schema(
+    database, tmp_path: Path
+):
+    legacy_snapshot = tmp_path / "legacy_librarr_schema.sqlite3"
+    con = sqlite3.connect(legacy_snapshot)
+    try:
+        con.execute("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY)")
+        con.execute("INSERT INTO schema_migrations(version) VALUES(3)")
+        con.execute(
+            "CREATE TABLE librarr_imports ("
+            "id INTEGER PRIMARY KEY, candidate_id INTEGER NOT NULL, "
+            "idempotency_key TEXT NOT NULL UNIQUE, status TEXT NOT NULL)"
+        )
+        con.execute(
+            "INSERT INTO librarr_imports(candidate_id,idempotency_key,status) "
+            "VALUES(1,'legacy-pending','pending'), "
+            "      (1,'legacy-complete','complete')"
+        )
+        con.commit()
+    finally:
+        con.close()
+
+    staged, _ = backups._stage_restored_database(
+        legacy_snapshot,
+        tmp_path,
+        minimum_epoch=1,
+        migrate=False,
+    )
+    try:
+        check = sqlite3.connect(staged)
+        try:
+            rows_map = dict(
+                check.execute(
+                    "SELECT idempotency_key,status FROM librarr_imports"
+                ).fetchall()
+            )
+            assert rows_map == {
+                "legacy-pending": "failed",
+                "legacy-complete": "complete",
+            }
+        finally:
+            check.close()
+    finally:
+        staged.unlink(missing_ok=True)
+
+
+def test_restore_api_reconciles_stale_policy_work_identities_and_pending_librarr_import(
+    database,
+):
+    import httpx
+    import respx
+    from afterword_engine import main as main_module
+    from afterword_engine import source_fetch_state
+    from afterword_engine.librarr import normalize_media_type, wishlist_idempotency_key
+
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO reads(title,author,isbn,source,openlibrary_work_id) "
+            "VALUES('Pre-upgrade Read','Archive Author','9780143127550','test','')"
+        )
+        source_id = con.execute(
+            "INSERT INTO sources(name,kind,url,enabled) "
+            "VALUES('Archive Feed','web','https://example.com/archive',1)"
+        ).lastrowid
+        work_candidate_id = con.execute(
+            "INSERT INTO candidates(title,author,status,normalized_key,source_id) "
+            "VALUES('Same Author Release','Archive Author','recommended','same-author-release',?)",
+            (source_id,),
+        ).lastrowid
+        con.execute(
+            "INSERT OR REPLACE INTO candidate_quality(candidate_id,quality_status,openlibrary_work_id) "
+            "VALUES(?,'accepted','/works/OL99W')",
+            (work_candidate_id,),
+        )
+        candidate_id = con.execute(
+            "INSERT INTO candidates(title,author,status,score,normalized_key) "
+            "VALUES('Stale Scored Pick','Policy Author','saved',64,'stale-scored-pick')"
+        ).lastrowid
+        con.execute(
+            "INSERT OR REPLACE INTO settings(key,value,secret) VALUES"
+            "('scores_refreshed_policy','legacy-v0-policy',0),"
+            "('librarr_url','http://librarr:5050',0),"
+            "('librarr_api_key',?,1)",
+            (seal("test-key"),),
+        )
+        candidate = dict(
+            con.execute("SELECT * FROM candidates WHERE id=?", (candidate_id,)).fetchone()
+        )
+        idempotency_key = wishlist_idempotency_key(
+            book_key=main_module._librarr_book_key(candidate),
+            media_type=normalize_media_type(None),
+            service_url="http://librarr:5050",
+        )
+        con.execute(
+            "INSERT INTO librarr_imports("
+            "candidate_id,idempotency_key,status,media_type,handoff_kind,delivery_status,error"
+            ") VALUES(?,?,'pending','ebook','wishlist','',NULL)",
+            (candidate_id, idempotency_key),
+        )
+        con.execute("DELETE FROM jobs")
+
+    assert source_fetch_state.stored_scores_need_new_policy()
+    assert main_module.read_work_identities_refresh_remaining() > 0
+
+    with respx.mock:
+        wishlist_route = respx.post("http://librarr:5050/api/wishlist").mock(
+            return_value=httpx.Response(200, json={"id": "wish-restored-1"})
+        )
+        client = TestClient(app, headers=authenticated_headers())
+        created = client.post("/api/backups/create", json={})
+        assert created.status_code == 200
+        backup_id = created.json()["backup"]["id"]
+
+        restored = client.post(f"/api/backups/{backup_id}/restore", json={})
+        assert restored.status_code == 200
+        assert restored.json()["restored_backup"] == backup_id
+
+        score_jobs = rows("SELECT id,status FROM jobs WHERE kind='score'")
+        assert len(score_jobs) == 1
+        assert score_jobs[0]["status"] == "queued"
+
+        work_id_jobs = rows(
+            "SELECT id,status FROM jobs WHERE kind='read_work_identities'"
+        )
+        assert len(work_id_jobs) == 1
+        assert work_id_jobs[0]["status"] == "queued"
+
+        import_row = row(
+            "SELECT status,error FROM librarr_imports WHERE idempotency_key=?",
+            (idempotency_key,),
+        )
+        assert import_row is not None
+        assert import_row["status"] == "failed"
+        assert import_row["error"] == "Interrupted before backup restore"
+
+        # Snapshot with queued jobs already present; restoring again must not duplicate them.
+        queued_snapshot = client.post("/api/backups/create", json={})
+        assert queued_snapshot.status_code == 200
+        restored_again = client.post(
+            f"/api/backups/{queued_snapshot.json()['backup']['id']}/restore",
+            json={},
+        )
+        assert restored_again.status_code == 200
+        assert len(rows("SELECT id FROM jobs WHERE kind='score' AND status='queued'")) == 1
+        assert (
+            len(
+                rows(
+                    "SELECT id FROM jobs WHERE kind='read_work_identities' AND status='queued'"
+                )
+            )
+            == 1
+        )
+
+        # Immediately retrying the Librarr wishlist import must succeed instead of 409.
+        retried = client.post(f"/api/recommendations/{candidate_id}/import", json={})
+        assert retried.status_code == 200, retried.text
+        assert retried.json()["remote_id"] == "wish-restored-1"
+        assert wishlist_route.called
+
+
+def test_restore_api_current_backup_queues_no_extra_jobs(database):
+    from afterword_engine import main as main_module
+    from afterword_engine import source_fetch_state
+
+    with transaction() as con:
+        con.execute("DELETE FROM jobs")
+        con.execute("DELETE FROM candidates")
+        con.execute("UPDATE reads SET isbn=NULL")
+        source_fetch_state.mark_scores_fresh(con)
+
+    assert not source_fetch_state.stored_scores_need_new_policy()
+    assert main_module.candidate_metadata_refresh_remaining() == 0
+    assert not main_module._has_due_quality_recovery()
+    assert main_module.read_work_identities_refresh_remaining() == 0
+    assert main_module.read_metadata_refresh_remaining() == 0
+
+    client = TestClient(app, headers=authenticated_headers())
+    created = client.post("/api/backups/create", json={})
+    assert created.status_code == 200
+    backup_id = created.json()["backup"]["id"]
+
+    restored = client.post(f"/api/backups/{backup_id}/restore", json={})
+    assert restored.status_code == 200
+    assert rows("SELECT kind,status FROM jobs") == []
+
+
+def test_restore_api_logs_and_succeeds_when_post_restore_reconciliation_fails(
+    database, monkeypatch, caplog
+):
+    from afterword_engine import main as main_module
+
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO reads(title,author,source) VALUES('Reconcile Error Anchor','Reader','test')"
+        )
+
+    client = TestClient(app, headers=authenticated_headers())
+    created = client.post("/api/backups/create", json={})
+    assert created.status_code == 200
+    backup_id = created.json()["backup"]["id"]
+
+    with transaction() as con:
+        con.execute("DELETE FROM reads WHERE title='Reconcile Error Anchor'")
+
+    def _boom() -> None:
+        raise RuntimeError("reconciliation exploded")
+
+    monkeypatch.setattr(main_module, "_queue_post_upgrade_reconciliation", _boom)
+
+    with caplog.at_level("ERROR"):
+        restored = client.post(f"/api/backups/{backup_id}/restore", json={})
+
+    assert restored.status_code == 200
+    assert restored.json()["restored_backup"] == backup_id
+    assert row("SELECT 1 FROM reads WHERE title='Reconcile Error Anchor'") is not None
+    assert any(
+        "post-restore reconciliation" in record.message.lower()
+        for record in caplog.records
+    )
+

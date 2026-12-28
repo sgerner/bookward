@@ -1247,15 +1247,53 @@ describe("batched reading-history score buffering and sorting", () => {
       "http://bookward.test/?view=saved&similar_to_list=7",
       "http://bookward.test/?view=discover&digest=1&similar_to_read=42",
       "http://bookward.test/?view=discover&digest=1&similar_to_list=7",
-      "http://bookward.test/?similar_to_read=42&similar_to_candidate=99",
       "http://bookward.test/?similar_to_read=42&similar_to_list=7",
       "http://bookward.test/?similar_to_candidate=99&similar_to_list=7",
+      "http://bookward.test/?not_similar_to_read=11",
+      "http://bookward.test/?similar_to_read=42&not_similar_to_read=42",
     ]) {
       const parsed = readUrlViewState(new URL(raw));
       expect(parsed.similarToRead).toBeNull();
       expect(parsed.similarToCandidate).toBeNull();
       expect(parsed.similarToList).toBeNull();
     }
+
+    // Multi-book positive and contrastive seeds parse, deduplicate, and round-trip cleanly
+    const multiParsed = readUrlViewState(
+      new URL(
+        "http://bookward.test/?similar_to_read=42&similar_to_read=42&similar_to_candidate=99&not_similar_to_candidate=7",
+      ),
+    );
+    expect(multiParsed.similarToRead).toBe(42);
+    expect(multiParsed.similarToCandidate).toBe(99);
+    expect(multiParsed.similarToReads).toEqual([42]);
+    expect(multiParsed.similarToCandidates).toEqual([99]);
+    expect(multiParsed.notSimilarToReads).toBeUndefined();
+    expect(multiParsed.notSimilarToCandidates).toEqual([7]);
+
+    const multiBuilt = buildViewUrl(new URL("http://bookward.test/"), {
+      view: "discover",
+      similarToReads: [42, 42],
+      similarToCandidates: [99],
+      notSimilarToReads: [12],
+      notSimilarToCandidates: [7],
+    });
+    expect(multiBuilt.searchParams.getAll("similar_to_read")).toEqual(["42"]);
+    expect(multiBuilt.searchParams.getAll("similar_to_candidate")).toEqual(["99"]);
+    expect(multiBuilt.searchParams.getAll("not_similar_to_read")).toEqual(["12"]);
+    expect(multiBuilt.searchParams.getAll("not_similar_to_candidate")).toEqual(["7"]);
+
+    const recParams = buildRecommendationsSearchParams({
+      status: "recommended",
+      limit: 24,
+      offset: 0,
+      similarToReads: [42],
+      similarToCandidates: [99],
+      notSimilarToCandidates: [7],
+    });
+    expect(recParams.getAll("similar_to_read")).toEqual(["42"]);
+    expect(recParams.getAll("similar_to_candidate")).toEqual(["99"]);
+    expect(recParams.getAll("not_similar_to_candidate")).toEqual(["7"]);
 
     // Mutually exclusive with semantic search mode
     expect(
@@ -6759,5 +6797,45 @@ describe("mood, pace, and strictness URL persistence and navigation", () => {
     expect(state.savedMoods).toEqual(["funny"]);
     expect(state.savedPace).toBe("medium");
     expect(state.savedMoodStrictness).toBe("exact");
+  });
+
+  it("round-trips Shortlist challenge query param and serializes challenge in recommendations search params", () => {
+    const savedUrl = buildViewUrl(new URL("http://bookward.test/"), {
+      view: "saved",
+      challengeFilter: "12",
+    });
+    expect(savedUrl.toString()).toBe("http://bookward.test/?view=saved&challenge=12");
+
+    const parsedSaved = readUrlViewState(savedUrl);
+    expect(parsedSaved.view).toBe("saved");
+    expect(parsedSaved.challengeFilter).toBe("12");
+
+    const anyUrl = buildViewUrl(new URL("http://bookward.test/"), {
+      view: "saved",
+      challengeFilter: "any",
+    });
+    expect(anyUrl.toString()).toBe("http://bookward.test/?view=saved&challenge=any");
+    expect(readUrlViewState(anyUrl).challengeFilter).toBe("any");
+
+    // Discover view omits challenge param
+    const discoverUrl = buildViewUrl(new URL("http://bookward.test/"), {
+      view: "discover",
+      challengeFilter: "any",
+    });
+    expect(discoverUrl.searchParams.has("challenge")).toBe(false);
+    expect(
+      readUrlViewState(new URL("http://bookward.test/?view=discover&challenge=any"))
+        .challengeFilter,
+    ).toBeUndefined();
+
+    // Recommendations API query params include challenge when present
+    expect(
+      buildRecommendationsSearchParams({
+        status: "saved",
+        limit: 24,
+        offset: 0,
+        challenge: "none",
+      }).toString(),
+    ).toBe("status=saved&limit=24&offset=0&challenge=none");
   });
 });

@@ -112,6 +112,7 @@ def test_parse_openlibrary_read_response_maps_statuses_and_prefers_full_access()
     assert ol_avail.parse_openlibrary_read_response(
         {
             "items": [
+                # Open Library uses "restricted" for print-disabled access only.
                 {"status": "restricted", "itemURL": "https://archive.org/details/r"},
                 {"status": "checked out", "itemURL": "https://archive.org/details/c"},
             ]

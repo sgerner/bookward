@@ -107,6 +107,8 @@ jobs:
           timing_tests=(
             engine/tests/test_source_parse_worker_offload.py
             engine/tests/test_quality_worker_offload.py
+            engine/tests/test_scoring_worker_offload.py
+            engine/tests/test_association_offload.py
           )
           uv run --project engine pytest -q "${timing_tests[@]}"
           ignore_args=()

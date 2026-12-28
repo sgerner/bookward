@@ -790,6 +790,60 @@ def test_ci_workflow_runs_engine_pytest_and_protects_main_and_tag_refs():
     assert any("engine/tests" in cmd for cmd in pytest_commands)
 
 
+def test_ci_workflow_isolates_event_loop_offload_timing_tests_from_xdist():
+    ci = _load_workflow(CI_WORKFLOW_PATH)
+    engine_steps = ci["jobs"]["engine"]["steps"]
+    engine_test_steps = [
+        step for step in engine_steps if step.get("name") == "Engine tests"
+    ]
+    assert len(engine_test_steps) == 1
+
+    run_script = engine_test_steps[0].get("run", "")
+    assert isinstance(run_script, str)
+
+    match = re.search(r"timing_tests=\(\s*(.*?)\s*\)", run_script, re.DOTALL)
+    assert match is not None, "Engine tests step must define timing_tests array"
+
+    timing_tests = shlex.split(match.group(1), comments=True)
+    assert len(timing_tests) == len(set(timing_tests)), (
+        f"Duplicate entries in timing_tests: {timing_tests}"
+    )
+
+    expected_timing_tests = {
+        "engine/tests/test_source_parse_worker_offload.py",
+        "engine/tests/test_quality_worker_offload.py",
+        "engine/tests/test_scoring_worker_offload.py",
+        "engine/tests/test_association_offload.py",
+    }
+    assert expected_timing_tests.issubset(timing_tests), (
+        f"Missing offload timing tests in ci.yml: "
+        f"{sorted(expected_timing_tests - set(timing_tests))}"
+    )
+
+    for timing_test in timing_tests:
+        assert not Path(timing_test).is_absolute(), timing_test
+        assert timing_test.startswith("engine/tests/"), timing_test
+        assert (REPO_ROOT / timing_test).is_file(), (
+            f"timing_tests entry does not exist: {timing_test}"
+        )
+
+    serial_cmd = 'uv run --project engine pytest -q "${timing_tests[@]}"'
+    ignore_loop = 'for timing_test in "${timing_tests[@]}"; do'
+    ignore_append = 'ignore_args+=(--ignore="$timing_test")'
+    xdist_cmd = (
+        'uv run --project engine pytest -q -n auto --dist worksteal '
+        'engine/tests "${ignore_args[@]}"'
+    )
+
+    assert serial_cmd in run_script
+    assert ignore_loop in run_script
+    assert ignore_append in run_script
+    assert xdist_cmd in run_script
+    assert run_script.index(serial_cmd) < run_script.index(xdist_cmd)
+    assert run_script.index(ignore_loop) < run_script.index(ignore_append)
+    assert run_script.index(ignore_append) < run_script.index(xdist_cmd)
+
+
 def test_codeql_workflow_analyzes_actions_js_ts_and_python_with_isolated_categories():
     codeql = _load_workflow(CODEQL_WORKFLOW_PATH)
 

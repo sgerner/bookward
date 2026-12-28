@@ -219,7 +219,7 @@ def evaluate_block(task):
                     change += community
                 if i == 0 and kind == "read" and label == "native":
                     # Assert that the amortized index and ordinary single query agree.
-                    direct = local_similarities([after], candidates, reference, library)
+                    direct = local_similarities([after], candidates, reference, catalog=library)
                     np.testing.assert_array_equal(change, direct)
                 results[f"{label}/{kind}"].append(_compare(current, change, candidates))
                 if use_fit and kind == "read" and label == "native":
@@ -231,7 +231,7 @@ def evaluate_block(task):
         previous = (baseline.scores(read, partner) + links) / 2
         proposed = (indexes["native"].scores(rich, partner) + links) / 2
         if i == 0:
-            direct = local_similarities([rich, partner], candidates, reference, library)
+            direct = local_similarities([rich, partner], candidates, reference, catalog=library)
             np.testing.assert_array_equal(proposed, direct)
         results["mixed/list"].append(_compare(previous, proposed, candidates))
     return {name: _measures(pages, observations) for name, pages in results.items()}

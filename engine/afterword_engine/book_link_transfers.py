@@ -9,6 +9,7 @@ from collections.abc import Mapping
 from typing import Any, Literal
 
 from .book_awards import award_dedupe_key
+from .book_companion_links import companion_link_dedupe_key
 from .book_components import (
     component_dedupe_key,
     merge_component_metadata_if_compatible,
@@ -436,6 +437,7 @@ def transfer_book_links_in_connection(
         target_scope=target_scope,
     )
     has_awards_table = _table_exists(con, "book_awards")
+    has_companion_links_table = _table_exists(con, "book_companion_links")
     has_components_table = _table_exists(con, "book_components")
 
     transfer_challenge_prompts = not (
@@ -628,6 +630,77 @@ def transfer_book_links_in_connection(
                     target_keys_by_id[award_id] = key
                     transferred_awards += 1
 
+    transferred_companion_links = 0
+    if has_companion_links_table:
+        if source_kind == "candidate":
+            existing_target_links = con.execute(
+                "SELECT id, url FROM book_companion_links WHERE read_id = ?",
+                (clean_target_id,),
+            ).fetchall()
+            target_link_keys = {
+                companion_link_dedupe_key(dict(row)) for row in existing_target_links
+            }
+            source_link_rows = con.execute(
+                "SELECT id, url FROM book_companion_links "
+                "WHERE candidate_id = ? AND (read_id IS NULL OR read_id != ?) "
+                "ORDER BY id ASC",
+                (clean_source_id, clean_target_id),
+            ).fetchall()
+            for link_row in source_link_rows:
+                link_id = int(link_row["id"])
+                link_key = companion_link_dedupe_key(dict(link_row))
+                if link_key in target_link_keys:
+                    con.execute(
+                        "DELETE FROM book_companion_links WHERE id = ?",
+                        (link_id,),
+                    )
+                else:
+                    con.execute(
+                        "UPDATE book_companion_links "
+                        "SET candidate_id = NULL, read_id = ?, updated_at = CURRENT_TIMESTAMP "
+                        "WHERE id = ?",
+                        (clean_target_id, link_id),
+                    )
+                    target_link_keys.add(link_key)
+                    transferred_companion_links += 1
+        else:
+            existing_target_links = con.execute(
+                "SELECT id, url FROM book_companion_links WHERE candidate_id = ?",
+                (clean_target_id,),
+            ).fetchall()
+            target_link_keys_by_id = {
+                int(row["id"]): companion_link_dedupe_key(dict(row))
+                for row in existing_target_links
+            }
+            target_link_keys = set(target_link_keys_by_id.values())
+            source_link_rows = con.execute(
+                "SELECT id, candidate_id, url FROM book_companion_links "
+                "WHERE read_id = ? ORDER BY id ASC",
+                (clean_source_id,),
+            ).fetchall()
+            for link_row in source_link_rows:
+                link_id = int(link_row["id"])
+                link_key = companion_link_dedupe_key(dict(link_row))
+                already_on_target_other_row = (
+                    link_key in target_link_keys
+                    and target_link_keys_by_id.get(link_id) != link_key
+                )
+                if already_on_target_other_row:
+                    con.execute(
+                        "DELETE FROM book_companion_links WHERE id = ?",
+                        (link_id,),
+                    )
+                else:
+                    con.execute(
+                        "UPDATE book_companion_links "
+                        "SET candidate_id = ?, read_id = NULL, updated_at = CURRENT_TIMESTAMP "
+                        "WHERE id = ?",
+                        (clean_target_id, link_id),
+                    )
+                    target_link_keys.add(link_key)
+                    target_link_keys_by_id[link_id] = link_key
+                    transferred_companion_links += 1
+
     transferred_components = 0
     if has_components_table:
         if source_kind == "candidate":
@@ -737,6 +810,7 @@ def transfer_book_links_in_connection(
         "book_loans": transferred_loans,
         "book_relationships": rel_transfer["moved"],
         "book_awards": transferred_awards,
+        "book_companion_links": transferred_companion_links,
         "book_components": transferred_components,
         "book_copies": transferred_copies,
     }
