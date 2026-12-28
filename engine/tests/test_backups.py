@@ -6595,6 +6595,7 @@ def test_restore_auth_backup_tolerates_corrupt_truncated_and_missing_live_db(
         "sessions_revoked": True,
         "api_tokens_revoked": True,
         "feed_tokens_revoked": True,
+        "setup_links_revoked": True,
     }
     assert profiles.account_by_id(admin["id"]) is not None
     assert profiles.account_by_id(later["id"]) is None
@@ -7061,6 +7062,7 @@ def test_restore_auth_backup_handles_pre_feed_tokens_snapshot(database):
         "sessions_revoked": True,
         "api_tokens_revoked": True,
         "feed_tokens_revoked": True,
+        "setup_links_revoked": True,
     }
     assert profiles.account_by_id(admin["id"]) is not None
     assert profiles.resolve_session(session_token) is None

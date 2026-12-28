@@ -550,7 +550,7 @@ def main(argv: list[str] | None = None):
         parser.error(str(exc))
     except sqlite3.Error as exc:
         parser.error(f"Identity registry restore failed: {_sanitize_log_field(exc)}")
-    print("Identity registry restored. All sessions, API tokens, and feed tokens were revoked.")
+    print("Identity registry restored. All sessions, API tokens, feed tokens, and setup links were revoked.")
     for warning in result.get("warnings") or ():
         print(f"Warning: {warning}")
 
