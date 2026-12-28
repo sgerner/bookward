@@ -1873,6 +1873,8 @@ def _create_auth_backup_unlocked(*, prune: bool = True) -> dict:
             os.fsync(directory_fd)
         finally:
             os.close(directory_fd)
+        # The snapshot is published; a later pruning failure must not remove it.
+        destination_written = sidecar_written = False
         if prune and not auth_backup_retention_paused():
             retention = backup_retention_count()
             snapshots = sorted(
