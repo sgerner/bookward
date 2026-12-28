@@ -37,6 +37,10 @@ from .call_numbers import (
     normalize_lcc,
     resolve_effective_classification,
 )
+from .custom_lists import (
+    get_custom_list_detail_in_connection,
+    parse_stored_smart_list_rules,
+)
 from .database import (
     connect,
     fetch_book_quotes_map,
@@ -355,7 +359,7 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
         )
         if has_custom_lists:
             list_rows = con.execute(
-                "SELECT id, name, description, created_at, updated_at "
+                "SELECT id, name, description, list_kind, rules_json, created_at, updated_at "
                 "FROM custom_lists ORDER BY LOWER(name) ASC, id ASC"
             ).fetchall()
             list_item_rows = con.execute(
@@ -370,6 +374,33 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
                 "LEFT JOIN reads r ON r.id = i.read_id "
                 "ORDER BY i.list_id ASC, i.position ASC, i.id ASC"
             ).fetchall()
+            # Smart lists have no stored items: evaluate them as the app does.
+            smart_rules: dict[int, dict[str, Any]] = {}
+            for lrow in list_rows:
+                if lrow["list_kind"] != "smart":
+                    continue
+                lid = int(lrow["id"])
+                smart_rules[lid] = parse_stored_smart_list_rules(lrow["rules_json"])
+                list_item_rows.extend(
+                    {
+                        "list_id": lid,
+                        "candidate_id": item["candidate_id"],
+                        "read_id": item["read_id"],
+                        "position": item["position"],
+                        "note": "",
+                        "created_at": item["created_at"],
+                        "updated_at": item["updated_at"],
+                        "candidate_title": item["title"],
+                        "candidate_author": item["author"],
+                        "candidate_status": item["status"],
+                        "candidate_isbn13": item["isbn13"],
+                        "candidate_isbn10": item["isbn10"],
+                        "read_title": item["title"],
+                        "read_author": item["author"],
+                        "read_isbn": item["isbn"],
+                    }
+                    for item in get_custom_list_detail_in_connection(con, lid)["items"]
+                )
             list_name_by_id = {
                 int(lrow["id"]): str(lrow["name"] or "") for lrow in list_rows
             }
@@ -430,6 +461,8 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
                     {
                         "name": str(lrow["name"] or ""),
                         "description": str(lrow["description"] or ""),
+                        "list_kind": str(lrow["list_kind"] or "manual"),
+                        "rules": smart_rules.get(lid),
                         "created_at": str(lrow["created_at"] or ""),
                         "updated_at": str(lrow["updated_at"] or ""),
                         "items": items_by_list.get(lid, []),
