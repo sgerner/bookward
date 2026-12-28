@@ -94,10 +94,13 @@ def encoder(backend: str, cache: Path | None, port: int):
         yield {"model": name, "digest": digest, "dimensions": width, "ollama": version}, encode
 
 
-def embeddings(cache, version, sample, trials, catalog, encode):
+def embeddings(cache, version, sample, trials, catalog, encode, *, include_seed_listings=True):
     """Use the serving document, with one table per query shape and no identities on disk."""
     cache.mkdir(mode=0o700, parents=True, exist_ok=True)
-    anchors = sorted({trial.history[0][1] for trial in trials})
+    anchors = sorted({key for trial in trials for _, key, _ in trial.history})
+    listings = sorted(catalog) if include_seed_listings else sorted({
+        key for trial in trials for _, key, _ in trial.target
+    })
     width = version["embedding"]["dimensions"]
     size = 512 if version["backend"] == BGE else 32
 
@@ -118,4 +121,4 @@ def embeddings(cache, version, sample, trials, catalog, encode):
                 print(f"{kind} vectors {len(result)} of {len(keys)}", flush=True)
         return result
 
-    return table("read", anchors), table("listing", sorted(catalog))
+    return table("read", anchors), table("listing", listings)

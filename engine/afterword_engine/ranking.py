@@ -17,6 +17,7 @@ from .catalog_ratings import rating_adjustment
 from .open_catalog import OpenCatalog
 from .reader_interests import InterestProfile, interest_explanation
 from .reader_model import CalibratedReader, ReaderModel
+from .short_neighbors import ShortNeighbors
 from .identity import (
     _author_identity_keys_readonly,
     _clean_author_display,
@@ -745,6 +746,7 @@ def rank_candidates_with_profile(
     short_semantic_history: bool = False,
     short_local_history: bool = False,
     short_local_history_through: int | None = None,
+    short_neighbors: bool = False,
     first_local_history: Literal["word", "personal", "full"] | None = None,
     exclude_store_labels: bool = False,
     replay_reference_signals: bool = False,
@@ -818,6 +820,7 @@ def rank_candidates_with_profile(
     ):
         interests = InterestProfile.fit(read_profile, open_catalog)
 
+    neighbor_profile = None
     results: list[dict[str, Any]] = []
     for start in range(0, len(resolved_candidates), _BATCH_SIZE):
         if in_worker and start:
@@ -865,10 +868,13 @@ def rank_candidates_with_profile(
                 time.sleep(0.0002)
             raw_author = candidate.get("author", "")
             # Only an explicit archive replay may supply precomputed adjustments.
-            if not replay_reference_signals and ("book_reference" in candidate or "reader_interest" in candidate):
+            if not replay_reference_signals and (
+                "book_reference" in candidate or "reader_interest" in candidate or "neighbor_signal" in candidate
+            ):
                 candidate = dict(candidate)
                 candidate.pop("book_reference", None)
                 candidate.pop("reader_interest", None)
+                candidate.pop("neighbor_signal", None)
             excluded_indices: list[int] = []
             if exclude_candidate_identity:
                 if use_legacy_authors:
@@ -1226,6 +1232,21 @@ def rank_candidates_with_profile(
             score = 50 + metadata_confidence * (score - 50)
             preference_confidence = metadata_confidence
             local_history_through = 9 if short_local_history else short_local_history_through
+            neighbor_signal = None
+            if short_neighbors and rating_preferences and 2 <= n_eff <= 6:
+                if replay_reference_signals:
+                    neighbor_signal = candidate.get("neighbor_signal")
+                elif (
+                    book_reference is not None and reader_model is not None
+                    and open_catalog is not None and open_catalog.library is not None
+                    and read_profile.history_titles and read_profile.contributor_keys
+                ):
+                    if neighbor_profile is None:
+                        neighbor_profile = ShortNeighbors.fit(read_profile, book_reference, open_catalog)
+                    neighbor_signal = neighbor_profile.signal(candidate, excluded_indices)
+                if neighbor_signal is not None:
+                    identity = _catalog_identity_confidence(candidate) or 0.0
+                    score += identity * float(neighbor_signal["points"])
             short_local = (
                 local_history_through is not None
                 and words is not None
@@ -1244,7 +1265,7 @@ def rank_candidates_with_profile(
                     direct, n_eff, bool(author_indices),
                 )
                 score += (preference_confidence - metadata_confidence) * direct
-                if short_local:
+                if short_local and neighbor_signal is None:
                     # Fade this additional evidence as the full local neighborhood develops.
                     fade = min(1.0, (LOCAL_CONFIDENCE_MIN_RATINGS - n_eff) / 4)
                     identity = _catalog_identity_confidence(candidate) or 0.0
@@ -1491,6 +1512,7 @@ def rank_candidates_with_profile(
                     "metadata_confidence": metadata_confidence,
                     **({"book_reference": reference_signal} if reference_signal is not None else {}),
                     **({"reader_interest": interest_signal} if interest_signal is not None else {}),
+                    **({"neighbor_signal": neighbor_signal} if neighbor_signal is not None else {}),
                     **(
                         {
                             "publication_era": {

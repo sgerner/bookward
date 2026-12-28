@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
 import math
 import threading
 import time
@@ -14,7 +14,7 @@ import numpy as np
 from .book_reference import BookReference
 from .identity import book_identity, book_row_author_identity_keys_readonly
 from .lexical import word_weights
-from .open_catalog import OpenCatalog, catalog_key, topic_key
+from .open_catalog import CatalogWork, OpenCatalog, catalog_key, topic_key
 from .subjects import preference_subjects
 
 Book = Mapping[str, Any]
@@ -85,15 +85,21 @@ def _features(
     yield from _text_features(
         str(row.get("title") or ""), " ".join(labels), str(synopsis or "")[:600], vocabulary, needles,
     )
-    # Exact catalog matches only. Never infer new topics from the title.
+    work = catalog.match(row) if catalog is not None else None
+    yield from catalog_features(labels, book_row_author_identity_keys_readonly(row), catalog, work)
+
+
+def catalog_features(
+    labels: Collection[str], authors: Collection[str], catalog: OpenCatalog | None, work: CatalogWork | None,
+) -> Iterator[tuple[Feature, float]]:
+    """Exact catalog matches only. Never infer new topics from the title."""
     topics = {catalog_key(label): 1.0 for label in labels}
-    if catalog is not None and (work := catalog.match(row)) is not None:
+    if catalog is not None and work is not None:
         for key in (*work.library_topics, *(catalog.topic_codes[i] for i in work.labels)):
             topics.setdefault(key, 0.45 if labels else 1.0)
     norm = math.sqrt(sum(w * w for w in topics.values()))
     for key, value in topics.items():
         yield ("subject", key), math.sqrt(0.17) * value / norm
-    authors = book_row_author_identity_keys_readonly(row)
     for author in authors:
         yield ("author", author), math.sqrt(0.5 / len(authors))
 
