@@ -9,10 +9,14 @@ from test_coauthor_refresh_regression import _cache_synopsis
 from test_similar_books_filter import _insert_candidate, _insert_embedding, _insert_source, _set_embedding_target
 
 TARGET = ("fastembed", "BAAI/bge-small-en-v1.5", 384)
+QWEN = ("ollama", "qwen3-embedding:4b", 2560)
 
 
-def test_hybrid_selection_is_specific_to_one_existing_model_and_query(monkeypatch):
-    monkeypatch.setattr(similar_books, "HYBRID_TARGETS", frozenset({TARGET}))
+def test_hybrid_selection_is_specific_to_model_and_query():
+    assert similar_books.uses_hybrid(*QWEN, "candidate", 120)
+    assert not similar_books.uses_hybrid(*QWEN, "blend", 120)
+    assert not similar_books.uses_hybrid("ollama", QWEN[1], 1024, "read", 120)
+    assert not similar_books.uses_hybrid("ollama", "qwen3-embedding:0.6b", 1024, "read", 120)
     assert similar_books.uses_hybrid(*TARGET, "read", 60)
     assert similar_books.uses_hybrid(*TARGET, "candidate", 960)
     assert similar_books.uses_hybrid(*TARGET, "candidate", 4800)
@@ -26,13 +30,13 @@ def test_hybrid_selection_is_specific_to_one_existing_model_and_query(monkeypatc
 
 
 @pytest.mark.parametrize("anchor_type", ["read", "candidate"])
-def test_transient_hybrid_matches_formula_and_gates_on_indexed_pool(monkeypatch, anchor_type):
+@pytest.mark.parametrize("target", [TARGET, QWEN])
+def test_transient_hybrid_matches_formula_and_gates_on_indexed_pool(monkeypatch, anchor_type, target):
     read, synopsis = _cache_synopsis("openlibrary_work")
     monkeypatch.setattr(main.settings, "community_ratings_enabled", False)
-    monkeypatch.setattr(similar_books, "HYBRID_TARGETS", frozenset({TARGET}))
-    unit = [1.0, *([0.0] * 383)]
+    unit = [1.0, *([0.0] * (target[2] - 1))]
     with transaction() as con:
-        _set_embedding_target(con, backend=TARGET[0], model=TARGET[1])
+        _set_embedding_target(con, backend=target[0], model=target[1])
         sid = _insert_source(con, "Feed", "https://example.com/catalog")
         if anchor_type == "read":
             anchor = read["id"]
@@ -48,7 +52,7 @@ def test_transient_hybrid_matches_formula_and_gates_on_indexed_pool(monkeypatch,
             cid = _insert_candidate(
                 con, title=title, author=f"Kate {i}", source_id=sid, score=5 if i == 0 else 95,
             )
-            vector = [cosine, np.sqrt(1 - cosine**2), *([0.0] * 382)]
+            vector = [cosine, np.sqrt(1 - cosine**2), *([0.0] * (target[2] - 2))]
             _insert_embedding(con, entity_type="candidate", entity_id=cid, vector=vector)
             directions.append(vector)
             items.append(dict(con.execute("SELECT * FROM candidates WHERE id=?", (cid,)).fetchone()))

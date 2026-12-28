@@ -164,6 +164,7 @@ def test_fresh_volume_restore_reseals_install_key_when_registry_key_lost(
         "sessions_revoked": True,
         "api_tokens_revoked": True,
         "feed_tokens_revoked": True,
+        "setup_links_revoked": True,
     }
     assert registry_key_file.is_file()
     assert registry_key_file.read_bytes().strip() != original_key_bytes

@@ -2591,6 +2591,17 @@ def _restore_auth_backup_unlocked(backup_id: str) -> dict:
                     "UPDATE feed_tokens SET revoked_at=COALESCE(revoked_at,?)",
                     (now_iso,),
                 )
+            # A link redeemed or revoked after the snapshot looks unused in it.
+            if (
+                con.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='password_setup_tokens'"
+                ).fetchone()
+                is not None
+            ):
+                con.execute(
+                    "UPDATE password_setup_tokens SET revoked_at=COALESCE(revoked_at,?) WHERE used_at IS NULL",
+                    (now_iso,),
+                )
             con.execute("DELETE FROM auth_transactions")
             con.execute("DELETE FROM login_attempts")
             con.execute(
@@ -2704,6 +2715,7 @@ def _restore_auth_backup_unlocked(backup_id: str) -> dict:
             "sessions_revoked": True,
             "api_tokens_revoked": True,
             "feed_tokens_revoked": True,
+            "setup_links_revoked": True,
         }
         if install_key_unreadable:
             result["google_books_api_key_unreadable"] = True

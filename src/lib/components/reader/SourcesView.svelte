@@ -1553,11 +1553,19 @@
                     <div
                       class={`border-l-2 p-2.5 ${appendPreview.matched === 0 ? "border-warning-500 preset-tonal-warning" : "border-success-500 preset-tonal-success"}`}
                     >
-                      <p class="text-reflow font-medium">
+                      <p
+                        id={`append-preview-matched-heading-${source.id}`}
+                        class="text-reflow font-medium"
+                      >
                         {formatPastedPreviewSummary(appendPreview)}
                       </p>
                       {#if appendPreview.items.length > 0}
-                        <ul class="mt-1.5 max-h-44 space-y-1 overflow-y-auto">
+                        <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+                        <ul
+                          tabindex="0"
+                          aria-labelledby={`append-preview-matched-heading-${source.id}`}
+                          class="focus-ring mt-1.5 max-h-44 space-y-1 overflow-y-auto rounded-sm"
+                        >
                           {#each appendPreview.items as item, idx (idx)}
                             <li class="text-reflow">
                               <span class="font-medium">{item.title}</span>{#if item.author}{" — "}{item.author}{/if}
@@ -1576,11 +1584,19 @@
                         class="border-l-2 border-warning-500 preset-tonal-warning p-2.5 text-xs leading-5"
                         role="alert"
                       >
-                        <p class="font-medium">
+                        <p
+                          id={`append-preview-skipped-heading-${source.id}`}
+                          class="font-medium"
+                        >
                           {appendPreview.skipped} skipped line{appendPreview.skipped === 1 ? "" : "s"}
                         </p>
                         {#if appendPreview.skipReasons.length > 0}
-                          <ul class="mt-1.5 max-h-36 space-y-1 overflow-y-auto">
+                          <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+                          <ul
+                            tabindex="0"
+                            aria-labelledby={`append-preview-skipped-heading-${source.id}`}
+                            class="focus-ring mt-1.5 max-h-36 space-y-1 overflow-y-auto rounded-sm"
+                          >
                             {#each appendPreview.skipReasons as item, idx (idx)}
                               <li class="text-reflow">
                                 <span class="font-medium">Line {item.line}:</span>{" "}
@@ -2082,11 +2098,19 @@
                         <div
                           class={`border-l-2 p-3 ${pastePreview.matched === 0 ? "border-warning-500 preset-tonal-warning" : "border-success-500 preset-tonal-success"}`}
                         >
-                          <p class="text-reflow font-medium">
+                          <p
+                            id="paste-preview-matched-heading"
+                            class="text-reflow font-medium"
+                          >
                             {formatPastedPreviewSummary(pastePreview)}
                           </p>
                           {#if pastePreview.items.length > 0}
-                            <ul class="mt-2 max-h-56 space-y-1 overflow-y-auto">
+                            <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+                            <ul
+                              tabindex="0"
+                              aria-labelledby="paste-preview-matched-heading"
+                              class="focus-ring mt-2 max-h-56 space-y-1 overflow-y-auto rounded-sm"
+                            >
                               {#each pastePreview.items as item, idx (idx)}
                                 <li class="text-reflow">
                                   <span class="font-medium">{item.title}</span>{#if item.author}{" — "}{item.author}{/if}
@@ -2105,11 +2129,19 @@
                             class="border-l-2 border-warning-500 preset-tonal-warning p-3 text-xs leading-5"
                             role="alert"
                           >
-                            <p class="font-medium">
+                            <p
+                              id="paste-preview-skipped-heading"
+                              class="font-medium"
+                            >
                               {pastePreview.skipped} skipped line{pastePreview.skipped === 1 ? "" : "s"}
                             </p>
                             {#if pastePreview.skipReasons.length > 0}
-                              <ul class="mt-2 max-h-48 space-y-1 overflow-y-auto">
+                              <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+                              <ul
+                                tabindex="0"
+                                aria-labelledby="paste-preview-skipped-heading"
+                                class="focus-ring mt-2 max-h-48 space-y-1 overflow-y-auto rounded-sm"
+                              >
                                 {#each pastePreview.skipReasons as item, idx (idx)}
                                   <li class="text-reflow">
                                     <span class="font-medium">Line {item.line}:</span>{" "}
