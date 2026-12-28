@@ -2353,6 +2353,26 @@ def _queue_score_policy_upgrade() -> None:
         enqueue_job("score", dedupe=True)
 
 
+def _queue_post_upgrade_reconciliation() -> None:
+    _queue_score_policy_upgrade()
+    if not active_job("metadata") and candidate_metadata_refresh_remaining():
+        enqueue_job("metadata", dedupe=True)
+    if (
+        not active_job("candidate_quality")
+        and not active_job("candidate_quality_recovery")
+        and not _is_quality_recovery_deferred()
+        and _has_due_quality_recovery()
+    ):
+        enqueue_job("candidate_quality_recovery", dedupe=True)
+    if (
+        not active_job("read_work_identities")
+        and read_work_identities_refresh_remaining()
+    ):
+        enqueue_job("read_work_identities", dedupe=True)
+    if not active_job("read_metadata") and read_metadata_refresh_remaining():
+        enqueue_job("read_metadata", dedupe=True)
+
+
 @fenced_async
 async def handle_job(kind: str):
     await asyncio.to_thread(_wake_due_deferrals_safely)
@@ -3098,29 +3118,7 @@ async def _engine_lifespan(app):
             continue
         try:
             with profile_scope(profile_id):
-                _queue_score_policy_upgrade()
-                if (
-                    not active_job("metadata")
-                    and candidate_metadata_refresh_remaining()
-                ):
-                    enqueue_job("metadata", dedupe=True)
-                if (
-                    not active_job("candidate_quality")
-                    and not active_job("candidate_quality_recovery")
-                    and not _is_quality_recovery_deferred()
-                    and _has_due_quality_recovery()
-                ):
-                    enqueue_job("candidate_quality_recovery", dedupe=True)
-                if (
-                    not active_job("read_work_identities")
-                    and read_work_identities_refresh_remaining()
-                ):
-                    enqueue_job("read_work_identities", dedupe=True)
-                if (
-                    not active_job("read_metadata")
-                    and read_metadata_refresh_remaining()
-                ):
-                    enqueue_job("read_metadata", dedupe=True)
+                _queue_post_upgrade_reconciliation()
         except Exception:
             LOGGER.exception("Could not queue startup work for profile %s", profile_id)
     try:
@@ -4695,9 +4693,19 @@ def update_evidence_rotation(payload: StorageRetentionIn):
 @app.post("/api/backups/{backup_id}/restore")
 def restore_database_backup(backup_id: str):
     try:
-        return {**restore_backup(backup_id), "status": backup_status()}
+        restored = restore_backup(backup_id)
     except BackupError as exc:
         raise HTTPException(400, str(exc)) from exc
+    try:
+        with unbind_restore_epoch(), bind_request_restore_epoch():
+            _queue_post_upgrade_reconciliation()
+    except Exception:
+        LOGGER.exception("Could not queue post-restore reconciliation work")
+    try:
+        status = backup_status()
+    except BackupError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {**restored, "status": status}
 
 class SourceFilters(BaseModel):
     include_genres: list[str] = Field(default_factory=list, max_length=12)
