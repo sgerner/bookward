@@ -34,6 +34,7 @@
     Link2,
     ListOrdered,
     NotebookPen,
+    Minus,
     Plus,
     Printer,
     RefreshCw,
@@ -81,6 +82,15 @@
     showsBookRelationships,
   } from "#lib/book-relationships.js";
   import FilterSlot from "#lib/components/reader/FilterSlot.svelte";
+  import {
+    MAX_NEGATIVE_SIMILAR_SEEDS,
+    MAX_POSITIVE_SIMILAR_SEEDS,
+    formatSimilarSeedsKey,
+    hasAnySimilarSeeds,
+    resolveNormalizedSimilarSeeds,
+    type NormalizedSimilarSeeds,
+    type SimilarBookEntityType,
+  } from "#lib/similar-seeds.js";
   import {
     SHORTLIST_FILTER_GROUPS,
     SHORTLIST_FILTER_IDS,
@@ -1136,15 +1146,56 @@
   let discoverSourceId = $state<number | null>(
     untrack(() => initialUrlState.discoverSourceId),
   );
+  const initialResolvedSimilarSeeds = untrack(() =>
+    resolveNormalizedSimilarSeeds({
+      similarToRead: initialUrlState.similarToRead,
+      similarToCandidate: initialUrlState.similarToCandidate,
+      similarToList: initialUrlState.similarToList,
+      similarToReads: initialUrlState.similarToReads,
+      similarToCandidates: initialUrlState.similarToCandidates,
+      notSimilarToReads: initialUrlState.notSimilarToReads,
+      notSimilarToCandidates: initialUrlState.notSimilarToCandidates,
+    }),
+  );
   let similarToRead = $state<number | null>(
-    untrack(() => initialUrlState.similarToRead),
+    initialResolvedSimilarSeeds.similarToReads[0] ?? null,
   );
   let similarToCandidate = $state<number | null>(
-    untrack(() => initialUrlState.similarToCandidate),
+    initialResolvedSimilarSeeds.similarToCandidates[0] ?? null,
   );
   let similarToList = $state<number | null>(
-    untrack(() => initialUrlState.similarToList),
+    initialResolvedSimilarSeeds.similarToList,
   );
+  let similarToReads = $state<number[]>([
+    ...initialResolvedSimilarSeeds.similarToReads,
+  ]);
+  let similarToCandidates = $state<number[]>([
+    ...initialResolvedSimilarSeeds.similarToCandidates,
+  ]);
+  let notSimilarToReads = $state<number[]>([
+    ...initialResolvedSimilarSeeds.notSimilarToReads,
+  ]);
+  let notSimilarToCandidates = $state<number[]>([
+    ...initialResolvedSimilarSeeds.notSimilarToCandidates,
+  ]);
+  const similarSeedLabels = new SvelteMap<
+    string,
+    { title: string; author: string }
+  >();
+  let similarAddPickerOpen = $state(false);
+  let similarAddMode = $state<"positive" | "negative">("positive");
+  let similarAddQuery = $state("");
+  let similarAddRemoteResults = $state<
+    Array<{
+      entityType: SimilarBookEntityType;
+      entityId: number;
+      title: string;
+      author: string;
+    }>
+  >([]);
+  let similarAddRemoteLoading = $state(false);
+  let similarAddAbortController: AbortController | null = null;
+  let similarAddDebounceTimer: ReturnType<typeof setTimeout> | null = null;
   let savedGenre = $state(
     untrack(() =>
       initialUrlState.view === "saved" ? (initialUrlState.genre ?? "") : "",
@@ -1448,17 +1499,20 @@
     label: string | null;
   };
   const initialDiscoverSourceId = initialUrlState.discoverSourceId;
-  const initialSimilarToRead = initialUrlState.similarToRead;
-  const initialSimilarToCandidate = initialUrlState.similarToCandidate;
-  const initialSimilarToList = initialUrlState.similarToList;
-  const initialSimilarFilterKey =
-    initialSimilarToRead !== null
-      ? `read:${initialSimilarToRead}`
-      : initialSimilarToCandidate !== null
-        ? `candidate:${initialSimilarToCandidate}`
-        : initialSimilarToList !== null
-          ? `list:${initialSimilarToList}`
-          : "";
+  const initialSimilarToRead = initialResolvedSimilarSeeds.similarToReads[0] ?? null;
+  const initialSimilarToCandidate =
+    initialResolvedSimilarSeeds.similarToCandidates[0] ?? null;
+  const initialSimilarToList = initialResolvedSimilarSeeds.similarToList;
+  const initialSimilarToReads = initialResolvedSimilarSeeds.similarToReads;
+  const initialSimilarToCandidates =
+    initialResolvedSimilarSeeds.similarToCandidates;
+  const initialNotSimilarToReads =
+    initialResolvedSimilarSeeds.notSimilarToReads;
+  const initialNotSimilarToCandidates =
+    initialResolvedSimilarSeeds.notSimilarToCandidates;
+  const initialSimilarFilterKey = formatSimilarSeedsKey(
+    initialResolvedSimilarSeeds,
+  );
   const initialDiscoverExcludeGenres =
     initialUrlState.view === "discover" && !initialUrlState.digestMode
       ? (initialUrlState.excludeGenres ?? [])
@@ -1560,6 +1614,10 @@
     similar_to_read?: number | null;
     similar_to_candidate?: number | null;
     similar_to_list?: number | null;
+    similar_to_reads?: readonly number[] | null;
+    similar_to_candidates?: readonly number[] | null;
+    not_similar_to_reads?: readonly number[] | null;
+    not_similar_to_candidates?: readonly number[] | null;
     exclude_genres?: readonly string[] | null;
     published_after?: number | null;
     published_before?: number | null;
@@ -1592,6 +1650,10 @@
       similarToRead: slice.similar_to_read ?? null,
       similarToCandidate: slice.similar_to_candidate ?? null,
       similarToList: slice.similar_to_list ?? null,
+      similarToReads: slice.similar_to_reads ?? undefined,
+      similarToCandidates: slice.similar_to_candidates ?? undefined,
+      notSimilarToReads: slice.not_similar_to_reads ?? undefined,
+      notSimilarToCandidates: slice.not_similar_to_candidates ?? undefined,
       excludeGenres: slice.exclude_genres ?? [],
       yearKey: `${slice.published_after ?? ""}:${slice.published_before ?? ""}`,
       lengthKey: normalizeBookLength(slice.length ?? ""),
@@ -1619,6 +1681,10 @@
         similarToRead: initialSimilarToRead,
         similarToCandidate: initialSimilarToCandidate,
         similarToList: initialSimilarToList,
+        similarToReads: initialSimilarToReads,
+        similarToCandidates: initialSimilarToCandidates,
+        notSimilarToReads: initialNotSimilarToReads,
+        notSimilarToCandidates: initialNotSimilarToCandidates,
         excludeGenres: initialDiscoverExcludeGenres,
         yearKey: initialDiscoverYearKey,
         lengthKey: initialDiscoverLength,
@@ -1647,6 +1713,10 @@
       similarToRead: initialSimilarToRead,
       similarToCandidate: initialSimilarToCandidate,
       similarToList: initialSimilarToList,
+      similarToReads: initialSimilarToReads,
+      similarToCandidates: initialSimilarToCandidates,
+      notSimilarToReads: initialNotSimilarToReads,
+      notSimilarToCandidates: initialNotSimilarToCandidates,
       excludeGenres: initialDiscoverExcludeGenres,
       yearKey: initialDiscoverYearKey,
       lengthKey: initialDiscoverLength,
@@ -2384,12 +2454,9 @@
       if (discoverSearchMode === nextMode) return;
       discoverSearchMode = nextMode;
       if (nextMode === "semantic") {
-        if (
-          similarToRead !== null ||
-          similarToCandidate !== null ||
-          similarToList !== null
-        ) {
+        if (hasAnySimilarSeeds(activeSimilarSeeds)) {
           discoverSimilarAnchor = null;
+          similarAddPickerOpen = false;
           urlNavigation.selectDiscoverSimilar(null);
         }
       } else {
@@ -2459,13 +2526,17 @@
     discoverSort = nextSort;
     if (
       nextSort === "contrast" &&
-      (similarToRead !== null ||
-        similarToCandidate !== null ||
-        similarToList !== null)
+      hasAnySimilarSeeds(activeSimilarSeeds)
     ) {
       similarToRead = null;
       similarToCandidate = null;
       similarToList = null;
+      similarToReads = [];
+      similarToCandidates = [];
+      notSimilarToReads = [];
+      notSimilarToCandidates = [];
+      discoverSimilarAnchor = null;
+      similarAddPickerOpen = false;
     }
     syncViewFilterUrl("discover", { discoverSort: nextSort });
   }
@@ -2780,6 +2851,11 @@
       similarToRead: targetView === "discover" ? similarToRead : null,
       similarToCandidate: targetView === "discover" ? similarToCandidate : null,
       similarToList: targetView === "discover" ? similarToList : null,
+      similarToReads: targetView === "discover" ? similarToReads : [],
+      similarToCandidates: targetView === "discover" ? similarToCandidates : [],
+      notSimilarToReads: targetView === "discover" ? notSimilarToReads : [],
+      notSimilarToCandidates:
+        targetView === "discover" ? notSimilarToCandidates : [],
       searchQuery: nextSearchQuery,
       searchMode: nextSearchMode,
       genre: nextGenre,
@@ -4733,18 +4809,205 @@
       : null,
   );
   const effectiveDiscoverSourceId = $derived(activeDiscoverSource?.id ?? null);
+  const activeSimilarSeeds = $derived(
+    resolveNormalizedSimilarSeeds({
+      similarToRead,
+      similarToCandidate,
+      similarToList,
+      similarToReads,
+      similarToCandidates,
+      notSimilarToReads,
+      notSimilarToCandidates,
+    }),
+  );
   const activeDiscoverSimilarKey = $derived(
-    similarToRead !== null
-      ? `read:${similarToRead}`
-      : similarToCandidate !== null
-        ? `candidate:${similarToCandidate}`
-        : similarToList !== null
-          ? `list:${similarToList}`
-          : "",
+    formatSimilarSeedsKey(activeSimilarSeeds),
   );
   const hasActiveDiscoverSimilar = $derived(
     !digestVisible && activeDiscoverSimilarKey !== "",
   );
+  const hasActiveBookSimilar = $derived(
+    !digestVisible &&
+      activeSimilarSeeds.similarToList === null &&
+      (activeSimilarSeeds.similarToReads.length > 0 ||
+        activeSimilarSeeds.similarToCandidates.length > 0),
+  );
+  function resolveSimilarSeedLabel(
+    entityType: SimilarBookEntityType,
+    entityId: number,
+  ): { title: string; author: string } {
+    const key = `${entityType}:${entityId}`;
+    const anchorSeeds = [
+      ...(discoverSimilarAnchor?.positive_anchors ?? []),
+      ...(discoverSimilarAnchor?.negative_anchors ?? []),
+    ];
+    const fromAnchorList = anchorSeeds.find(
+      (seed) => seed.entity_type === entityType && seed.entity_id === entityId,
+    );
+    if (fromAnchorList?.title?.trim()) {
+      return {
+        title: fromAnchorList.title.trim(),
+        author: fromAnchorList.author?.trim() ?? "",
+      };
+    }
+    if (
+      discoverSimilarAnchor &&
+      discoverSimilarAnchor.entity_type === entityType &&
+      discoverSimilarAnchor.entity_id === entityId &&
+      discoverSimilarAnchor.title?.trim()
+    ) {
+      return {
+        title: discoverSimilarAnchor.title.trim(),
+        author: discoverSimilarAnchor.author?.trim() ?? "",
+      };
+    }
+    const cached = similarSeedLabels.get(key);
+    if (cached?.title) {
+      return cached;
+    }
+    if (entityType === "read") {
+      const historyMatch = workspaceHistory.find((item) => item.id === entityId);
+      if (historyMatch?.title?.trim()) {
+        return {
+          title: historyMatch.title.trim(),
+          author: historyMatch.author?.trim() ?? "",
+        };
+      }
+    } else {
+      const localBooks = [
+        ...workspaceDiscoverBooks,
+        ...filteredDiscoverBooks,
+        ...shortlistBooks,
+        ...decisionBooks,
+      ];
+      const bookMatch = localBooks.find((item) => item.id === entityId);
+      if (bookMatch?.title?.trim()) {
+        return {
+          title: bookMatch.title.trim(),
+          author: bookMatch.author?.trim() ?? "",
+        };
+      }
+    }
+    return {
+      title: entityType === "read" ? `Book #${entityId}` : `Catalog book #${entityId}`,
+      author: "",
+    };
+  }
+  const activePositiveSimilarSeeds = $derived([
+    ...activeSimilarSeeds.similarToReads.map((entityId) => ({
+      entityType: "read" as const,
+      entityId,
+      ...resolveSimilarSeedLabel("read", entityId),
+    })),
+    ...activeSimilarSeeds.similarToCandidates.map((entityId) => ({
+      entityType: "candidate" as const,
+      entityId,
+      ...resolveSimilarSeedLabel("candidate", entityId),
+    })),
+  ]);
+  const activeNegativeSimilarSeeds = $derived([
+    ...activeSimilarSeeds.notSimilarToReads.map((entityId) => ({
+      entityType: "read" as const,
+      entityId,
+      ...resolveSimilarSeedLabel("read", entityId),
+    })),
+    ...activeSimilarSeeds.notSimilarToCandidates.map((entityId) => ({
+      entityType: "candidate" as const,
+      entityId,
+      ...resolveSimilarSeedLabel("candidate", entityId),
+    })),
+  ]);
+  const canAddPositiveSimilarSeed = $derived(
+    activePositiveSimilarSeeds.length < MAX_POSITIVE_SIMILAR_SEEDS,
+  );
+  const canAddNegativeSimilarSeed = $derived(
+    activePositiveSimilarSeeds.length > 0 &&
+      activeNegativeSimilarSeeds.length < MAX_NEGATIVE_SIMILAR_SEEDS,
+  );
+  function isSeedInActiveSimilar(
+    entityType: SimilarBookEntityType,
+    entityId: number,
+  ): "positive" | "negative" | null {
+    if (
+      entityType === "read"
+        ? activeSimilarSeeds.similarToReads.includes(entityId)
+        : activeSimilarSeeds.similarToCandidates.includes(entityId)
+    ) {
+      return "positive";
+    }
+    if (
+      entityType === "read"
+        ? activeSimilarSeeds.notSimilarToReads.includes(entityId)
+        : activeSimilarSeeds.notSimilarToCandidates.includes(entityId)
+    ) {
+      return "negative";
+    }
+    return null;
+  }
+  const similarAddSuggestions = $derived.by(() => {
+    const query = similarAddQuery.trim().toLowerCase();
+    const seen = new Set<string>();
+    const results: Array<{
+      entityType: SimilarBookEntityType;
+      entityId: number;
+      title: string;
+      author: string;
+      sourceLabel: string;
+    }> = [];
+    const pushItem = (
+      entityType: SimilarBookEntityType,
+      entityId: number,
+      title: string,
+      author: string,
+      sourceLabel: string,
+    ) => {
+      if (!title.trim()) return;
+      if (isSeedInActiveSimilar(entityType, entityId) !== null) return;
+      const key = `${entityType}:${entityId}`;
+      if (seen.has(key)) return;
+      if (
+        query &&
+        !title.toLowerCase().includes(query) &&
+        !author.toLowerCase().includes(query)
+      ) {
+        return;
+      }
+      seen.add(key);
+      results.push({
+        entityType,
+        entityId,
+        title: title.trim(),
+        author: author.trim(),
+        sourceLabel,
+      });
+    };
+    for (const remote of similarAddRemoteResults) {
+      pushItem(
+        remote.entityType,
+        remote.entityId,
+        remote.title,
+        remote.author,
+        "Catalog",
+      );
+    }
+    for (const item of workspaceHistory) {
+      pushItem("read", item.id, item.title, item.author ?? "", "Read");
+    }
+    for (const book of [
+      ...shortlistBooks,
+      ...workspaceDiscoverBooks,
+      ...filteredDiscoverBooks,
+    ]) {
+      pushItem(
+        "candidate",
+        book.id,
+        book.title,
+        book.author ?? "",
+        book.status === "saved" ? "Shortlist" : "Catalog",
+      );
+    }
+    return results.slice(0, 8);
+  });
   const discoverExcludeKey = $derived(
     buildDiscoverExcludeKey(discoverExcludedGenres),
   );
@@ -7137,7 +7400,12 @@
     similarToRead = null;
     similarToCandidate = null;
     similarToList = null;
+    similarToReads = [];
+    similarToCandidates = [];
+    notSimilarToReads = [];
+    notSimilarToCandidates = [];
     discoverSimilarAnchor = null;
+    similarAddPickerOpen = false;
     discoverSearch = f.q;
     discoverSearchMode = nextSearchMode;
     if (nextSearchMode === "literal") {
@@ -7244,7 +7512,12 @@
     similarToRead = null;
     similarToCandidate = null;
     similarToList = null;
+    similarToReads = [];
+    similarToCandidates = [];
+    notSimilarToReads = [];
+    notSimilarToCandidates = [];
     discoverSimilarAnchor = null;
+    similarAddPickerOpen = false;
     filteredDiscoverPending = false;
     filteredDiscoverBooks = [];
     filteredDiscoverOffset = 0;
@@ -7500,11 +7773,7 @@
     if (discoverSourceId !== null) {
       selectDiscoverSource(null);
     }
-    if (
-      similarToRead !== null ||
-      similarToCandidate !== null ||
-      similarToList !== null
-    ) {
+    if (hasAnySimilarSeeds(activeSimilarSeeds)) {
       selectDiscoverSimilar(null);
     }
     if (
@@ -7861,6 +8130,10 @@
       similarToRead,
       similarToCandidate,
       similarToList,
+      similarToReads,
+      similarToCandidates,
+      notSimilarToReads,
+      notSimilarToCandidates,
       searchQuery: activeView === "saved" ? savedSearch : discoverSearch,
       genre: activeView === "saved" ? savedGenre : discoverGenre,
       discoverSort: activeView === "discover" ? discoverSort : "score",
@@ -8270,6 +8543,10 @@
         similarToRead,
         similarToCandidate,
         similarToList,
+        similarToReads,
+        similarToCandidates,
+        notSimilarToReads,
+        notSimilarToCandidates,
         discoverSearch,
         savedSearch,
         searchQuery: activeView === "saved" ? savedSearch : discoverSearch,
@@ -8362,12 +8639,33 @@
       }
       if (patch.similarToRead !== undefined) {
         similarToRead = patch.similarToRead;
+        if (patch.similarToReads === undefined) {
+          similarToReads = patch.similarToRead !== null ? [patch.similarToRead] : [];
+        }
       }
       if (patch.similarToCandidate !== undefined) {
         similarToCandidate = patch.similarToCandidate;
+        if (patch.similarToCandidates === undefined) {
+          similarToCandidates =
+            patch.similarToCandidate !== null ? [patch.similarToCandidate] : [];
+        }
       }
       if (patch.similarToList !== undefined) {
         similarToList = patch.similarToList;
+      }
+      if (patch.similarToReads !== undefined) {
+        similarToReads = [...patch.similarToReads];
+        similarToRead = similarToReads[0] ?? null;
+      }
+      if (patch.similarToCandidates !== undefined) {
+        similarToCandidates = [...patch.similarToCandidates];
+        similarToCandidate = similarToCandidates[0] ?? null;
+      }
+      if (patch.notSimilarToReads !== undefined) {
+        notSimilarToReads = [...patch.notSimilarToReads];
+      }
+      if (patch.notSimilarToCandidates !== undefined) {
+        notSimilarToCandidates = [...patch.notSimilarToCandidates];
       }
       if (patch.discoverSearch !== undefined) {
         discoverSearch = patch.discoverSearch;
@@ -8483,7 +8781,11 @@
         discoverSort === "contrast" &&
         (similarToRead !== null ||
           similarToCandidate !== null ||
-          similarToList !== null)
+          similarToList !== null ||
+          similarToReads.length > 0 ||
+          similarToCandidates.length > 0 ||
+          notSimilarToReads.length > 0 ||
+          notSimilarToCandidates.length > 0)
       ) {
         discoverSort = "score";
       }
@@ -8561,12 +8863,21 @@
       if (
         (patch.similarToRead !== undefined ||
           patch.similarToCandidate !== undefined ||
-          patch.similarToList !== undefined) &&
+          patch.similarToList !== undefined ||
+          patch.similarToReads !== undefined ||
+          patch.similarToCandidates !== undefined ||
+          patch.notSimilarToReads !== undefined ||
+          patch.notSimilarToCandidates !== undefined) &&
         similarToRead === null &&
         similarToCandidate === null &&
-        similarToList === null
+        similarToList === null &&
+        similarToReads.length === 0 &&
+        similarToCandidates.length === 0 &&
+        notSimilarToReads.length === 0 &&
+        notSimilarToCandidates.length === 0
       ) {
         discoverSimilarAnchor = null;
+        similarAddPickerOpen = false;
       }
     },
     getDigestReviewRequested: () => data.digestReview.requested,
@@ -8652,9 +8963,7 @@
       decisionFilter,
       digestMode,
       discoverSourceId,
-      similarToRead,
-      similarToCandidate,
-      similarToList,
+      similarKey: activeDiscoverSimilarKey,
     }));
     urlNavigation.syncFromUrl(url);
     const navigationChanged = untrack(
@@ -8663,9 +8972,7 @@
         previousState.decisionFilter !== decisionFilter ||
         previousState.digestMode !== digestMode ||
         previousState.discoverSourceId !== discoverSourceId ||
-        previousState.similarToRead !== similarToRead ||
-        previousState.similarToCandidate !== similarToCandidate ||
-        previousState.similarToList !== similarToList,
+        previousState.similarKey !== activeDiscoverSimilarKey,
     );
     if (hadConnectedFocus && navigationChanged && typeof window !== "undefined") {
       void tick().then(() => {
@@ -8699,6 +9006,254 @@
     urlNavigation.selectDiscoverSource(normalized);
     ensureDiscoverRunLoaded();
   }
+  function rememberSimilarSeedLabel(
+    entityType: SimilarBookEntityType,
+    entityId: number,
+    title?: string,
+    author?: string,
+  ) {
+    const cleanTitle = (title ?? "").trim();
+    if (!cleanTitle) return;
+    similarSeedLabels.set(`${entityType}:${entityId}`, {
+      title: cleanTitle,
+      author: (author ?? "").trim(),
+    });
+  }
+  function closeSimilarAddPicker() {
+    similarAddPickerOpen = false;
+    similarAddQuery = "";
+    similarAddRemoteResults = [];
+    similarAddRemoteLoading = false;
+    if (similarAddDebounceTimer) {
+      clearTimeout(similarAddDebounceTimer);
+      similarAddDebounceTimer = null;
+    }
+    similarAddAbortController?.abort();
+    similarAddAbortController = null;
+  }
+  function toggleSimilarAddPicker(preferredMode?: "positive" | "negative") {
+    if (similarAddPickerOpen && !preferredMode) {
+      closeSimilarAddPicker();
+      return;
+    }
+    const nextMode =
+      preferredMode === "negative" && canAddNegativeSimilarSeed
+        ? "negative"
+        : preferredMode === "positive" && canAddPositiveSimilarSeed
+          ? "positive"
+          : canAddPositiveSimilarSeed
+            ? "positive"
+            : "negative";
+    similarAddMode = nextMode;
+    similarAddPickerOpen = true;
+    similarAddQuery = "";
+    similarAddRemoteResults = [];
+  }
+  function updateSimilarAddQuery(value: string) {
+    similarAddQuery = value;
+    if (similarAddDebounceTimer) {
+      clearTimeout(similarAddDebounceTimer);
+      similarAddDebounceTimer = null;
+    }
+    similarAddAbortController?.abort();
+    similarAddAbortController = null;
+    const trimmed = value.trim();
+    if (trimmed.length < 2) {
+      similarAddRemoteResults = [];
+      similarAddRemoteLoading = false;
+      return;
+    }
+    similarAddRemoteLoading = true;
+    similarAddDebounceTimer = setTimeout(() => {
+      similarAddDebounceTimer = null;
+      const controller = new AbortController();
+      similarAddAbortController = controller;
+      const params = new URLSearchParams({
+        status: "all",
+        search: trimmed,
+        limit: "6",
+      });
+      void fetch(`/api/recommendations?${params.toString()}`, {
+        signal: controller.signal,
+      })
+        .then(async (response) => {
+          if (!response.ok) return;
+          const payload = (await response.json()) as {
+            items?: Array<{ id?: unknown; title?: unknown; author?: unknown }>;
+          };
+          if (controller.signal.aborted) return;
+          const nextResults: Array<{
+            entityType: SimilarBookEntityType;
+            entityId: number;
+            title: string;
+            author: string;
+          }> = [];
+          for (const item of payload.items ?? []) {
+            if (
+              typeof item.id === "number" &&
+              Number.isSafeInteger(item.id) &&
+              item.id > 0 &&
+              typeof item.title === "string" &&
+              item.title.trim()
+            ) {
+              nextResults.push({
+                entityType: "candidate",
+                entityId: item.id,
+                title: item.title.trim(),
+                author: typeof item.author === "string" ? item.author.trim() : "",
+              });
+            }
+          }
+          similarAddRemoteResults = nextResults;
+        })
+        .catch(() => {
+          // Ignore aborts and transient search failures; local suggestions remain available.
+        })
+        .finally(() => {
+          if (similarAddAbortController === controller) {
+            similarAddAbortController = null;
+            similarAddRemoteLoading = false;
+          }
+        });
+    }, 180);
+  }
+  function applyDiscoverSimilarSeeds(nextSeeds: NormalizedSimilarSeeds) {
+    const hasSeeds = hasAnySimilarSeeds(nextSeeds);
+    if (!hasSeeds) {
+      discoverSimilarAnchor = null;
+      closeSimilarAddPicker();
+      recommendationsImmediate = activeView === "discover";
+      urlNavigation.setDiscoverSimilarSeeds(null);
+      ensureDiscoverRunLoaded();
+      return;
+    }
+    discoverSearchMode = "literal";
+    discoverSemanticSearch = null;
+    if (discoverSort === "contrast") {
+      discoverSort = "score";
+    }
+    recommendationsImmediate = activeView === "discover";
+    urlNavigation.setDiscoverSimilarSeeds({
+      similarToReads: nextSeeds.similarToReads,
+      similarToCandidates: nextSeeds.similarToCandidates,
+      notSimilarToReads: nextSeeds.notSimilarToReads,
+      notSimilarToCandidates: nextSeeds.notSimilarToCandidates,
+      similarToList: nextSeeds.similarToList,
+    });
+    ensureDiscoverRunLoaded();
+  }
+  function addDiscoverSimilarSeed(
+    polarity: "positive" | "negative",
+    seed: {
+      entityType: SimilarBookEntityType;
+      entityId: number;
+      title?: string;
+      author?: string;
+    },
+  ) {
+    if (
+      typeof seed.entityId !== "number" ||
+      !Number.isSafeInteger(seed.entityId) ||
+      seed.entityId <= 0
+    ) {
+      return;
+    }
+    rememberSimilarSeedLabel(seed.entityType, seed.entityId, seed.title, seed.author);
+    const base =
+      activeSimilarSeeds.similarToList !== null
+        ? {
+            similarToReads: [] as number[],
+            similarToCandidates: [] as number[],
+            notSimilarToReads: [] as number[],
+            notSimilarToCandidates: [] as number[],
+            similarToList: null,
+          }
+        : {
+            similarToReads: [...activeSimilarSeeds.similarToReads],
+            similarToCandidates: [...activeSimilarSeeds.similarToCandidates],
+            notSimilarToReads: [...activeSimilarSeeds.notSimilarToReads],
+            notSimilarToCandidates: [...activeSimilarSeeds.notSimilarToCandidates],
+            similarToList: null,
+          };
+    const posReads = base.similarToReads.filter(
+      (id) => !(seed.entityType === "read" && id === seed.entityId),
+    );
+    const posCandidates = base.similarToCandidates.filter(
+      (id) => !(seed.entityType === "candidate" && id === seed.entityId),
+    );
+    const negReads = base.notSimilarToReads.filter(
+      (id) => !(seed.entityType === "read" && id === seed.entityId),
+    );
+    const negCandidates = base.notSimilarToCandidates.filter(
+      (id) => !(seed.entityType === "candidate" && id === seed.entityId),
+    );
+    if (polarity === "positive") {
+      if (posReads.length + posCandidates.length >= MAX_POSITIVE_SIMILAR_SEEDS) {
+        notifications.announceError(
+          `You can combine up to ${MAX_POSITIVE_SIMILAR_SEEDS} "Like" books at once.`,
+        );
+        return;
+      }
+      if (seed.entityType === "read") posReads.push(seed.entityId);
+      else posCandidates.push(seed.entityId);
+    } else {
+      if (posReads.length + posCandidates.length === 0) {
+        notifications.announceError(
+          'Add at least one "Like" book before adding a "Less like" book.',
+        );
+        return;
+      }
+      if (negReads.length + negCandidates.length >= MAX_NEGATIVE_SIMILAR_SEEDS) {
+        notifications.announceError(
+          `You can add up to ${MAX_NEGATIVE_SIMILAR_SEEDS} "Less like" books at once.`,
+        );
+        return;
+      }
+      if (seed.entityType === "read") negReads.push(seed.entityId);
+      else negCandidates.push(seed.entityId);
+    }
+    closeSimilarAddPicker();
+    applyDiscoverSimilarSeeds({
+      similarToReads: posReads,
+      similarToCandidates: posCandidates,
+      notSimilarToReads: negReads,
+      notSimilarToCandidates: negCandidates,
+      similarToList: null,
+    });
+  }
+  function removeDiscoverSimilarSeed(
+    polarity: "positive" | "negative",
+    entityType: SimilarBookEntityType,
+    entityId: number,
+  ) {
+    const posReads =
+      polarity === "positive" && entityType === "read"
+        ? activeSimilarSeeds.similarToReads.filter((id) => id !== entityId)
+        : [...activeSimilarSeeds.similarToReads];
+    const posCandidates =
+      polarity === "positive" && entityType === "candidate"
+        ? activeSimilarSeeds.similarToCandidates.filter((id) => id !== entityId)
+        : [...activeSimilarSeeds.similarToCandidates];
+    let negReads =
+      polarity === "negative" && entityType === "read"
+        ? activeSimilarSeeds.notSimilarToReads.filter((id) => id !== entityId)
+        : [...activeSimilarSeeds.notSimilarToReads];
+    let negCandidates =
+      polarity === "negative" && entityType === "candidate"
+        ? activeSimilarSeeds.notSimilarToCandidates.filter((id) => id !== entityId)
+        : [...activeSimilarSeeds.notSimilarToCandidates];
+    if (posReads.length + posCandidates.length === 0) {
+      negReads = [];
+      negCandidates = [];
+    }
+    applyDiscoverSimilarSeeds({
+      similarToReads: posReads,
+      similarToCandidates: posCandidates,
+      notSimilarToReads: negReads,
+      notSimilarToCandidates: negCandidates,
+      similarToList: null,
+    });
+  }
   function selectDiscoverSimilar(
     next:
       | {
@@ -8709,12 +9264,21 @@
         }
       | null,
   ) {
+    closeSimilarAddPicker();
     if (
       next &&
       typeof next.entityId === "number" &&
       Number.isSafeInteger(next.entityId) &&
       next.entityId > 0
     ) {
+      if (next.entityType === "read" || next.entityType === "candidate") {
+        rememberSimilarSeedLabel(
+          next.entityType,
+          next.entityId,
+          next.title,
+          next.author,
+        );
+      }
       discoverSearchMode = "literal";
       discoverSemanticSearch = null;
       discoverSimilarAnchor = {
@@ -12460,6 +13024,10 @@
       similarToRead,
       similarToCandidate,
       similarToList,
+      similarToReads,
+      similarToCandidates,
+      notSimilarToReads,
+      notSimilarToCandidates,
       publishedAfter: discoverPublishedAfter,
       publishedBefore: discoverPublishedBefore,
       releaseStatus: discoverReleaseStatus,
@@ -12630,6 +13198,10 @@
     selectedMoods: readonly BookMood[] = [],
     selectedPace: BookPaceFilter = "",
     selectedMoodStrictness?: MoodStrictness,
+    selectedSimilarToReads: readonly number[] = [],
+    selectedSimilarToCandidates: readonly number[] = [],
+    selectedNotSimilarToReads: readonly number[] = [],
+    selectedNotSimilarToCandidates: readonly number[] = [],
   ) {
     await discoverSession.fetchInitialFiltered(
       key,
@@ -12658,6 +13230,10 @@
       selectedMoods,
       selectedPace,
       selectedMoodStrictness,
+      selectedSimilarToReads,
+      selectedSimilarToCandidates,
+      selectedNotSimilarToReads,
+      selectedNotSimilarToCandidates,
     );
   }
 
@@ -14495,6 +15071,10 @@
     const selectedSimilarToRead = similarToRead;
     const selectedSimilarToCandidate = similarToCandidate;
     const selectedSimilarToList = similarToList;
+    const selectedSimilarToReads = [...similarToReads];
+    const selectedSimilarToCandidates = [...similarToCandidates];
+    const selectedNotSimilarToReads = [...notSimilarToReads];
+    const selectedNotSimilarToCandidates = [...notSimilarToCandidates];
     const selectedSimilarKey = activeDiscoverSimilarKey;
     if (!filtered) {
       const wasCommitted = untrack(() => filteredDiscoverCommitted);
@@ -14696,6 +15276,10 @@
         selectedMoods,
         selectedPace,
         effectiveMoodStrictness,
+        selectedSimilarToReads,
+        selectedSimilarToCandidates,
+        selectedNotSimilarToReads,
+        selectedNotSimilarToCandidates,
       );
       return;
     }
@@ -14728,6 +15312,10 @@
         selectedMoods,
         selectedPace,
         effectiveMoodStrictness,
+        selectedSimilarToReads,
+        selectedSimilarToCandidates,
+        selectedNotSimilarToReads,
+        selectedNotSimilarToCandidates,
       );
     }, delay);
     return () => {
@@ -14894,6 +15482,10 @@
           similarToRead,
           similarToCandidate,
           similarToList,
+          similarToReads,
+          similarToCandidates,
+          notSimilarToReads,
+          notSimilarToCandidates,
           searchQuery: discoverSearch,
           genre: discoverGenre,
           excludeGenres: discoverExcludedGenres,
@@ -17502,7 +18094,9 @@
         {#if view === "discover" && !digestVisible && hasActiveDiscoverSimilar}
           {const similarTitle = $derived(discoverSimilarAnchor?.title?.trim() || "")}
           {const similarAuthor = $derived(discoverSimilarAnchor?.author?.trim() || "")}
-          {const isListAnchor = $derived(discoverSimilarAnchor?.entity_type === "list")}
+          {const isListAnchor = $derived(
+            similarToList !== null || discoverSimilarAnchor?.entity_type === "list",
+          )}
           {const listSeedCount =
             $derived(isListAnchor && typeof discoverSimilarAnchor?.seed_count === "number"
               ? discoverSimilarAnchor.seed_count
@@ -17513,29 +18107,203 @@
               : null)}
           <div
             data-active-similar-strip
-            class="mb-6 flex flex-wrap items-center gap-x-3 gap-y-1 px-1 text-sm text-surface-700-300 sm:px-0"
+            class="mb-6 flex flex-col gap-2.5 px-1 text-sm text-surface-700-300 sm:px-0"
           >
-            <span>
-              {#if isListAnchor}
-                {#if similarTitle}
-                  Showing books similar to list <strong class="font-medium text-surface-950-50">{similarTitle}</strong>{#if listSeedCount !== null && listTotalSeedCount !== null && listSeedCount > 0}{#if listSeedCount < listTotalSeedCount}{" "}({listSeedCount} of {listTotalSeedCount} books matched){:else}{" "}({listSeedCount} {listSeedCount === 1 ? "book" : "books"}){/if}{/if}
-                {:else}
-                  Showing books similar to this personal list
+            {#if isListAnchor}
+              <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
+                <span>
+                  {#if similarTitle}
+                    Showing books similar to list <strong class="font-medium text-surface-950-50">{similarTitle}</strong>{#if listSeedCount !== null && listTotalSeedCount !== null && listSeedCount > 0}{#if listSeedCount < listTotalSeedCount}{" "}({listSeedCount} of {listTotalSeedCount} books matched){:else}{" "}({listSeedCount} {listSeedCount === 1 ? "book" : "books"}){/if}{/if}
+                  {:else}
+                    Showing books similar to this personal list
+                  {/if}
+                </span>
+                <button
+                  type="button"
+                  data-clear-similar-filter
+                  class="focus-ring inline-flex min-h-8 items-center font-medium text-primary-700-300 underline decoration-primary-500/50 underline-offset-4 hover:text-primary-800-200"
+                  onclick={() => selectDiscoverSimilar(null)}
+                >
+                  Clear similar filter
+                </button>
+              </div>
+            {:else}
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="text-xs font-semibold uppercase tracking-wide text-surface-600-400">
+                  Like
+                </span>
+                {#each activePositiveSimilarSeeds as seed (`pos-${seed.entityType}-${seed.entityId}`)}
+                  <span
+                    data-similar-chip="positive"
+                    data-similar-entity={`${seed.entityType}:${seed.entityId}`}
+                    class="inline-flex min-h-8 max-w-full items-center gap-1.5 rounded-full border border-primary-500/30 bg-primary-500/10 py-1 pl-3 pr-1.5 text-xs font-medium text-surface-950-50"
+                  >
+                    <span class="truncate max-w-[16rem] sm:max-w-[20rem]">
+                      {seed.title}{#if seed.author && activePositiveSimilarSeeds.length === 1 && activeNegativeSimilarSeeds.length === 0}{" "}by {seed.author}{/if}
+                    </span>
+                    <button
+                      type="button"
+                      data-remove-similar-chip
+                      class="focus-ring inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-surface-600-400 hover:bg-primary-500/20 hover:text-surface-950-50"
+                      aria-label={`Remove ${seed.title} from Like seeds`}
+                      onclick={() =>
+                        removeDiscoverSimilarSeed("positive", seed.entityType, seed.entityId)}
+                    >
+                      <X size={13} aria-hidden="true" />
+                    </button>
+                  </span>
+                {/each}
+                {#if activeNegativeSimilarSeeds.length > 0}
+                  <span class="ml-1 text-xs font-semibold uppercase tracking-wide text-surface-600-400">
+                    Less like
+                  </span>
+                  {#each activeNegativeSimilarSeeds as seed (`neg-${seed.entityType}-${seed.entityId}`)}
+                    <span
+                      data-similar-chip="negative"
+                      data-similar-entity={`${seed.entityType}:${seed.entityId}`}
+                      class="inline-flex min-h-8 max-w-full items-center gap-1.5 rounded-full border border-error-500/35 bg-error-500/10 py-1 pl-3 pr-1.5 text-xs font-medium text-surface-950-50"
+                    >
+                      <span class="truncate max-w-[16rem] sm:max-w-[20rem]">{seed.title}</span>
+                      <button
+                        type="button"
+                        data-remove-similar-chip
+                        class="focus-ring inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-surface-600-400 hover:bg-error-500/20 hover:text-surface-950-50"
+                        aria-label={`Remove ${seed.title} from Less like seeds`}
+                        onclick={() =>
+                          removeDiscoverSimilarSeed("negative", seed.entityType, seed.entityId)}
+                      >
+                        <X size={13} aria-hidden="true" />
+                      </button>
+                    </span>
+                  {/each}
                 {/if}
-              {:else if similarTitle}
-                Showing books similar to <strong class="font-medium text-surface-950-50">{similarTitle}</strong>{#if similarAuthor}{" "}by {similarAuthor}{/if}
-              {:else}
-                Showing similar books
+                {#if canAddPositiveSimilarSeed || canAddNegativeSimilarSeed}
+                  <button
+                    type="button"
+                    data-similar-add-toggle
+                    aria-expanded={similarAddPickerOpen}
+                    class="focus-ring inline-flex min-h-8 items-center gap-1 rounded-full border border-surface-300-700 bg-surface-100-900 px-3 py-1 text-xs font-medium text-surface-900-100 hover:bg-surface-200-800"
+                    onclick={() => toggleSimilarAddPicker()}
+                  >
+                    <Plus size={13} aria-hidden="true" />
+                    Add book
+                  </button>
+                {/if}
+                <button
+                  type="button"
+                  data-clear-similar-filter
+                  class="focus-ring inline-flex min-h-8 items-center font-medium text-primary-700-300 underline decoration-primary-500/50 underline-offset-4 hover:text-primary-800-200"
+                  onclick={() => selectDiscoverSimilar(null)}
+                >
+                  Clear similar filter
+                </button>
+              </div>
+              {#if similarAddPickerOpen}
+                <div
+                  data-similar-add-picker
+                  class="flex flex-col gap-2 rounded-xl border border-surface-200-800 bg-surface-50-950 p-3 shadow-xs"
+                >
+                  <div class="flex flex-wrap items-center justify-between gap-2">
+                    <div class="flex flex-wrap items-center gap-1.5">
+                      {#if canAddPositiveSimilarSeed}
+                        <button
+                          type="button"
+                          data-similar-add-mode="positive"
+                          aria-pressed={similarAddMode === "positive"}
+                          class={`focus-ring inline-flex min-h-8 items-center gap-1 rounded-full px-3 py-1 text-xs font-medium ${similarAddMode === "positive" ? "preset-filled-primary-500" : "preset-tonal-surface"}`}
+                          onclick={() => {
+                            similarAddMode = "positive";
+                          }}
+                        >
+                          <Plus size={12} aria-hidden="true" />
+                          Like ({activePositiveSimilarSeeds.length}/{MAX_POSITIVE_SIMILAR_SEEDS})
+                        </button>
+                      {/if}
+                      {#if canAddNegativeSimilarSeed}
+                        <button
+                          type="button"
+                          data-similar-add-mode="negative"
+                          aria-pressed={similarAddMode === "negative"}
+                          class={`focus-ring inline-flex min-h-8 items-center gap-1 rounded-full px-3 py-1 text-xs font-medium ${similarAddMode === "negative" ? "preset-filled-error-500" : "preset-tonal-surface"}`}
+                          onclick={() => {
+                            similarAddMode = "negative";
+                          }}
+                        >
+                          <Minus size={12} aria-hidden="true" />
+                          Less like ({activeNegativeSimilarSeeds.length}/{MAX_NEGATIVE_SIMILAR_SEEDS})
+                        </button>
+                      {/if}
+                    </div>
+                    <button
+                      type="button"
+                      class="focus-ring inline-flex min-h-8 items-center px-2 text-xs font-medium text-surface-600-400 hover:text-surface-950-50"
+                      aria-label="Close add similarity book picker"
+                      onclick={closeSimilarAddPicker}
+                    >
+                      Close
+                    </button>
+                  </div>
+                  <div class="relative">
+                    <input
+                      type="search"
+                      data-similar-add-input
+                      aria-label="Search books to add to similarity blend"
+                      placeholder={similarAddMode === "positive"
+                        ? "Search read or catalog books to add to Like..."
+                        : "Search read or catalog books to steer away from..."}
+                      value={similarAddQuery}
+                      oninput={(event) =>
+                        updateSimilarAddQuery((event.currentTarget as HTMLInputElement).value)}
+                      class="input w-full min-h-9 rounded-lg px-3 text-sm"
+                    />
+                  </div>
+                  {#if similarAddSuggestions.length > 0}
+                    <ul
+                      data-similar-add-results
+                      class="flex max-h-48 flex-col gap-1 overflow-y-auto"
+                    >
+                      {#each similarAddSuggestions as item (`suggest-${item.entityType}-${item.entityId}`)}
+                        <li>
+                          <button
+                            type="button"
+                            data-similar-add-option={`${item.entityType}:${item.entityId}`}
+                            class="focus-ring-inset flex min-h-9 w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs hover:bg-surface-200-800/70"
+                            aria-label={`Add ${item.title}${item.author ? ` by ${item.author}` : ""} as ${similarAddMode === "positive" ? "Like" : "Less like"} seed`}
+                            onclick={() =>
+                              addDiscoverSimilarSeed(similarAddMode, {
+                                entityType: item.entityType,
+                                entityId: item.entityId,
+                                title: item.title,
+                                author: item.author,
+                              })}
+                          >
+                            <span class="min-w-0 truncate">
+                              <strong class="font-medium text-surface-950-50">{item.title}</strong>
+                              {#if item.author}
+                                <span class="text-surface-600-400"> · {item.author}</span>
+                              {/if}
+                            </span>
+                            <span class="shrink-0 rounded-full bg-surface-200-800 px-2 py-0.5 text-[11px] text-surface-700-300">
+                              {item.sourceLabel}
+                            </span>
+                          </button>
+                        </li>
+                      {/each}
+                    </ul>
+                  {:else}
+                    <p class="px-1 text-xs text-surface-600-400">
+                      {#if similarAddRemoteLoading}
+                        Searching books...
+                      {:else if similarAddQuery.trim()}
+                        No matching books found.
+                      {:else}
+                        Type a title or author to search your library and catalog.
+                      {/if}
+                    </p>
+                  {/if}
+                </div>
               {/if}
-            </span>
-            <button
-              type="button"
-              data-clear-similar-filter
-              class="focus-ring inline-flex min-h-8 items-center font-medium text-primary-700-300 underline decoration-primary-500/50 underline-offset-4 hover:text-primary-800-200"
-              onclick={() => selectDiscoverSimilar(null)}
-            >
-              Clear similar filter
-            </button>
+            {/if}
           </div>
         {/if}
         {#if activeSemanticMeta && semanticSearchNotice}
@@ -19039,22 +19807,82 @@
                 {@render bookRationale()}
                       <div class="flex flex-wrap items-center gap-2">
                     {#if !isPastDecision}
-                    <button
-                      in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(1, 20) }}
-                      type="button"
-                      data-card-action="find-similar"
-                      class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface"
-                      aria-label={`Find similar books to ${book.title} by ${book.author}`}
-                      onclick={() =>
-                        leaveBookDetails(() =>
-                          selectDiscoverSimilar({
-                            entityType: "candidate",
-                            entityId: book.id,
-                            title: book.title,
-                            author: book.author,
-                          }),
+                      {#if view === "discover" && hasActiveBookSimilar}
+                        {const activeCardSeedRole = $derived(
+                          isSeedInActiveSimilar("candidate", book.id),
                         )}
-                    ><Sparkles size={15} aria-hidden="true" /> Find similar</button>
+                        {#if activeCardSeedRole !== "positive" && canAddPositiveSimilarSeed}
+                          <button
+                            in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(1, 20) }}
+                            type="button"
+                            data-card-action="add-to-blend"
+                            class="btn btn-sm btn-reflow min-h-10 preset-tonal-primary"
+                            aria-label={`Add ${book.title} by ${book.author} to similarity blend`}
+                            onclick={() =>
+                              leaveBookDetails(() =>
+                                addDiscoverSimilarSeed("positive", {
+                                  entityType: "candidate",
+                                  entityId: book.id,
+                                  title: book.title,
+                                  author: book.author,
+                                }),
+                              )}
+                          ><Plus size={15} aria-hidden="true" /> Add to blend</button>
+                        {/if}
+                        {#if activeCardSeedRole !== "negative" && canAddNegativeSimilarSeed}
+                          <button
+                            in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(1, 20) }}
+                            type="button"
+                            data-card-action="less-like-this"
+                            class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface"
+                            aria-label={`Show books less like ${book.title} by ${book.author}`}
+                            onclick={() =>
+                              leaveBookDetails(() =>
+                                addDiscoverSimilarSeed("negative", {
+                                  entityType: "candidate",
+                                  entityId: book.id,
+                                  title: book.title,
+                                  author: book.author,
+                                }),
+                              )}
+                          ><Minus size={15} aria-hidden="true" /> Less like this</button>
+                        {/if}
+                        {#if (!canAddPositiveSimilarSeed && !canAddNegativeSimilarSeed) || activeCardSeedRole !== null}
+                          <button
+                            in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(1, 20) }}
+                            type="button"
+                            data-card-action="find-similar"
+                            class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface"
+                            aria-label={`Find similar books to ${book.title} by ${book.author}`}
+                            onclick={() =>
+                              leaveBookDetails(() =>
+                                selectDiscoverSimilar({
+                                  entityType: "candidate",
+                                  entityId: book.id,
+                                  title: book.title,
+                                  author: book.author,
+                                }),
+                              )}
+                          ><Sparkles size={15} aria-hidden="true" /> Find similar</button>
+                        {/if}
+                      {:else}
+                        <button
+                          in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(1, 20) }}
+                          type="button"
+                          data-card-action="find-similar"
+                          class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface"
+                          aria-label={`Find similar books to ${book.title} by ${book.author}`}
+                          onclick={() =>
+                            leaveBookDetails(() =>
+                              selectDiscoverSimilar({
+                                entityType: "candidate",
+                                entityId: book.id,
+                                title: book.title,
+                                author: book.author,
+                              }),
+                            )}
+                        ><Sparkles size={15} aria-hidden="true" /> Find similar</button>
+                      {/if}
                     {/if}
                     {#if view === "decisions" && (book.status === "maybe_later")}
                     <form in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(2, 20) }} method="POST" action="?/decide" {@attach enhance(setPending(`pass-${book.id}`, optimisticDecision))}>

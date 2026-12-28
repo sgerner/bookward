@@ -738,14 +738,24 @@ export function toPageBook(book: Recommendation): PageBook {
   };
 }
 
+export type SimilarAnchorSeed = {
+  entity_type: "read" | "candidate";
+  entity_id: number;
+  title: string;
+  author: string;
+  cache_status: "cached" | "uncached" | "not_found";
+};
+
 export type SimilarAnchor = {
-  entity_type: "read" | "candidate" | "list";
+  entity_type: "read" | "candidate" | "list" | "blend";
   entity_id: number;
   title: string;
   author: string;
   cache_status: "cached" | "uncached" | "not_found";
   seed_count?: number;
   total_seed_count?: number;
+  positive_anchors?: SimilarAnchorSeed[];
+  negative_anchors?: SimilarAnchorSeed[];
 };
 
 export type RecommendationsPagePayload = {
@@ -766,6 +776,40 @@ export type UpstreamRecommendationsPage =
       semantic_search?: SemanticSearchMeta | null;
     };
 
+function parseSimilarAnchorSeedList(raw: unknown): SimilarAnchorSeed[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const parsed: SimilarAnchorSeed[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== "object") continue;
+    const obj = entry as Record<string, unknown>;
+    const entityType =
+      obj.entity_type === "read" || obj.entity_type === "candidate"
+        ? obj.entity_type
+        : null;
+    const entityId =
+      typeof obj.entity_id === "number" &&
+      Number.isSafeInteger(obj.entity_id) &&
+      obj.entity_id > 0
+        ? obj.entity_id
+        : null;
+    const cacheStatus =
+      obj.cache_status === "cached" ||
+      obj.cache_status === "uncached" ||
+      obj.cache_status === "not_found"
+        ? obj.cache_status
+        : null;
+    if (!entityType || entityId === null || !cacheStatus) continue;
+    parsed.push({
+      entity_type: entityType,
+      entity_id: entityId,
+      title: typeof obj.title === "string" ? obj.title : "",
+      author: typeof obj.author === "string" ? obj.author : "",
+      cache_status: cacheStatus,
+    });
+  }
+  return parsed;
+}
+
 export function parseSimilarAnchor(raw: unknown): SimilarAnchor | null {
   let candidate: unknown = raw;
   if (typeof candidate === "string") {
@@ -782,7 +826,8 @@ export function parseSimilarAnchor(raw: unknown): SimilarAnchor | null {
   const entityType =
     obj.entity_type === "read" ||
     obj.entity_type === "candidate" ||
-    obj.entity_type === "list"
+    obj.entity_type === "list" ||
+    obj.entity_type === "blend"
       ? obj.entity_type
       : null;
   const entityId =
@@ -810,6 +855,8 @@ export function parseSimilarAnchor(raw: unknown): SimilarAnchor | null {
     obj.total_seed_count >= 0
       ? obj.total_seed_count
       : undefined;
+  const positiveAnchors = parseSimilarAnchorSeedList(obj.positive_anchors);
+  const negativeAnchors = parseSimilarAnchorSeedList(obj.negative_anchors);
   return {
     entity_type: entityType,
     entity_id: entityId,
@@ -819,6 +866,12 @@ export function parseSimilarAnchor(raw: unknown): SimilarAnchor | null {
     ...(seedCount !== undefined ? { seed_count: seedCount } : {}),
     ...(totalSeedCount !== undefined
       ? { total_seed_count: totalSeedCount }
+      : {}),
+    ...(positiveAnchors !== undefined
+      ? { positive_anchors: positiveAnchors }
+      : {}),
+    ...(negativeAnchors !== undefined
+      ? { negative_anchors: negativeAnchors }
       : {}),
   };
 }

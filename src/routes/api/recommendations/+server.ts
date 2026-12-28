@@ -19,6 +19,7 @@ import {
   normalizeMoods,
 } from "#lib/mood-pace.js";
 import { MAX_SETTING_FACET_LENGTH } from "#lib/setting-facets.js";
+import { validateSimilarSeeds } from "#lib/similar-seeds.js";
 import { z } from "zod";
 
 const positiveIdSchema = z
@@ -27,6 +28,12 @@ const positiveIdSchema = z
   .regex(/^[1-9]\d*$/)
   .transform((value) => Number(value))
   .pipe(z.number().int().positive().safe());
+
+const similarSeedIdListSchema = z
+  .array(positiveIdSchema)
+  .max(20)
+  .transform((values) => Array.from(new Set(values)))
+  .default([]);
 
 const MAX_EXCLUDE_GENRES = 20;
 const MAX_EXCLUDE_GENRE_LENGTH = 100;
@@ -110,9 +117,11 @@ const querySchema = z
     author_familiarity: z
       .enum(["all", "read_authors", "new_authors", "followed_authors"])
       .optional(),
-    similar_to_read: positiveIdSchema.optional(),
-    similar_to_candidate: positiveIdSchema.optional(),
+    similar_to_read: similarSeedIdListSchema,
+    similar_to_candidate: similarSeedIdListSchema,
     similar_to_list: positiveIdSchema.optional(),
+    not_similar_to_read: similarSeedIdListSchema,
+    not_similar_to_candidate: similarSeedIdListSchema,
     published_after: publicationYearSchema.optional(),
     published_before: publicationYearSchema.optional(),
     release_status: z.preprocess(
@@ -270,46 +279,44 @@ const querySchema = z
         .optional(),
     ),
   })
-  .refine(
-    (data) => {
-      const provided =
-        Number(data.similar_to_read !== undefined) +
-        Number(data.similar_to_candidate !== undefined) +
-        Number(data.similar_to_list !== undefined);
-      return provided <= 1;
-    },
-    {
-      message:
-        "Choose only one of similar_to_read, similar_to_candidate, or similar_to_list.",
-    },
-  )
-  .refine(
-    (data) =>
-      !(
-        data.search_mode === "semantic" &&
-        (data.similar_to_read !== undefined ||
-          data.similar_to_candidate !== undefined ||
-          data.similar_to_list !== undefined)
-      ),
-    {
-      message:
-        "Choose either semantic search or similar-book filtering, not both.",
-    },
-  )
-  .refine(
-    (data) =>
-      !(
-        data.sort === "contrast" &&
-        (data.similar_to_read !== undefined ||
-          data.similar_to_candidate !== undefined ||
-          data.similar_to_list !== undefined)
-      ),
-    {
-      path: ["sort"],
-      message:
-        "Choose either contrast sorting or similar-book filtering, not both.",
-    },
-  )
+  .superRefine((data, ctx) => {
+    const validated = validateSimilarSeeds({
+      similarToReads: data.similar_to_read,
+      similarToCandidates: data.similar_to_candidate,
+      notSimilarToReads: data.not_similar_to_read,
+      notSimilarToCandidates: data.not_similar_to_candidate,
+      similarToList: data.similar_to_list ?? null,
+    });
+    if (!validated.ok) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["similar_to_read"],
+        message: validated.message,
+      });
+    }
+    const hasSimilarity =
+      data.similar_to_list !== undefined ||
+      data.similar_to_read.length > 0 ||
+      data.similar_to_candidate.length > 0 ||
+      data.not_similar_to_read.length > 0 ||
+      data.not_similar_to_candidate.length > 0;
+    if (data.search_mode === "semantic" && hasSimilarity) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["search_mode"],
+        message:
+          "Choose either semantic search or similar-book filtering, not both.",
+      });
+    }
+    if (data.sort === "contrast" && hasSimilarity) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["sort"],
+        message:
+          "Choose either contrast sorting or similar-book filtering, not both.",
+      });
+    }
+  })
   .refine(
     (data) =>
       !(
@@ -330,6 +337,10 @@ export const GET: RequestHandler = async ({ url }) => {
     ...Object.fromEntries(url.searchParams),
     exclude_genre: url.searchParams.getAll("exclude_genre"),
     mood: url.searchParams.getAll("mood"),
+    similar_to_read: url.searchParams.getAll("similar_to_read"),
+    similar_to_candidate: url.searchParams.getAll("similar_to_candidate"),
+    not_similar_to_read: url.searchParams.getAll("not_similar_to_read"),
+    not_similar_to_candidate: url.searchParams.getAll("not_similar_to_candidate"),
   });
   if (!parsed.success) {
     const specificIssue = parsed.error.issues.find(
@@ -347,7 +358,9 @@ export const GET: RequestHandler = async ({ url }) => {
         issue.path[0] === "mood" ||
         issue.path[0] === "pace" ||
         issue.path[0] === "mood_strictness" ||
-        issue.path[0] === "sort",
+        issue.path[0] === "sort" ||
+        issue.path[0] === "search_mode" ||
+        (issue.code === "custom" && issue.path[0] === "similar_to_read"),
     );
     return Response.json(
       { message: specificIssue?.message ?? "Choose a valid recommendation page." },
@@ -384,14 +397,20 @@ export const GET: RequestHandler = async ({ url }) => {
   ) {
     params.set("author_familiarity", parsed.data.author_familiarity);
   }
-  if (parsed.data.similar_to_read !== undefined) {
-    params.set("similar_to_read", String(parsed.data.similar_to_read));
+  for (const readId of parsed.data.similar_to_read) {
+    params.append("similar_to_read", String(readId));
   }
-  if (parsed.data.similar_to_candidate !== undefined) {
-    params.set("similar_to_candidate", String(parsed.data.similar_to_candidate));
+  for (const candidateId of parsed.data.similar_to_candidate) {
+    params.append("similar_to_candidate", String(candidateId));
   }
   if (parsed.data.similar_to_list !== undefined) {
     params.set("similar_to_list", String(parsed.data.similar_to_list));
+  }
+  for (const readId of parsed.data.not_similar_to_read) {
+    params.append("not_similar_to_read", String(readId));
+  }
+  for (const candidateId of parsed.data.not_similar_to_candidate) {
+    params.append("not_similar_to_candidate", String(candidateId));
   }
   if (parsed.data.published_after !== undefined) {
     params.set("published_after", String(parsed.data.published_after));
