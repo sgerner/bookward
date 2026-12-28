@@ -17,14 +17,14 @@ DRAWS = 2_000
 FIT_BLOCKS = 40
 
 
-def summarize(rows, *, draws=DRAWS):
+def summarize(rows, *, draws=DRAWS, arms=ARMS):
     """Resample entire shared inventories. Use eligible readers as each denominator."""
     count = len(rows)
     if not rows:
         return {"blocks": 0, "draws": draws, "metrics": {}}
     names = tuple(rows[0])
     values = np.array([[row[k] for k in names] for row in rows], dtype=float)
-    if values.shape != (count, len(names), len(ARMS) + 1) or not np.isfinite(values).all():
+    if values.shape != (count, len(names), len(arms) + 1) or not np.isfinite(values).all():
         raise ValueError("Unexpected grouped retrieval measures")
     sums = values.sum(axis=0)
     weights = np.random.default_rng(317).multinomial(count, np.full(count, 1/count), size=draws)
@@ -35,13 +35,13 @@ def summarize(rows, *, draws=DRAWS):
         entry = metrics[name] = {"readers": int(n)}
         if not n:
             continue
-        entry.update({arm: float(v/n) for arm, v in zip(ARMS, totals, strict=True)})
+        entry.update({arm: float(v/n) for arm, v in zip(arms, totals, strict=True)})
         valid = samples[:, i, 0] > 0
         sample = samples[valid, i]
-        for j, arm in enumerate(ARMS[:-1], 1):
+        for j, arm in enumerate(arms[:-1], 1):
             difference = (sample[:, -1] - sample[:, j]) / sample[:, 0]
             entry["vs_" + arm] = {
-                "delta": entry["challenger"] - entry[arm],
+                "delta": entry[arms[-1]] - entry[arm],
                 "ci95": np.quantile(difference, [0.025, 0.975]).tolist() if len(sample) else [],
                 "draws": len(sample),
             }
