@@ -2444,6 +2444,7 @@ def _detect_csv_source(fieldnames) -> str:
     headers.discard("")
     if "title" in headers:
         has_author_col = bool(headers & {"author", "authors"})
+        has_hardcover_id = bool(headers & {"hardcover id", "hardcover_id"})
         if (
             has_author_col
             and "status" in headers
@@ -2463,6 +2464,10 @@ def _detect_csv_source(fieldnames) -> str:
             "authors" in headers
             and (headers & STORYGRAPH_IDENTIFYING_HEADERS)
             and not (headers & CALIBRE_EXCLUSIVE_HEADERS)
+            and (
+                (headers & STORYGRAPH_DISTINCTIVE_HEADERS)
+                or not (headers & HARDCOVER_IDENTIFYING_HEADERS)
+            )
             and not (
                 (headers & STORYGRAPH_NON_NATIVE_CUSTOM_HEADERS)
                 and not (headers & STORYGRAPH_DISTINCTIVE_HEADERS)
@@ -2474,6 +2479,7 @@ def _detect_csv_source(fieldnames) -> str:
         if (
             has_author_col
             and not (headers & GOODREADS_EXCLUSIVE_HEADERS)
+            and not has_hardcover_id
             and (
                 (
                     "bookshelves" in headers
@@ -2486,17 +2492,30 @@ def _detect_csv_source(fieldnames) -> str:
             )
         ):
             return "fable_csv"
+        if has_author_col and not has_hardcover_id and (headers & OPENREADS_IDENTIFYING_HEADERS):
+            return "openreads_csv"
+        # Status plus date added is a weak signal, so any marker of another
+        # tracker wins. Tags alone aren't one: Calibre ratings get halved.
+        has_other_tracker_marker = bool(headers & GOODREADS_STRICT_EXCLUSIVE_HEADERS) or (
+            "authors" in headers
+            and (
+                bool(headers & {"pubdate", "identifiers", "formats"})
+                or any(header.startswith("#") for header in headers)
+            )
+        )
         if (
             has_author_col
             and not (headers & CALIBRE_EXCLUSIVE_HEADERS)
             and (
                 (headers & HARDCOVER_IDENTIFYING_HEADERS)
-                or ("status" in headers and ("date added" in headers or "date_added" in headers))
+                or (
+                    "status" in headers
+                    and ("date added" in headers or "date_added" in headers)
+                    and not has_other_tracker_marker
+                )
             )
         ):
             return "hardcover_csv"
-        if has_author_col and (headers & OPENREADS_IDENTIFYING_HEADERS):
-            return "openreads_csv"
         if "authors" in headers and (
             (headers & CALIBRE_EXCLUSIVE_HEADERS)
             or (headers & {"pubdate", "identifiers", "formats", "tags"})
