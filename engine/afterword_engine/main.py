@@ -1618,19 +1618,105 @@ def _poll_source_schedule_for_profile(
     _run_with_profile_scheduler_fence(profile_id, _poll)
 
 
-def _queue_librarr_delivery_check() -> None:
+LIBRARR_DELIVERY_BACKOFF_INITIAL_SECONDS = 10 * 60
+LIBRARR_DELIVERY_BACKOFF_MAX_SECONDS = 6 * 60 * 60
+
+
+def _has_configured_librarr_credentials(config: Mapping[str, Any]) -> bool:
+    return bool(
+        str(config.get("librarr_url") or "").strip()
+        and str(config.get("librarr_api_key") or "").strip()
+    )
+
+
+def _parse_iso_utc(raw: object) -> datetime | None:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
+
+
+def _parse_non_negative_int(raw: object) -> int:
+    try:
+        value = int(str(raw or "").strip() or "0")
+    except ValueError:
+        return 0
+    return max(0, value)
+
+
+def _librarr_delivery_backoff_seconds(failure_count: int) -> int:
+    exponent = min(max(failure_count - 1, 0), 20)
+    return min(
+        LIBRARR_DELIVERY_BACKOFF_MAX_SECONDS,
+        LIBRARR_DELIVERY_BACKOFF_INITIAL_SECONDS * (2**exponent),
+    )
+
+
+def _clear_librarr_delivery_status_on_connection(
+    con,
+    stored: Mapping[str, Any],
+    *,
+    clear_history: bool = False,
+) -> bool:
+    updates: dict[str, str] = {}
+    if clear_history:
+        for key in (
+            "librarr_delivery_last_status",
+            "librarr_delivery_last_attempt_at",
+            "librarr_delivery_last_success_at",
+            "librarr_delivery_last_error",
+            "librarr_delivery_failure_count",
+            "librarr_delivery_next_retry_at",
+        ):
+            if str(stored.get(key) or ""):
+                updates[key] = ""
+    else:
+        if str(stored.get("librarr_delivery_last_status") or "") == "failed":
+            updates["librarr_delivery_last_status"] = ""
+        for key in (
+            "librarr_delivery_last_error",
+            "librarr_delivery_failure_count",
+            "librarr_delivery_next_retry_at",
+        ):
+            if str(stored.get(key) or ""):
+                updates[key] = ""
+    if not updates:
+        return False
+    upsert_settings(updates, connection=con)
+    return True
+
+
+def _queue_librarr_delivery_check(*, now: datetime | None = None) -> None:
+    current_time = now or datetime.now(UTC)
     with connect() as con:
-        waiting = bool(librarr_deliveries.open_handoffs(con))
+        private, unreadable = _load_private_settings(con)
+        if "librarr_api_key" in unreadable or not _has_configured_librarr_credentials(private):
+            return
+        next_retry_at = _parse_iso_utc(private.get("librarr_delivery_next_retry_at"))
+        if next_retry_at is not None and current_time < next_retry_at:
+            return
+        waiting = bool(librarr_deliveries.open_handoffs(con, now=current_time))
     if waiting:
         enqueue_job("librarr_deliveries", dedupe=True)
 
 
-async def check_librarr_deliveries(config: Mapping[str, Any]) -> dict[str, Any]:
+async def check_librarr_deliveries(
+    config: Mapping[str, Any],
+    *,
+    now: datetime | None = None,
+) -> dict[str, Any]:
     """Update sent books from Librarr. An unreachable Librarr changes nothing."""
+
+    if not _has_configured_librarr_credentials(config):
+        return {"skipped": "not_configured"}
 
     def _load() -> list[dict[str, Any]]:
         with connect() as con:
-            return librarr_deliveries.open_handoffs(con)
+            return librarr_deliveries.open_handoffs(con, now=now)
 
     handoffs = await asyncio.to_thread(_load)
     if not handoffs:
@@ -1641,19 +1727,47 @@ async def check_librarr_deliveries(config: Mapping[str, Any]) -> dict[str, Any]:
         )
     except (httpx.HTTPError, ValueError) as exc:
         api_key = str(config.get("librarr_api_key") or "")
+        sanitized_error = sanitize_librarr_error(exc, api_key=api_key)
         LOGGER.warning(
             "Could not check Librarr downloads: %s",
-            sanitize_librarr_error(exc, api_key=api_key),
+            sanitized_error,
         )
+        attempted_at = now or datetime.now(UTC)
+
+        def _record_failure() -> None:
+            with transaction() as con:
+                stored, _ = _load_private_settings(con)
+                failure_count = (
+                    _parse_non_negative_int(stored.get("librarr_delivery_failure_count")) + 1
+                )
+                next_retry_at = attempted_at + timedelta(
+                    seconds=_librarr_delivery_backoff_seconds(failure_count)
+                )
+                upsert_settings(
+                    {
+                        "librarr_delivery_last_status": "failed",
+                        "librarr_delivery_last_attempt_at": attempted_at.isoformat(
+                            timespec="seconds"
+                        ),
+                        "librarr_delivery_last_error": sanitized_error,
+                        "librarr_delivery_failure_count": str(failure_count),
+                        "librarr_delivery_next_retry_at": next_retry_at.isoformat(
+                            timespec="seconds"
+                        ),
+                    },
+                    connection=con,
+                )
+
+        await run_fenced_write_stage(_record_failure)
         return {"skipped": "unavailable"}
-    now = datetime.now(UTC)
+    checked_at = now or datetime.now(UTC)
 
     def _save() -> int:
         updated = 0
         with transaction() as con:
             for handoff in handoffs:
                 status, reason = librarr_deliveries.resolve_delivery(
-                    handoff, downloads, events, now=now
+                    handoff, downloads, events, now=checked_at
                 )
                 if reason:
                     reason = sanitize_librarr_error(
@@ -1662,6 +1776,18 @@ async def check_librarr_deliveries(config: Mapping[str, Any]) -> dict[str, Any]:
                 if (status, reason) == (handoff["delivery_status"], handoff["delivery_error"]):
                     continue
                 updated += librarr_deliveries.save_delivery(con, handoff, status, reason)
+            succeeded_at = checked_at.isoformat(timespec="seconds")
+            upsert_settings(
+                {
+                    "librarr_delivery_last_status": "ok",
+                    "librarr_delivery_last_attempt_at": succeeded_at,
+                    "librarr_delivery_last_success_at": succeeded_at,
+                    "librarr_delivery_last_error": "",
+                    "librarr_delivery_failure_count": "",
+                    "librarr_delivery_next_retry_at": "",
+                },
+                connection=con,
+            )
         return updated
 
     updated = await run_fenced_write_stage(_save)
@@ -26544,7 +26670,7 @@ async def test_librarr_settings(payload: LibrarrTestIn = LibrarrTestIn()):
         ) from exc
 
     try:
-        return await librarr_test_connection(
+        result = await librarr_test_connection(
             {
                 "librarr_url": raw_url,
                 "librarr_api_key": resolved_key,
@@ -26567,6 +26693,24 @@ async def test_librarr_settings(payload: LibrarrTestIn = LibrarrTestIn()):
             502,
             f"Librarr connection test failed: {sanitize_librarr_error(exc, api_key=resolved_key)}",
         ) from exc
+
+    saved_key = str(current.get("librarr_api_key") or "").strip()
+    if same_saved_target and saved_key and resolved_key == saved_key:
+        def _clear_saved_delivery_error() -> bool:
+            with transaction() as con:
+                stored_tx, _ = _load_private_settings(con)
+                if (
+                    not _saved_librarr_target_matches(stored_tx, target_url=raw_url)
+                    or str(stored_tx.get("librarr_api_key") or "").strip() != resolved_key
+                ):
+                    return False
+                return _clear_librarr_delivery_status_on_connection(
+                    con, stored_tx, clear_history=False
+                )
+
+        if await asyncio.to_thread(_clear_saved_delivery_error):
+            return {**result, "cleared_delivery_error": True}
+    return result
 
 
 def _validate_source_update_guardrails(source: dict[str, Any] | sqlite3.Row, payload: SourceUpdateIn):
@@ -27416,6 +27560,20 @@ def safe_settings(
         "embedding_api_key_set": bool(private.get("embedding_api_key")),
         "librarr_url": private.get("librarr_url", ""),
         "librarr_api_key_set": bool(private.get("librarr_api_key")),
+        "librarr_delivery_last_status": private.get("librarr_delivery_last_status", ""),
+        "librarr_delivery_last_attempt_at": private.get(
+            "librarr_delivery_last_attempt_at", ""
+        ),
+        "librarr_delivery_last_success_at": private.get(
+            "librarr_delivery_last_success_at", ""
+        ),
+        "librarr_delivery_last_error": private.get("librarr_delivery_last_error", ""),
+        "librarr_delivery_failure_count": _parse_non_negative_int(
+            private.get("librarr_delivery_failure_count")
+        ),
+        "librarr_delivery_next_retry_at": private.get(
+            "librarr_delivery_next_retry_at", ""
+        ),
         "goodreads_rss_url": private.get("goodreads_rss_url", ""),
         "goodreads_rss_last_sync_at": private.get("goodreads_rss_last_sync_at", ""),
         "goodreads_rss_last_status": private.get("goodreads_rss_last_status", ""),
@@ -29034,6 +29192,12 @@ async def update_settings(payload: EngineSettings, request: Request):
                 final_values, unreadable_tx, untouched_engine_secrets
             )
             upsert_settings(to_write, connection=con)
+            if has_librarr_fields:
+                _clear_librarr_delivery_status_on_connection(
+                    con,
+                    stored_before,
+                    clear_history=not _has_configured_librarr_credentials(final_values),
+                )
             safe_final_settings: dict[str, object] = {
                 "embedding_backend": final_values["embedding_backend"],
                 "embedding_model": final_values["embedding_model"],
@@ -29043,6 +29207,30 @@ async def update_settings(payload: EngineSettings, request: Request):
                 "librarr_api_key_set": bool(final_values["librarr_api_key"]),
                 "librarr_media_type": final_values["librarr_media_type"],
             }
+            if has_librarr_fields:
+                refreshed_tx, _ = _load_private_settings(con)
+                safe_final_settings.update(
+                    {
+                        "librarr_delivery_last_status": refreshed_tx.get(
+                            "librarr_delivery_last_status", ""
+                        ),
+                        "librarr_delivery_last_attempt_at": refreshed_tx.get(
+                            "librarr_delivery_last_attempt_at", ""
+                        ),
+                        "librarr_delivery_last_success_at": refreshed_tx.get(
+                            "librarr_delivery_last_success_at", ""
+                        ),
+                        "librarr_delivery_last_error": refreshed_tx.get(
+                            "librarr_delivery_last_error", ""
+                        ),
+                        "librarr_delivery_failure_count": _parse_non_negative_int(
+                            refreshed_tx.get("librarr_delivery_failure_count")
+                        ),
+                        "librarr_delivery_next_retry_at": refreshed_tx.get(
+                            "librarr_delivery_next_retry_at", ""
+                        ),
+                    }
+                )
             rebuild_job_id = (
                 schedule_embedding_rebuild_for_target_change(
                     con,
