@@ -4462,7 +4462,7 @@ def test_volume_ranges_do_not_change_book_identity():
 
 
 def test_promotional_and_long_descriptive_subtitles_match_without_sequel_collisions():
-    from afterword_engine.identity import book_rows_match_asymmetrically
+    from afterword_engine.identity import WorkIdentityIndex, book_rows_match_asymmetrically
 
     # Promotional / book-club / bestseller / award subtitles normalize as explicit edition variants
     promo_pairs = [
@@ -4538,10 +4538,19 @@ def test_promotional_and_long_descriptive_subtitles_match_without_sequel_collisi
                 "author": "Christopher Ruocchio",
             },
         ),
+        (
+            {"title": "The Devil in the White City", "author": "Erik Larson"},
+            {
+                "title": "The Devil in the White City: The Collected Stories",
+                "author": "Erik Larson",
+            },
+        ),
     ]
     for left, right in descriptive_pairs:
         assert ReadIdentityIndex.from_reads([left]).matches(right), f"Expected match: {left} vs {right}"
         assert ReadIdentityIndex.from_reads([right]).matches(left), f"Expected reverse match: {right} vs {left}"
+        assert WorkIdentityIndex.from_items([left]).matches(right), f"Expected work match: {left} vs {right}"
+        assert WorkIdentityIndex.from_items([right]).matches(left), f"Expected reverse work match: {right} vs {left}"
         assert book_identity_matches(left["title"], left["author"], right["title"], right["author"])
         assert book_rows_match_asymmetrically(left, right)
         assert book_rows_match_asymmetrically(right, left)
@@ -4584,12 +4593,52 @@ def test_promotional_and_long_descriptive_subtitles_match_without_sequel_collisi
             {"title": "The Broken Earth", "author": "N. K. Jemisin"},
             {"title": "The Broken Earth: Part Two of the Great Shattering Cycle", "author": "N. K. Jemisin"},
         ),
+        (
+            {"title": "The Broken Earth", "author": "N. K. Jemisin"},
+            {"title": "The Broken Earth: The Complete Trilogy", "author": "N. K. Jemisin"},
+        ),
+        (
+            {"title": "The Broken Earth", "author": "N. K. Jemisin"},
+            {"title": "The Broken Earth: The Omnibus", "author": "N. K. Jemisin"},
+        ),
+        (
+            {"title": "The Broken Earth", "author": "N. K. Jemisin"},
+            {"title": "The Broken Earth: The Duology", "author": "N. K. Jemisin"},
+        ),
+        (
+            {"title": "The Broken Earth", "author": "N. K. Jemisin"},
+            {"title": "The Broken Earth: The Complete Series", "author": "N. K. Jemisin"},
+        ),
+        (
+            {"title": "The Broken Earth", "author": "N. K. Jemisin"},
+            {"title": "The Broken Earth: A Boxed Set", "author": "N. K. Jemisin"},
+        ),
+        (
+            {"title": "The Broken Earth", "author": "N. K. Jemisin"},
+            {"title": "The Broken Earth: A Box-Set", "author": "N. K. Jemisin"},
+        ),
+        (
+            {"title": "The Wayfarers", "author": "Becky Chambers"},
+            {"title": "The Wayfarers: The Complete Series", "author": "Becky Chambers"},
+        ),
+        (
+            {"title": "The Wayfarers", "author": "Becky Chambers"},
+            {"title": "The Wayfarers: A Box-Set", "author": "Becky Chambers"},
+        ),
+        (
+            {"title": "The Wayfarers", "author": "Becky Chambers"},
+            {"title": "The Wayfarers: An Omnibus", "author": "Becky Chambers"},
+        ),
     ]
     for left, right in non_matches:
         assert not ReadIdentityIndex.from_reads([left]).matches(right), f"Unexpected match: {left} vs {right}"
         assert not ReadIdentityIndex.from_reads([right]).matches(left), f"Unexpected reverse match: {right} vs {left}"
+        assert not WorkIdentityIndex.from_items([left]).matches(right), f"Unexpected work match: {left} vs {right}"
+        assert not WorkIdentityIndex.from_items([right]).matches(left), f"Unexpected reverse work match: {right} vs {left}"
         assert not book_identity_matches(left["title"], left["author"], right["title"], right["author"])
+        assert not book_identity_matches(right["title"], right["author"], left["title"], left["author"])
         assert not book_rows_match_asymmetrically(left, right)
+        assert not book_rows_match_asymmetrically(right, left)
 
 
 def test_discover_and_dedupe_hide_promotional_and_descriptive_subtitle_reads(database):
