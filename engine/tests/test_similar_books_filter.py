@@ -985,6 +985,26 @@ def test_local_similarities_contrastive_negative_seeds_lower_scores_and_clamp_no
     assert contrast_scores[3] == 0.0
 
 
+def test_less_like_cannot_create_a_match_from_an_opposing_community_vector():
+    from afterword_engine.identity import book_identity
+    from afterword_engine.similar_books import _community_scores, local_similarities
+
+    class Reference:
+        books = [book_identity("Anchor", "Example Author"), book_identity("Opposite", "Different Author")]
+        choice = np.array([[1.0], [-1.0]])
+        links = np.empty((2, 0), dtype=int)
+        strengths = np.empty((2, 0))
+
+        def match(self, work):
+            return self.books.index(work) if work in self.books else None
+
+    positive = [{"title": "Oak", "author": "Tree Person"}]
+    negative = [{"title": "Anchor", "author": "Example Author"}]
+    items = [{"title": "Opposite", "author": "Different Author"}]
+    assert _community_scores(negative, [*negative, *items], Reference()).tolist() == [0.5, 0]
+    assert local_similarities(positive, items, Reference(), negative).tolist() == [0]
+
+
 def test_multi_seed_and_contrastive_embeddings_rank_and_exclude_all_anchors():
     initialize(seed_demo=False)
     with transaction() as con:

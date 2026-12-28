@@ -29,34 +29,60 @@ _FORMAT_WORDS = frozenset(
 
 
 def _content_weights(text: str) -> dict[str, float]:
-    # Keep numeric titles such as 1984, but avoid matching on volume numbers.
-    kept = {
-        token: weight for token, weight in word_weights(text).items()
-        if any(word not in _FORMAT_WORDS and (not word.isdecimal() or len(word) >= 3)
-               for word in token.split())
-    }
+    # The analyzer emits words and pairs. Test the second word only
+    # when the first is noise. Keep numeric titles such as 1984.
+    kept = {}
+    for token, weight in word_weights(text).items():
+        first, _, second = token.partition(" ")
+        if first in _FORMAT_WORDS or (len(first) < 3 and first.isdecimal()):
+            if not second or second in _FORMAT_WORDS or (len(second) < 3 and second.isdecimal()):
+                continue
+        kept[token] = weight
     norm = math.sqrt(sum(w * w for w in kept.values()))
+    if norm == 1:
+        return kept
     return {token: w / norm for token, w in kept.items()}
 
 
-def _features(row: Book, catalog: OpenCatalog | None) -> Iterator[tuple[Feature, float]]:
+def _text_features(
+    name: str, labels: str, synopsis: str, vocabulary: set[str] | None, needles: tuple[str, ...],
+) -> Iterator[tuple[Feature, float]]:
+    # Each retained bigram includes a retained unigram. If none of a
+    # short seed's words occurs even as a substring, skip tokenization.
+    # Positive matches still require exact tokens from the analyzer.
+    if needles:
+        text = " ".join((name, labels, synopsis)).lower()
+        if not any(term in text for term in needles):
+            return
     # Analyze fields separately. This avoids synthetic matches on the
     # "Subjects:" prefix, contributors' first names and cross-field bigrams.
-    title = _content_weights(str(row.get("title") or ""))
-    subjects = preference_subjects(row.get("catalog_subjects") or row.get("genres"))
-    labels = dict.fromkeys(label for name in subjects.values() if (label := topic_key(name)))
-    synopsis = row.get("catalog_synopsis") if "rating" in row else row.get("description")
+    title = _content_weights(name)
     terms = dict(title)
-    for text, weight in ((" ".join(labels), 0.35), (str(synopsis or "")[:600], 0.9)):
+    for text, weight in ((labels, 0.35), (synopsis, 0.9)):
         if text:
             for token, value in _content_weights(text).items():
                 terms[token] = terms.get(token, 0.0) + weight * value
-    norm = math.sqrt(sum(w * w for w in terms.values()))
-    for token, value in terms.items():
-        yield ("text", token), value / norm
+    # Normalize against the complete text, but skip the work for
+    # candidates with no possible overlap and omit unused features.
+    if vocabulary is None or not vocabulary.isdisjoint(terms):
+        norm = math.sqrt(sum(w * w for w in terms.values()))
+        for token, value in terms.items():
+            if vocabulary is None or token in vocabulary:
+                yield ("text", token), value / norm
     for token, value in title.items():
         yield ("title", token), math.sqrt(0.2) * value
 
+
+def _features(
+    row: Book, catalog: OpenCatalog | None, vocabulary: set[str] | None = None,
+    needles: tuple[str, ...] = (),
+) -> Iterator[tuple[Feature, float]]:
+    subjects = preference_subjects(row.get("catalog_subjects") or row.get("genres"))
+    labels = dict.fromkeys(label for name in subjects.values() if (label := topic_key(name)))
+    synopsis = row.get("catalog_synopsis") if "rating" in row else row.get("description")
+    yield from _text_features(
+        str(row.get("title") or ""), " ".join(labels), str(synopsis or "")[:600], vocabulary, needles,
+    )
     # Exact catalog matches only. Never infer new topics from the title.
     topics = {catalog_key(label): 1.0 for label in labels}
     if catalog is not None and (work := catalog.match(row)) is not None:
@@ -144,10 +170,15 @@ def local_similarities(
     # Retain only shared terms. A word repeated in every book should
     # contribute less than an uncommon one, even for a long custom list.
     shared: dict[Feature, list[tuple[int, float]]] = defaultdict(list)
+    vocabulary = {token for (kind, token) in center if kind == "text" and isinstance(token, str)}
+    words = tuple(token for token in vocabulary if " " not in token)
+    needles = words if len(words) <= 16 else ()
+    if not any(kind == "subject" for kind, _ in center):
+        catalog = None
     for i, row in enumerate(candidates):
         if in_worker and i and i % 32 == 0:
             time.sleep(0.0002)
-        for key, weight in _features(row, catalog):
+        for key, weight in _features(row, catalog, vocabulary, needles):
             if key in center:
                 shared[key].append((i, weight))
     scores = _overlap_scores(len(candidates), center, shared)

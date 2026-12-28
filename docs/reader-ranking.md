@@ -36,7 +36,10 @@ you. The score is an ordering signal on a 0–100 scale.
 - **Use Find similar** to start with a particular favorite. With the default
   local model, text, contributors, topics and links between rated books supply
   the resemblance. Personal fit can change that strength by up to 40% either
-  way. A high score alone cannot create a resemblance.
+  way. The [local matcher](similar-retrieval-results.md) also uses
+  verified synopses from reading history. It can return fewer matches
+  when only the title and author are available, especially if community
+  references are off. A high score alone cannot create a resemblance.
 
 Community ratings are enabled by default. The four bundled files total
 20,377,349 bytes (19.43 MiB) on disk. Their in-memory indexes are larger.
@@ -611,8 +614,15 @@ AUC change or Qwen’s total hit change versus v4.
 
 ### Find similar from one favorite
 
+The [current Find similar results](similar-retrieval-results.md) cover
+catalog listings, verified synopsis proxies and missing metadata. The
+table below records an earlier comparison. To reproduce it, run the
+`--similar` section at [d7f12738](https://github.com/sgerner/bookward/tree/d7f12738d8dd03e40e4bad11b04a7698c06c3301).
+The current command includes direct catalog topics and skips zero
+matches. History entries in that older benchmark lack synopses.
+
 With 25 prior ratings and 120 options, compare the old vector cosine order
-with the current local similarity and personal fit. More known favorites and
+with the v5 local similarity and personal fit. More known favorites and
 more known low ratings reached the first eight on both datasets.
 
 | Catalog | Readers | 4–5★ hits | Change [95% CI] | 1–2★ hits | AUC on rated works |
@@ -673,7 +683,7 @@ Values in the report are rounded to six decimals.
   attention in a defined pool. Real sources may supply different choices.
 - **Find similar** uses the latest four- or five-star history item as the
   single seed, requiring one such item and a usable vector. It compares
-  local vector cosine with the new similarity, before and after applying
+  local vector cosine with the v5 similarity, before and after applying
   personal fit. An overlap with later liked books is only a proxy for a
   useful match. No one judged whether the books actually felt similar.
 - **From ratings** searches the entire reference without access to the

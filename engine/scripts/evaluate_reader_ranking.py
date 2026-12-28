@@ -36,6 +36,7 @@ from afterword_engine.identity import (
     book_canonical_author_key, book_identity, book_row_author_identity_keys_readonly,
     derive_series_metadata,
 )
+from afterword_engine.open_catalog import load_open_catalog
 from afterword_engine.ranking import _metadata_confidence, rank_candidates_with_profile
 from afterword_engine.rating_picks import PICK_LIMIT, preview_matcher, select_books, suggest_books
 from afterword_engine.read_profile import prepare_read_profile
@@ -656,6 +657,7 @@ def mixed_ranking(
     reference = load_book_reference()
     if not samples or reference is None:
         raise ValueError("Mixed ranking requires eligible readers and the book reference")
+    library = load_open_catalog() if seed_count else None
     if pools is not None and (len(pools) != len(samples) or any(len(p) != pool_size for p in pools)):
         raise ValueError("Expected one complete candidate pool per reader")
     population = [key for _, target in samples for _, key, _ in target]
@@ -761,7 +763,7 @@ def mixed_ranking(
                 for cohort in _history_groups(rated):
                     cohorts[cohort].append(result)
             continue
-        raw = local_similarities(seeds, candidates, reference)
+        raw = local_similarities(seeds, candidates, reference, catalog=library)
         # Use each version's serving score as its secondary sort key. The
         # old centroid length is constant across the entire query.
         arms = {
@@ -773,7 +775,16 @@ def mixed_ranking(
             # Preserve ties on both keys when measuring AUC on rated books.
             order_keys = np.column_stack((similarities, [r["score"] for r in scores]))
             _, ranks = np.unique(order_keys, axis=0, return_inverse=True)
-            picks = [candidates[i] for i in np.argsort(-ranks, kind="stable")[:TOP]]
+            # Keep omitted books tied below all matches for judged AUC, with
+            # no fallback to Discover for an empty exact-word result.
+            if name != "cosine":
+                ranks[similarities <= 0] = -1
+            order = sorted(
+                np.flatnonzero(ranks >= 0),
+                key=lambda i: (ranks[i], candidates[i]["id"]),
+                reverse=True,
+            )
+            picks = [candidates[i] for i in order[:TOP]]
             result[name] = retrieval_metrics(picks, outcomes, seen)
             result[name]["auc_4plus_rated_only"] = _auc(liked, ranks[positions])
         observations.append(result)

@@ -82,6 +82,35 @@ def test_supported_results_and_score_ties_match_serving():
     assert np.all(run._compare(similarities, np.zeros(3), choices)[1:] == 0)
 
 
+@pytest.mark.parametrize("pool_size", [7, 8])
+@pytest.mark.parametrize("title", [
+    "Kindle paperback edition 22",
+    "1984 ΟΔΟΣ Straße ٢٠٠١",
+    "İzmir and the Art of the Sea",
+    " ".join(f"term{n}" for n in range(16)),
+    " ".join(f"term{n}" for n in range(17)),
+])
+def test_sparse_query_matches_complete_index_on_both_sides_of_cutoffs(title, pool_size):
+    choices = [
+        {"title": "Book 1984", "description": "Travel on ΟΔΟΣ to İzmir"},
+        {"title": "Party", "description": "Timber and wool"},
+        {"title": "Sea Art", "genres": ["Art of the Sea"]},
+        {"title": "Straße ٢٠٠١", "description": "term16"},
+        {"title": "Paperback", "author": "Lee Rivers"},
+        {"title": "Volume 22", "genres": ["Mountaineering"]},
+        {"title": "Outside", "description": "term14 and term15"},
+        {"title": "Term17", "description": "term3"},
+    ][:pool_size]
+    seed = {"title": title, "author": "Lee Rivers"}
+    other = {"title": "Snow and ice", "genres": ["Mountaineering"]}
+    index = run._Index(choices, lambda r: run._features(r, None))
+    for query in ([seed], [seed, other]):
+        expected = index.scores(*query) / len(query)
+        np.testing.assert_array_equal(expected, local_similarities(query, choices, None))
+        assert expected[4] > 0
+        assert expected[1] == 0
+
+
 def test_panel_exercises_fit_with_three_distinct_query_shapes(monkeypatch):
     monkeypatch.setattr(run, "BLOCK", 3)
     catalog = {
