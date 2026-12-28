@@ -3742,11 +3742,18 @@ def test_reenabling_profile_applies_migrations_accumulated_while_disabled(identi
     profile_id = reader["profile_id"]
     with profile_scope(profile_id):
         initialize(seed_demo=False)
-        # Model a profile that was disabled during the feedback schema upgrade.
+        # Model a profile disabled before the feedback upgrade and the
+        # rerank triggers which reference feedback.undone_at.
         with connect() as con:
+            con.execute("DROP TRIGGER llm_rerank_feedback_insert")
+            con.execute("DROP TRIGGER llm_rerank_feedback_update")
+            con.execute("DROP TRIGGER llm_rerank_event_insert")
             con.execute("ALTER TABLE feedback DROP COLUMN undone_at")
             con.execute("ALTER TABLE feedback DROP COLUMN previous_status")
-            con.execute("DELETE FROM schema_migrations WHERE version=?", (feedback_migration,))
+            con.execute(
+                "DELETE FROM schema_migrations WHERE version IN (?,?)",
+                (feedback_migration, database.RERANK_INPUT_GENERATION_MIGRATION_VERSION),
+            )
     profiles.set_account_status(reader["id"], "disabled")
     admin_session, _ = profiles.create_session(identity_store["id"])
 
@@ -3758,8 +3765,12 @@ def test_reenabling_profile_applies_migrations_accumulated_while_disabled(identi
     with profile_scope(profile_id), connect() as con:
         columns = {row[1] for row in con.execute("PRAGMA table_info(feedback)")}
         applied = {row[0] for row in con.execute("SELECT version FROM schema_migrations")}
+        triggers = {row[0] for row in con.execute("SELECT name FROM sqlite_master WHERE type='trigger'")}
     assert {"previous_status", "undone_at"} <= columns
-    assert feedback_migration in applied
+    assert {feedback_migration, database.RERANK_INPUT_GENERATION_MIGRATION_VERSION} <= applied
+    assert {
+        "llm_rerank_feedback_insert", "llm_rerank_feedback_update", "llm_rerank_event_insert",
+    } <= triggers
 
 
 def test_auth_registry_key_caches_disk_secret_and_auth_connect_creates_0600_file(

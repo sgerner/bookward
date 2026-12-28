@@ -221,7 +221,8 @@ PREDICTION_POLICY_CACHE_MIGRATION_VERSION = 97
 LIBRARR_DELIVERY_MIGRATION_VERSION = 98
 OPENLIBRARY_AVAILABILITY_CACHE_MIGRATION_VERSION = 99
 CONTRIBUTOR_ENTITY_NOTES_MIGRATION_VERSION = 100
-OPENING_LINE_PREVIEW_MIGRATION_VERSION = 101
+RERANK_INPUT_GENERATION_MIGRATION_VERSION = 101
+OPENING_LINE_PREVIEW_MIGRATION_VERSION = 102
 CALIBRE_DB_EPUB_SHELF_SOURCES_MIGRATION_MARKER = (
     "-- DYNAMIC_CALIBRE_DB_EPUB_SHELF_SOURCES_V94"
 )
@@ -3638,6 +3639,104 @@ MIGRATIONS = [
         ALTER TABLE entity_notes_v100 RENAME TO entity_notes;
         CREATE INDEX IF NOT EXISTS idx_entity_notes_type_key
             ON entity_notes(entity_type, entity_key);
+        """,
+    ),
+    (
+        RERANK_INPUT_GENERATION_MIGRATION_VERSION,
+        """
+        -- Both rerankers share the existing profile-local settings fence.
+        -- Never revive a result computed before an edit, even if a later
+        -- edit restores the original prompt bytes. A new read by itself
+        -- doesn't withdraw anything and needn't break a pinned page.
+        CREATE TRIGGER IF NOT EXISTS llm_rerank_read_update
+        AFTER UPDATE OF title, author, additional_authors, rating, read_at,
+                        isbn, openlibrary_work_id, exclude_from_recommendations ON reads
+        WHEN OLD.title IS NOT NEW.title OR OLD.author IS NOT NEW.author
+          OR OLD.additional_authors IS NOT NEW.additional_authors
+          OR OLD.rating IS NOT NEW.rating OR OLD.read_at IS NOT NEW.read_at
+          OR (COALESCE(OLD.isbn,'') != '' AND OLD.isbn IS NOT NEW.isbn)
+          OR (OLD.openlibrary_work_id != '' AND OLD.openlibrary_work_id IS NOT NEW.openlibrary_work_id)
+          OR OLD.exclude_from_recommendations IS NOT NEW.exclude_from_recommendations
+        BEGIN
+            DELETE FROM llm_pairwise_cache;
+            UPDATE llm_pairwise_cache_generation SET generation=generation+1 WHERE id=1;
+        END;
+        CREATE TRIGGER IF NOT EXISTS llm_rerank_read_delete
+        AFTER DELETE ON reads
+        BEGIN
+            DELETE FROM llm_pairwise_cache;
+            UPDATE llm_pairwise_cache_generation SET generation=generation+1 WHERE id=1;
+        END;
+        -- An undo can deactivate a saved or rejected book without removing
+        -- its event. Older profiles can also have feedback without an event.
+        CREATE TRIGGER IF NOT EXISTS llm_rerank_feedback_insert
+        AFTER INSERT ON feedback
+        WHEN NEW.action='restore' OR (NEW.action IN ('save','reject','maybe_later','dnf') AND EXISTS (
+            SELECT 1 FROM feedback f WHERE f.candidate_id=NEW.candidate_id AND f.id!=NEW.id
+              AND f.action IN ('save','reject','maybe_later','dnf') AND NULLIF(f.undone_at,'') IS NULL
+              AND (NEW.action!='save' OR f.action!='save')
+        ))
+        BEGIN
+            DELETE FROM llm_pairwise_cache;
+            UPDATE llm_pairwise_cache_generation SET generation=generation+1 WHERE id=1;
+        END;
+        CREATE TRIGGER IF NOT EXISTS llm_rerank_feedback_update
+        AFTER UPDATE OF candidate_id, action, undone_at, created_at, dnf_reason, affects_taste ON feedback
+        WHEN OLD.candidate_id IS NOT NEW.candidate_id OR OLD.action IS NOT NEW.action
+          OR OLD.undone_at IS NOT NEW.undone_at OR OLD.created_at IS NOT NEW.created_at
+          OR OLD.dnf_reason IS NOT NEW.dnf_reason OR OLD.affects_taste IS NOT NEW.affects_taste
+        BEGIN
+            DELETE FROM llm_pairwise_cache;
+            UPDATE llm_pairwise_cache_generation SET generation=generation+1 WHERE id=1;
+        END;
+        CREATE TRIGGER IF NOT EXISTS llm_rerank_feedback_delete
+        AFTER DELETE ON feedback
+        BEGIN
+            DELETE FROM llm_pairwise_cache;
+            UPDATE llm_pairwise_cache_generation SET generation=generation+1 WHERE id=1;
+        END;
+        CREATE TRIGGER IF NOT EXISTS llm_rerank_event_insert
+        AFTER INSERT ON recommendation_events
+        -- Follow-through on an active save is additive. A negative rating
+        -- instead replaces the evidence we previously sent about the book.
+        WHEN NEW.event_type='restore' OR (
+            NEW.event_type IN ('save','reject','maybe_later','dnf','read','librarr_import') AND EXISTS (
+                SELECT 1 FROM recommendation_events e
+                WHERE e.candidate_id=NEW.candidate_id AND e.id!=NEW.id
+                  AND e.event_type IN ('save','reject','maybe_later','dnf','read','librarr_import')
+                  AND NOT (
+                      (e.event_type IN ('save','librarr_import'))
+                      AND (NEW.event_type IN ('save','librarr_import')
+                           OR (NEW.event_type='read' AND COALESCE(NEW.value,0)>=3.5))
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1 FROM feedback f WHERE f.id=CAST(substr(e.event_key,10) AS INTEGER)
+                        AND e.event_key='feedback:' || f.id AND NULLIF(f.undone_at,'') IS NOT NULL
+                  )
+            )
+        )
+        BEGIN
+            DELETE FROM llm_pairwise_cache;
+            UPDATE llm_pairwise_cache_generation SET generation=generation+1 WHERE id=1;
+        END;
+        CREATE TRIGGER IF NOT EXISTS llm_rerank_event_update
+        AFTER UPDATE OF candidate_id, event_key, event_type, value, occurred_at, metadata ON recommendation_events
+        WHEN (OLD.event_type IN ('save','reject','maybe_later','dnf','restore','read','librarr_import')
+              OR NEW.event_type IN ('save','reject','maybe_later','dnf','restore','read','librarr_import'))
+          AND (OLD.candidate_id IS NOT NEW.candidate_id OR OLD.event_key IS NOT NEW.event_key
+               OR OLD.event_type IS NOT NEW.event_type OR OLD.value IS NOT NEW.value
+               OR OLD.occurred_at IS NOT NEW.occurred_at OR OLD.metadata IS NOT NEW.metadata)
+        BEGIN
+            DELETE FROM llm_pairwise_cache;
+            UPDATE llm_pairwise_cache_generation SET generation=generation+1 WHERE id=1;
+        END;
+        CREATE TRIGGER IF NOT EXISTS llm_rerank_event_delete
+        AFTER DELETE ON recommendation_events
+        WHEN OLD.event_type IN ('save','reject','maybe_later','dnf','restore','read','librarr_import')
+        BEGIN
+            DELETE FROM llm_pairwise_cache;
+            UPDATE llm_pairwise_cache_generation SET generation=generation+1 WHERE id=1;
+        END;
         """,
     ),
     (

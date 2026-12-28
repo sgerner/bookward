@@ -553,9 +553,7 @@ def test_quality_repair_and_read_metadata_refresh_preserve_user_locked_covers():
         # 3. Read metadata cache refresh must NOT wipe reads.custom_cover_url
         read_row = dict(row("SELECT * FROM reads WHERE id=?", (read_id,)))
         ingestion._persist_read_metadata_attempt(
-            read_id=read_id,
-            work_id="/works/OL88W",
-            identity_hash=read_metadata_identity_hash(read_row),
+            read=read_row,
             identity_provider="openlibrary",
             identity_provider_id="/works/OL88W",
             identity_evidence={"title_match": 1.0},

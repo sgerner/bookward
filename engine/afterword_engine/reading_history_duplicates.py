@@ -52,7 +52,12 @@ from .identity import (
     book_row_exact_and_prefix_match_keys,
     read_metadata_identity_hash,
 )
-from .ingestion import read_identity_rows_with_current_verified_work_ids, verified_read_metadata_identity
+from .ingestion import (
+    clear_read_catalog_metadata,
+    read_catalog_author_support,
+    read_identity_rows_with_current_verified_work_ids,
+    verified_read_metadata_identity,
+)
 from .isbn import canonical_isbn
 from .mood_pace import (
     merge_moods,
@@ -1323,18 +1328,26 @@ def merge_reading_history_entries(
             None,
         )
 
+    next_additional_authors = _merge_additional_authors(
+        [row.get("additional_authors") for row in all_rows]
+    )
+    merged_identity = {
+        **keeper_row, "title": next_title, "author": next_author,
+        "additional_authors": next_additional_authors, "isbn": next_isbn,
+    }
+    author_support = {
+        int(row["id"]): read_catalog_author_support(con, row, merged_identity) for row in all_rows
+    }
     target_ol_work_id = next((
         str(row["openlibrary_work_id"]).strip() for row in all_rows
-        if str(row.get("openlibrary_work_id") or "").strip()
+        if author_support[row["id"]].work and str(row.get("openlibrary_work_id") or "").strip()
     ), "")
-    merged_identity = {
-        **keeper_row, "isbn": next_isbn, "openlibrary_work_id": target_ol_work_id,
-    }
+    merged_identity["openlibrary_work_id"] = target_ol_work_id
     # Pick a current field source before falling back to identity-only metadata.
     # Recheck both the original evidence and the edition the keeper will have.
     eligible = [
         current_meta[rid] for rid in all_ids
-        if rid in current_meta
+        if rid in current_meta and author_support[rid].metadata
         and _eligible_merged_metadata(rows_by_id[rid], keeper_row, merged_identity, current_meta[rid])
     ]
     target_meta = max(eligible, key=lambda record: (
@@ -1748,10 +1761,6 @@ def merge_reading_history_entries(
     )
 
     # 4. Compute unioned scalar fields + explicit overrides for keeper.
-    next_additional_authors = _merge_additional_authors(
-        [row.get("additional_authors") for row in all_rows]
-    )
-
     if "page_count" in overrides:
         next_page_count = overrides["page_count"]
     else:
@@ -1870,6 +1879,15 @@ def merge_reading_history_entries(
     # identity was not explicitly overridden. Update openlibrary_work_id BEFORE inserting
     # read_metadata so read_metadata_clear_on_work_identity_change does not delete it.
     if not explicit_identity_override:
+        if not author_support[keeper_id].metadata:
+            clear_read_catalog_metadata(
+                con, keeper_id, keep_work=target_ol_work_id if author_support[keeper_id].work else "",
+            )
+        if not author_support[keeper_id].work:
+            con.execute(
+                "UPDATE reads SET openlibrary_work_id='',openlibrary_lookup_attempted_at=NULL WHERE id=?",
+                (keeper_id,),
+            )
         current_ol_row = con.execute(
             "SELECT openlibrary_work_id FROM reads WHERE id=?",
             (keeper_id,),

@@ -25,7 +25,7 @@ def _init_db():
     initialize(seed_demo=False)
 
 
-def test_migration_101_adds_opening_sentence_and_preview_url_columns():
+def test_migration_102_adds_opening_sentence_and_preview_url_columns():
     assert MIGRATIONS[-1][0] >= OPENING_LINE_PREVIEW_MIGRATION_VERSION
     for table in ("candidate_quality", "read_metadata"):
         cols = {item["name"] for item in rows(f"PRAGMA table_info({table})")}

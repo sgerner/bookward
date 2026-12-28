@@ -705,7 +705,7 @@ from .quality import (
     suppressed_shelf_identity_index,
     with_read_candidate_isbns,
 )
-from . import llm_reranker
+from . import llm_reranker, pairwise_cache
 from .llm_scoring import (
     JOB_KIND as LLM_SCORING_JOB_KIND,
     queue_due_llm_scoring_retry,
@@ -7637,6 +7637,9 @@ def _extract_owned_seed_rerank_state(
         "restore_epoch": int(expected_restore_epoch),
         "source_run_id": source_run_id,
     }
+    raw_generation = raw_rerank.get("input_generation")
+    if isinstance(raw_generation, int) and not isinstance(raw_generation, bool):
+        state["input_generation"] = raw_generation
     if mode:
         state["mode"] = mode
     if top_k is not None:
@@ -7821,6 +7824,9 @@ def _replay_owned_seed_rerank(
 ) -> tuple[list[dict[str, Any]], dict[str, Any]] | None:
     if not seed_state.get("applied"):
         return None
+    generation = seed_state.get("input_generation")
+    if generation is None or generation != pairwise_cache.capture_generation(llm_database_path):
+        return None
     seed_top_k = (
         int(seed_state["top_k"])
         if seed_state.get("top_k") is not None
@@ -7915,7 +7921,7 @@ def _replay_owned_seed_rerank(
                 expected_restore_epoch=current_epoch,
                 epoch_current=epoch_current,
             )
-            if verified_src is None:
+            if verified_src is None or verified_src.get("input_generation") != generation:
                 return None, None
             return verified_src, load_decision_evidence(
                 con,
@@ -8269,6 +8275,7 @@ def _prepare_tracked_recommendations(
     include_imported: bool = False,
     private: dict | None = None,
     projected_reads=None,
+    llm_input_generation: int | None = None,
     pool_summary: dict[str, Any] | None = None,
     page_summary: dict[str, Any] | None = None,
     candidate_ids: Sequence[int] | None = None,
@@ -8444,6 +8451,15 @@ def _prepare_tracked_recommendations(
         int, tuple[set[tuple[str, ...]], set[tuple[str, ...]]]
     ] = {}
     if can_personalize:
+        if effective_track and llm_input_generation is None:
+            # A caller-supplied projection without a matching generation may
+            # predate an exclusion. Reload it only if the LLM needs the rows.
+            projected_reads = None
+            llm_input_generation = (
+                pairwise_cache.read_generation(connection)
+                if connection is not None
+                else pairwise_cache.capture_generation(llm_database_path)
+            )
         planned_run_id = str(uuid.uuid4())
         run_session_id = effective_session_id
         exploration_scope = f"{profile_id}:{effective_session_id}"
@@ -8602,7 +8618,12 @@ def _prepare_tracked_recommendations(
                             or not llm_adapter.requires_api_key
                         )
                     )
-                    if seed_rerank_state is not None:
+                    if llm_input_generation is None:
+                        learning_metadata["llm_rerank"] = {
+                            "applied": False,
+                            "reason": "rerank_inputs_unavailable",
+                        }
+                    elif seed_rerank_state is not None:
                         if not seed_rerank_state["applied"]:
                             if llm_ready or seed_rerank_state.get("reason") not in {
                                 "",
@@ -8612,6 +8633,14 @@ def _prepare_tracked_recommendations(
                                     "applied": False,
                                     "reason": "pinned_seed_unreranked",
                                 }
+                        elif seed_rerank_state.get("input_generation") != llm_input_generation:
+                            # Keep this chain on the base order. An older run
+                            # without a fence cannot prove its evidence is current.
+                            seed_rerank_state.update(applied=False, reason="stale_rerank_inputs")
+                            learning_metadata["llm_rerank"] = {
+                                "applied": False,
+                                "reason": "stale_rerank_inputs",
+                            }
                         elif len(recommended_candidates) < 2:
                             learning_metadata["llm_rerank"] = {
                                 "applied": False,
@@ -8640,6 +8669,7 @@ def _prepare_tracked_recommendations(
                                 cached_llm_result = llm_reranker.try_cached_rerank(
                                     read_rows,
                                     recommended_candidates,
+                                    expected_generation=llm_input_generation,
                                     interaction_events=llm_events,
                                     profile_id=llm_profile_id,
                                     database_path=llm_database_path,
@@ -8712,6 +8742,7 @@ def _prepare_tracked_recommendations(
                                     cached_llm_result = llm_reranker.try_cached_rerank(
                                         read_rows,
                                         recommended_candidates,
+                                        expected_generation=llm_input_generation,
                                         interaction_events=llm_events,
                                         profile_id=llm_profile_id,
                                         database_path=llm_database_path,
@@ -8913,6 +8944,7 @@ def _prepare_tracked_recommendations(
         "discovery_metadata": discovery_metadata,
         "llm_active": llm_active,
         "llm_needs_network": llm_needs_network,
+        "llm_input_generation": llm_input_generation,
         "cached_llm_result": cached_llm_result,
         "seed_rerank_state": seed_rerank_state,
         "llm_cfg": llm_cfg,
@@ -9340,7 +9372,12 @@ def _complete_tracked_recommendations(
                 if prepared["llm_active"]:
                     rerank_started = time.perf_counter()
                     if prepared["cached_llm_result"] is not None:
-                        recommended, llm_diag = prepared["cached_llm_result"]
+                        if prepared["llm_input_generation"] != pairwise_cache.capture_generation(
+                            prepared["llm_database_path"]
+                        ):
+                            llm_diag = {"applied": False, "reason": "stale_rerank_inputs"}
+                        else:
+                            recommended, llm_diag = prepared["cached_llm_result"]
                     else:
                         llm_cfg = prepared["llm_cfg"]
                         profile_key = prepared["profile_key"]
@@ -9379,6 +9416,7 @@ def _complete_tracked_recommendations(
                                 "background_on_miss": True,
                             }
                             if rerank_fn is llm_reranker._DEFAULT_RERANK_SYNC_FN:
+                                rerank_kwargs["expected_generation"] = prepared["llm_input_generation"]
                                 rerank_kwargs["rerank_enabled"] = llm_cfg["enabled"]
                                 rerank_kwargs["database_path"] = prepared[
                                     "llm_database_path"
@@ -9958,6 +9996,7 @@ def _complete_tracked_recommendations(
                 "cache_key": raw_ck if re.fullmatch(r"[0-9a-f]{64}", raw_ck) else "",
                 "database_path": str(resolved_db_path),
                 "restore_epoch": recorded_epoch,
+                "input_generation": prepared["llm_input_generation"],
                 "source_run_id": planned_run_id,
             }
             if applied_rerank:
@@ -10707,6 +10746,11 @@ def overview_payload(
             """
         ).fetchone()["count"]
         preparation, jobs_payload = _overview_job_state(connection)
+        # Capture before the overview preloads either secrets or reading history.
+        llm_input_generation = (
+            pairwise_cache.read_generation(connection)
+            if effective_track and view in (None, "discover") else None
+        )
         private: dict[str, str] | None = None
         unreadable_secrets: list[str] = []
         if not slice_only:
@@ -10740,6 +10784,7 @@ def overview_payload(
                 include_imported=True,
                 private=private,
                 projected_reads=projected_reads,
+                llm_input_generation=llm_input_generation,
                 pool_summary=pool_summary,
                 track=effective_track,
                 track_impressions=effective_track,
@@ -10800,6 +10845,7 @@ def overview_payload(
                 include_imported=False,
                 private=private,
                 projected_reads=projected_reads,
+                llm_input_generation=llm_input_generation,
                 pool_summary=pool_summary,
                 track=effective_track,
                 track_impressions=effective_track,

@@ -184,12 +184,23 @@ def load(
         return None
 
 
+def read_generation(con: sqlite3.Connection) -> int | None:
+    """Read the profile's rerank fence before loading settings or evidence."""
+    try:
+        record = con.execute(
+            "SELECT generation FROM llm_pairwise_cache_generation WHERE id=1"
+        ).fetchone()
+        return int(record[0]) if record is not None else None
+    except (sqlite3.Error, ValueError, TypeError):
+        return None
+
+
 def capture_generation(
     database_path: str | Path,
     *,
     matches_settings: Callable[[sqlite3.Connection], bool] | None = None,
 ) -> int | None:
-    """Capture a settings generation and validate its settings in one read snapshot."""
+    """Capture the reader and settings generation in one short read snapshot."""
     path = Path(database_path)
     if path.is_symlink() or not path.is_file():
         return None
@@ -203,12 +214,10 @@ def capture_generation(
             try:
                 con.row_factory = sqlite3.Row
                 con.execute("BEGIN")
-                record = con.execute(
-                    "SELECT generation FROM llm_pairwise_cache_generation WHERE id=1"
-                ).fetchone()
-                if record is None or (matches_settings is not None and not matches_settings(con)):
+                generation = read_generation(con)
+                if generation is None or (matches_settings is not None and not matches_settings(con)):
                     return None
-                return int(record[0])
+                return generation
             finally:
                 con.close()
     except (OSError, sqlite3.Error, ProfileDeletedError, ValueError, TypeError):
