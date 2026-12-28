@@ -504,6 +504,129 @@ def test_merge_does_not_move_classification_from_a_different_edition(database):
         assert tuple(meta) == (None, None)
 
 
+def test_merge_drops_conflicting_keeper_classification_and_does_not_promote_on_reenrich(database):
+    from afterword_engine.ingestion import _persist_read_metadata_attempt
+
+    with transaction() as con:
+        keeper = _insert_read(con, title="One Book", author="A Writer", rating=5, read_at="2025-01-01")
+        absorbed = _insert_read(
+            con,
+            title="One Book: Edition",
+            author="A Writer",
+            rating=4,
+            read_at="2024-01-01",
+            openlibrary_work_id="/works/OL2W",
+        )
+        keeper_row = dict(con.execute("SELECT * FROM reads WHERE id=?", (keeper,)).fetchone())
+        con.execute(
+            "INSERT INTO read_metadata(read_id,verified_work_id,identity_provider,identity_provider_id,"
+            "identity_hash,ddc,lcc) VALUES(?,?,'openlibrary',?,?,'891.853','PG7158')",
+            (keeper, "/works/OL1W", "/works/OL1W", read_metadata_identity_hash(keeper_row)),
+        )
+        merge_reading_history_entries(con, keeper_id=keeper, absorbed_ids=[absorbed])
+        merged_row = dict(con.execute("SELECT * FROM reads WHERE id=?", (keeper,)).fetchone())
+        assert merged_row["openlibrary_work_id"] == "/works/OL2W"
+        assert con.execute("SELECT 1 FROM read_metadata WHERE read_id=?", (keeper,)).fetchone() is None
+
+    _persist_read_metadata_attempt(
+        merged_row,
+        {},
+        {"provider": "openlibrary", "provider_id": "/works/OL2W", "kind": "verified_work_id"},
+        "/works/OL2W",
+        "openlibrary",
+        "/works/OL2W",
+        {"attempt_status": "verified", "fields": {}, "source_payloads": []},
+        "",
+        "",
+        [],
+        [],
+        [],
+        "",
+        "",
+        "",
+        "2026-12-01T12:00:00+00:00",
+        ddc="",
+        lcc="",
+    )
+
+    with connect() as con:
+        meta = con.execute(
+            "SELECT verified_work_id, ddc, lcc FROM read_metadata WHERE read_id=?",
+            (keeper,),
+        ).fetchone()
+        assert meta is not None
+        assert meta["verified_work_id"] == "/works/OL2W"
+        assert not meta["ddc"]
+        assert not meta["lcc"]
+
+
+@pytest.mark.parametrize("conflict_source", ["verified_work_id", "openlibrary_work_id"])
+def test_merge_skips_conflicting_work_classification_from_shared_isbn_absorbed(
+    database, conflict_source
+):
+    isbn = "9780307474278"
+    with transaction() as con:
+        if conflict_source == "verified_work_id":
+            keeper = _insert_read(
+                con,
+                title="One Book",
+                author="A Writer",
+                rating=5,
+                isbn=isbn,
+                openlibrary_work_id="/works/OL2W",
+            )
+            conflicting = _insert_read(
+                con,
+                title="One Book: Edition",
+                author="A Writer",
+                rating=4,
+                isbn=isbn,
+            )
+            conflicting_row = dict(con.execute("SELECT * FROM reads WHERE id=?", (conflicting,)).fetchone())
+            con.execute(
+                "INSERT INTO read_metadata(read_id,verified_work_id,identity_provider,identity_provider_id,"
+                "identity_hash,ddc,lcc) VALUES(?,?,'openlibrary',?,?,'891.853','PG7158')",
+                (conflicting, "/works/OL1W", "/works/OL1W", read_metadata_identity_hash(conflicting_row)),
+            )
+            absorbed_ids = [conflicting]
+        else:
+            keeper = _insert_read(
+                con,
+                title="One Book",
+                author="A Writer",
+                rating=5,
+                isbn=isbn,
+            )
+            winning = _insert_read(
+                con,
+                title="One Book: Edition",
+                author="A Writer",
+                rating=4,
+                isbn=isbn,
+                openlibrary_work_id="/works/OL2W",
+            )
+            conflicting = _insert_read(
+                con,
+                title="One Book: Other Print",
+                author="A Writer",
+                rating=3,
+                isbn=isbn,
+                openlibrary_work_id="/works/OL3W",
+            )
+            conflicting_row = dict(con.execute("SELECT * FROM reads WHERE id=?", (conflicting,)).fetchone())
+            con.execute(
+                "INSERT INTO read_metadata(read_id,verified_work_id,identity_hash,ddc,lcc) "
+                "VALUES(?,'',?,'891.853','PG7158')",
+                (conflicting, read_metadata_identity_hash(conflicting_row)),
+            )
+            absorbed_ids = [winning, conflicting]
+
+        merge_reading_history_entries(con, keeper_id=keeper, absorbed_ids=absorbed_ids)
+        merged_row = dict(con.execute("SELECT * FROM reads WHERE id=?", (keeper,)).fetchone())
+        assert merged_row["openlibrary_work_id"] == "/works/OL2W"
+        assert con.execute("SELECT 1 FROM read_metadata WHERE read_id=?", (keeper,)).fetchone() is None
+
+
 def test_duplicate_scan_empty_when_no_duplicates(database):
     headers = authenticated_headers()
     client = TestClient(app, headers=headers)

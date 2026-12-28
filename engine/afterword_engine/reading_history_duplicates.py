@@ -928,8 +928,12 @@ def _eligible_merged_metadata(
 ) -> bool:
     """Do not promote a cached ISBN result to evidence for a different copy."""
     work = book_openlibrary_work_id({"openlibrary_work_id": metadata.get("verified_work_id")})
+    source_work = book_openlibrary_work_id(source)
     merged_work = book_openlibrary_work_id(merged)
-    if work and merged_work and work != merged_work:
+    if merged_work and (
+        (work and work != merged_work)
+        or (source_work and source_work != merged_work)
+    ):
         return False
     if metadata.get("identity_evidence") == "{}":
         # Legacy records and classification-only updates lack a field check.
@@ -1386,6 +1390,7 @@ def merge_reading_history_entries(
     # keeper's own codes and fill individual gaps only from linked copies.
     codes: dict[str, Any] = {}
     merged_isbn = canonical_isbn(next_isbn)
+    merged_work = book_openlibrary_work_id(merged_identity)
     for rid in all_ids:
         record = current_meta.get(rid)
         if record is None:
@@ -1394,6 +1399,13 @@ def merge_reading_history_entries(
         if rid != keeper_id and not (
             merged_isbn and canonical_isbn(source.get("isbn")) == merged_isbn
             and _shares_original_identity(source, keeper_row)
+        ):
+            continue
+        record_work = book_openlibrary_work_id({"openlibrary_work_id": record.get("verified_work_id")})
+        source_work = book_openlibrary_work_id(source)
+        if merged_work and (
+            (record_work and record_work != merged_work)
+            or (source_work and source_work != merged_work)
         ):
             continue
         for code in ("ddc", "lcc"):
@@ -1991,7 +2003,7 @@ def merge_reading_history_entries(
 
         # An ISBN-10 and its ISBN-13 identify the same edition, even when
         # the original provider lookup digest cannot verify the other form.
-        if codes:
+        if has_read_metadata and codes:
             con.execute(
                 "INSERT INTO read_metadata(read_id,verified_work_id,identity_hash,ddc,lcc) "
                 "VALUES(?,'',?,?,?) ON CONFLICT(read_id) DO UPDATE SET "
