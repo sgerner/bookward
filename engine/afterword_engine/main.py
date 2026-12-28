@@ -478,6 +478,7 @@ from .ingestion import (
     append_pasted_source,
     ingest_pasted_source,
     attach_verified_read_subjects,
+    attach_verified_read_synopses,
     load_verified_read_metadata_rows_in_connection,
     normalize_source_filters,
     parse_pasted_book_list_detailed,
@@ -17373,15 +17374,24 @@ def _apply_similarity_filter_in_connection(
     if not scored_items:
         return [], anchor_meta
 
-    if uses_local_words(backend_name, model_name):
-        attach_verified_read_subjects(con, [seed for seed in seeds if "rating" in seed])
-        similarities = local_similarities(seeds, scored_items, configured_book_reference())
+    local_words = uses_local_words(backend_name, model_name)
+    if local_words:
+        seeds = [dict(seed) for seed in seeds]
+        reads = [seed for seed in seeds if "rating" in seed]
+        attach_verified_read_subjects(con, reads)
+        attach_verified_read_synopses(con, reads)
+        similarities = local_similarities(
+            seeds, scored_items, configured_book_reference(), configured_open_catalog(),
+        )
         similarities = adjust_for_fit(similarities, scored_items)
     else:
         candidate_matrix = normalized_vector_matrix(scored_vectors, dimensions=anchor_dims)
         similarities = candidate_matrix @ anchor_unit
+    # An exact-word zero means no link to any seed. Ordinary Discover
+    # ranking can break ties between matches but cannot supply a link.
+    # Semantic cosines have no equivalent universal threshold.
     order = sorted(
-        range(len(scored_items)),
+        (i for i, similarity in enumerate(similarities) if not local_words or similarity > 0),
         key=lambda idx: (
             float(similarities[idx]),
             float(scored_items[idx].get("score") or 0.0),

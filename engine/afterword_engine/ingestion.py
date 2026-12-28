@@ -8028,6 +8028,75 @@ def attach_verified_read_subjects(con, reads):
                 read["catalog_subjects"] = subjects
 
 
+def _verified_read_synopsis(read, metadata) -> str:
+    """Use a catalog synopsis only while its text and author evidence still match."""
+    kind = verified_read_metadata_identity(read, metadata)
+    if not kind:
+        return ""
+    try:
+        provenance = json.loads(metadata["metadata_provenance"])
+    except (TypeError, ValueError):
+        return ""
+    sources = _read_field_sources(provenance, "description")
+    if len(sources) != 1:
+        return ""
+    field = sources[0]
+    text = metadata["description"]
+    provider, provider_id = metadata["provider"], metadata["provider_id"]
+    if (
+        provider not in ("openlibrary", "google_books") or not provider_id
+        or (field.get("provider"), field.get("provider_id")) != (provider, provider_id)
+        or field.get("kind") != "synopsis" or field.get("source_field") != "description"
+        or field.get("normalization_version") != METADATA_NORMALIZATION_VERSION
+        or not isinstance(text, str) or not text.strip()
+        or hashlib.sha256(text.encode()).hexdigest() != field.get("value_sha256")
+    ):
+        return ""
+    work = metadata["verified_work_id"] or book_openlibrary_work_id(read)
+    if kind == "verified_work_id" and (provider, provider_id) != ("openlibrary", work):
+        return ""
+    if provider == "openlibrary" and work and book_openlibrary_work_id({"openlibrary_work_id": provider_id}) != work:
+        return ""
+    payloads = provenance.get("source_payloads")
+    if not isinstance(payloads, list):
+        return ""
+    for item in payloads:
+        if not isinstance(item, dict) or (item.get("provider"), item.get("provider_id")) != (provider, provider_id):
+            continue
+        payload = item.get("payload")
+        if isinstance(payload, dict) and folded_author_matches(
+            (read.get("author"), read.get("additional_authors")), payload.get("authors")
+        ):
+            return text
+    return ""
+
+
+def attach_verified_read_synopses(con, reads):
+    """Enrich local similarity seeds after checking their original embedding documents."""
+    by_id = {}
+    for read in reads:
+        read.pop("catalog_synopsis", None)
+        if read.get("id") is not None and not read.get("exclude_from_recommendations"):
+            by_id[int(read["id"])] = read
+    ids = list(by_id)
+    for start in range(0, len(ids), 400):
+        batch = ids[start:start + 400]
+        marks = ",".join("?" for _ in batch)
+        found = con.execute(
+            "SELECT m.read_id, m.identity_hash, m.identity_evidence, m.identity_provider, "
+            "m.identity_provider_id, m.verified_work_id, m.description, m.metadata_provenance, "
+            "p.provider, p.provider_id FROM read_metadata m "
+            "JOIN metadata_field_provenance p ON p.entity_type='read' AND p.entity_id=m.read_id "
+            "AND p.field='description' AND p.confidence=1 "
+            f"WHERE m.read_id IN ({marks}) AND m.description_kind='synopsis' AND m.description!=''",
+            batch,
+        )
+        for metadata in found:
+            read = by_id[metadata["read_id"]]
+            if description := _verified_read_synopsis(read, metadata):
+                read["catalog_synopsis"] = description
+
+
 def _read_description_upgrade_allowed(con, read_id, existing, metadata, description, description_kind):
     """Allow opener-to-synopsis replacement only for the exact cached source."""
 

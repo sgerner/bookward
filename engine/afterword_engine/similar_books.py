@@ -13,25 +13,60 @@ import numpy as np
 
 from .book_reference import BookReference
 from .identity import book_identity, book_row_author_identity_keys_readonly
-from .lexical import document, word_weights
+from .lexical import word_weights
+from .open_catalog import OpenCatalog, catalog_key, topic_key
 from .subjects import preference_subjects
 
 Book = Mapping[str, Any]
+Feature = tuple[str, str | int]
 
 
-def _features(row: Book) -> Iterator[tuple[tuple[str, str], float]]:
-    # Separate unit-length blocks keep a long synopsis from washing out a
-    # matching title, topic or contributor. Weights apply on both sides.
-    for token, weight in word_weights(document(row)).items():
-        yield ("text", token), weight
-    for token, weight in word_weights(str(row.get("title") or "")).items():
-        yield ("title", token), math.sqrt(0.7) * weight
+_FORMAT_WORDS = frozenset(
+    "book books ebook ebooks kindle edition editions series novel novels volume volumes "
+    "fiction nonfiction paperback hardcover audiobook unabridged bestseller bestselling".split()
+)
+
+
+def _content_weights(text: str) -> dict[str, float]:
+    # Keep numeric titles such as 1984, but avoid matching on volume numbers.
+    kept = {
+        token: weight for token, weight in word_weights(text).items()
+        if any(word not in _FORMAT_WORDS and (not word.isdecimal() or len(word) >= 3)
+               for word in token.split())
+    }
+    norm = math.sqrt(sum(w * w for w in kept.values()))
+    return {token: w / norm for token, w in kept.items()}
+
+
+def _features(row: Book, catalog: OpenCatalog | None) -> Iterator[tuple[Feature, float]]:
+    # Analyze fields separately. This avoids synthetic matches on the
+    # "Subjects:" prefix, contributors' first names and cross-field bigrams.
+    title = _content_weights(str(row.get("title") or ""))
     subjects = preference_subjects(row.get("catalog_subjects") or row.get("genres"))
-    for key in subjects:
-        yield ("subject", key), math.sqrt(0.35 / len(subjects))
+    labels = dict.fromkeys(label for name in subjects.values() if (label := topic_key(name)))
+    synopsis = row.get("catalog_synopsis") if "rating" in row else row.get("description")
+    terms = dict(title)
+    for text, weight in ((" ".join(labels), 0.35), (str(synopsis or "")[:600], 0.9)):
+        if text:
+            for token, value in _content_weights(text).items():
+                terms[token] = terms.get(token, 0.0) + weight * value
+    norm = math.sqrt(sum(w * w for w in terms.values()))
+    for token, value in terms.items():
+        yield ("text", token), value / norm
+    for token, value in title.items():
+        yield ("title", token), math.sqrt(0.2) * value
+
+    # Exact catalog matches only. Never infer new topics from the title.
+    topics = {catalog_key(label): 1.0 for label in labels}
+    if catalog is not None and (work := catalog.match(row)) is not None:
+        for key in (*work.library_topics, *(catalog.topic_codes[i] for i in work.labels)):
+            topics.setdefault(key, 0.45 if labels else 1.0)
+    norm = math.sqrt(sum(w * w for w in topics.values()))
+    for key, value in topics.items():
+        yield ("subject", key), math.sqrt(0.17) * value / norm
     authors = book_row_author_identity_keys_readonly(row)
-    for key in authors:
-        yield ("author", key), math.sqrt(0.25 / len(authors))
+    for author in authors:
+        yield ("author", author), math.sqrt(0.5 / len(authors))
 
 
 def _community_scores(seeds: Sequence[Book], candidates: Sequence[Book], ref: BookReference) -> np.ndarray:
@@ -66,24 +101,44 @@ def _community_scores(seeds: Sequence[Book], candidates: Sequence[Book], ref: Bo
     return scores
 
 
+def _overlap_scores(
+    size: int, center: Mapping[Feature, float], shared: Mapping[Feature, list[tuple[int, float]]],
+) -> np.ndarray:
+    """Weight shared terms by their frequency in the complete candidate pool."""
+    scores = np.zeros(size)
+    for key, matches in shared.items():
+        factor = center[key]
+        if size >= 8 and key[0] != "author":
+            factor *= max(0.1, math.log((size + 1) / (len(matches) + 1)) / math.log((size + 1) / 2))
+        for i, weight in matches:
+            scores[i] += weight * factor
+    return scores
+
+
 def local_similarities(
     seeds: Sequence[Book], candidates: Sequence[Book], reference: BookReference | None,
+    catalog: OpenCatalog | None = None,
 ) -> np.ndarray:
     """Compute the mean without allocating a candidates-by-list-sized matrix."""
     if not seeds:
         raise ValueError("A similarity search needs at least one book")
-    center: dict[tuple[str, str], float] = defaultdict(float)
-    scores = np.zeros(len(candidates))
+    center: dict[Feature, float] = defaultdict(float)
     in_worker = threading.current_thread() is not threading.main_thread()
     for i, seed in enumerate(seeds):
         if in_worker and i and i % 32 == 0:
             time.sleep(0.0002)
-        for key, weight in _features(seed):
+        for key, weight in _features(seed, catalog):
             center[key] += weight
+    # Retain only shared terms. A word repeated in every book should
+    # contribute less than an uncommon one, even for a long custom list.
+    shared: dict[Feature, list[tuple[int, float]]] = defaultdict(list)
     for i, row in enumerate(candidates):
         if in_worker and i and i % 32 == 0:
             time.sleep(0.0002)
-        scores[i] = sum(weight * center.get(key, 0.0) for key, weight in _features(row))
+        for key, weight in _features(row, catalog):
+            if key in center:
+                shared[key].append((i, weight))
+    scores = _overlap_scores(len(candidates), center, shared)
     if reference is not None:
         scores += _community_scores(seeds, candidates, reference)
     return scores / len(seeds)

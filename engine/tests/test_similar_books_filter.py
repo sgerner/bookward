@@ -2,6 +2,7 @@ import asyncio
 import json
 
 import numpy as np
+import pytest
 from fastapi.testclient import TestClient
 
 from auth_helpers import authenticated_headers
@@ -430,8 +431,7 @@ def test_score_all_caches_unrated_read_embeddings_without_changing_taste_scores(
             "cache_status": "cached",
         }
         items_none = res_none.json()
-        assert len(items_none) == 3
-        assert items_none[0]["id"] == cand_ocean_id
+        assert [item["id"] for item in items_none] == [cand_ocean_id]
 
         res_zero = client.get(
             f"/api/recommendations?status=recommended&similar_to_read={unrated_zero_id}&limit=10",
@@ -447,8 +447,7 @@ def test_score_all_caches_unrated_read_embeddings_without_changing_taste_scores(
             "cache_status": "cached",
         }
         items_zero = res_zero.json()
-        assert len(items_zero) == 3
-        assert items_zero[0]["id"] == cand_botany_id
+        assert [item["id"] for item in items_zero] == [cand_botany_id]
 
         res_rated = client.get(
             f"/api/recommendations?status=recommended&similar_to_read={rated_id}&limit=10",
@@ -518,7 +517,7 @@ def test_score_all_caches_embeddings_when_all_reads_are_unrated():
         )
         assert res_none.status_code == 200
         assert json.loads(res_none.headers["X-Bookward-Similar-Anchor"])["cache_status"] == "cached"
-        assert [item["id"] for item in res_none.json()] == [cand_glacier_id, cand_clockwork_id]
+        assert [item["id"] for item in res_none.json()] == [cand_glacier_id]
 
         res_zero = client.get(
             f"/api/recommendations?status=recommended&similar_to_read={unrated_zero_id}&limit=10",
@@ -526,7 +525,7 @@ def test_score_all_caches_embeddings_when_all_reads_are_unrated():
         )
         assert res_zero.status_code == 200
         assert json.loads(res_zero.headers["X-Bookward-Similar-Anchor"])["cache_status"] == "cached"
-        assert [item["id"] for item in res_zero.json()] == [cand_clockwork_id, cand_glacier_id]
+        assert [item["id"] for item in res_zero.json()] == [cand_clockwork_id]
 
 
 def test_similar_to_list_centroid_ranks_candidates_excludes_members_and_paginates(
@@ -789,10 +788,13 @@ def test_find_similar_local_ignores_collisions_and_rejects_stale_vectors_without
         url = f"/api/recommendations?status=recommended&similar_to_read={read_id}"
         result = client.get(url)
         assert result.status_code == 200
-        assert [item["id"] for item in result.json()] == [match, collision]
+        assert [item["id"] for item in result.json()] == [match]
+        assert client.get(url + "&limit=1").headers["X-Bookward-Has-More"] == "false"
         with transaction() as con:
             con.execute("UPDATE candidates SET title='Something Else' WHERE id=?", (match,))
-        assert [item["id"] for item in client.get(url).json()] == [collision]
+        empty = client.get(url)
+        assert empty.json() == []
+        assert json.loads(empty.headers["X-Bookward-Similar-Anchor"])["cache_status"] == "cached"
         with transaction() as con:
             con.execute("UPDATE reads SET author='Updated Credit' WHERE id=?", (read_id,))
         stale = client.get(url)
@@ -827,10 +829,10 @@ def test_local_list_uses_only_current_seeds_but_excludes_every_member(monkeypatc
             con.execute("UPDATE candidates SET description='Updated text' WHERE id=?", (seed,))
         one = client.get(url)
         assert json.loads(one.headers["X-Bookward-Similar-Anchor"])["seed_count"] == 1
-        assert [item["id"] for item in one.json()] == [novel, other]
+        assert [item["id"] for item in one.json()] == [novel]
         monkeypatch.setattr(main.settings, "community_ratings_enabled", False)
-        # Unrelated text-only matches tie and fall back to the persisted score.
-        assert [item["id"] for item in client.get(url).json()] == [other, novel]
+        # Neither book has local evidence for the single remaining seed.
+        assert client.get(url).json() == []
 
 
 def test_local_centroid_averages_evidence_and_fit_cannot_create_a_match():
@@ -852,3 +854,100 @@ def test_local_centroid_averages_evidence_and_fit_cannot_create_a_match():
     assert adjusted[1] > adjusted[0]
     np.testing.assert_allclose(adjusted, raw * [0.6, 1.4, 0.92, 1.4, 1.0])
     assert candidates[0]["score"] == 1
+
+
+def test_only_verified_synopsis_connects_local_read_and_list_after_cache_check(monkeypatch):
+    from test_coauthor_refresh_regression import _cache_synopsis
+
+    read, text = _cache_synopsis("openlibrary_work")
+    monkeypatch.setattr(main.settings, "community_ratings_enabled", False)
+    with transaction() as con:
+        _set_embedding_target(con)
+        sid = _insert_source(con, "Local", "https://example.com/local.xml")
+        found = _insert_candidate(con, title="Albatross", author="Kim Lee", source_id=sid, score=21)
+        noise = _insert_candidate(con, title="Runaway", author="Steve Clark", source_id=sid, score=99)
+        _cache_local_vectors(con, "read", [read["id"]])
+        _cache_local_vectors(con, "candidate", [found, noise])
+        list_id = con.execute("INSERT INTO custom_lists(name) VALUES ('Island travel')").lastrowid
+        con.execute("INSERT INTO custom_list_items(list_id,read_id,position) VALUES (?,?,1)", (list_id, read["id"]))
+        before = list(con.execute("SELECT * FROM embeddings ORDER BY rowid"))
+    with TestClient(main.app, headers=authenticated_headers()) as client:
+        urls = [
+            f"/api/recommendations?status=recommended&similar_to_read={read['id']}",
+            f"/api/recommendations?status=recommended&similar_to_list={list_id}",
+        ]
+        for url in urls:
+            reply = client.get(url)
+            assert reply.status_code == 200
+            assert [item["id"] for item in reply.json()] == [found]
+            assert text not in reply.text
+            assert "catalog_synopsis" not in reply.headers["X-Bookward-Similar-Anchor"]
+        with transaction() as con:
+            con.execute("UPDATE read_metadata SET description='A different albatross' WHERE read_id=?", (read["id"],))
+        for url in urls:
+            reply = client.get(url)
+            assert reply.json() == []
+            assert json.loads(reply.headers["X-Bookward-Similar-Anchor"])["cache_status"] == "cached"
+        with transaction() as con:
+            assert list(con.execute("SELECT * FROM embeddings ORDER BY rowid")) == before
+
+
+def test_local_candidate_filter_drops_shared_format_labels_before_paging(monkeypatch):
+    initialize(seed_demo=False)
+    monkeypatch.setattr(main.settings, "community_ratings_enabled", False)
+    with transaction() as con:
+        _set_embedding_target(con)
+        sid = _insert_source(con, "Local", "https://example.com/local.xml")
+
+        def add(title, author, genre, score):
+            return _insert_candidate(
+                con, title=title, author=author, source_id=sid, score=score,
+                genres=["Kindle Store", "Kindle eBooks", "Literature & Fiction", genre],
+            )
+
+        anchor = add("1984 (Kindle Edition)", "Jane Woods", "Dystopia", 55)
+        decoy = add("Carnival (Kindle Edition)", "Jane Field", "Gardening", 99)
+        first = add("Rereading 1984", "Ezra May", "Politics", 55)
+        second = add("Deserted", "Lynn Stone", "Dystopia", 44)
+        _cache_local_vectors(con, "candidate", [anchor, decoy, first, second])
+    with TestClient(main.app, headers=authenticated_headers()) as client:
+        url = f"/api/recommendations?status=recommended&similar_to_candidate={anchor}&limit=1"
+        pages = [client.get(url + f"&offset={n}") for n in range(3)]
+        assert [[r["id"] for r in page.json()] for page in pages] == [[first], [second], []]
+        assert [page.headers["X-Bookward-Has-More"] for page in pages] == ["true", "false", "false"]
+        assert all(json.loads(p.headers["X-Bookward-Similar-Anchor"])["cache_status"] == "cached" for p in pages)
+
+
+def test_local_word_blocks_normalize_after_filtering_and_reward_distinctive_words():
+    from afterword_engine.similar_books import _content_weights, local_similarities
+
+    assert _content_weights("1984") == {"1984": 1.0}
+    assert _content_weights("Books 11 Paperback Kindle Edition") == {}
+    assert np.linalg.norm(list(_content_weights("Albatross Birds Kindle Edition").values())) == pytest.approx(1.0)
+    seed = {"title": "Voyage Albatross"}
+    items = [{"title": "Albatross"}, *[{"title": "Voyage"} for _ in range(7)]]
+    scores = local_similarities([seed], items, None)
+    assert scores[0] > scores[1] > 0
+    np.testing.assert_allclose(local_similarities([seed], items[::-1], None), scores[::-1])
+
+
+def test_local_catalog_topics_require_a_match_and_cannot_override_opt_out():
+    from afterword_engine.open_catalog import CatalogWork, catalog_key
+    from afterword_engine.similar_books import local_similarities
+
+    class Catalog:
+        topic_codes = (0, catalog_key("travel"))
+
+        def match(self, row, *, infer=False):
+            assert not infer
+            if row["title"] == "Bicycle":
+                return CatalogWork(3, (1,), 0, 0)
+            if row["title"] == "Journey":
+                return CatalogWork(None, (), 0, 0, (catalog_key("travel"),))
+            return None
+
+    seed = [{"title": "Bicycle"}]
+    choices = [{"title": "Journey"}, {"title": "Guide", "genres": ["Travel"]}, {"title": "Kitchen"}]
+    assert local_similarities(seed, choices, None).tolist() == [0, 0, 0]
+    scores = local_similarities(seed, choices, None, Catalog())
+    assert scores[0] == scores[1] > 0 and scores[2] == 0

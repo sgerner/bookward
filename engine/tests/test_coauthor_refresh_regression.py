@@ -65,9 +65,89 @@ def _persist(read, catalog, *, isbn_fallback=False):
     assert evidence
     return ingestion._persist_read_metadata_attempt(
         read, filtered, evidence, work_id, evidence["provider"], evidence["provider_id"],
-        filtered["metadata_provenance"], "", "", filtered["genres"], [], [], "",
+        filtered["metadata_provenance"], filtered.get("description", ""), filtered.get("description_kind", ""),
+        filtered["genres"], [], [], "",
         filtered["release_date"], "first_publication", CHECKED,
     )
+
+
+def _cache_synopsis(mode):
+    read = _seed(mode)
+    catalog = _catalog(read, mode, "Taylor Other")
+    synopsis = "An ornithologist photographs the albatross in remote island habitats."
+    catalog.update(description=synopsis, description_kind="synopsis")
+    source = catalog["metadata_provenance"]["source_payloads"][0]
+    source["payload"]["description"] = synopsis
+    catalog["metadata_provenance"]["fields"]["description"] = _field_provenance(
+        source["provider"], source["provider_id"], synopsis, kind="synopsis", source_field="description",
+    )
+    assert _persist(read, catalog) == 1
+    return read, synopsis
+
+
+@pytest.mark.parametrize("mode", ["google_isbn", "openlibrary_work"])
+def test_similarity_synopsis_requires_the_current_read_and_matching_field(mode):
+    from afterword_engine.lexical import document
+
+    read, synopsis = _cache_synopsis(mode)
+    original = document(read)
+    with transaction() as con:
+        changes = con.total_changes
+        ingestion.attach_verified_read_synopses(con, [read])
+        assert read["catalog_synopsis"] == synopsis
+        assert original == document(read)
+        for mutation in (
+            {"exclude_from_recommendations": 1},
+            {"additional_authors": "A Different Writer"},
+            {"isbn": "9780306406157"},
+            {"title": "A different story"},
+        ):
+            updated = {**read, **mutation}
+            ingestion.attach_verified_read_synopses(con, [updated])
+            assert "catalog_synopsis" not in updated
+        assert con.total_changes == changes
+
+
+@pytest.mark.parametrize("damage", [
+    "stale", "kind", "provider", "missing", "changed", "ledger", "confidence", "work", "value", "payload",
+])
+def test_untrusted_synopsis_stays_out_of_local_similarity(damage):
+    read, _ = _cache_synopsis("openlibrary_work")
+    with transaction() as con:
+        if damage in {"stale", "kind", "value", "work"}:
+            change = {
+                "stale": "identity_hash='old'",
+                "kind": "description_kind='opening_sentence'",
+                "value": "description='Edited'",
+                "work": "verified_work_id='/works/OL22W'",
+            }[damage]
+            con.execute(f"UPDATE read_metadata SET {change} WHERE read_id=?", (read["id"],))
+        elif damage in {"ledger", "confidence"}:
+            statement = "DELETE FROM" if damage == "ledger" else "UPDATE"
+            set_clause = "" if damage == "ledger" else "SET confidence=0.5"
+            con.execute(
+                f"{statement} metadata_field_provenance {set_clause} "
+                "WHERE entity_type='read' AND entity_id=? AND field='description'", (read["id"],),
+            )
+        else:
+            provenance = json.loads(con.execute(
+                "SELECT metadata_provenance FROM read_metadata WHERE read_id=?", (read["id"],),
+            ).fetchone()[0])
+            field = provenance["fields"]["description"]
+            if damage == "payload":
+                provenance["source_payloads"] = []
+            elif damage == "missing":
+                field.pop("value_sha256")
+            elif damage == "changed":
+                field["value_sha256"] = "changed"
+            else:
+                field["provider_id"] = "/works/OL44W"
+            con.execute(
+                "UPDATE read_metadata SET metadata_provenance=? WHERE read_id=?",
+                (json.dumps(provenance), read["id"]),
+            )
+        ingestion.attach_verified_read_synopses(con, [read])
+        assert "catalog_synopsis" not in read
 
 
 def _reimport(con):

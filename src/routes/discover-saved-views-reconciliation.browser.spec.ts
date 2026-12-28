@@ -13,6 +13,7 @@ describe("Saved Discover views reconcile load errors, source fallbacks, and simi
     | "initial-error"
     | "refresh-error"
     | "source-fallback"
+    | "similarity-empty"
     | "similarity-guard" = "filtered-retry";
   let filteredAttempt = 0;
 
@@ -379,7 +380,8 @@ describe("Saved Discover views reconcile load errors, source fallbacks, and simi
               };
             }
 
-            if (scenario === "similarity-guard") {
+            if (scenario === "similarity-guard" || scenario === "similarity-empty") {
+              const noMatches = scenario === "similarity-empty" && (similarToRead || similarToCandidate);
               return {
                 status: 200,
                 headers: {
@@ -387,7 +389,7 @@ describe("Saved Discover views reconcile load errors, source fallbacks, and simi
                   "x-bookward-recommendation-run": "run-similar-1",
                 },
                 body: JSON.stringify({
-                  items: [
+                  items: noMatches ? [] : [
                     makeBook(401, "Similar Nebula", {
                       genres: ["Science Fiction"],
                       runId: "run-similar-1",
@@ -728,6 +730,37 @@ describe("Saved Discover views reconcile load errors, source fallbacks, and simi
     expect(allSourcesCheck.hasDismissBtn).toBe(false);
     expect(allSourcesCheck.allSourcesPressed).toBe("true");
     expect(allSourcesCheck.deletedPressed).toBe("false");
+  });
+
+  it("distinguishes a cached empty search from a missing index and lets the reader clear it", async () => {
+    scenario = "similarity-empty";
+    recommendationsRequests.length = 0;
+    for (const [query, title] of [
+      ["similar_to_read=11", "Dune"],
+      ["similar_to_candidate=102", "Starter SciFi"],
+    ]) {
+      await session.evaluate(`window.__mountReader({}, "http://bookward.test/?view=discover&${query}")`);
+      await waitForCondition(
+        `document.body.innerText.includes("No similar books found") &&
+          document.querySelector("[data-active-similar-strip]")?.textContent.includes("${title}")`,
+        "saved anchor with no matching books",
+      );
+      const empty = await session.evaluate<{ text: string; more: boolean }>(`({
+        text: document.body.innerText,
+        more: Boolean(document.querySelector("[data-pagination-footer]")),
+      })`);
+      expect(empty.more).toBe(false);
+      expect(empty.text).not.toContain("Run scoring");
+      expect(empty.text).not.toContain("Similar Nebula");
+      await session.evaluate(`document.querySelector("[data-clear-similar-filter]").click()`);
+      await waitForCondition(
+        `!document.querySelector("[data-active-similar-strip]") &&
+          !document.body.innerText.includes("No similar books found") &&
+          !window.location.search.includes("similar_to_") &&
+          Boolean(document.querySelector('article[data-book-card]'))`,
+        "Discover cards return after clearing the similar filter",
+      );
+    }
   });
 
   it("blocks saving a Discover view while similar_to_read or similar_to_candidate is active while keeping preset chips clickable", async () => {
