@@ -1164,3 +1164,330 @@ def test_custom_list_detail_projects_isbns_and_book_formats(database) -> None:
         assert items[3]["book_format"] is None
 
 
+def test_smart_custom_list_validation_and_mutation_rejection(database) -> None:
+    headers = authenticated_headers()
+    books = _seed_books()
+
+    with TestClient(app) as client:
+        # Invalid list_kind -> 400
+        assert (
+            client.post(
+                "/api/lists",
+                headers=headers,
+                json={"name": "Bad Kind", "list_kind": "dynamic"},
+            ).status_code
+            == 400
+        )
+        # Rules on manual list -> 400
+        assert (
+            client.post(
+                "/api/lists",
+                headers=headers,
+                json={"name": "Manual With Rules", "list_kind": "manual", "rules": {"scope": "all"}},
+            ).status_code
+            == 400
+        )
+        # Unknown rule key -> 400
+        assert (
+            client.post(
+                "/api/lists",
+                headers=headers,
+                json={"name": "Unknown Key", "list_kind": "smart", "rules": {"sql": "1=1"}},
+            ).status_code
+            == 400
+        )
+        # Invalid scope, format, owned, min_rating, year bounds, sort -> 400
+        for bad_rules in (
+            {"scope": "discover"},
+            {"book_format": "hardcover"},
+            {"owned": "yes"},
+            {"min_rating": 6.0},
+            {"min_rating": True},
+            {"year_min": 2025, "year_max": 2020},
+            {"year_min": 900},
+            {"sort": "random"},
+            {"include_tags": "sci-fi"},
+        ):
+            res = client.post(
+                "/api/lists",
+                headers=headers,
+                json={"name": f"Bad {bad_rules}", "list_kind": "smart", "rules": bad_rules},
+            )
+            assert res.status_code == 400, (bad_rules, res.text)
+
+        # Create valid smart list
+        created = client.post(
+            "/api/lists",
+            headers=headers,
+            json={
+                "name": "Unread Owned Ebooks",
+                "description": "Owned ebooks waiting on my shortlist",
+                "list_kind": "smart",
+                "rules": {
+                    "scope": "shortlist",
+                    "book_format": "ebook",
+                    "owned": True,
+                    "sort": "score_high",
+                },
+            },
+        )
+        assert created.status_code == 201, created.text
+        smart = created.json()
+        smart_id = smart["id"]
+        assert smart["list_kind"] == "smart"
+        assert smart["rules"]["scope"] == "shortlist"
+        assert smart["rules"]["book_format"] == "ebook"
+        assert smart["rules"]["owned"] is True
+        assert smart["rules"]["sort"] == "score_high"
+
+        # All manual item mutations on a smart list must return HTTP 400 and leave custom_list_items empty
+        add_res = client.post(
+            f"/api/lists/{smart_id}/items",
+            headers=headers,
+            json={"candidate_id": books["cand_1"]},
+        )
+        assert add_res.status_code == 400
+        assert "automatically" in add_res.json()["detail"].lower()
+
+        upd_res = client.put(
+            f"/api/lists/{smart_id}/items/1",
+            headers=headers,
+            json={"note": "Not allowed"},
+        )
+        assert upd_res.status_code == 400
+
+        pos_res = client.put(
+            f"/api/lists/{smart_id}/items/1/position",
+            headers=headers,
+            json={"position": 1},
+        )
+        assert pos_res.status_code == 400
+
+        del_res = client.delete(
+            f"/api/lists/{smart_id}/items/1",
+            headers=headers,
+        )
+        assert del_res.status_code == 400
+
+        with connect() as con:
+            assert (
+                con.execute(
+                    "SELECT COUNT(*) FROM custom_list_items WHERE list_id=?",
+                    (smart_id,),
+                ).fetchone()[0]
+                == 0
+            )
+
+
+def test_smart_custom_list_cross_table_evaluation_and_live_updates(database) -> None:
+    headers = authenticated_headers()
+    with transaction() as con:
+        r_autumn_high = int(
+            con.execute(
+                "INSERT INTO reads (title, author, rating, read_at, source, tags, owned, book_format, isbn) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    "Piranesi",
+                    "Susanna Clarke",
+                    5.0,
+                    "2026-02-15",
+                    "manual",
+                    json.dumps(["autumn", "favorites"]),
+                    1,
+                    "ebook",
+                    "9781635575637",
+                ),
+            ).lastrowid
+        )
+        r_autumn_low = int(
+            con.execute(
+                "INSERT INTO reads (title, author, rating, read_at, source, tags, owned, book_format) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    "Gormenghast",
+                    "Mervyn Peake",
+                    3.0,
+                    "2025-10-01",
+                    "manual",
+                    json.dumps(["autumn", "spooky"]),
+                    0,
+                    "print",
+                ),
+            ).lastrowid
+        )
+        c_owned_ebook = int(
+            con.execute(
+                "INSERT INTO candidates (title, author, status, normalized_key, tags, owned, book_format, score, release_date, date_kind, isbn13) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    "The Left Hand of Darkness",
+                    "Ursula K. Le Guin",
+                    "saved",
+                    "the left hand of darkness::ursula k le guin",
+                    json.dumps(["autumn", "sci-fi"]),
+                    1,
+                    "ebook",
+                    0.94,
+                    "1969-03-01",
+                    "publication",
+                    "9780441478125",
+                ),
+            ).lastrowid
+        )
+        c_unowned_ebook = int(
+            con.execute(
+                "INSERT INTO candidates (title, author, status, normalized_key, tags, owned, book_format, score, release_date, date_kind) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    "A Memory Called Empire",
+                    "Arkady Martine",
+                    "imported",
+                    "a memory called empire::arkady martine",
+                    json.dumps(["sci-fi"]),
+                    0,
+                    "ebook",
+                    0.82,
+                    "2019-03-26",
+                    "publication",
+                ),
+            ).lastrowid
+        )
+        # Rejected candidate must never appear in shortlist or all-books smart lists
+        con.execute(
+            "INSERT INTO candidates (title, author, status, normalized_key, tags, owned, book_format, score, release_date, date_kind) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "Rejected Ebook",
+                "Someone",
+                "rejected",
+                "rejected ebook::someone",
+                json.dumps(["autumn"]),
+                1,
+                "ebook",
+                0.99,
+                "2020-01-01",
+                "publication",
+            ),
+        )
+
+    with TestClient(app) as client:
+        # 1. Cross-table smart list combining shortlist + reading history for tag "autumn", excluding "spooky"
+        autumn_res = client.post(
+            "/api/lists",
+            headers=headers,
+            json={
+                "name": "Autumn Reads",
+                "description": "Cozy autumn shortlist and reads",
+                "list_kind": "smart",
+                "rules": {
+                    "scope": "all",
+                    "include_tags": ["Autumn"],
+                    "exclude_tags": ["spooky"],
+                    "sort": "title",
+                },
+            },
+        )
+        assert autumn_res.status_code == 201, autumn_res.text
+        autumn = autumn_res.json()
+        autumn_id = autumn["id"]
+        assert autumn["item_count"] == 2
+        assert [item["title"] for item in autumn["items"]] == [
+            "Piranesi",
+            "The Left Hand of Darkness",
+        ]
+        assert [item["book_type"] for item in autumn["items"]] == ["read", "candidate"]
+
+        # Verify GET /api/lists reports live count and smart metadata
+        listed = client.get("/api/lists", headers=headers).json()["lists"]
+        autumn_summary = next(row for row in listed if row["id"] == autumn_id)
+        assert autumn_summary["list_kind"] == "smart"
+        assert autumn_summary["item_count"] == 2
+        assert autumn_summary["members"] == []
+
+        # 2. Live update: add "autumn" tag to c_unowned_ebook and mark owned -> count updates immediately
+        with transaction() as con:
+            con.execute(
+                "UPDATE candidates SET tags=?, owned=1 WHERE id=?",
+                (json.dumps(["sci-fi", "autumn"]), c_unowned_ebook),
+            )
+
+        updated_detail = client.get(f"/api/lists/{autumn_id}", headers=headers).json()
+        assert updated_detail["item_count"] == 3
+        assert [item["title"] for item in updated_detail["items"]] == [
+            "A Memory Called Empire",
+            "Piranesi",
+            "The Left Hand of Darkness",
+        ]
+
+        # 3. Edit smart list rules to shortlist + owned + ebook + year_min 2010 + score_high
+        edited = client.put(
+            f"/api/lists/{autumn_id}",
+            headers=headers,
+            json={
+                "rules": {
+                    "scope": "shortlist",
+                    "book_format": "ebook",
+                    "owned": True,
+                    "year_min": 2010,
+                    "year_max": 2025,
+                    "sort": "score_high",
+                }
+            },
+        )
+        assert edited.status_code == 200, edited.text
+        edited_data = edited.json()
+        assert [item["title"] for item in edited_data["items"]] == [
+            "A Memory Called Empire"
+        ]
+
+        # 4. History scope with min_rating and rating_high sort
+        rated_res = client.post(
+            "/api/lists",
+            headers=headers,
+            json={
+                "name": "Top Rated History",
+                "list_kind": "smart",
+                "rules": {
+                    "scope": "history",
+                    "min_rating": 4.0,
+                    "sort": "rating_high",
+                },
+            },
+        )
+        assert rated_res.status_code == 201, rated_res.text
+        rated = rated_res.json()
+        assert [item["read_id"] for item in rated["items"]] == [r_autumn_high]
+        assert r_autumn_low not in [item["read_id"] for item in rated["items"]]
+        assert c_owned_ebook not in [item["candidate_id"] for item in rated["items"]]
+
+        # 5. OPDS list index & acquisition feed work on smart lists identically to manual lists
+        token_res = client.post(
+            "/api/settings/feed-tokens",
+            headers=headers,
+            json={"name": "Smart List OPDS Test"},
+        )
+        assert token_res.status_code == 200, token_res.text
+        opds_token = token_res.json()["token"]
+
+        opds_index = client.get(f"/feeds/{opds_token}/opds/lists")
+        assert opds_index.status_code == 200
+        assert "Autumn Reads" in opds_index.text
+        assert "1 book" in opds_index.text
+
+        opds_feed = client.get(f"/feeds/{opds_token}/opds/lists/{autumn_id}")
+        assert opds_feed.status_code == 200
+        assert "A Memory Called Empire" in opds_feed.text
+
+        # 6. Similarity seeding (similar_to_list) works on smart lists
+        sim_res = client.get(
+            f"/api/recommendations?status=recommended&similar_to_list={autumn_id}",
+            headers=headers,
+        )
+        assert sim_res.status_code == 200, sim_res.text
+        sim_meta = json.loads(sim_res.headers["X-Bookward-Similar-Anchor"])
+        assert sim_meta.get("entity_type") == "list"
+        assert sim_meta.get("entity_id") == autumn_id
+        assert sim_meta.get("total_seed_count") == 1
+
+
+

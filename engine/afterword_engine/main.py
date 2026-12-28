@@ -113,8 +113,10 @@ from .custom_lists import (
     update_custom_list_item_in_connection,
     validate_item_note,
     validate_list_description,
+    validate_list_kind,
     validate_list_name,
     validate_positive_int,
+    validate_smart_list_rules,
 )
 from .calendar_export import (
     build_reading_calendar_ics,
@@ -5791,6 +5793,8 @@ class TagRenameIn(BaseModel):
 class CustomListCreateIn(BaseModel):
     name: str
     description: str = ""
+    list_kind: str = "manual"
+    rules: dict[str, Any] | None = None
 
     @field_validator("name", mode="before")
     @classmethod
@@ -5805,6 +5809,24 @@ class CustomListCreateIn(BaseModel):
     def check_description(cls, value: Any) -> str:
         try:
             return validate_list_description(value)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @field_validator("list_kind", mode="before")
+    @classmethod
+    def check_list_kind(cls, value: Any) -> str:
+        try:
+            return validate_list_kind(value)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @field_validator("rules", mode="before")
+    @classmethod
+    def check_rules(cls, value: Any) -> dict[str, Any] | None:
+        if value is None:
+            return None
+        try:
+            return validate_smart_list_rules(value)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
 
@@ -5837,6 +5859,8 @@ class BookRelationshipCreateIn(BaseModel):
 class CustomListUpdateIn(BaseModel):
     name: str | None = None
     description: str | None = None
+    list_kind: str | None = None
+    rules: dict[str, Any] | None = None
 
     @field_validator("name", mode="before")
     @classmethod
@@ -5854,10 +5878,28 @@ class CustomListUpdateIn(BaseModel):
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
 
+    @field_validator("list_kind", mode="before")
+    @classmethod
+    def check_list_kind(cls, value: Any) -> str:
+        try:
+            return validate_list_kind(value)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @field_validator("rules", mode="before")
+    @classmethod
+    def check_rules(cls, value: Any) -> dict[str, Any] | None:
+        if value is None:
+            return None
+        try:
+            return validate_smart_list_rules(value)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
     @model_validator(mode="after")
     def require_update_field(self) -> "CustomListUpdateIn":
-        if not ({"name", "description"} & self.model_fields_set):
-            raise HTTPException(400, "Provide name or description to update.")
+        if not ({"name", "description", "list_kind", "rules"} & self.model_fields_set):
+            raise HTTPException(400, "Provide name, description, list_kind, or rules to update.")
         return self
 
 
@@ -21493,7 +21535,11 @@ def create_custom_list_endpoint(payload: CustomListCreateIn):
     try:
         with transaction() as con:
             return create_custom_list_in_connection(
-                con, payload.name, payload.description
+                con,
+                payload.name,
+                payload.description,
+                list_kind=payload.list_kind,
+                rules=payload.rules,
             )
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
@@ -21513,7 +21559,7 @@ def get_custom_list_endpoint(list_id: int):
 
 @app.put("/api/lists/{list_id}")
 def update_custom_list_endpoint(list_id: int, payload: CustomListUpdateIn):
-    """Rename or update the description of a curated personal list."""
+    """Rename or update the description or rules of a curated personal list."""
     if list_id <= 0:
         raise HTTPException(404, "Custom list not found.")
     try:
@@ -21525,6 +21571,10 @@ def update_custom_list_endpoint(list_id: int, payload: CustomListUpdateIn):
                 name_provided="name" in payload.model_fields_set,
                 description=payload.description,
                 description_provided="description" in payload.model_fields_set,
+                list_kind=payload.list_kind,
+                list_kind_provided="list_kind" in payload.model_fields_set,
+                rules=payload.rules,
+                rules_provided="rules" in payload.model_fields_set,
             )
     except CustomListNotFoundError as exc:
         raise HTTPException(404, str(exc)) from exc
@@ -21683,6 +21733,8 @@ def remove_custom_list_item_endpoint(list_id: int, item_id: int):
             return remove_custom_list_item_in_connection(con, list_id, item_id)
     except CustomListNotFoundError as exc:
         raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
 
 
 def _find_preserved_pre_dnf_shortlist_event(

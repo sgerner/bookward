@@ -21,19 +21,34 @@
   import PrintableChecklistSheet from "#lib/components/reader/PrintableChecklistSheet.svelte";
   import StatusRegion from "#lib/components/StatusRegion.svelte";
   import {
+    BOOK_FORMAT_OPTIONS,
+    formatBookFormatLabel,
+    type BookFormat,
+  } from "#lib/book-format.js";
+  import {
     copyCitationText,
     formatBibliography,
   } from "#lib/citations.js";
   import { clientFetchErrorMessage, payloadErrorMessage } from "#lib/client-errors.js";
   import {
+    DEFAULT_SMART_LIST_RULES,
+    formatSmartListRuleChips,
+    isSmartList,
     MAX_CUSTOM_LIST_DESCRIPTION_LENGTH,
     MAX_CUSTOM_LIST_ITEM_NOTE_LENGTH,
     MAX_CUSTOM_LIST_NAME_LENGTH,
     normalizeCustomListDetail,
     parseListPositionInput,
+    parseTagInput,
+    SMART_LIST_SCOPE_OPTIONS,
+    SMART_LIST_SORT_OPTIONS,
     type CustomListDetail,
     type CustomListItem,
+    type CustomListKind,
     type CustomListSummary,
+    type SmartListRules,
+    type SmartListScope,
+    type SmartListSort,
   } from "#lib/custom-lists.js";
   import {
     buildCustomListChecklistItems,
@@ -73,14 +88,104 @@
   let announcement = $state("");
   let announcementSeq = $state(0);
 
+  type RuleDraftState = {
+    scope: SmartListScope;
+    bookFormat: "" | BookFormat;
+    ownedOnly: boolean;
+    includeTags: string;
+    excludeTags: string;
+    minRating: string;
+    yearMin: string;
+    yearMax: string;
+    sort: SmartListSort;
+  };
+
+  function makeRuleDraft(rules: SmartListRules | null = null): RuleDraftState {
+    const resolved = rules ?? DEFAULT_SMART_LIST_RULES;
+    return {
+      scope: resolved.scope,
+      bookFormat: resolved.book_format ?? "",
+      ownedOnly: resolved.owned === true,
+      includeTags: resolved.include_tags.join(", "),
+      excludeTags: resolved.exclude_tags.join(", "),
+      minRating: resolved.min_rating !== null ? String(resolved.min_rating) : "",
+      yearMin: resolved.year_min !== null ? String(resolved.year_min) : "",
+      yearMax: resolved.year_max !== null ? String(resolved.year_max) : "",
+      sort: resolved.sort,
+    };
+  }
+
+  function buildRulesPayload(
+    draft: RuleDraftState,
+  ): { ok: true; rules: SmartListRules } | { ok: false; message: string } {
+    const parseYear = (
+      raw: string,
+      label: string,
+    ): { ok: true; value: number | null } | { ok: false; message: string } => {
+      const cleaned = raw.trim();
+      if (!cleaned) return { ok: true, value: null };
+      if (!/^\d{4}$/.test(cleaned)) {
+        return { ok: false, message: `${label} must be a 4-digit year.` };
+      }
+      const parsed = Number.parseInt(cleaned, 10);
+      if (parsed < 1000 || parsed > 2100) {
+        return {
+          ok: false,
+          message: `${label} must be between 1000 and 2100.`,
+        };
+      }
+      return { ok: true, value: parsed };
+    };
+
+    const parsedYearMin = parseYear(draft.yearMin, "Minimum year");
+    if (!parsedYearMin.ok) return parsedYearMin;
+    const parsedYearMax = parseYear(draft.yearMax, "Maximum year");
+    if (!parsedYearMax.ok) return parsedYearMax;
+    if (
+      parsedYearMin.value !== null &&
+      parsedYearMax.value !== null &&
+      parsedYearMin.value > parsedYearMax.value
+    ) {
+      return {
+        ok: false,
+        message: "Minimum publication year cannot exceed maximum year.",
+      };
+    }
+
+    const parsedRating = draft.minRating.trim()
+      ? Number.parseFloat(draft.minRating)
+      : null;
+
+    return {
+      ok: true,
+      rules: {
+        scope: draft.scope,
+        book_format: draft.bookFormat || null,
+        owned: draft.ownedOnly ? true : null,
+        include_tags: parseTagInput(draft.includeTags),
+        exclude_tags: parseTagInput(draft.excludeTags),
+        min_rating:
+          parsedRating !== null && Number.isFinite(parsedRating)
+            ? parsedRating
+            : null,
+        year_min: parsedYearMin.value,
+        year_max: parsedYearMax.value,
+        sort: draft.sort,
+      },
+    };
+  }
+
   let showCreateForm = $state(false);
   let createName = $state("");
   let createDescription = $state("");
+  let createKind = $state<CustomListKind>("manual");
+  let createRuleDraft = $state<RuleDraftState>(makeRuleDraft());
   let createPending = $state(false);
 
   let editingList = $state(false);
   let editName = $state("");
   let editDescription = $state("");
+  let editRuleDraft = $state<RuleDraftState>(makeRuleDraft());
   let editPending = $state(false);
 
   let confirmingDelete = $state(false);
@@ -108,10 +213,24 @@
     checklistPrintController.cleanup();
   });
 
+  const detailSmart = $derived(isSmartList(detail));
+
+  const detailRuleChips = $derived(
+    detail && detailSmart && detail.rules
+      ? formatSmartListRuleChips(detail.rules)
+      : [],
+  );
+
+  const checklistFilterSummary = $derived(
+    detailSmart && detailRuleChips.length > 0
+      ? `Smart list · ${detailRuleChips.join(" · ")}`
+      : "Personal list · Manual order",
+  );
+
   const checklistItems = $derived(
     detail
       ? buildCustomListChecklistItems(detail.items, {
-          includeNotes: checklistIncludeNotes,
+          includeNotes: detailSmart ? false : checklistIncludeNotes,
         })
       : [],
   );
@@ -125,9 +244,9 @@
     if (!detail || checklistItems.length === 0) return;
     const markdown = formatChecklistMarkdown({
       heading: detail.name,
-      filterSummary: "Personal list · Manual order",
+      filterSummary: checklistFilterSummary,
       items: checklistItems,
-      includeNotes: checklistIncludeNotes,
+      includeNotes: detailSmart ? false : checklistIncludeNotes,
     });
     const clipboard =
       typeof navigator !== "undefined" ? navigator.clipboard : undefined;
@@ -249,6 +368,20 @@
       return;
     }
 
+    const requestBody: Record<string, unknown> = {
+      name: trimmedName,
+      description: trimmedDesc,
+      list_kind: createKind,
+    };
+    if (createKind === "smart") {
+      const built = buildRulesPayload(createRuleDraft);
+      if (!built.ok) {
+        actionError = built.message;
+        return;
+      }
+      requestBody.rules = built.rules;
+    }
+
     createPending = true;
     actionError = "";
     try {
@@ -258,7 +391,7 @@
           "content-type": "application/json",
           ...profileHeaders,
         },
-        body: JSON.stringify({ name: trimmedName, description: trimmedDesc }),
+        body: JSON.stringify(requestBody),
       });
       const payload = (await response.json().catch(() => ({}))) as Record<
         string,
@@ -274,6 +407,8 @@
       const created = normalizeCustomListDetail(payload);
       createName = "";
       createDescription = "";
+      createKind = "manual";
+      createRuleDraft = makeRuleDraft();
       showCreateForm = false;
       await onListsChanged();
       if (created) {
@@ -295,6 +430,9 @@
     if (!detail) return;
     editName = detail.name;
     editDescription = detail.description;
+    if (isSmartList(detail)) {
+      editRuleDraft = makeRuleDraft(detail.rules);
+    }
     editingList = true;
     confirmingDelete = false;
     actionError = "";
@@ -317,6 +455,18 @@
       actionError = `List description must be ${MAX_CUSTOM_LIST_DESCRIPTION_LENGTH} characters or fewer.`;
       return;
     }
+    const requestBody: Record<string, unknown> = {
+      name: trimmedName,
+      description: trimmedDesc,
+    };
+    if (isSmartList(detail)) {
+      const built = buildRulesPayload(editRuleDraft);
+      if (!built.ok) {
+        actionError = built.message;
+        return;
+      }
+      requestBody.rules = built.rules;
+    }
     editPending = true;
     actionError = "";
     try {
@@ -326,7 +476,7 @@
           "content-type": "application/json",
           ...profileHeaders,
         },
-        body: JSON.stringify({ name: trimmedName, description: trimmedDesc }),
+        body: JSON.stringify(requestBody),
       });
       const payload = (await response.json().catch(() => ({}))) as Record<
         string,
@@ -682,6 +832,48 @@
       class="mb-4 grid gap-3 rounded-container bg-surface-500/10 p-3.5"
       onsubmit={handleCreateList}
     >
+      <div class="flex flex-wrap items-center gap-2">
+        <span class="text-xs font-medium text-surface-800-200">List type</span>
+        <div
+          role="group"
+          aria-label="List type"
+          class="inline-flex rounded-lg bg-surface-200-800/70 p-0.5"
+        >
+          <button
+            type="button"
+            data-custom-list-kind-manual
+            aria-pressed={createKind === "manual"}
+            class={`btn btn-xs min-h-8 rounded-md px-3 ${
+              createKind === "manual"
+                ? "preset-filled-primary-500"
+                : "preset-tonal-surface"
+            }`}
+            onclick={() => {
+              createKind = "manual";
+              actionError = "";
+            }}
+          >
+            Manual list
+          </button>
+          <button
+            type="button"
+            data-custom-list-kind-smart
+            aria-pressed={createKind === "smart"}
+            class={`btn btn-xs min-h-8 rounded-md px-3 ${
+              createKind === "smart"
+                ? "preset-filled-primary-500"
+                : "preset-tonal-surface"
+            }`}
+            onclick={() => {
+              createKind = "smart";
+              actionError = "";
+            }}
+          >
+            Smart list
+          </button>
+        </div>
+      </div>
+
       <div class="grid gap-3 sm:grid-cols-2">
         <div>
           <label
@@ -695,7 +887,9 @@
             data-custom-list-create-name
             type="text"
             maxlength={MAX_CUSTOM_LIST_NAME_LENGTH}
-            placeholder="e.g. 2026 Favorite Sci-Fi"
+            placeholder={createKind === "smart"
+              ? "e.g. Unread Owned Ebooks"
+              : "e.g. 2026 Favorite Sci-Fi"}
             bind:value={createName}
             readonly={createPending}
             aria-busy={createPending}
@@ -721,6 +915,181 @@
           />
         </div>
       </div>
+
+      {#if createKind === "smart"}
+        <div
+          data-custom-list-create-rules
+          class="grid gap-3 rounded-container border border-surface-300-700/60 bg-surface-50-950/60 p-3 sm:grid-cols-2"
+        >
+          <div>
+            <label
+              for="custom-list-create-scope"
+              class="mb-1 block text-xs font-medium text-surface-800-200"
+            >
+              Scope
+            </label>
+            <select
+              id="custom-list-create-scope"
+              data-custom-list-rule-scope
+              bind:value={createRuleDraft.scope}
+              disabled={createPending}
+              class="select min-h-10 w-full rounded-lg px-3 py-1.5 text-sm preset-tonal-surface"
+            >
+              {#each SMART_LIST_SCOPE_OPTIONS as option (option.value)}
+                <option value={option.value}>{option.label}</option>
+              {/each}
+            </select>
+          </div>
+          <div>
+            <label
+              for="custom-list-create-format"
+              class="mb-1 block text-xs font-medium text-surface-800-200"
+            >
+              Format
+            </label>
+            <select
+              id="custom-list-create-format"
+              data-custom-list-rule-format
+              bind:value={createRuleDraft.bookFormat}
+              disabled={createPending}
+              class="select min-h-10 w-full rounded-lg px-3 py-1.5 text-sm preset-tonal-surface"
+            >
+              <option value="">Any format</option>
+              {#each BOOK_FORMAT_OPTIONS as option (option.value)}
+                <option value={option.value}>{option.label}</option>
+              {/each}
+            </select>
+          </div>
+          <div>
+            <label
+              for="custom-list-create-include-tags"
+              class="mb-1 block text-xs font-medium text-surface-800-200"
+            >
+              Include tags
+            </label>
+            <input
+              id="custom-list-create-include-tags"
+              data-custom-list-rule-include-tags
+              type="text"
+              placeholder="e.g. sci-fi, essays"
+              bind:value={createRuleDraft.includeTags}
+              readonly={createPending}
+              class="input min-h-10 w-full rounded-lg px-3 py-1.5 text-sm preset-tonal-surface"
+            />
+          </div>
+          <div>
+            <label
+              for="custom-list-create-exclude-tags"
+              class="mb-1 block text-xs font-medium text-surface-800-200"
+            >
+              Exclude tags
+            </label>
+            <input
+              id="custom-list-create-exclude-tags"
+              data-custom-list-rule-exclude-tags
+              type="text"
+              placeholder="e.g. dnf, textbook"
+              bind:value={createRuleDraft.excludeTags}
+              readonly={createPending}
+              class="input min-h-10 w-full rounded-lg px-3 py-1.5 text-sm preset-tonal-surface"
+            />
+          </div>
+          <div>
+            <label
+              for="custom-list-create-min-rating"
+              class="mb-1 block text-xs font-medium text-surface-800-200"
+            >
+              Minimum rating
+            </label>
+            <select
+              id="custom-list-create-min-rating"
+              data-custom-list-rule-min-rating
+              bind:value={createRuleDraft.minRating}
+              disabled={createPending}
+              class="select min-h-10 w-full rounded-lg px-3 py-1.5 text-sm preset-tonal-surface"
+            >
+              <option value="">Any</option>
+              <option value="3">3.0+</option>
+              <option value="3.5">3.5+</option>
+              <option value="4">4.0+</option>
+              <option value="4.5">4.5+</option>
+              <option value="5">5.0</option>
+            </select>
+          </div>
+          <div>
+            <label
+              for="custom-list-create-sort"
+              class="mb-1 block text-xs font-medium text-surface-800-200"
+            >
+              Sort by
+            </label>
+            <select
+              id="custom-list-create-sort"
+              data-custom-list-rule-sort
+              bind:value={createRuleDraft.sort}
+              disabled={createPending}
+              class="select min-h-10 w-full rounded-lg px-3 py-1.5 text-sm preset-tonal-surface"
+            >
+              {#each SMART_LIST_SORT_OPTIONS as option (option.value)}
+                <option value={option.value}>{option.label}</option>
+              {/each}
+            </select>
+          </div>
+          <div class="grid grid-cols-2 gap-2">
+            <div>
+              <label
+                for="custom-list-create-year-min"
+                class="mb-1 block text-xs font-medium text-surface-800-200"
+              >
+                Year from
+              </label>
+              <input
+                id="custom-list-create-year-min"
+                data-custom-list-rule-year-min
+                type="text"
+                inputmode="numeric"
+                maxlength={4}
+                placeholder="e.g. 2000"
+                bind:value={createRuleDraft.yearMin}
+                readonly={createPending}
+                class="input min-h-10 w-full rounded-lg px-3 py-1.5 text-sm tabular-nums preset-tonal-surface"
+              />
+            </div>
+            <div>
+              <label
+                for="custom-list-create-year-max"
+                class="mb-1 block text-xs font-medium text-surface-800-200"
+              >
+                Year to
+              </label>
+              <input
+                id="custom-list-create-year-max"
+                data-custom-list-rule-year-max
+                type="text"
+                inputmode="numeric"
+                maxlength={4}
+                placeholder="e.g. 2026"
+                bind:value={createRuleDraft.yearMax}
+                readonly={createPending}
+                class="input min-h-10 w-full rounded-lg px-3 py-1.5 text-sm tabular-nums preset-tonal-surface"
+              />
+            </div>
+          </div>
+          <div class="flex items-end pb-1">
+            <label class="inline-flex min-h-10 cursor-pointer items-center gap-2 text-sm text-surface-900-100">
+              <input
+                id="custom-list-create-owned"
+                data-custom-list-rule-owned
+                type="checkbox"
+                class="checkbox size-5"
+                bind:checked={createRuleDraft.ownedOnly}
+                disabled={createPending}
+              />
+              <span>Owned only</span>
+            </label>
+          </div>
+        </div>
+      {/if}
       <div class="flex justify-end gap-2">
         <button
           type="button"
@@ -779,6 +1148,14 @@
           <span class="rounded-full bg-surface-950/15 px-1.5 py-0.5 text-xs tabular-nums">
             {list.item_count}
           </span>
+          {#if isSmartList(list)}
+            <span
+              data-custom-list-smart-badge
+              class="rounded bg-surface-950/15 px-1.5 py-0.5 text-[11px] font-medium"
+            >
+              Smart
+            </span>
+          {/if}
         </button>
       {/each}
     </div>
@@ -798,9 +1175,14 @@
           <form
             novalidate
             data-custom-list-edit-form
-            class="mb-4 grid gap-3 rounded-container bg-surface-500/10 p-3"
+            class="mb-4 grid gap-3 rounded-container border border-surface-300-700/60 bg-surface-50-950/60 p-3.5"
             onsubmit={handleSaveListMetadata}
           >
+            {#if detailSmart}
+              <h4 class="text-sm font-semibold text-surface-950-50">
+                Edit Smart Rules
+              </h4>
+            {/if}
             <div class="grid gap-3 sm:grid-cols-2">
               <div>
                 <label
@@ -837,6 +1219,180 @@
                 />
               </div>
             </div>
+            {#if detailSmart}
+              <div
+                data-custom-list-edit-rules
+                class="grid gap-3 sm:grid-cols-2"
+              >
+                <div>
+                  <label
+                    for="custom-list-edit-scope"
+                    class="mb-1 block text-xs font-medium text-surface-800-200"
+                  >
+                    Scope
+                  </label>
+                  <select
+                    id="custom-list-edit-scope"
+                    data-custom-list-edit-rule-scope
+                    bind:value={editRuleDraft.scope}
+                    disabled={editPending}
+                    class="select min-h-9 w-full rounded-lg px-2.5 py-1 text-sm preset-tonal-surface"
+                  >
+                    {#each SMART_LIST_SCOPE_OPTIONS as option (option.value)}
+                      <option value={option.value}>{option.label}</option>
+                    {/each}
+                  </select>
+                </div>
+                <div>
+                  <label
+                    for="custom-list-edit-format"
+                    class="mb-1 block text-xs font-medium text-surface-800-200"
+                  >
+                    Format
+                  </label>
+                  <select
+                    id="custom-list-edit-format"
+                    data-custom-list-edit-rule-format
+                    bind:value={editRuleDraft.bookFormat}
+                    disabled={editPending}
+                    class="select min-h-9 w-full rounded-lg px-2.5 py-1 text-sm preset-tonal-surface"
+                  >
+                    <option value="">Any format</option>
+                    {#each BOOK_FORMAT_OPTIONS as option (option.value)}
+                      <option value={option.value}>{option.label}</option>
+                    {/each}
+                  </select>
+                </div>
+                <div>
+                  <label
+                    for="custom-list-edit-include-tags"
+                    class="mb-1 block text-xs font-medium text-surface-800-200"
+                  >
+                    Include tags
+                  </label>
+                  <input
+                    id="custom-list-edit-include-tags"
+                    data-custom-list-edit-rule-include-tags
+                    type="text"
+                    placeholder="e.g. sci-fi, essays"
+                    bind:value={editRuleDraft.includeTags}
+                    readonly={editPending}
+                    class="input min-h-9 w-full rounded-lg px-2.5 py-1 text-sm preset-tonal-surface"
+                  />
+                </div>
+                <div>
+                  <label
+                    for="custom-list-edit-exclude-tags"
+                    class="mb-1 block text-xs font-medium text-surface-800-200"
+                  >
+                    Exclude tags
+                  </label>
+                  <input
+                    id="custom-list-edit-exclude-tags"
+                    data-custom-list-edit-rule-exclude-tags
+                    type="text"
+                    placeholder="e.g. dnf, textbook"
+                    bind:value={editRuleDraft.excludeTags}
+                    readonly={editPending}
+                    class="input min-h-9 w-full rounded-lg px-2.5 py-1 text-sm preset-tonal-surface"
+                  />
+                </div>
+                <div>
+                  <label
+                    for="custom-list-edit-min-rating"
+                    class="mb-1 block text-xs font-medium text-surface-800-200"
+                  >
+                    Minimum rating
+                  </label>
+                  <select
+                    id="custom-list-edit-min-rating"
+                    data-custom-list-edit-rule-min-rating
+                    bind:value={editRuleDraft.minRating}
+                    disabled={editPending}
+                    class="select min-h-9 w-full rounded-lg px-2.5 py-1 text-sm preset-tonal-surface"
+                  >
+                    <option value="">Any</option>
+                    <option value="3">3.0+</option>
+                    <option value="3.5">3.5+</option>
+                    <option value="4">4.0+</option>
+                    <option value="4.5">4.5+</option>
+                    <option value="5">5.0</option>
+                  </select>
+                </div>
+                <div>
+                  <label
+                    for="custom-list-edit-sort"
+                    class="mb-1 block text-xs font-medium text-surface-800-200"
+                  >
+                    Sort by
+                  </label>
+                  <select
+                    id="custom-list-edit-sort"
+                    data-custom-list-edit-rule-sort
+                    bind:value={editRuleDraft.sort}
+                    disabled={editPending}
+                    class="select min-h-9 w-full rounded-lg px-2.5 py-1 text-sm preset-tonal-surface"
+                  >
+                    {#each SMART_LIST_SORT_OPTIONS as option (option.value)}
+                      <option value={option.value}>{option.label}</option>
+                    {/each}
+                  </select>
+                </div>
+                <div class="grid grid-cols-2 gap-2">
+                  <div>
+                    <label
+                      for="custom-list-edit-year-min"
+                      class="mb-1 block text-xs font-medium text-surface-800-200"
+                    >
+                      Year from
+                    </label>
+                    <input
+                      id="custom-list-edit-year-min"
+                      data-custom-list-edit-rule-year-min
+                      type="text"
+                      inputmode="numeric"
+                      maxlength={4}
+                      placeholder="e.g. 2000"
+                      bind:value={editRuleDraft.yearMin}
+                      readonly={editPending}
+                      class="input min-h-9 w-full rounded-lg px-2.5 py-1 text-sm tabular-nums preset-tonal-surface"
+                    />
+                  </div>
+                  <div>
+                    <label
+                      for="custom-list-edit-year-max"
+                      class="mb-1 block text-xs font-medium text-surface-800-200"
+                    >
+                      Year to
+                    </label>
+                    <input
+                      id="custom-list-edit-year-max"
+                      data-custom-list-edit-rule-year-max
+                      type="text"
+                      inputmode="numeric"
+                      maxlength={4}
+                      placeholder="e.g. 2026"
+                      bind:value={editRuleDraft.yearMax}
+                      readonly={editPending}
+                      class="input min-h-9 w-full rounded-lg px-2.5 py-1 text-sm tabular-nums preset-tonal-surface"
+                    />
+                  </div>
+                </div>
+                <div class="flex items-end pb-1">
+                  <label class="inline-flex min-h-9 cursor-pointer items-center gap-2 text-sm text-surface-900-100">
+                    <input
+                      id="custom-list-edit-owned"
+                      data-custom-list-edit-rule-owned
+                      type="checkbox"
+                      class="checkbox size-5"
+                      bind:checked={editRuleDraft.ownedOnly}
+                      disabled={editPending}
+                    />
+                    <span>Owned only</span>
+                  </label>
+                </div>
+              </div>
+            {/if}
             <div class="flex justify-end gap-2">
               <button
                 type="button"
@@ -853,16 +1409,26 @@
                 class="btn btn-xs min-h-8 gap-1 preset-filled-primary-500"
               >
                 <Check size={13} aria-hidden="true" />
-                <span>Save list</span>
+                <span>{detailSmart ? "Save rules" : "Save list"}</span>
               </button>
             </div>
           </form>
         {:else}
-          <div class="mb-4 flex flex-wrap items-start justify-between gap-3 border-b border-surface-300-700/50 pb-3">
+          <div class="mb-3 flex flex-wrap items-start justify-between gap-3 border-b border-surface-300-700/50 pb-3">
             <div class="min-w-0 flex-1">
-              <h3 class="text-base font-semibold text-surface-950-50">
-                {detail.name}
-              </h3>
+              <div class="flex flex-wrap items-center gap-2">
+                <h3 class="text-base font-semibold text-surface-950-50">
+                  {detail.name}
+                </h3>
+                {#if detailSmart}
+                  <span
+                    data-custom-list-detail-smart-badge
+                    class="rounded bg-surface-200-800 px-2 py-0.5 text-xs font-medium text-secondary-700-300"
+                  >
+                    Smart
+                  </span>
+                {/if}
+              </div>
               {#if detail.description}
                 <p class="mt-1 text-sm text-surface-700-300">
                   {detail.description}
@@ -945,7 +1511,7 @@
                 onclick={startEditingList}
               >
                 <Pencil size={12} aria-hidden="true" />
-                <span>Edit</span>
+                <span>{detailSmart ? "Edit rules" : "Edit"}</span>
               </button>
               {#if confirmingDelete}
                 <button
@@ -979,7 +1545,26 @@
               {/if}
             </div>
           </div>
-          {#if detail.items.length > 0}
+
+          {#if detailSmart && detailRuleChips.length > 0}
+            <div
+              data-custom-list-rule-summary
+              class="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-lg bg-surface-100-900/60 px-3 py-2"
+            >
+              <div class="flex flex-wrap items-center gap-1.5">
+                {#each detailRuleChips as chip (chip)}
+                  <span class="rounded bg-surface-200-800 px-2 py-0.5 text-xs font-medium text-surface-800-200">
+                    {chip}
+                  </span>
+                {/each}
+              </div>
+              <span class="text-xs text-surface-600-400">
+                Updates automatically
+              </span>
+            </div>
+          {/if}
+
+          {#if !detailSmart && detail.items.length > 0}
             <div class="mb-3 flex flex-wrap items-center gap-3 text-xs text-surface-700-300">
               <label class="inline-flex min-h-10 cursor-pointer items-center gap-2">
                 <input
@@ -996,7 +1581,11 @@
 
         {#if detail.items.length === 0}
           <p class="text-sm text-surface-700-300">
-            This list has no books yet. Use “Add to list” on any Shortlist or Reading History card.
+            {#if detailSmart}
+              No books match these rules yet. Adjust the rules or update books in your library.
+            {:else}
+              This list has no books yet. Use “Add to list” on any Shortlist or Reading History card.
+            {/if}
           </p>
         {:else}
           <ol data-custom-list-items class="grid gap-2.5">
@@ -1011,6 +1600,52 @@
                 data-custom-list-item={item.id}
                 class="rounded-container bg-surface-500/10 p-3"
               >
+                {#if detailSmart}
+                  <div class="flex flex-wrap items-center justify-between gap-3">
+                    <div class="min-w-0 flex-1">
+                      <p class="text-sm font-semibold text-surface-950-50">
+                        {item.title}
+                      </p>
+                      <p class="text-xs text-surface-700-300">
+                        {item.author}
+                        {#if item.rating !== null}
+                          <span> · {item.rating}★</span>
+                        {/if}
+                      </p>
+                      <div class="mt-1.5 flex flex-wrap items-center gap-2">
+                        <span
+                          class={`rounded-full px-2 py-0.5 text-xs font-medium ${
+                            item.book_type === "read"
+                              ? "preset-tonal-success"
+                              : "preset-tonal-secondary"
+                          }`}
+                        >
+                          {statusBadgeLabel(item)}
+                        </span>
+                        {#if item.book_format}
+                          <span class="text-xs text-surface-600-400">
+                            {formatBookFormatLabel(item.book_format)}
+                          </span>
+                        {/if}
+                      </div>
+                    </div>
+                    <div class="shrink-0">
+                      <CopyCitationControl
+                        book={item}
+                        controlId={`custom-list-item-${item.id}`}
+                        compact
+                        onSuccess={(message) => {
+                          actionError = "";
+                          announce(message);
+                        }}
+                        onError={(message) => {
+                          actionError = message;
+                          announce(message);
+                        }}
+                      />
+                    </div>
+                  </div>
+                {:else}
                 <div class="flex flex-wrap items-center justify-between gap-2 border-b border-surface-300-700/40 pb-2">
                   <div
                     data-list-reorder-bar={item.id}
@@ -1235,6 +1870,7 @@
                     </div>
                   </form>
                 {/if}
+                {/if}
               </li>
             {/each}
           </ol>
@@ -1249,10 +1885,10 @@
       source="custom-list"
       heading={detail.name}
       description={detail.description}
-      filterSummary="Personal list · Manual order"
+      filterSummary={checklistFilterSummary}
       items={checklistItems}
-      numbered={true}
-      includeNotes={checklistIncludeNotes}
+      numbered={!detailSmart}
+      includeNotes={detailSmart ? false : checklistIncludeNotes}
     />
   {/if}
 </section>

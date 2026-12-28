@@ -221,6 +221,7 @@ PREDICTION_POLICY_CACHE_MIGRATION_VERSION = 97
 LIBRARR_DELIVERY_MIGRATION_VERSION = 98
 OPENLIBRARY_AVAILABILITY_CACHE_MIGRATION_VERSION = 99
 CONTRIBUTOR_ENTITY_NOTES_MIGRATION_VERSION = 100
+SMART_CUSTOM_LISTS_MIGRATION_VERSION = 101
 CALIBRE_DB_EPUB_SHELF_SOURCES_MIGRATION_MARKER = (
     "-- DYNAMIC_CALIBRE_DB_EPUB_SHELF_SOURCES_V94"
 )
@@ -3637,6 +3638,13 @@ MIGRATIONS = [
         ALTER TABLE entity_notes_v100 RENAME TO entity_notes;
         CREATE INDEX IF NOT EXISTS idx_entity_notes_type_key
             ON entity_notes(entity_type, entity_key);
+        """,
+    ),
+    (
+        SMART_CUSTOM_LISTS_MIGRATION_VERSION,
+        """
+        ALTER TABLE custom_lists ADD COLUMN list_kind TEXT NOT NULL DEFAULT 'manual' CHECK (list_kind IN ('manual', 'smart'));
+        ALTER TABLE custom_lists ADD COLUMN rules_json TEXT;
         """,
     ),
 ]

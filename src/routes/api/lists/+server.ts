@@ -48,13 +48,20 @@ export const POST: RequestHandler = async ({ request }) => {
     );
   }
   const record = body as Record<string, unknown>;
+  const outbound: Record<string, unknown> = {
+    name: record.name,
+    description: record.description ?? "",
+  };
+  if (Object.prototype.hasOwnProperty.call(record, "list_kind")) {
+    outbound.list_kind = record.list_kind;
+  }
+  if (Object.prototype.hasOwnProperty.call(record, "rules")) {
+    outbound.rules = record.rules;
+  }
   try {
     const created = await engine<CustomListDetail>("/api/lists", {
       method: "POST",
-      body: JSON.stringify({
-        name: record.name,
-        description: record.description ?? "",
-      }),
+      body: JSON.stringify(outbound),
     });
     return Response.json(normalizeCustomListDetail(created) ?? created, {
       status: 201,
