@@ -18,6 +18,8 @@ from afterword_engine.custom_lists import (
     MAX_CUSTOM_LIST_DESCRIPTION_LENGTH,
     MAX_CUSTOM_LIST_ITEM_NOTE_LENGTH,
     MAX_CUSTOM_LIST_NAME_LENGTH,
+    create_custom_list_in_connection,
+    validate_smart_list_rules,
 )
 from afterword_engine.database import (
     CUSTOM_LISTS_MIGRATION_VERSION,
@@ -28,6 +30,7 @@ from afterword_engine.database import (
     reset_profile_history,
     transaction,
 )
+from afterword_engine.library_export import build_library_export_payload
 from afterword_engine.main import app
 from afterword_engine.tenancy import profile_scope
 
@@ -1491,3 +1494,30 @@ def test_smart_custom_list_cross_table_evaluation_and_live_updates(database) -> 
 
 
 
+
+
+def test_library_export_includes_evaluated_smart_lists(database) -> None:
+    ids = _seed_books()
+    with transaction() as con:
+        create_custom_list_in_connection(
+            con,
+            "Le Guin picks",
+            list_kind="smart",
+            rules={"sort": "title"},
+        )
+
+    payload = build_library_export_payload()
+
+    exported = payload["lists"][0]
+    assert exported["list_kind"] == "smart"
+    assert exported["rules"]["sort"] == "title"
+    titles = [item["title"] for item in exported["items"]]
+    assert titles == sorted(titles) and len(titles) == len(ids)
+    for book in [*payload["reads"], *payload["shortlist"]]:
+        assert [entry["list"] for entry in book["lists"]] == ["Le Guin picks"], book["title"]
+
+
+def test_smart_list_rejects_minimum_rating_on_shortlist_scope() -> None:
+    with pytest.raises(ValueError, match="Shortlist books have no rating"):
+        validate_smart_list_rules({"scope": "shortlist", "min_rating": 4})
+    assert validate_smart_list_rules({"scope": "all", "min_rating": 4})["min_rating"] == 4

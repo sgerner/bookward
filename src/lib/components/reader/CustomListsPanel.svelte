@@ -156,6 +156,13 @@
       ? Number.parseFloat(draft.minRating)
       : null;
 
+    if (draft.scope === "shortlist" && parsedRating !== null) {
+      return {
+        ok: false,
+        message: "Shortlist books have no rating. Choose another scope or set minimum rating to Any.",
+      };
+    }
+
     return {
       ok: true,
       rules: {

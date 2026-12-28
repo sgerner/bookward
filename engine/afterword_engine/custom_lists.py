@@ -58,6 +58,9 @@ LIST_NAME_DUPLICATE_ERROR = "A list with that name already exists."
 LIST_KIND_ERROR = "list_kind must be 'manual' or 'smart'."
 SMART_LIST_RULES_OBJECT_ERROR = "Smart list rules must be a JSON object."
 SMART_LIST_MANUAL_RULES_ERROR = "Manual lists cannot have smart rules."
+SMART_LIST_SHORTLIST_RATING_ERROR = (
+    "Shortlist books have no rating. Choose another scope or set minimum rating to Any."
+)
 SMART_LIST_MUTATION_ERROR = (
     "Smart lists update automatically and cannot be edited manually."
 )
@@ -239,6 +242,8 @@ def validate_smart_list_rules(raw: Any) -> dict[str, Any]:
         if not math.isfinite(numeric_rating) or numeric_rating < 0.5 or numeric_rating > 5.0:
             raise ValueError("min_rating must be between 0.5 and 5.0.")
         min_rating = round(numeric_rating, 2)
+    if scope == "shortlist" and min_rating is not None:
+        raise ValueError(SMART_LIST_SHORTLIST_RATING_ERROR)
 
     year_min = _validate_smart_rule_year(raw.get("year_min"), "year_min")
     year_max = _validate_smart_rule_year(raw.get("year_max"), "year_max")

@@ -832,6 +832,21 @@ describe("Curated personal lists picker and reorderable panel in Chromium", () =
     await waitForExpr(
       `Boolean(document.querySelector('[data-custom-list-edit-rules]'))`,
     );
+    // Shortlist books have no rating, so the form refuses that combination
+    await session.evaluate(`(() => {
+      const sel = document.querySelector('[data-custom-list-edit-rule-min-rating]');
+      sel.value = '4';
+      sel.dispatchEvent(new Event('change', { bubbles: true }));
+      document.querySelector('[data-custom-list-edit-save]').click();
+    })()`);
+    await waitForExpr(
+      `(document.querySelector('[data-custom-lists-panel] [role="alert"]')?.textContent ?? '').includes('Shortlist books have no rating')`,
+    );
+    await session.evaluate(`(() => {
+      const rating = document.querySelector('[data-custom-list-edit-rule-min-rating]');
+      rating.value = '';
+      rating.dispatchEvent(new Event('change', { bubbles: true }));
+    })()`);
     await session.evaluate(`(() => {
       const sel = document.querySelector('[data-custom-list-edit-rule-scope]');
       sel.value = 'all';
