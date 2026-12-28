@@ -20355,14 +20355,14 @@
   >
     {#each navItems as item}{const Icon = $derived(item.icon)}<button
         type="button"
-        class={`relative flex min-h-16 flex-1 flex-col items-center justify-center gap-1 px-1 py-1.5 text-xs disabled:pointer-events-none disabled:opacity-45 sm:px-1.5 ${activeView === item.id ? "font-semibold text-secondary-700-300" : "text-surface-800-200"}`}
+        class={`relative flex min-h-16 flex-1 flex-col items-center justify-center gap-1 px-0.5 py-1.5 text-xs disabled:pointer-events-none disabled:opacity-45 sm:px-1.5 ${activeView === item.id ? "font-semibold text-secondary-700-300" : "text-surface-800-200"}`}
         aria-current={activeView === item.id ? "page" : undefined}
         disabled={restoreFenced && item.id !== "settings"}
         onclick={() => go(item.id)}
         ><Icon
           size={19}
           strokeWidth={activeView === item.id ? 2.2 : 1.8}
-        /><span class="flex items-center gap-0.5">{item.shortLabel}{#if item.id === "saved"}<span class="badge badge-sm px-1 preset-tonal-secondary">{shortlistTotalCount}</span>{/if}</span>{#if activeView === item.id}<span
+        /><span class="flex max-w-full flex-wrap items-center justify-center gap-x-0.5">{item.shortLabel}{#if item.id === "saved"}<span class="badge badge-sm px-1 preset-tonal-secondary">{shortlistTotalCount}</span>{/if}</span>{#if activeView === item.id}<span
             in:scale={{ duration: motionDuration(150) }}
             out:fade={{ duration: motionDuration(90) }}
             class="absolute bottom-1 size-1 rounded-full preset-filled-secondary-500"
