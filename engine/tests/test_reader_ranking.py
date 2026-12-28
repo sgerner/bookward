@@ -342,15 +342,22 @@ def test_similarity_benchmark_uses_only_favorites_and_no_unobserved_negatives(mo
             entries.append((None, key, 4 if i >= 4 else 1))
         samples.append((entries[:5], entries[5:]))
 
-    def inspect(seeds, candidates, reference):
+    library = object()
+    monkeypatch.setattr(study, "load_open_catalog", lambda: library)
+
+    def inspect(seeds, candidates, reference, *, catalog):
+        assert catalog is library
         assert len(seeds) == 1 and seeds[0]["rating"] == 4
         assert len(candidates) == 120 and all("rating" not in c for c in candidates)
-        return np.arange(len(candidates), dtype=float)
+        return np.array([1.0, 2.0] + [0.0] * 118)
 
     monkeypatch.setattr(study, "local_similarities", inspect)
     result = study.mixed_ranking(samples, catalog, study.LocalHashingEmbedder(), True, 0, 1)
     assert result["readers"] == 8
     assert result["metrics"]["hits_1_2"]["combined"] == 0
+    assert result["metrics"]["list_size"]["combined"] == 2
+    assert result["metrics"]["list_size"]["unadjusted"] == 2
+    assert result["metrics"]["list_size"]["cosine"] == 8
     assert result["metrics"]["auc_4plus_rated_only"]["readers"] == 0
     discovery = study.mixed_ranking(samples, catalog, study.LocalHashingEmbedder(), True, 0)
     assert discovery["seeds"] is None and discovery["readers"] == 8
