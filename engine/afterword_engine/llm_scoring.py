@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
+import hmac
 import json
 import logging
 import re
@@ -55,6 +56,8 @@ LAST_ATTEMPT_AT_SETTING_KEY = "llm_scoring_last_attempt_at"
 LAST_SUCCESS_AT_SETTING_KEY = "llm_scoring_last_success_at"
 RETRY_COUNT_SETTING_KEY = "llm_scoring_retry_count"
 NEXT_RETRY_AT_SETTING_KEY = "llm_scoring_next_retry_at"
+FAILURE_CONFIG_HASH_SETTING_KEY = "llm_scoring_failure_config_hash"
+_CONFIG_FINGERPRINT_DOMAIN = "llm_scoring_config_v1"
 MAX_AUTO_RETRIES = 3
 RETRY_BACKOFF_SECONDS: tuple[int, ...] = (
     15 * 60,
@@ -586,18 +589,37 @@ def safe_llm_scoring_settings(
     }
 
 
+def _config_fingerprint() -> str:
+    """Return a deterministic HMAC-SHA256 digest of the active key and model."""
+    api_key = settings.anthropic_api_key.strip()
+    model = str(settings.llm_scoring_model or "").strip()
+    payload = f"{_CONFIG_FINGERPRINT_DOMAIN}\0{model}".encode("utf-8")
+    return hmac.digest(api_key.encode("utf-8"), payload, "sha256").hex()
+
+
 def _held_after_failure() -> bool:
     """Keep ordinary triggers from making a possibly billed attempt too soon.
 
-    A scheduled retry waits for its time. Once the retries are used up, attempts
-    are spaced by the longest backoff. An unreadable timestamp does not hold.
+    A scheduled retry waits for its time. Once the retries are used up, or after
+    a permanent client failure under the same API key and model, attempts are
+    spaced by the longest backoff. An unreadable timestamp does not hold.
     """
     stored = _load_llm_scoring_settings()
     until = _parse_iso_datetime(stored.get(NEXT_RETRY_AT_SETTING_KEY))
-    if until is None and _parse_retry_count(stored.get(RETRY_COUNT_SETTING_KEY)) >= MAX_AUTO_RETRIES:
-        last = _parse_iso_datetime(stored.get(LAST_ATTEMPT_AT_SETTING_KEY))
-        if last is not None:
-            until = last + timedelta(seconds=RETRY_BACKOFF_SECONDS[-1])
+    if until is None:
+        if _parse_retry_count(stored.get(RETRY_COUNT_SETTING_KEY)) >= MAX_AUTO_RETRIES:
+            last = _parse_iso_datetime(stored.get(LAST_ATTEMPT_AT_SETTING_KEY))
+            if last is not None:
+                until = last + timedelta(seconds=RETRY_BACKOFF_SECONDS[-1])
+        elif stored.get(LAST_STATUS_SETTING_KEY) == "failed":
+            stored_config_hash = stored.get(FAILURE_CONFIG_HASH_SETTING_KEY, "").strip()
+            if stored_config_hash and not hmac.compare_digest(
+                stored_config_hash, _config_fingerprint()
+            ):
+                return False
+            last = _parse_iso_datetime(stored.get(LAST_ATTEMPT_AT_SETTING_KEY))
+            if last is not None:
+                until = last + timedelta(seconds=RETRY_BACKOFF_SECONDS[-1])
     return until is not None and _utc_now() < until
 
 
@@ -768,6 +790,7 @@ def _record_llm_scoring_success() -> None:
         LAST_SUCCESS_AT_SETTING_KEY: now_iso,
         RETRY_COUNT_SETTING_KEY: "0",
         NEXT_RETRY_AT_SETTING_KEY: "",
+        FAILURE_CONFIG_HASH_SETTING_KEY: "",
     }
     with fenced_write_transaction() as con:
         upsert_settings(updates, connection=con)
@@ -798,6 +821,7 @@ def _record_llm_scoring_failure(error_message: str, *, transient: bool) -> None:
                 LAST_ATTEMPT_AT_SETTING_KEY: now_iso,
                 RETRY_COUNT_SETTING_KEY: str(current_retries + 1),
                 NEXT_RETRY_AT_SETTING_KEY: next_retry_iso,
+                FAILURE_CONFIG_HASH_SETTING_KEY: "",
             }
         else:
             updates = {
@@ -806,6 +830,7 @@ def _record_llm_scoring_failure(error_message: str, *, transient: bool) -> None:
                 LAST_ATTEMPT_AT_SETTING_KEY: now_iso,
                 RETRY_COUNT_SETTING_KEY: str(current_retries) if transient else "0",
                 NEXT_RETRY_AT_SETTING_KEY: "",
+                FAILURE_CONFIG_HASH_SETTING_KEY: "" if transient else _config_fingerprint(),
             }
         upsert_settings(updates, connection=con)
 
