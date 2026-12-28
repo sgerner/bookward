@@ -67,7 +67,7 @@ def _insert_read(
 
 
 def test_companion_links_schema_migration_and_orphan_trigger(database) -> None:
-    assert BOOK_COMPANION_LINKS_MIGRATION_VERSION == 101
+    assert BOOK_COMPANION_LINKS_MIGRATION_VERSION == 102
     assert ("book_companion_links", "candidate_id") in CANDIDATE_USER_LINK_RETENTION_REFS
 
     cand_id = _insert_candidate()

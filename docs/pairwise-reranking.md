@@ -77,18 +77,26 @@ Persisted decisions also have to match the current compared IDs and positions,
 and application rechecks the full ordered head. A changed prompt, relevant
 history, ordered slate, or restore epoch cannot reuse a result.
 
-Persistent writes happen only in the background refresh worker. A recommendation
-request can make a bounded read-only lookup; a missing, busy, corrupt, or
-pre-migration cache table acts like a miss. Explicit profile deletion, reading
-history reset, and LLM settings reset purge that profile's rows. Other slate
-changes leave old digest-keyed rows unreachable; subsequent cache writes remove
-expired rows and enforce the entry cap. Relevant LLM settings changes and
-history-reset epoch changes purge the cache in the same database transaction,
-including when an older binary
-performs a reset or deletes a legacy profile. A generation check prevents a
-background result started under previous settings from repopulating it. Status
-updates alone do not invalidate the cache. Exact decision evidence can replay
-recorded adjacent swaps without a provider call.
+Only the background worker writes new outcomes. Requests make a bounded
+read-only lookup. An unavailable outcome is a cache miss. If Bookward cannot
+verify that the inputs are current, it keeps the base order. Profile deletion,
+history reset and relevant LLM settings changes clear stored outcomes in the
+same transaction. Other changes to the slate make old entries unreachable.
+Subsequent writes prune expired entries and enforce the size limit.
+
+## Changes between pages or during a request
+
+Both rerankers check the profile's input generation before sending a prompt
+and after receiving the reply. Excluding, editing a rating, deleting a read,
+undoing feedback or reversing a preference advances that generation and
+clears stored outcomes. A prompt already sent to a provider cannot be
+recalled. Bookward discards a reply if the inputs changed during the call.
+
+Later pages can reuse the first page's order when you add a read or follow a
+save with a library import. If earlier evidence is withdrawn, a continuation
+falls back to the base order. This also applies to older runs without a
+recorded generation. Start again at page one for a new ranking. Historical
+decision replay still uses the original evidence without a provider call.
 
 ## Offline evaluation interface
 
