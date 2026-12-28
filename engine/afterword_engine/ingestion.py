@@ -180,6 +180,7 @@ from .identity import (
     book_row_author_identity_keys,
     book_row_identity_match_keys,
     candidate_quality_identity_projection,
+    folded_author_cache_key,
     folded_author_matches,
     folded_catalog_title_identity_key,
     folded_title_matches,
@@ -5539,52 +5540,75 @@ def read_work_identities_refresh_remaining() -> int:
     return total_targets
 
 
-def _persist_read_work_identity_updates(
-    updates: list[tuple[str, str, int]],
-    classification_updates: list[tuple[int, str | None, str | None]] | None = None,
-) -> None:
-    matched_updates = [
-        (work_id, attempted_at, read_id)
-        for work_id, attempted_at, read_id in updates
-        if work_id
-    ]
-    unmatched_updates = [
-        (attempted_at, read_id)
-        for work_id, attempted_at, read_id in updates
-        if not work_id
-    ]
+def _read_author_keys(read):
+    return folded_author_cache_key(read.get("author"), read.get("additional_authors"))
+
+
+def _read_lookup_current(con, expected) -> bool:
+    """Recheck the inputs used to verify a catalog response under the write lock."""
+    row = con.execute(
+        "SELECT title,author,additional_authors,isbn,openlibrary_work_id FROM reads WHERE id=?",
+        (expected["id"],),
+    ).fetchone()
+    if row is None:
+        return False
+    current = dict(row)
+    return (
+        read_metadata_identity_hash(current) == read_metadata_identity_hash(expected)
+        and _read_author_keys(current) == _read_author_keys(expected)
+    )
+
+
+class _ReadWorkLookup(NamedTuple):
+    read: dict
+    work_id: str
+    attempted_at: str
+    ddc: str | None
+    lcc: str | None
+    authors: tuple[str, ...] = ()
+
+
+def _persist_read_work_identity_updates(updates: list[_ReadWorkLookup]) -> tuple[int, bool]:
+    matched = 0
+    stale = False
     with transaction() as con:
-        if matched_updates:
-            con.executemany(
+        for read, work_id, attempted_at, edition_ddc, edition_lcc, authors in updates:
+            if not _read_lookup_current(con, read):
+                stale = True
+                continue
+            read_id = read["id"]
+            if not work_id:
+                con.execute(
+                    "UPDATE reads SET openlibrary_lookup_attempted_at=? WHERE id=?",
+                    (attempted_at, read_id),
+                )
+                continue
+            con.execute(
                 "UPDATE reads SET openlibrary_work_id=?,"
                 "openlibrary_lookup_attempted_at=? WHERE id=?",
-                matched_updates,
+                (work_id, attempted_at, read_id),
             )
-        if unmatched_updates:
-            con.executemany(
-                "UPDATE reads SET openlibrary_lookup_attempted_at=? WHERE id=?",
-                unmatched_updates,
-            )
-        for read_id, edition_ddc, edition_lcc in classification_updates or ():
+            matched += 1
             clean_ddc = normalize_ddc(edition_ddc)
             clean_lcc = normalize_lcc(edition_lcc)
-            if clean_ddc is None and clean_lcc is None:
+            if not authors and clean_ddc is None and clean_lcc is None:
                 continue
-            read_row = con.execute("SELECT * FROM reads WHERE id=?", (read_id,)).fetchone()
-            if read_row is None:
-                continue
-            identity_hash = read_metadata_identity_hash(dict(read_row))
-            work_id_val = str(read_row["openlibrary_work_id"] or "")
+            identity_hash = read_metadata_identity_hash({**read, "openlibrary_work_id": work_id})
+            # A work lookup is not a full metadata refresh. Remember the
+            # public author matches, leaving the first metadata fetch due.
+            provenance = {"work_lookup_authors": authors} if authors else {}
             con.execute(
                 """INSERT INTO read_metadata(
-                    read_id,verified_work_id,identity_provider,identity_provider_id,identity_hash,ddc,lcc
+                    read_id,verified_work_id,identity_provider,identity_provider_id,identity_hash,
+                    ddc,lcc,metadata_provenance
                 )
-                VALUES(?,?,?,?,?,?,?)
+                VALUES(?,?,'openlibrary',?,?,?,?,?)
                 ON CONFLICT(read_id) DO UPDATE SET
                     ddc=COALESCE(read_metadata.ddc, excluded.ddc),
                     lcc=COALESCE(read_metadata.lcc, excluded.lcc)""",
-                (read_id, work_id_val, "openlibrary" if work_id_val else "", work_id_val, identity_hash, clean_ddc, clean_lcc),
+                (read_id, work_id, work_id, identity_hash, clean_ddc, clean_lcc, json.dumps(provenance)),
             )
+    return matched, stale
 
 
 async def refresh_read_work_identities(
@@ -5605,14 +5629,13 @@ async def refresh_read_work_identities(
         return {"checked": 0, "matched": 0, "lookup_failures": 0, "remaining": 0}
 
     updates = []
-    classification_updates: list[tuple[int, str | None, str | None]] = []
-    matched = 0
     lookup_failures = 0
     author_cache: dict[str, str] = {}
     async with metadata_client() as client:
         for _priority, read in batch:
             isbn13, _isbn10 = isbn_parts(read.get("isbn"))
             work_id = ""
+            resolved_authors: list[str] = []
             edition_ddc: str | None = None
             edition_lcc: str | None = None
             try:
@@ -5702,26 +5725,28 @@ async def refresh_read_work_identities(
                 # serving. Its attempt timestamp also prevents a tight retry.
                 lookup_failures += 1
             updates.append(
-                (
+                _ReadWorkLookup(
+                    read,
                     work_id,
                     datetime.now(UTC).isoformat(timespec="microseconds"),
-                    int(read["id"]),
+                    edition_ddc,
+                    edition_lcc,
+                    tuple(
+                        name[:200] for name in resolved_authors
+                        if folded_author_matches((read.get("author"), read.get("additional_authors")), name)
+                    )[:16] if work_id and read.get("additional_authors") else (),
                 )
             )
-            if work_id and (edition_ddc is not None or edition_lcc is not None):
-                classification_updates.append(
-                    (int(read["id"]), edition_ddc, edition_lcc)
-                )
-            matched += bool(work_id)
 
-    await asyncio.to_thread(
-        _persist_read_work_identity_updates, updates, classification_updates
-    )
+    matched, stale = await asyncio.to_thread(_persist_read_work_identity_updates, updates)
+    remaining = max(0, total_targets - len(batch))
+    if stale:
+        remaining = await asyncio.to_thread(read_work_identities_refresh_remaining)
     return {
         "checked": len(batch),
-        "matched": int(matched),
+        "matched": matched,
         "lookup_failures": lookup_failures,
-        "remaining": max(0, total_targets - len(batch)),
+        "remaining": remaining,
     }
 
 
@@ -6339,6 +6364,110 @@ def delete_matching_goodreads_shelf_items_in_connection(
         f"WHERE source IN ({source_marks}) AND title=? AND author=?",
         [(*source_scope, title, author) for title, author in pairs],
     )
+
+
+class _ReadAuthorSupport(NamedTuple):
+    work: bool
+    metadata: bool
+    codes_only: bool = False
+
+
+def read_catalog_author_support(con, source, destination) -> _ReadAuthorSupport:
+    """If an author key disappeared, check all catalog contributors again.
+
+    Coauthor additions normally leave the stored identity alone. But a changed
+    contributor list can also change how an inverted name is parsed.
+    """
+    if (
+        source.get("author") == destination.get("author")
+        and source.get("additional_authors") == destination.get("additional_authors")
+    ) or set(_read_author_keys(source)).issubset(_read_author_keys(destination)):
+        return _ReadAuthorSupport(True, True)
+    authors = (destination.get("author"), destination.get("additional_authors"))
+    work_id = book_openlibrary_work_id({"openlibrary_work_id": source.get("openlibrary_work_id")})
+    # Imported work IDs and old edition-only matches have no catalog author
+    # payload. Preserve these independent claims when the primary author still
+    # matches, including initials on another edition of the same book.
+    same_primary = folded_author_matches(source.get("author"), authors)
+    legacy_work = bool(work_id and same_primary)
+    metadata = con.execute(
+        "SELECT identity_provider,identity_provider_id,identity_evidence,metadata_provenance,"
+        "verified_work_id,ddc,lcc "
+        "FROM read_metadata WHERE read_id=?", (source["id"],),
+    ).fetchone()
+    if metadata is None:
+        return _ReadAuthorSupport(legacy_work, legacy_work)
+    try:
+        provenance = json.loads(metadata["metadata_provenance"])
+    except (TypeError, ValueError):
+        return _ReadAuthorSupport(legacy_work, False)
+    if not isinstance(provenance, dict):
+        return _ReadAuthorSupport(legacy_work, False)
+    work_supported = (
+        bool(work_id and folded_author_matches(authors, provenance["work_lookup_authors"]))
+        if "work_lookup_authors" in provenance else legacy_work
+    )
+    payloads = provenance.get("source_payloads", [])
+    if not isinstance(payloads, list):
+        return _ReadAuthorSupport(work_supported, False)
+    if not payloads and metadata["identity_evidence"] == "{}":
+        # A merge of equivalent ISBN-10/13 editions can retain just the
+        # library codes. An unsuccessful lookup adds a retry timestamp,
+        # but is not evidence about the edition or its contributors.
+        codes_only = (
+            same_primary and not work_id and not metadata["verified_work_id"]
+            and not metadata["identity_provider"] and not metadata["identity_provider_id"]
+            and bool(metadata["ddc"] or metadata["lcc"])
+        )
+        return _ReadAuthorSupport(work_supported, work_supported, codes_only)
+    needed = {(metadata["identity_provider"], metadata["identity_provider_id"])}
+    for field in ("description", "genres", "cover_url", "release_date"):
+        for item in _read_field_sources(provenance, field):
+            needed.add((str(item.get("provider") or ""), str(item.get("provider_id") or "")))
+    needed.update(tuple(row) for row in con.execute(
+        "SELECT provider,provider_id FROM metadata_field_provenance "
+        "WHERE entity_type='read' AND entity_id=? AND provider!='user'", (source["id"],),
+    ))
+    for item in payloads:
+        if not isinstance(item, dict) or not isinstance(item.get("payload"), dict):
+            continue
+        pair = (str(item.get("provider") or ""), str(item.get("provider_id") or ""))
+        matches = folded_author_matches(authors, item["payload"].get("authors"))
+        # A title variant can have a valid work ID but fields from a
+        # separate ISBN query. Test each claim against its own evidence.
+        if work_id and pair == ("openlibrary", work_id):
+            work_supported = matches
+        if matches:
+            needed.discard(pair)
+    return _ReadAuthorSupport(work_supported, not needed and (not work_id or work_supported))
+
+
+def clear_read_catalog_metadata(con, read_id: int, *, keep_work: str = "", keep_codes: bool = False) -> None:
+    edition = None
+    if keep_work or keep_codes:
+        edition = con.execute(
+            "SELECT identity_hash,ddc,lcc,json_extract(metadata_provenance,'$.work_lookup_authors') "
+            "FROM read_metadata WHERE read_id=?", (read_id,),
+        ).fetchone()
+    con.execute(
+        "DELETE FROM metadata_field_provenance WHERE entity_type='read' AND entity_id=? AND provider!='user'",
+        (read_id,),
+    )
+    con.execute("DELETE FROM read_metadata WHERE read_id=?", (read_id,))
+    if edition and keep_codes and not keep_work:
+        con.execute(
+            "INSERT INTO read_metadata(read_id,verified_work_id,identity_hash,ddc,lcc) VALUES(?,'',?,?,?)",
+            (read_id, *edition[:3]),
+        )
+    elif edition and (edition[1] or edition[2] or edition[3]):
+        # The edition match is still current. Drop the ISBN-sourced fields
+        # and their retry timestamp, retaining the edition's author evidence.
+        con.execute(
+            "INSERT INTO read_metadata(read_id,verified_work_id,identity_provider,identity_provider_id,"
+            "identity_hash,ddc,lcc,metadata_provenance) VALUES(?,?,'openlibrary',?,?,?,?,"
+            "CASE WHEN json_valid(?) THEN json_object('work_lookup_authors',json(?)) ELSE '{}' END)",
+            (read_id, keep_work, keep_work, *edition, edition[3]),
+        )
 
 
 class ExistingReadReconciler:
@@ -6962,6 +7091,16 @@ class ExistingReadReconciler:
                     target_work_id = openlibrary_work_id
             else:
                 target_work_id = "" if isbn_changed else existing_work_id
+            author_support = read_catalog_author_support(
+                self.con, matched, {"author": matched["author"], "additional_authors": target_additional},
+            )
+            if not author_support.metadata:
+                clear_read_catalog_metadata(
+                    self.con, read_id, keep_work=existing_work_id if author_support.work else "",
+                    keep_codes=author_support.codes_only and not isbn_changed,
+                )
+            if not author_support.work and target_work_id != openlibrary_work_id:
+                target_work_id = ""
             work_id_changed = target_work_id != existing_work_id
             if work_id_changed and existing_work_id:
                 for touched_item in self._touched_items:
@@ -6969,7 +7108,7 @@ class ExistingReadReconciler:
                         touched_item["openlibrary_work_id"] = target_work_id
             target_lookup_at = (
                 None
-                if (isbn_changed or work_id_changed)
+                if (isbn_changed or work_id_changed or not author_support.work)
                 else matched.get("openlibrary_lookup_attempted_at")
             )
             incoming["openlibrary_work_id"] = target_work_id
@@ -7139,7 +7278,7 @@ class ExistingReadReconciler:
                     "openlibrary_lookup_attempted_at=COALESCE(?,CURRENT_TIMESTAMP) WHERE id=?",
                     (target_work_id, target_lookup_at, read_id),
                 )
-            if isbn_changed or work_id_changed or target_isbn != old_isbn:
+            if isbn_changed or work_id_changed or target_isbn != old_isbn or not author_support.metadata:
                 self._metadata_by_read_id.pop(read_id, None)
             updated = {
                 key: value
@@ -7958,6 +8097,8 @@ def _read_metadata_provenance_for_storage(existing, attempt, fields_added, verif
         and isinstance(previous_evidence, dict)
         and previous_evidence
     )
+    if "work_lookup_authors" in previous:
+        attempt = {**attempt, "work_lookup_authors": previous["work_lookup_authors"]}
     if not verified:
         if has_previous_identity:
             previous["last_attempt"] = attempt
@@ -8024,9 +8165,7 @@ def _load_due_read_metadata_batch(limit: int) -> tuple[list[dict], str]:
 
 
 def _persist_read_metadata_attempt(
-    read_id: int,
-    identity_hash: str,
-    work_id: str,
+    read: dict,
     metadata: dict,
     identity_evidence: dict,
     verified_work_id: str,
@@ -8046,21 +8185,13 @@ def _persist_read_metadata_attempt(
     lcc: str | None = None,
 ) -> int:
     with transaction() as con:
-        current = con.execute("SELECT * FROM reads WHERE id=?", (read_id,)).fetchone()
-        if current is None or read_metadata_identity_hash(dict(current)) != identity_hash:
-            # A title, author, or ISBN edit landed while fetching.
+        if not _read_lookup_current(con, read):
             return 0
-        if book_openlibrary_work_id(dict(current)) != work_id:
-            # Do not attach work-specific metadata after identity
-            # verification changed in another job.
-            return 0
+        read_id = int(read["id"])
+        identity_hash = read_metadata_identity_hash(read)
         existing = con.execute("SELECT * FROM read_metadata WHERE read_id=?", (read_id,)).fetchone()
         if existing and existing["identity_hash"] != identity_hash:
-            con.execute(
-                "DELETE FROM metadata_field_provenance WHERE entity_type='read' AND entity_id=? AND provider!='user'",
-                (read_id,),
-            )
-            con.execute("DELETE FROM read_metadata WHERE read_id=?", (read_id,))
+            clear_read_catalog_metadata(con, read_id)
             existing = None
 
         previous_genres = normalize_subjects(existing["genres"] if existing else [], limit=METADATA_GENRE_LIMIT)
@@ -8203,29 +8334,14 @@ def _persist_read_metadata_attempt(
         return int(any(fields_added.values()))
 
 
-def _clear_contradicted_read_work_id(
-    read_id: int,
-    expected_identity_hash: str,
-    expected_work_id: str,
-) -> bool:
+def _clear_contradicted_read_work_id(read: dict) -> bool:
     with transaction() as con:
-        current = con.execute(
-            "SELECT id, title, author, additional_authors, isbn, openlibrary_work_id "
-            "FROM reads WHERE id=?",
-            (read_id,),
-        ).fetchone()
-        if not current:
-            return False
-        current_dict = dict(current)
-        if (
-            read_metadata_identity_hash(current_dict) != expected_identity_hash
-            or book_openlibrary_work_id(current_dict) != expected_work_id
-        ):
+        if not _read_lookup_current(con, read):
             return False
         # Stamp the lookup so the identity job does not reassign the same ID at once.
         con.execute(
             "UPDATE reads SET openlibrary_work_id='',openlibrary_lookup_attempted_at=? WHERE id=?",
-            (datetime.now(UTC).isoformat(), read_id),
+            (datetime.now(UTC).isoformat(), read["id"]),
         )
         return True
 
@@ -8326,12 +8442,7 @@ async def refresh_read_metadata(
                         and not title_matches
                     )
                     if work_contradicted:
-                        cleared = await asyncio.to_thread(
-                            _clear_contradicted_read_work_id,
-                            int(read["id"]),
-                            read_metadata_identity_hash(read),
-                            work_id,
-                        )
+                        cleared = await asyncio.to_thread(_clear_contradicted_read_work_id, read)
                         if cleared:
                             read = {**read, "openlibrary_work_id": ""}
                             work_id = ""
@@ -8402,7 +8513,6 @@ async def refresh_read_metadata(
                 )
                 metadata, identity_evidence, verified_work_id = {}, {}, ""
 
-            identity_hash = read_metadata_identity_hash(read)
             identity_provider = str(identity_evidence.get("provider") or "")
             identity_provider_id = str(identity_evidence.get("provider_id") or "")
             if identity_evidence or attempt_error_type:
@@ -8447,9 +8557,7 @@ async def refresh_read_metadata(
 
             updated += await asyncio.to_thread(
                 _persist_read_metadata_attempt,
-                int(read["id"]),
-                identity_hash,
-                work_id,
+                read,
                 metadata,
                 identity_evidence,
                 verified_work_id,

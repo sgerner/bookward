@@ -30,6 +30,7 @@ from afterword_engine.database import (
     transaction,
 )
 from afterword_engine.ingestion import (
+    _ReadWorkLookup,
     _persist_read_work_identity_updates,
     import_csv,
 )
@@ -224,6 +225,7 @@ def test_openlibrary_search_edition_and_work_metadata_extract_ddc_and_lcc(
             "INSERT INTO reads(title, author, rating, isbn, source) "
             "VALUES ('The Dispossessed', 'Ursula K. Le Guin', 5, '9780061054884', 'manual')"
         ).lastrowid
+        read = dict(con.execute("SELECT * FROM reads WHERE id=?", (read_id,)).fetchone())
 
     edition_payload = {
         "works": [{"key": "/works/OL59852W"}],
@@ -236,8 +238,7 @@ def test_openlibrary_search_edition_and_work_metadata_extract_ddc_and_lcc(
     assert edition_lcc == "PZ4.L518 Di"
 
     _persist_read_work_identity_updates(
-        [("OL59852W", "2026-01-01T00:00:00Z", int(read_id))],
-        [(int(read_id), edition_ddc, edition_lcc)],
+        [_ReadWorkLookup(read, "OL59852W", "2026-01-01T00:00:00Z", edition_ddc, edition_lcc)]
     )
     meta_rows = rows(
         "SELECT ddc, lcc FROM read_metadata WHERE read_id=?", (read_id,)

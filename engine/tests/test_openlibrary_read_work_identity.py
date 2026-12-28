@@ -347,6 +347,10 @@ def test_refresh_read_work_identities_resolves_coauthor_collisions_without_suffi
     assert row("SELECT openlibrary_work_id FROM reads WHERE id=?", (read_additional,)) == {
         "openlibrary_work_id": "/works/OL222W"
     }
+    assert row(
+        "SELECT json_extract(metadata_provenance,'$.work_lookup_authors') AS authors,metadata_checked_at "
+        "FROM read_metadata WHERE read_id=?", (read_additional,),
+    ) == {"authors": '["Neil Gaiman","Terry Pratchett"]', "metadata_checked_at": None}
     assert row("SELECT openlibrary_work_id FROM reads WHERE id=?", (read_suffix,)) == {
         "openlibrary_work_id": ""
     }
@@ -918,7 +922,5 @@ def test_rejected_work_id_is_not_reassigned_immediately(database):
             "UPDATE reads SET openlibrary_work_id='/works/OL77W' WHERE id=?", (read_id,)
         )
     read = row("SELECT * FROM reads WHERE id=?", (read_id,))
-    assert ingestion._clear_contradicted_read_work_id(
-        read_id, read_metadata_identity_hash(read), "/works/OL77W"
-    )
+    assert ingestion._clear_contradicted_read_work_id(dict(read))
     assert ingestion.read_work_identities_refresh_remaining() == 0
