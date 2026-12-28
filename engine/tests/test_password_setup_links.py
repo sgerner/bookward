@@ -6,7 +6,7 @@ from datetime import timedelta
 import pytest
 from fastapi.testclient import TestClient
 
-from afterword_engine import database, profiles
+from afterword_engine import backups, database, profiles
 from afterword_engine.config import settings
 from afterword_engine.main import app
 
@@ -404,3 +404,127 @@ def test_setup_link_issuance_rejects_stale_password_state(tmp_path, monkeypatch)
             (account_id,),
         ).fetchall()
     assert [token["purpose"] for token in pending] == ["reset"]
+
+
+def test_auth_restore_revokes_unredeemed_setup_links_and_blocks_resurrection(tmp_path, monkeypatch):
+    _setup_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(settings, "backup_dir", str(tmp_path / "backups"))
+    with TestClient(app) as client:
+        headers, _ = _admin_headers(client)
+
+        def _create_invited(uname: str):
+            resp = client.post(
+                "/admin/accounts",
+                json={"username": uname, "display_name": uname.title(), "role": "user"},
+                headers=headers,
+            )
+            assert resp.status_code == 200, resp.text
+            return resp.json()
+
+        pre_redeemed = _create_invited("pre-redeemed")
+        pre_revoked = _create_invited("pre-revoked")
+        post_redeemed = _create_invited("post-redeemed")
+        post_revoked = _create_invited("post-revoked")
+        still_pending = _create_invited("still-pending")
+
+        pre_redeemed_token = pre_redeemed["setup_link"]["token"]
+        pre_revoked_token = pre_revoked["setup_link"]["token"]
+        post_redeemed_token = post_redeemed["setup_link"]["token"]
+        post_revoked_token = post_revoked["setup_link"]["token"]
+        still_pending_token = still_pending["setup_link"]["token"]
+
+        # Redeem one link and revoke another BEFORE taking the snapshot.
+        assert (
+            client.post(
+                f"/auth/setup-link/{pre_redeemed_token}",
+                json={"password": f"PreCred-{uuid.uuid4().hex}"},
+            ).status_code
+            == 200
+        )
+        assert (
+            client.delete(
+                f"/admin/accounts/{pre_revoked['id']}/setup-link", headers=headers
+            ).status_code
+            == 200
+        )
+
+        with profiles.auth_connect() as con:
+            pre_redeemed_before = con.execute(
+                "SELECT used_at, revoked_at FROM password_setup_tokens WHERE token_hash=?",
+                (hashlib.sha256(pre_redeemed_token.encode("utf-8")).hexdigest(),),
+            ).fetchone()
+            pre_revoked_before = con.execute(
+                "SELECT used_at, revoked_at FROM password_setup_tokens WHERE token_hash=?",
+                (hashlib.sha256(pre_revoked_token.encode("utf-8")).hexdigest(),),
+            ).fetchone()
+        assert pre_redeemed_before["used_at"] is not None
+        assert pre_redeemed_before["revoked_at"] is None
+        assert pre_revoked_before["revoked_at"] is not None
+
+        snapshot = backups.create_auth_backup()
+
+        # After the snapshot: redeem one link and revoke another.
+        assert (
+            client.post(
+                f"/auth/setup-link/{post_redeemed_token}",
+                json={"password": f"PostCred-{uuid.uuid4().hex}"},
+            ).status_code
+            == 200
+        )
+        assert (
+            client.delete(
+                f"/admin/accounts/{post_revoked['id']}/setup-link", headers=headers
+            ).status_code
+            == 200
+        )
+
+    # Offline restore runs with the engine stopped.
+    restored = backups.restore_auth_backup(snapshot["id"])
+    assert restored == {
+        "restored": True,
+        "sessions_revoked": True,
+        "api_tokens_revoked": True,
+        "feed_tokens_revoked": True,
+        "setup_links_revoked": True,
+    }
+
+    # Pre-snapshot redeemed link keeps its used_at timestamp and stays unusable ("used").
+    with profiles.auth_connect() as con:
+        pre_redeemed_after = con.execute(
+            "SELECT used_at, revoked_at FROM password_setup_tokens WHERE token_hash=?",
+            (hashlib.sha256(pre_redeemed_token.encode("utf-8")).hexdigest(),),
+        ).fetchone()
+        pre_revoked_after = con.execute(
+            "SELECT used_at, revoked_at FROM password_setup_tokens WHERE token_hash=?",
+            (hashlib.sha256(pre_revoked_token.encode("utf-8")).hexdigest(),),
+        ).fetchone()
+        for tok in (post_redeemed_token, post_revoked_token, still_pending_token):
+            row = con.execute(
+                "SELECT used_at, revoked_at FROM password_setup_tokens WHERE token_hash=?",
+                (hashlib.sha256(tok.encode("utf-8")).hexdigest(),),
+            ).fetchone()
+            assert row is not None
+            assert row["used_at"] is None
+            assert row["revoked_at"] is not None
+
+    assert pre_redeemed_after["used_at"] == pre_redeemed_before["used_at"]
+    assert pre_redeemed_after["revoked_at"] is None
+    assert pre_revoked_after["revoked_at"] == pre_revoked_before["revoked_at"]
+
+    # None of the links can be redeemed via POST /auth/setup-link/{token} after restart.
+    with TestClient(app) as client:
+        resp_used = client.post(
+            f"/auth/setup-link/{pre_redeemed_token}",
+            json={"password": f"Attempt-{uuid.uuid4().hex}"},
+        )
+        assert resp_used.status_code == 410
+        assert resp_used.json()["code"] == "used"
+
+        for tok in (pre_revoked_token, post_redeemed_token, post_revoked_token, still_pending_token):
+            resp = client.post(
+                f"/auth/setup-link/{tok}",
+                json={"password": f"Attempt-{uuid.uuid4().hex}"},
+            )
+            assert resp.status_code == 410
+            assert resp.json()["code"] == "revoked"
+            assert "session_token" not in resp.json()
