@@ -19,6 +19,7 @@ from afterword_engine.custom_lists import (
     MAX_CUSTOM_LIST_ITEM_NOTE_LENGTH,
     MAX_CUSTOM_LIST_NAME_LENGTH,
     create_custom_list_in_connection,
+    list_custom_lists_in_connection,
     validate_smart_list_rules,
 )
 from afterword_engine.database import (
@@ -1521,3 +1522,26 @@ def test_smart_list_rejects_minimum_rating_on_shortlist_scope() -> None:
     with pytest.raises(ValueError, match="Shortlist books have no rating"):
         validate_smart_list_rules({"scope": "shortlist", "min_rating": 4})
     assert validate_smart_list_rules({"scope": "all", "min_rating": 4})["min_rating"] == 4
+
+
+def test_smart_list_summary_counts_match_the_evaluated_items(database) -> None:
+    _seed_books()
+    rule_sets = [
+        {},
+        {"scope": "shortlist"},
+        {"scope": "history", "min_rating": 5},
+        {"owned": False},
+        {"book_format": "ebook"},
+        {"include_tags": ["sci-fi"]},
+        {"exclude_tags": ["sci-fi"]},
+        {"year_min": 1900},
+    ]
+    with transaction() as con:
+        con.execute("UPDATE reads SET tags='[\"sci-fi\"]' WHERE title='Piranesi'")
+        details = [
+            create_custom_list_in_connection(con, f"List {n}", list_kind="smart", rules=rules)
+            for n, rules in enumerate(rule_sets)
+        ]
+        counts = {row["id"]: row["item_count"] for row in list_custom_lists_in_connection(con)}
+
+    assert counts == {detail["id"]: len(detail["items"]) for detail in details}

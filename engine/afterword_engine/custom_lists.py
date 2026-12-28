@@ -407,18 +407,73 @@ def _serialize_smart_read(
     }
 
 
+def _smart_list_sources(
+    rules: dict[str, Any],
+) -> list[tuple[str, str, list[Any]]]:
+    """Return (table, WHERE clause, parameters) for the rules SQL can apply."""
+    scope = str(rules.get("scope") or "all")
+    book_format = rules.get("book_format")
+    owned = rules.get("owned")
+    min_rating = rules.get("min_rating")
+
+    shared_where: list[str] = []
+    shared_params: list[Any] = []
+    if book_format is not None:
+        shared_where.append("LOWER(TRIM(COALESCE(book_format, ''))) = ?")
+        shared_params.append(book_format)
+    if owned is True:
+        shared_where.append("COALESCE(owned, 0) = 1")
+    elif owned is False:
+        shared_where.append("COALESCE(owned, 0) = 0")
+
+    sources: list[tuple[str, str, list[Any]]] = []
+    if scope in ("all", "shortlist") and min_rating is None:
+        where = ["status IN (?, ?)", *shared_where]
+        params = [*SHORTLIST_CANDIDATE_STATUSES, *shared_params]
+        sources.append(("candidates", f"WHERE {' AND '.join(where)}", params))
+    if scope in ("all", "history"):
+        where = list(shared_where)
+        params = list(shared_params)
+        if min_rating is not None:
+            where.append("rating IS NOT NULL AND rating >= ?")
+            params.append(float(min_rating))
+        clause = f"WHERE {' AND '.join(where)}" if where else ""
+        sources.append(("reads", clause, params))
+    return sources
+
+
+def _count_smart_list_items_in_connection(
+    con: sqlite3.Connection,
+    list_id: int,
+    rules: dict[str, Any],
+) -> int:
+    """Count a smart list's books without loading, sorting or serializing them."""
+    if rules.get("year_min") is not None or rules.get("year_max") is not None:
+        return len(_evaluate_smart_list_items_in_connection(con, list_id, rules))
+    include_keys = frozenset(tag.casefold() for tag in (rules.get("include_tags") or []))
+    exclude_keys = frozenset(tag.casefold() for tag in (rules.get("exclude_tags") or []))
+    total = 0
+    for table, where, params in _smart_list_sources(rules):
+        if include_keys or exclude_keys:
+            total += sum(
+                _matches_tag_rules(row["tags"], include_keys, exclude_keys)
+                for row in con.execute(f"SELECT tags FROM {table} {where}", params)
+            )
+        else:
+            total += con.execute(
+                f"SELECT COUNT(*) FROM {table} {where}", params
+            ).fetchone()[0]
+    return min(total, MAX_SMART_LIST_ITEMS)
+
+
 def _evaluate_smart_list_items_in_connection(
     con: sqlite3.Connection,
     list_id: int,
     rules: dict[str, Any],
 ) -> list[dict[str, Any]]:
     """Dynamically evaluate smart list rules across shortlist candidates and reading history."""
-    scope = str(rules.get("scope") or "all")
-    book_format = rules.get("book_format")
-    owned = rules.get("owned")
     include_keys = frozenset(tag.casefold() for tag in (rules.get("include_tags") or []))
     exclude_keys = frozenset(tag.casefold() for tag in (rules.get("exclude_tags") or []))
-    min_rating = rules.get("min_rating")
     year_min = rules.get("year_min")
     year_max = rules.get("year_max")
     sort_by = str(rules.get("sort") or "recent")
@@ -426,52 +481,23 @@ def _evaluate_smart_list_items_in_connection(
     matched_candidates: list[dict[str, Any]] = []
     matched_reads: list[dict[str, Any]] = []
 
-    if scope in ("all", "shortlist") and min_rating is None:
-        cand_where = ["status IN (?, ?)"]
-        cand_params: list[Any] = list(SHORTLIST_CANDIDATE_STATUSES)
-        if book_format is not None:
-            cand_where.append("LOWER(TRIM(COALESCE(book_format, ''))) = ?")
-            cand_params.append(book_format)
-        if owned is True:
-            cand_where.append("COALESCE(owned, 0) = 1")
-        elif owned is False:
-            cand_where.append("COALESCE(owned, 0) = 0")
-        cand_rows = con.execute(
-            "SELECT id, title, author, status, cover_url, isbn13, isbn10, "
-            "book_format, tags, owned, score, release_date, date_kind, "
-            "created_at, updated_at "
-            f"FROM candidates WHERE {' AND '.join(cand_where)}",
-            tuple(cand_params),
-        ).fetchall()
-        for row in cand_rows:
-            if not _matches_tag_rules(row["tags"], include_keys, exclude_keys):
-                continue
-            matched_candidates.append(dict(row))
-
-    if scope in ("all", "history"):
-        read_where: list[str] = []
-        read_params: list[Any] = []
-        if book_format is not None:
-            read_where.append("LOWER(TRIM(COALESCE(book_format, ''))) = ?")
-            read_params.append(book_format)
-        if owned is True:
-            read_where.append("COALESCE(owned, 0) = 1")
-        elif owned is False:
-            read_where.append("COALESCE(owned, 0) = 0")
-        if min_rating is not None:
-            read_where.append("rating IS NOT NULL AND rating >= ?")
-            read_params.append(float(min_rating))
-        where_clause = f"WHERE {' AND '.join(read_where)}" if read_where else ""
-        read_rows = con.execute(
-            "SELECT id, title, author, rating, read_at, isbn, book_format, "
-            "tags, owned, openlibrary_work_id, created_at "
-            f"FROM reads {where_clause}",
-            tuple(read_params),
-        ).fetchall()
-        for row in read_rows:
-            if not _matches_tag_rules(row["tags"], include_keys, exclude_keys):
-                continue
-            matched_reads.append(dict(row))
+    for table, where, params in _smart_list_sources(rules):
+        if table == "candidates":
+            columns = (
+                "id, title, author, status, cover_url, isbn13, isbn10, "
+                "book_format, tags, owned, score, release_date, date_kind, "
+                "created_at, updated_at"
+            )
+            matched = matched_candidates
+        else:
+            columns = (
+                "id, title, author, rating, read_at, isbn, book_format, "
+                "tags, owned, openlibrary_work_id, created_at"
+            )
+            matched = matched_reads
+        for row in con.execute(f"SELECT {columns} FROM {table} {where}", params):
+            if _matches_tag_rules(row["tags"], include_keys, exclude_keys):
+                matched.append(dict(row))
 
     if year_min is not None or year_max is not None:
         attach_publication_years(con, matched_reads, matched_candidates)
@@ -685,12 +711,11 @@ def list_custom_lists_in_connection(con: sqlite3.Connection) -> list[dict[str, A
         list_kind = str(row["list_kind"] or "manual")
         if list_kind == "smart":
             rules = parse_stored_smart_list_rules(row["rules_json"])
-            smart_items = _evaluate_smart_list_items_in_connection(con, lid, rules)
             summaries.append(
                 _serialize_list_summary(
                     row,
                     [],
-                    item_count=len(smart_items),
+                    item_count=_count_smart_list_items_in_connection(con, lid, rules),
                     rules=rules,
                 )
             )
