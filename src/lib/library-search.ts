@@ -204,7 +204,7 @@ export function canOpenQuickJumpShortcut(
   event: Pick<
     KeyboardEvent,
     "key" | "metaKey" | "ctrlKey" | "altKey" | "shiftKey" | "defaultPrevented" | "isComposing"
-  >,
+  > & { target?: EventTarget | null },
   context: QuickJumpShortcutContext = {},
 ): boolean {
   if (event.defaultPrevented || event.isComposing) return false;
@@ -212,6 +212,15 @@ export function canOpenQuickJumpShortcut(
     return false;
   }
   if (event.key.toLowerCase() !== "k") return false;
+  // Text controls keep their own shortcut, such as Ctrl+K on macOS.
+  const target = event.target as Partial<Element> | null | undefined;
+  if (
+    target?.closest?.(
+      'input, textarea, select, [contenteditable]:not([contenteditable="false"])',
+    )
+  ) {
+    return false;
+  }
   if (context.restoreFenced) return false;
   if (context.isOpen) return false;
 

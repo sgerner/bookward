@@ -64,6 +64,24 @@ describe("library-search helpers", () => {
         { root: emptyRoot },
       ),
     ).toBe(true);
+    // Text controls keep the shortcut; other focused elements do not.
+    const focused = (inside: boolean) =>
+      ({
+        closest: (selector: string) =>
+          inside && selector.includes("textarea") ? {} : null,
+      }) as unknown as EventTarget;
+    expect(
+      canOpenQuickJumpShortcut(
+        { ...baseEvent, target: focused(true) },
+        { root: emptyRoot },
+      ),
+    ).toBe(false);
+    expect(
+      canOpenQuickJumpShortcut(
+        { ...baseEvent, target: focused(false) },
+        { root: emptyRoot },
+      ),
+    ).toBe(true);
     expect(
       canOpenQuickJumpShortcut(baseEvent, {
         restoreFenced: true,
