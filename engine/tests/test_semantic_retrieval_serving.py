@@ -11,8 +11,7 @@ from test_similar_books_filter import _insert_candidate, _insert_embedding, _ins
 TARGET = ("fastembed", "BAAI/bge-small-en-v1.5", 384)
 
 
-def test_hybrid_selection_is_specific_to_one_existing_model_and_query(monkeypatch):
-    monkeypatch.setattr(similar_books, "HYBRID_TARGETS", frozenset({TARGET}))
+def test_hybrid_selection_is_specific_to_model_and_query():
     assert similar_books.uses_hybrid(*TARGET, "read", 60)
     assert similar_books.uses_hybrid(*TARGET, "candidate", 960)
     assert similar_books.uses_hybrid(*TARGET, "candidate", 4800)
@@ -29,7 +28,6 @@ def test_hybrid_selection_is_specific_to_one_existing_model_and_query(monkeypatc
 def test_transient_hybrid_matches_formula_and_gates_on_indexed_pool(monkeypatch, anchor_type):
     read, synopsis = _cache_synopsis("openlibrary_work")
     monkeypatch.setattr(main.settings, "community_ratings_enabled", False)
-    monkeypatch.setattr(similar_books, "HYBRID_TARGETS", frozenset({TARGET}))
     unit = [1.0, *([0.0] * 383)]
     with transaction() as con:
         _set_embedding_target(con, backend=TARGET[0], model=TARGET[1])
