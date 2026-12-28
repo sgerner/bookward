@@ -2960,6 +2960,7 @@ def _build_cache_key(
     mode: str = "",
     database_path: str | Path | None = None,
     restore_epoch: int | None = None,
+    input_generation: int | None = None,
     scores_in_slate: bool = True,
     candidate_content_in_slate: bool = True,
 ) -> str:
@@ -3040,7 +3041,13 @@ def _build_cache_key(
     encoded = json.dumps(
         material, sort_keys=True, separators=(",", ":"), ensure_ascii=False
     )
-    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+    cache_key = hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+    if input_generation is None:
+        input_generation = pairwise_cache.capture_generation(db_path)
+    if input_generation is not None:
+        # Keep the durable pairwise key format for existing profiles.
+        cache_key = hashlib.sha256(f"{cache_key}:{input_generation}".encode()).hexdigest()
+    return cache_key
 
 
 def _cache_get(
@@ -3879,6 +3886,7 @@ def _prepare_rerank_cache_lookup(
     mode: str = "",
     strict_url_validation: bool = False,
     resolved_key_sink: list[str] | None = None,
+    expected_generation: int | None = None,
 ) -> tuple[tuple[list[dict[str, Any]], dict[str, Any]] | None, tuple[Any, ...] | None]:
     unconfigured = (safe_candidates, {"applied": False, "reason": "not_configured"})
     try:
@@ -3989,12 +3997,17 @@ def _prepare_rerank_cache_lookup(
         _pairwise_cache_generation(
             db_path, mode=norm_mode, api_url=resolved_url, api_key=key, model=chosen_model
         )
-        if pairwise_mode else (None, True)
+        if pairwise_mode else (pairwise_cache.capture_generation(db_path), True)
     )
     if not settings_current:
         return (
             safe_candidates,
             {"applied": False, "reason": "stale_settings", "mode": "pairwise"},
+        ), None
+    if expected_generation is not None and generation != expected_generation:
+        return (
+            safe_candidates,
+            {"applied": False, "reason": "stale_rerank_inputs"},
         ), None
     cache_key = _build_cache_key(
         profile_scope=scope,
@@ -4010,11 +4023,10 @@ def _prepare_rerank_cache_lookup(
         mode=norm_mode,
         database_path=db_path,
         restore_epoch=restore_epoch,
+        input_generation=generation,
         scores_in_slate=not pairwise_mode,
         candidate_content_in_slate=not pairwise_mode,
     )
-    if generation is not None:
-        cache_key = hashlib.sha256(f"{cache_key}:{generation}".encode()).hexdigest()
     if epoch_current:
         cached_hit = _cache_get(scope, cache_key)
         if cached_hit is not None and _recorded_db_restore_epoch(db_path) <= restore_epoch:
@@ -4097,6 +4109,7 @@ def try_cached_rerank(
     max_delta: float | None = None,
     rerank_enabled: bool | None = None,
     mode: str = "",
+    expected_generation: int | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]] | None:
     """Return a cached or non-network rerank result when no live HTTP call is needed."""
     if (
@@ -4118,6 +4131,7 @@ def try_cached_rerank(
         max_delta=max_delta,
         rerank_enabled=rerank_enabled,
         mode=mode,
+        expected_generation=expected_generation,
     )
     return cached_result
 
@@ -4220,6 +4234,7 @@ def rerank_with_llm_sync(
     allowed_hosts: set[str] | None = None,
     mode: str = "",
     background_on_miss: bool = False,
+    expected_generation: int | None = None,
     on_background_result: Callable[[dict[str, Any], str], None] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Apply cached reranking, refresh asynchronously on serving misses, or rerank synchronously."""
@@ -4243,6 +4258,7 @@ def rerank_with_llm_sync(
             mode=mode,
             strict_url_validation=True,
             resolved_key_sink=key_sink,
+            expected_generation=expected_generation,
         )
         if cached_result is not None:
             return cached_result
@@ -4253,6 +4269,11 @@ def rerank_with_llm_sync(
             pairwise_pairs, generation,
         ) = prepared
         timeout = _bounded_timeout(timeout_seconds)
+
+        def inputs_changed() -> bool:
+            # The serving path requires a generation. Standalone prompt callers
+            # without an initialized profile have no persistent reader state.
+            return generation is not None and pairwise_cache.capture_generation(db_path) != generation
 
         def call_provider() -> tuple[str, list[dict[str, Any]]]:
             if norm_mode:
@@ -4312,10 +4333,19 @@ def rerank_with_llm_sync(
             def refresh(cancelled: threading.Event) -> None:
                 _set_last_rerank_error("")
                 try:
+                    # The original request can have lost its evidence before
+                    # registration, while queued, or while awaiting the reply.
+                    if (
+                        cancelled.is_set()
+                        or _recorded_db_restore_epoch(db_path) > expected_restore_epoch
+                        or inputs_changed()
+                    ):
+                        return
                     kind, payload_items = call_provider()
                     if (
                         cancelled.is_set()
                         or _recorded_db_restore_epoch(db_path) > expected_restore_epoch
+                        or inputs_changed()
                     ):
                         return
                     _, diag = _apply_parsed_payload(
@@ -4366,6 +4396,7 @@ def rerank_with_llm_sync(
                         on_background_result is not None
                         and not cancelled.is_set()
                         and _recorded_db_restore_epoch(db_path) <= expected_restore_epoch
+                        and not inputs_changed()
                     ):
                         on_background_result(diag, "")
                 except Exception as exc:
@@ -4375,6 +4406,7 @@ def rerank_with_llm_sync(
                         on_background_result is not None
                         and not cancelled.is_set()
                         and _recorded_db_restore_epoch(db_path) <= expected_restore_epoch
+                        and not inputs_changed()
                     ):
                         try:
                             on_background_result(
@@ -4402,12 +4434,16 @@ def rerank_with_llm_sync(
                 "applied": False,
                 "reason": "stale_restore_epoch",
             }
+        if inputs_changed():
+            return safe_candidates, {"applied": False, "reason": "stale_rerank_inputs"}
         kind, payload_items = call_provider()
         if _recorded_db_restore_epoch(db_path) > expected_restore_epoch:
             return [dict(c) for c in safe_candidates], {
                 "applied": False,
                 "reason": "stale_restore_epoch",
             }
+        if inputs_changed():
+            return safe_candidates, {"applied": False, "reason": "stale_rerank_inputs"}
         reranked, diag = _apply_parsed_payload(
             safe_candidates,
             kind,
