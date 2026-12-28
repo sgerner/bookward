@@ -2016,3 +2016,199 @@ def test_merge_explicit_identity_override_clears_read_metadata(database, overrid
         assert meta_row is None
         projected = read_identity_rows_with_current_verified_work_ids([keeper_row], [])
         assert "read_metadata_work_id" not in projected[0]
+
+
+def test_merge_prevents_cross_edition_page_count_bleed(database):
+    with transaction() as con:
+        keeper_id = _insert_read(
+            con,
+            title="Pride and Prejudice",
+            author="Jane Austen",
+            isbn="9780141439518",
+            page_count=None,
+        )
+        absorbed_id = _insert_read(
+            con,
+            title="Pride and Prejudice: Edition",
+            author="Jane Austen",
+            isbn="9780140430721",
+            page_count=450,
+        )
+        merge_reading_history_entries(con, keeper_id=keeper_id, absorbed_ids=[absorbed_id])
+
+    with connect() as con:
+        keeper_row = con.execute("SELECT isbn, page_count FROM reads WHERE id=?", (keeper_id,)).fetchone()
+        assert keeper_row is not None
+        assert keeper_row["isbn"] == "9780141439518"
+        assert keeper_row["page_count"] is None
+
+
+def test_merge_un_isbnd_keeper_with_isbn_backed_absorbed_row(database):
+    with transaction() as con:
+        keeper_with_match_id = _insert_read(
+            con,
+            title="Dune",
+            author="Frank Herbert",
+            isbn=None,
+            page_count=300,
+        )
+        absorbed_with_pages_id = _insert_read(
+            con,
+            title="Dune (Paperback)",
+            author="Frank Herbert",
+            isbn="9780441172719",
+            page_count=688,
+        )
+
+        keeper_fallback_id = _insert_read(
+            con,
+            title="Dune Messiah",
+            author="Frank Herbert",
+            isbn=None,
+            page_count=300,
+        )
+        absorbed_without_pages_id = _insert_read(
+            con,
+            title="Dune Messiah (Paperback)",
+            author="Frank Herbert",
+            isbn="9780441172719",
+            page_count=None,
+        )
+
+        merge_reading_history_entries(
+            con,
+            keeper_id=keeper_with_match_id,
+            absorbed_ids=[absorbed_with_pages_id],
+        )
+        merge_reading_history_entries(
+            con,
+            keeper_id=keeper_fallback_id,
+            absorbed_ids=[absorbed_without_pages_id],
+        )
+
+    with connect() as con:
+        matched = con.execute(
+            "SELECT isbn, page_count FROM reads WHERE id=?",
+            (keeper_with_match_id,),
+        ).fetchone()
+        fallback = con.execute(
+            "SELECT isbn, page_count FROM reads WHERE id=?",
+            (keeper_fallback_id,),
+        ).fetchone()
+        assert matched is not None
+        assert matched["isbn"] == "9780441172719"
+        assert matched["page_count"] == 688
+        assert fallback is not None
+        assert fallback["isbn"] == "9780441172719"
+        assert fallback["page_count"] == 300
+
+
+def test_merge_isbn_override_clears_stale_page_count(database):
+    with transaction() as con:
+        keeper_id = _insert_read(
+            con,
+            title="Pride and Prejudice",
+            author="Jane Austen",
+            isbn="9780141439518",
+            page_count=480,
+        )
+        absorbed_id = _insert_read(
+            con,
+            title="Pride and Prejudice (Copy)",
+            author="Jane Austen",
+            isbn="9780141439518",
+            page_count=480,
+        )
+        merge_reading_history_entries(
+            con,
+            keeper_id=keeper_id,
+            absorbed_ids=[absorbed_id],
+            overrides={"isbn": "9780486284736"},
+        )
+
+    with connect() as con:
+        keeper_row = con.execute("SELECT isbn, page_count FROM reads WHERE id=?", (keeper_id,)).fetchone()
+        assert keeper_row is not None
+        assert keeper_row["isbn"] == "9780486284736"
+        assert keeper_row["page_count"] is None
+
+
+def test_merge_matches_isbn10_and_isbn13_equivalence_for_page_count(database):
+    with transaction() as con:
+        keeper_id = _insert_read(
+            con,
+            title="Pride and Prejudice",
+            author="Jane Austen",
+            isbn="9780141439518",
+            page_count=None,
+        )
+        absorbed_id = _insert_read(
+            con,
+            title="Pride and Prejudice (Penguin)",
+            author="Jane Austen",
+            isbn="0-14-143951-3",
+            page_count=432,
+        )
+        merge_reading_history_entries(con, keeper_id=keeper_id, absorbed_ids=[absorbed_id])
+
+    with connect() as con:
+        keeper_row = con.execute("SELECT isbn, page_count FROM reads WHERE id=?", (keeper_id,)).fetchone()
+        assert keeper_row is not None
+        assert keeper_row["isbn"] == "9780141439518"
+        assert keeper_row["page_count"] == 432
+
+
+def test_merge_un_isbnd_rows_fallback_to_first_non_null_page_count(database):
+    with transaction() as con:
+        keeper_id = _insert_read(
+            con,
+            title="The Left Hand of Darkness",
+            author="Ursula K. Le Guin",
+            isbn=None,
+            page_count=None,
+        )
+        absorbed_id = _insert_read(
+            con,
+            title="The Left Hand of Darkness (Copy)",
+            author="Ursula K. Le Guin",
+            isbn=None,
+            page_count=304,
+        )
+        merge_reading_history_entries(con, keeper_id=keeper_id, absorbed_ids=[absorbed_id])
+
+    with connect() as con:
+        keeper_row = con.execute("SELECT isbn, page_count FROM reads WHERE id=?", (keeper_id,)).fetchone()
+        assert keeper_row is not None
+        assert keeper_row["isbn"] is None
+        assert keeper_row["page_count"] == 304
+
+
+def test_merge_explicit_page_count_override_wins(database):
+    with transaction() as con:
+        keeper_id = _insert_read(
+            con,
+            title="Pride and Prejudice",
+            author="Jane Austen",
+            isbn="9780141439518",
+            page_count=432,
+        )
+        absorbed_id = _insert_read(
+            con,
+            title="Pride and Prejudice (Other)",
+            author="Jane Austen",
+            isbn="9780140430721",
+            page_count=450,
+        )
+        merge_reading_history_entries(
+            con,
+            keeper_id=keeper_id,
+            absorbed_ids=[absorbed_id],
+            overrides={"isbn": "9780486284736", "page_count": 272},
+        )
+
+    with connect() as con:
+        keeper_row = con.execute("SELECT isbn, page_count FROM reads WHERE id=?", (keeper_id,)).fetchone()
+        assert keeper_row is not None
+        assert keeper_row["isbn"] == "9780486284736"
+        assert keeper_row["page_count"] == 272
+

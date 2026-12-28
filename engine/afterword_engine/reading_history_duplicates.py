@@ -753,6 +753,34 @@ def _merge_content_warnings(values: Sequence[Any]) -> str | None:
     return combined or None
 
 
+def _select_merged_page_count(
+    all_rows: Sequence[Mapping[str, Any]],
+    next_isbn: str | None,
+) -> int | None:
+    """Select the merged page count scoped to the target ISBN edition."""
+    if not all_rows:
+        return None
+    target_isbn = canonical_isbn(next_isbn)
+    if target_isbn:
+        for row in all_rows:
+            page_count = row.get("page_count")
+            if page_count is not None and canonical_isbn(row.get("isbn")) == target_isbn:
+                return int(page_count)
+        keeper = all_rows[0]
+        if not canonical_isbn(keeper.get("isbn")) and keeper.get("page_count") is not None:
+            return int(keeper["page_count"])
+        return None
+    if all(not canonical_isbn(row.get("isbn")) for row in all_rows):
+        return next(
+            (int(row["page_count"]) for row in all_rows if row.get("page_count") is not None),
+            None,
+        )
+    keeper = all_rows[0]
+    if not canonical_isbn(keeper.get("isbn")) and keeper.get("page_count") is not None:
+        return int(keeper["page_count"])
+    return None
+
+
 def _merge_additional_authors(values: Sequence[Any]) -> str:
     seen: set[str] = set()
     parts: list[str] = []
@@ -1755,10 +1783,7 @@ def merge_reading_history_entries(
     if "page_count" in overrides:
         next_page_count = overrides["page_count"]
     else:
-        next_page_count = next(
-            (row.get("page_count") for row in all_rows if row.get("page_count") is not None),
-            None,
-        )
+        next_page_count = _select_merged_page_count(all_rows, next_isbn)
 
     if "book_format" in overrides:
         next_book_format = normalize_book_format(overrides["book_format"])
