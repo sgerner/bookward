@@ -1194,6 +1194,12 @@
     }>
   >([]);
   let similarAddRemoteLoading = $state(false);
+  let similarAddHistory = $state.raw<
+    Array<{ id: number; title: string; author: string }>
+  >([]);
+  let similarAddHistoryLoading = $state(false);
+  let similarAddHistoryError = $state("");
+  let similarAddHistoryAbortController: AbortController | null = null;
   let similarAddAbortController: AbortController | null = null;
   let similarAddDebounceTimer: ReturnType<typeof setTimeout> | null = null;
   let savedGenre = $state(
@@ -4990,7 +4996,8 @@
         "Catalog",
       );
     }
-    for (const item of workspaceHistory) {
+    // Discover does not load reading history, so the picker fetches its own.
+    for (const item of [...similarAddHistory, ...workspaceHistory]) {
       pushItem("read", item.id, item.title, item.author ?? "", "Read");
     }
     for (const book of [
@@ -9030,7 +9037,48 @@
     }
     similarAddAbortController?.abort();
     similarAddAbortController = null;
+    similarAddHistoryAbortController?.abort();
+    similarAddHistoryAbortController = null;
+    similarAddHistory = [];
+    similarAddHistoryLoading = false;
+    similarAddHistoryError = "";
   }
+  async function loadSimilarAddHistory() {
+    similarAddHistoryAbortController?.abort();
+    const controller = new AbortController();
+    similarAddHistoryAbortController = controller;
+    similarAddHistoryLoading = true;
+    similarAddHistoryError = "";
+    try {
+      const response = await fetch("/api/reading-history", {
+        headers: profileHeaders,
+        signal: controller.signal,
+      });
+      if (!response.ok) throw new Error("request failed");
+      const payload = (await response.json()) as {
+        items?: typeof similarAddHistory;
+      };
+      if (controller.signal.aborted) return;
+      similarAddHistory = payload.items ?? [];
+    } catch {
+      if (controller.signal.aborted) return;
+      similarAddHistoryError = "Reading history could not be loaded.";
+    }
+    similarAddHistoryLoading = false;
+  }
+  async function focusSimilarControls() {
+    await tick();
+    resolveFocusTarget([
+      "[data-similar-add-toggle]",
+      "[data-active-similar-strip] [data-remove-similar-chip]",
+      "[data-clear-similar-filter]",
+      "[data-view-heading]",
+    ])?.focus({ preventScroll: true });
+  }
+  $effect(() => {
+    void data.user?.profile_id;
+    untrack(closeSimilarAddPicker);
+  });
   function toggleSimilarAddPicker(preferredMode?: "positive" | "negative") {
     if (similarAddPickerOpen && !preferredMode) {
       closeSimilarAddPicker();
@@ -9048,6 +9096,7 @@
     similarAddPickerOpen = true;
     similarAddQuery = "";
     similarAddRemoteResults = [];
+    void loadSimilarAddHistory();
   }
   function updateSimilarAddQuery(value: string) {
     similarAddQuery = value;
@@ -9074,6 +9123,7 @@
         limit: "6",
       });
       void fetch(`/api/recommendations?${params.toString()}`, {
+        headers: profileHeaders,
         signal: controller.signal,
       })
         .then(async (response) => {
@@ -9220,6 +9270,7 @@
       notSimilarToCandidates: negCandidates,
       similarToList: null,
     });
+    void focusSimilarControls();
   }
   function removeDiscoverSimilarSeed(
     polarity: "positive" | "negative",
@@ -9253,6 +9304,7 @@
       notSimilarToCandidates: negCandidates,
       similarToList: null,
     });
+    void focusSimilarControls();
   }
   function selectDiscoverSimilar(
     next:
@@ -18238,7 +18290,10 @@
                       type="button"
                       class="focus-ring inline-flex min-h-8 items-center px-2 text-xs font-medium text-surface-600-400 hover:text-surface-950-50"
                       aria-label="Close add similarity book picker"
-                      onclick={closeSimilarAddPicker}
+                      onclick={() => {
+                        closeSimilarAddPicker();
+                        void focusSimilarControls();
+                      }}
                     >
                       Close
                     </button>
@@ -18292,13 +18347,20 @@
                     </ul>
                   {:else}
                     <p class="px-1 text-xs text-surface-600-400">
-                      {#if similarAddRemoteLoading}
+                      {#if similarAddHistoryLoading}
+                        Loading your reading history...
+                      {:else if similarAddRemoteLoading}
                         Searching books...
                       {:else if similarAddQuery.trim()}
                         No matching books found.
                       {:else}
                         Type a title or author to search your library and catalog.
                       {/if}
+                    </p>
+                  {/if}
+                  {#if similarAddHistoryError}
+                    <p role="alert" class="px-1 text-xs text-error-600-400">
+                      {similarAddHistoryError}
                     </p>
                   {/if}
                 </div>
