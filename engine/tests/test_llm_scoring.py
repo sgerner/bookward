@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import json
 import logging
 
@@ -9,7 +10,7 @@ import pytest
 
 from afterword_engine import jobs, llm_scoring, profiles
 from afterword_engine.config import settings
-from afterword_engine.database import connect, initialize, rows, transaction, upsert_settings
+from afterword_engine.database import JobClaimError, connect, initialize, rows, transaction, upsert_settings
 from afterword_engine.main import handle_job
 from afterword_engine.profiles import auth_connect, initialize_auth
 from afterword_engine.ranking import is_caveat_explanation, rank_candidates
@@ -575,6 +576,279 @@ def test_a_later_batch_failure_keeps_the_earlier_batch(library, monkeypatch):
     assert len(rows("SELECT 1 FROM predicted_ratings")) == 2
     assert rows("SELECT 1 FROM jobs WHERE kind='score' AND status='queued'")
     assert spent() == pytest.approx(0.002 + 0.0025 + 0.0001 + 0.010)
+
+
+@pytest.mark.parametrize("taste", [False, True])
+def test_later_batch_reloads_history_and_checks_candidates(library, monkeypatch, taste):
+    monkeypatch.setattr(settings, "llm_taste_enabled", taste)
+    monkeypatch.setattr(llm_scoring, "BATCH_SIZE", 1)
+    with transaction() as con:
+        con.execute("INSERT INTO candidates(title,author,status,normalized_key) "
+                    "VALUES('Delta','Delta Author','recommended','delta')")
+
+    def change(count):
+        if count != 1:
+            return
+        with transaction() as con:
+            con.execute("DELETE FROM reads WHERE title='Read 0'")
+            con.execute("UPDATE reads SET exclude_from_recommendations=1 WHERE title='Read 1'")
+            con.execute("UPDATE reads SET rating=1 WHERE title='Read 2'")
+            con.execute("UPDATE candidates SET title='Renamed Beta' WHERE id=?", (library['Beta'],))
+            con.execute("UPDATE candidates SET status='rejected' WHERE id=?", (library['Gamma'],))
+            con.execute("UPDATE candidates SET description='Updated description' WHERE title='Delta'")
+
+    requests = []
+    refresh(api(requests, [(1, 4.0)], on_request=change))
+    assert len(requests) == 2
+    prompt = json.dumps(requests[1])
+    assert 'Read 0' not in prompt and 'Read 1 |' not in prompt
+    assert 'Renamed Beta' not in prompt and 'Gamma' not in prompt
+    assert 'Delta' in prompt and 'Updated description' in prompt
+    if not taste:
+        assert '1 | Read 2 | Writer 2' in prompt
+    assert len(rows("SELECT 1 FROM predicted_ratings")) == 2
+
+
+@pytest.mark.parametrize("taste", [False, True])
+def test_later_batch_stops_if_rated_history_falls_below_minimum(library, monkeypatch, taste):
+    monkeypatch.setattr(settings, "llm_taste_enabled", taste)
+    monkeypatch.setattr(llm_scoring, "BATCH_SIZE", 1)
+
+    def change(count):
+        if count == 1:
+            with transaction() as con:
+                con.execute("UPDATE reads SET exclude_from_recommendations=1 WHERE id IN "
+                            "(SELECT id FROM reads WHERE rating>0 AND rating<=5 "
+                            "AND COALESCE(exclude_from_recommendations,0)=0 "
+                            "ORDER BY id LIMIT -1 OFFSET 19)")
+
+    requests = []
+    result = refresh(api(requests, [(1, 4.0)], on_request=change))
+    assert len(requests) == 1
+    assert result['scored'] == 1
+
+
+@pytest.mark.parametrize("taste", [False, True])
+def test_later_batch_drops_decisions_when_undo_crosses_threshold(library, monkeypatch, taste):
+    monkeypatch.setattr(settings, "llm_taste_enabled", taste)
+    monkeypatch.setattr(llm_scoring, "BATCH_SIZE", 1)
+    monkeypatch.setattr(llm_scoring, "MAX_BATCHES_PER_JOB", 3)
+    decide(10, saved=True)
+    decide(10, saved=False)
+
+    def change(count):
+        if count == 1:
+            with transaction() as con:
+                con.execute("UPDATE feedback SET undone_at=CURRENT_TIMESTAMP WHERE id=("
+                            "SELECT MIN(id) FROM feedback WHERE action='reject')")
+
+    requests = []
+    refresh(api(requests, [(1, 4.0)], on_request=change))
+    assert len(requests) == 3
+    if not taste:
+        assert 'Rejected 0' in json.dumps(requests[0])
+    assert 'Rejected 0' not in json.dumps(requests[1])
+    assert 'Saved 0' not in json.dumps(requests[1])
+    saved = rows("SELECT candidate_id,save_chance FROM predicted_ratings ORDER BY candidate_id")
+    assert saved[0]['save_chance'] == 50
+    assert all(row['save_chance'] is None for row in saved[1:])
+
+
+def test_later_taste_batch_rechecks_verified_topics(library, monkeypatch):
+    from afterword_engine.identity import read_metadata_identity_hash
+
+    monkeypatch.setattr(settings, "llm_taste_enabled", True)
+    monkeypatch.setattr(llm_scoring, "BATCH_SIZE", 1)
+    genres = '["Art history"]'
+    digest = hashlib.sha256(genres.encode()).hexdigest()
+    with transaction() as con:
+        for index in (3, 4):
+            work = f"/works/OL{index}W"
+            con.execute("UPDATE reads SET openlibrary_work_id=? WHERE title=?", (work, f"Read {index}"))
+            read = dict(con.execute("SELECT * FROM reads WHERE title=?", (f"Read {index}",)).fetchone())
+            evidence = json.dumps({"provider": "openlibrary", "provider_id": work, "kind": "verified_work_id"})
+            provenance = json.dumps({"fields": {"genres": {"value_sha256": digest, "sources": [
+                {"provider": "openlibrary", "provider_id": work},
+            ]}}})
+            con.execute("INSERT INTO read_metadata(read_id,verified_work_id,identity_provider,"
+                        "identity_provider_id,identity_evidence,metadata_provenance,identity_hash,genres) "
+                        "VALUES(?,?,'openlibrary',?,?,?,?,?)",
+                        (read['id'], work, work, evidence, provenance, read_metadata_identity_hash(read), genres))
+            con.execute("INSERT INTO metadata_field_provenance(entity_type,entity_id,field,provider,"
+                        "provider_id,confidence) VALUES('read',?,'genres','openlibrary',?,1)",
+                        (read['id'], work))
+
+    def invalidate(count):
+        if count == 1:
+            with transaction() as con:
+                con.execute("UPDATE metadata_field_provenance SET confidence=0 WHERE field='genres'")
+
+    requests = []
+    refresh(api(requests, [(1, 4.0)], on_request=invalidate))
+    assert 'Art history' in json.dumps(requests[0])
+    assert 'Art history' not in json.dumps(requests[1])
+
+
+def test_batch_reads_one_snapshot_without_blocking_a_writer(library, monkeypatch):
+    decide(10, saved=True)
+    decide(10, saved=False)
+    reads, initial, planned = llm_scoring._load_work(MODEL)
+    original = llm_scoring.load_history
+
+    def concurrent_change(connection=None):
+        history = original(connection)
+        if connection is not None:
+            with transaction() as con:
+                con.execute("UPDATE feedback SET undone_at=CURRENT_TIMESTAMP WHERE action='reject'")
+                con.execute("UPDATE candidates SET status='rejected' WHERE id=?", (library['Alpha'],))
+        return history
+
+    monkeypatch.setattr(llm_scoring, "load_history", concurrent_change)
+    _history, decisions, books = llm_scoring._load_batch_snapshot(
+        planned[:1], MODEL, False, frozenset(r["id"] for r in reads), tuple(d["feedback_id"] for d in initial),
+    )
+    assert len(decisions) == 20
+    assert [book['id'] for book in books] == [library['Alpha']]
+    assert llm_scoring.load_decisions() == []
+    assert rows("SELECT status FROM candidates WHERE id=?", (library['Alpha'],))[0]['status'] == 'rejected'
+
+
+def test_decision_limit_keeps_newest_in_chronological_order(library, monkeypatch):
+    monkeypatch.setattr(llm_scoring, "MAX_DECISIONS", 20)
+    monkeypatch.setattr(llm_scoring, "MIN_DECISIONS_PER_KIND", 1)
+    decide(12, saved=True)
+    decide(12, saved=False)
+    assert [item['title'] for item in llm_scoring.load_decisions()] == [
+        *(f'Saved {index}' for index in range(4, 12)),
+        *(f'Rejected {index}' for index in range(12)),
+    ]
+
+
+@pytest.mark.parametrize("taste", [False, True])
+def test_later_batches_keep_the_cached_prefix_for_added_reads_and_decisions(library, monkeypatch, taste):
+    monkeypatch.setattr(settings, "llm_taste_enabled", taste)
+    monkeypatch.setattr(llm_scoring, "BATCH_SIZE", 1)
+    monkeypatch.setattr(llm_scoring, "MAX_BATCHES_PER_JOB", 3)
+    # The extra save would otherwise evict one of the ten original saves.
+    monkeypatch.setattr(llm_scoring, "MAX_DECISIONS", 20)
+    decide(10, saved=True)
+    decide(10, saved=False)
+    initial_size = len(llm_scoring.load_history())
+
+    def add(count):
+        if count == 1:
+            decide(1, saved=True, start=10)
+            with transaction() as con:
+                con.execute("INSERT INTO reads(title,author,rating,source) VALUES('Added','New Author',5,'test')")
+
+    requests = []
+    result = refresh(api(requests, [(1, 4.0)], on_request=add))
+    assert result["scored"] == len(requests) == 3
+    prefixes = [request["messages"][0]["content"][0] for request in requests]
+    assert prefixes[0] == prefixes[1] == prefixes[2]
+    assert all("feedback_id" not in json.dumps(request) for request in requests)
+    assert rows("SELECT DISTINCT history_size FROM predicted_ratings") == [{"history_size": initial_size + 40}]
+    assert len(llm_scoring.load_history()) == initial_size + 1
+    assert llm_scoring.load_decisions()[-1]["title"] == "Saved 10"
+
+
+@pytest.mark.parametrize("when", ["during_snapshot", "during_reservation"])
+def test_losing_the_job_before_transmission_blocks_the_next_batch(library, monkeypatch, when):
+    monkeypatch.setattr(llm_scoring, "BATCH_SIZE", 1)
+    job_id = jobs.enqueue_job(llm_scoring.JOB_KIND)
+    with transaction() as con:
+        con.execute("UPDATE jobs SET status='running',lease_token='original' WHERE id=?", (job_id,))
+    requests = []
+    original_history = llm_scoring.load_history
+    original_reserve = llm_scoring.reserve_spend
+
+    def revoke():
+        # Profile reset removes this job. The heartbeat has not noticed yet.
+        with connect() as writer:
+            writer.execute("DELETE FROM jobs WHERE id=?", (job_id,))
+
+    def history(connection=None):
+        result = original_history(connection)
+        if when == "during_snapshot" and connection is not None and len(requests) == 1:
+            revoke()
+        return result
+
+    def reserve(month, amount):
+        ok = original_reserve(month, amount)
+        if when == "during_reservation" and len(requests) == 1:
+            revoke()
+        return ok
+
+    monkeypatch.setattr(llm_scoring, "load_history", history)
+    monkeypatch.setattr(llm_scoring, "reserve_spend", reserve)
+    with jobs.bind_job_claim(job_id, "original"), pytest.raises(JobClaimError):
+        refresh(api(requests, [(1, 4.5)]))
+    assert len(requests) == 1
+    assert len(rows("SELECT 1 FROM predicted_ratings")) == 1
+    assert spent() == pytest.approx(0.0146)
+
+
+def test_stop_during_reservation_refunds_unsent_batch(library, monkeypatch):
+    stopped = False
+    reserve = llm_scoring.reserve_spend
+
+    def stop_after_reserve(month, amount):
+        nonlocal stopped
+        allowed = reserve(month, amount)
+        stopped = True
+        return allowed
+
+    monkeypatch.setattr(llm_scoring, "current_job_stop_requested", lambda: stopped)
+    monkeypatch.setattr(llm_scoring, "reserve_spend", stop_after_reserve)
+    requests = []
+    assert refresh(api(requests, []))["stopped"] is True
+    assert not requests and spent() == pytest.approx(0.0)
+
+
+def test_stop_requested_during_snapshot_never_reserves_or_calls(library, monkeypatch):
+    stopped = False
+    original = llm_scoring._load_batch_snapshot
+
+    def stopping(*args, **kwargs):
+        nonlocal stopped
+        result = original(*args, **kwargs)
+        stopped = True
+        return result
+
+    monkeypatch.setattr(llm_scoring, "_load_batch_snapshot", stopping)
+    monkeypatch.setattr(llm_scoring, "current_job_stop_requested", lambda: stopped)
+    requests = []
+    assert refresh(api(requests, [])) == {"scored": 0, "usd": 0.0, "stopped": True}
+    assert not requests
+    assert spent() == 0
+
+
+@pytest.mark.parametrize("when", ["before_selection", "before_snapshot", "below_threshold"])
+def test_claimed_retry_with_no_remaining_work_does_not_stay_scheduled(library, monkeypatch, when):
+    with pytest.raises(RuntimeError, match="HTTP 429"):
+        refresh(api([], [], status=429))
+    with transaction() as con:
+        # A claimed retry has consumed its due time but still shows the last error.
+        con.execute("UPDATE settings SET value='' WHERE key=?", (llm_scoring.NEXT_RETRY_AT_SETTING_KEY,))
+        if when == "before_selection":
+            con.execute("DELETE FROM candidates")
+    original = llm_scoring._load_batch_snapshot
+
+    def empty(*args, **kwargs):
+        with transaction() as con:
+            if when == "before_snapshot":
+                con.execute("UPDATE candidates SET status='rejected'")
+            else:
+                con.execute("UPDATE reads SET exclude_from_recommendations=1")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(llm_scoring, "_load_batch_snapshot", empty)
+    requests = []
+    outcome = refresh(api(requests, []))
+    assert not requests and outcome["scored"] == 0
+    state = llm_scoring.safe_llm_scoring_settings()
+    assert (state["last_status"], state["next_retry_at"]) == ("failed", "")
+    assert "429" in state["last_error"]
 
 
 def test_a_failed_job_does_not_lift_the_weekly_throttle(library, monkeypatch):

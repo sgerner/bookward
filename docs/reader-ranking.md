@@ -61,7 +61,8 @@ It leaves community and preference adjustments off when no usable rating
 remains. Bookward still weighs source quality, shrinks uncertain text matches
 toward 50 and applies the existing gated [publication year
 adjustment](publication-era-confidence-signal.md). Interaction feedback,
-shelf intent, optional predictions, filters and the [variety
+shelf intent, [optional predictions](llm-taste.md#changes-while-scoring),
+filters and the [variety
 pass](discovery-slate-diversity.md) are separate stages.
 
 | Evidence | How it contributes |
