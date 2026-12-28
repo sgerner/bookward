@@ -177,7 +177,8 @@ class LibraryThingProvider:
         self.metadata_client = metadata_client or OpenLibraryClient(
             request_provider=LIBRARYTHING_METADATA_PROVIDER
         )
-        self.max_seeds = max(1, int(max_seeds))
+        # The upstream multi-recommendation endpoint accepts at most 25 ISBNs.
+        self.max_seeds = max(1, min(25, int(max_seeds)))
         self.max_per_author = max(1, int(max_per_author))
         self.max_items = max(1, int(max_items))
         self.max_metadata_lookups = max(0, int(max_metadata_lookups))
@@ -210,13 +211,21 @@ class LibraryThingProvider:
                 return title, author, key or f"isbn:{normalize_isbn_identifier(isbn)}"
         return None
 
-    async def collect(self, reads: Sequence[Mapping[str, Any]]) -> list[Association]:
-        read_identity_index = ReadIdentityIndex.from_reads(reads)
-        seeds = select_seed_reads(
+    def select_seeds(self, reads: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+        def usable_isbn(read: Mapping[str, Any]) -> str | None:
+            isbn = normalize_isbn_identifier(read.get("isbn"))
+            return isbn if len(isbn) in {10, 13} else None
+
+        return select_seed_reads(
             reads,
             max_seeds=self.max_seeds,
             max_per_author=self.max_per_author,
+            seed_key=usable_isbn,
         )
+
+    async def collect(self, reads: Sequence[Mapping[str, Any]]) -> list[Association]:
+        seeds = await asyncio.to_thread(self.select_seeds, reads)
+        read_identity_index = await asyncio.to_thread(ReadIdentityIndex.from_reads, reads)
         seed_by_isbn: dict[str, Mapping[str, Any]] = {}
         for seed in seeds:
             isbn = normalize_isbn_identifier(seed.get("isbn"))

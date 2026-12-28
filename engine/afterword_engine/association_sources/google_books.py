@@ -9,6 +9,7 @@ Google volume metadata or raw responses to SQLite.
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import json
@@ -204,9 +205,12 @@ class GoogleBooksAssociatedProvider:
                 return volume_id
         return None
 
+    def select_seeds(self, reads: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+        return select_seed_reads(reads, max_seeds=self.max_seeds, max_per_author=2)
+
     async def collect(self, reads: Sequence[Mapping[str, Any]]) -> list[Association]:
-        seeds = select_seed_reads(reads, max_seeds=self.max_seeds, max_per_author=2)
-        read_identity_index = ReadIdentityIndex.from_reads(reads)
+        seeds = await asyncio.to_thread(self.select_seeds, reads)
+        read_identity_index = await asyncio.to_thread(ReadIdentityIndex.from_reads, reads)
         output: list[Association] = []
         seen: set[tuple[int, str]] = set()
         breaker = AssociationRunCircuitBreaker(
