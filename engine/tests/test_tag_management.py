@@ -7,10 +7,17 @@ from afterword_engine import database as db_module
 from afterword_engine import main as main_module
 from afterword_engine import profiles as profiles_module
 from afterword_engine.config import settings
+from afterword_engine.custom_lists import (
+    create_custom_list_in_connection,
+    get_custom_list_detail_in_connection,
+)
 from afterword_engine.database import (
     connect,
+    delete_personal_tag,
+    rename_personal_tag,
     save_saved_filter_presets,
     saved_filter_presets_list,
+    summarize_personal_tags,
 )
 from afterword_engine.main import MAX_PERSONAL_TAG_LENGTH, MAX_PERSONAL_TAGS, app
 from auth_helpers import authenticated_headers
@@ -124,6 +131,7 @@ def test_get_tags_summary_counts_casing_and_profile_isolation(
             "shortlist_count": 1,
             "total_count": 3,
             "preset_count": 0,
+            "smart_list_count": 0,
         }
         # c3 is status='passed' so not counted in shortlist_count
         assert by_key["sci-fi-favorites"] == {
@@ -132,6 +140,7 @@ def test_get_tags_summary_counts_casing_and_profile_isolation(
             "shortlist_count": 1,
             "total_count": 3,
             "preset_count": 1,
+            "smart_list_count": 0,
         }
         assert by_key["book-club"] == {
             "tag": "book-club",
@@ -139,6 +148,7 @@ def test_get_tags_summary_counts_casing_and_profile_isolation(
             "shortlist_count": 1,
             "total_count": 2,
             "preset_count": 1,
+            "smart_list_count": 0,
         }
         # Sort order: total_count desc, then preset_count desc, then alphabetical
         assert [entry["tag"] for entry in tags] == [
@@ -500,3 +510,316 @@ def test_multi_tag_and_exclude_tag_presets_summary_rename_and_delete(
         assert "novels" not in remaining_by_key
         assert remaining_by_key["wwii"]["preset_count"] == 1
         assert remaining_by_key["history"]["preset_count"] == 1
+
+
+def test_smart_list_tags_summary_rename_merge_delete_and_evaluation(
+    tmp_path: Path, monkeypatch
+):
+    monkeypatch.setattr(settings, "db", str(tmp_path / "tags_smart_lists.db"))
+    monkeypatch.setattr(settings, "backup_dir", "")
+
+    with TestClient(app) as client:
+        headers = authenticated_headers()
+        with connect() as con:
+            con.execute("DELETE FROM reads")
+            con.execute("DELETE FROM candidates")
+            con.execute("DELETE FROM custom_lists")
+            source_id = int(con.execute("SELECT id FROM sources LIMIT 1").fetchone()["id"])
+
+            con.execute(
+                "INSERT INTO reads(title,author,source,rating,tags) VALUES('Dune','Frank Herbert','manual',5.0,?)",
+                (json.dumps(["book club"]),),
+            )
+            con.execute(
+                "INSERT INTO candidates(title,author,description,source_url,source_id,status,normalized_key,tags) "
+                "VALUES('Piranesi','Susanna Clarke','House','https://example.test/piranesi',?,'saved','piranesi::susanna clarke',?)",
+                (source_id, json.dumps(["fantasy"])),
+            )
+
+            include_list = create_custom_list_in_connection(
+                con,
+                "Book Club Reads",
+                list_kind="smart",
+                rules={
+                    "scope": "all",
+                    "include_tags": ["book club"],
+                    "exclude_tags": [],
+                    "sort": "title",
+                },
+            )
+            exclude_list = create_custom_list_in_connection(
+                con,
+                "Non-Club Picks",
+                list_kind="smart",
+                rules={
+                    "scope": "all",
+                    "include_tags": [],
+                    "exclude_tags": ["book club"],
+                    "sort": "title",
+                },
+            )
+            conflict_list = create_custom_list_in_connection(
+                con,
+                "WWII France Smart",
+                list_kind="smart",
+                rules={
+                    "scope": "history",
+                    "include_tags": ["france", "wwii"],
+                    "exclude_tags": ["fiction", "memoir"],
+                    "min_rating": 4.0,
+                    "sort": "rating_high",
+                },
+            )
+            dup_tag_list = create_custom_list_in_connection(
+                con,
+                "Duplicate Tag Smart",
+                list_kind="smart",
+                rules={
+                    "scope": "all",
+                    "include_tags": ["solo-smart"],
+                    "exclude_tags": ["SOLO-SMART"],
+                    "sort": "recent",
+                },
+            )
+            untouched_smart = create_custom_list_in_connection(
+                con,
+                "Owned Only",
+                list_kind="smart",
+                rules={
+                    "scope": "all",
+                    "owned": True,
+                    "sort": "recent",
+                },
+            )
+            manual_list = create_custom_list_in_connection(
+                con,
+                "Manual Shelf",
+                list_kind="manual",
+            )
+            con.execute("UPDATE custom_lists SET updated_at='2020-01-01 00:00:00'")
+            con.commit()
+
+        # Verify initial smart list evaluation
+        with connect() as con:
+            assert get_custom_list_detail_in_connection(con, include_list["id"])["item_count"] == 1
+            assert get_custom_list_detail_in_connection(con, exclude_list["id"])["item_count"] == 1
+
+        # Verify summary counts include smart_list_count (each smart list counted at most once per tag)
+        summary_res = client.get("/api/tags", headers=headers)
+        assert summary_res.status_code == 200
+        by_key = {entry["tag"].casefold(): entry for entry in summary_res.json()["tags"]}
+        assert by_key["book club"] == {
+            "tag": "book club",
+            "read_count": 1,
+            "shortlist_count": 0,
+            "total_count": 1,
+            "preset_count": 0,
+            "smart_list_count": 2,
+        }
+        assert by_key["solo-smart"] == {
+            "tag": "solo-smart",
+            "read_count": 0,
+            "shortlist_count": 0,
+            "total_count": 0,
+            "preset_count": 0,
+            "smart_list_count": 1,
+        }
+        assert by_key["france"]["smart_list_count"] == 1
+        assert by_key["memoir"]["smart_list_count"] == 1
+
+        # Rename "book club" -> "book-club": updates both smart lists and preserves evaluation
+        rename_res = client.post(
+            "/api/tags/rename",
+            json={"from_tag": "book club", "to_tag": "book-club"},
+            headers=headers,
+        )
+        assert rename_res.status_code == 200
+        rename_payload = rename_res.json()
+        assert rename_payload["merged"] is False
+        assert rename_payload["updated_reads"] == 1
+        assert rename_payload["updated_smart_lists"] == 2
+        renamed_by_key = {
+            entry["tag"].casefold(): entry for entry in rename_payload["tags"]
+        }
+        assert "book club" not in renamed_by_key
+        assert renamed_by_key["book-club"]["smart_list_count"] == 2
+
+        with connect() as con:
+            inc_detail = get_custom_list_detail_in_connection(con, include_list["id"])
+            exc_detail = get_custom_list_detail_in_connection(con, exclude_list["id"])
+            untouched_row = con.execute(
+                "SELECT updated_at FROM custom_lists WHERE id=?",
+                (untouched_smart["id"],),
+            ).fetchone()
+            manual_row = con.execute(
+                "SELECT updated_at, rules_json FROM custom_lists WHERE id=?",
+                (manual_list["id"],),
+            ).fetchone()
+
+        assert inc_detail["rules"]["include_tags"] == ["book-club"]
+        assert inc_detail["item_count"] == 1
+        assert inc_detail["items"][0]["title"] == "Dune"
+        assert inc_detail["updated_at"] != "2020-01-01 00:00:00"
+
+        assert exc_detail["rules"]["exclude_tags"] == ["book-club"]
+        assert exc_detail["item_count"] == 1
+        assert exc_detail["items"][0]["title"] == "Piranesi"
+        assert exc_detail["updated_at"] != "2020-01-01 00:00:00"
+
+        assert untouched_row["updated_at"] == "2020-01-01 00:00:00"
+        assert manual_row["updated_at"] == "2020-01-01 00:00:00"
+        assert manual_row["rules_json"] is None
+
+        # Merge excluded tag "memoir" into included tag "france": drops conflict from exclude_tags
+        merge_excl_into_inc = client.post(
+            "/api/tags/rename",
+            json={"from_tag": "memoir", "to_tag": "france"},
+            headers=headers,
+        )
+        assert merge_excl_into_inc.status_code == 200
+        assert merge_excl_into_inc.json()["merged"] is True
+        assert merge_excl_into_inc.json()["updated_smart_lists"] == 1
+        with connect() as con:
+            conflict_detail = get_custom_list_detail_in_connection(con, conflict_list["id"])
+        assert conflict_detail["rules"]["include_tags"] == ["france", "wwii"]
+        assert conflict_detail["rules"]["exclude_tags"] == ["fiction"]
+        assert conflict_detail["rules"]["min_rating"] == 4.0
+        assert conflict_detail["rules"]["scope"] == "history"
+        assert conflict_detail["rules"]["sort"] == "rating_high"
+
+        # Merge included tag "wwii" into excluded tag "fiction": "fiction" moves to include_tags and drops from exclude_tags
+        merge_inc_into_excl = client.post(
+            "/api/tags/rename",
+            json={"from_tag": "WWII", "to_tag": "fiction"},
+            headers=headers,
+        )
+        assert merge_inc_into_excl.status_code == 200
+        assert merge_inc_into_excl.json()["merged"] is True
+        assert merge_inc_into_excl.json()["updated_smart_lists"] == 1
+        with connect() as con:
+            conflict_detail = get_custom_list_detail_in_connection(con, conflict_list["id"])
+        assert conflict_detail["rules"]["include_tags"] == ["france", "fiction"]
+        assert conflict_detail["rules"]["exclude_tags"] == []
+
+        # Delete "book-club": keeps both smart lists intact with empty tag lists and updates evaluation
+        delete_res = client.post(
+            "/api/tags/delete",
+            json={"tag": "BOOK-CLUB"},
+            headers=headers,
+        )
+        assert delete_res.status_code == 200
+        delete_payload = delete_res.json()
+        assert delete_payload["updated_reads"] == 1
+        assert delete_payload["updated_smart_lists"] == 2
+        remaining_keys = {
+            entry["tag"].casefold() for entry in delete_payload["tags"]
+        }
+        assert "book-club" not in remaining_keys
+
+        with connect() as con:
+            inc_after_del = get_custom_list_detail_in_connection(con, include_list["id"])
+            exc_after_del = get_custom_list_detail_in_connection(con, exclude_list["id"])
+            dup_after_del = get_custom_list_detail_in_connection(con, dup_tag_list["id"])
+
+        assert inc_after_del["rules"]["include_tags"] == []
+        assert inc_after_del["rules"]["sort"] == "title"
+        assert inc_after_del["item_count"] == 2
+        assert exc_after_del["rules"]["exclude_tags"] == []
+        assert exc_after_del["item_count"] == 2
+        assert dup_after_del["rules"]["include_tags"] == ["solo-smart"]
+
+
+def test_smart_list_tag_mutation_rolls_back_on_error_and_handles_missing_table(
+    tmp_path: Path, monkeypatch
+):
+    monkeypatch.setattr(settings, "db", str(tmp_path / "tags_smart_rollback.db"))
+    monkeypatch.setattr(settings, "backup_dir", "")
+
+    with TestClient(app, raise_server_exceptions=False) as client:
+        headers = authenticated_headers()
+        with connect() as con:
+            ids = _seed_library_with_tags(con)
+            create_custom_list_in_connection(
+                con,
+                "Sci-Fi Smart",
+                list_kind="smart",
+                rules={"scope": "all", "include_tags": ["sci-fi-favorites"]},
+            )
+            con.commit()
+
+        def _boom(*args, **kwargs):
+            raise RuntimeError("Simulated smart list update failure")
+
+        # Rollback on rename failure
+        monkeypatch.setattr(
+            db_module,
+            "rename_personal_tag_in_smart_lists_in_connection",
+            _boom,
+        )
+        rename_fail = client.post(
+            "/api/tags/rename",
+            json={"from_tag": "sci-fi-favorites", "to_tag": "space-opera"},
+            headers=headers,
+        )
+        assert rename_fail.status_code == 500
+        with connect() as con:
+            r3_tags = json.loads(
+                con.execute("SELECT tags FROM reads WHERE id=?", (ids["r3"],)).fetchone()["tags"]
+            )
+            presets = saved_filter_presets_list(connection=con)
+        assert r3_tags == ["sci-fi-favorites"]
+        preset_by_id = {p["id"]: p for p in presets}
+        assert preset_by_id["sci-fi-favs-view"]["filters"]["tag"] == "sci-fi-favorites"
+
+        # Rollback on delete failure
+        monkeypatch.setattr(
+            db_module,
+            "delete_personal_tag_in_smart_lists_in_connection",
+            _boom,
+        )
+        delete_fail = client.post(
+            "/api/tags/delete",
+            json={"tag": "sci-fi-favorites"},
+            headers=headers,
+        )
+        assert delete_fail.status_code == 500
+        with connect() as con:
+            r3_tags = json.loads(
+                con.execute("SELECT tags FROM reads WHERE id=?", (ids["r3"],)).fetchone()["tags"]
+            )
+            presets = saved_filter_presets_list(connection=con)
+        assert r3_tags == ["sci-fi-favorites"]
+        preset_by_id = {p["id"]: p for p in presets}
+        assert preset_by_id["sci-fi-favs-view"]["filters"]["tag"] == "sci-fi-favorites"
+
+    # Missing custom_lists table is skipped safely
+    monkeypatch.undo()
+    monkeypatch.setattr(settings, "db", str(tmp_path / "tags_no_custom_lists.db"))
+    monkeypatch.setattr(settings, "backup_dir", "")
+    db_module.initialize(seed_demo=False)
+    with connect() as con:
+        con.execute("DROP TABLE IF EXISTS custom_list_items")
+        con.execute("DROP TABLE IF EXISTS custom_lists")
+        con.execute(
+            "INSERT INTO reads(title,author,source,tags) VALUES('Dune','Frank Herbert','manual',?)",
+            (json.dumps(["book club"]),),
+        )
+        con.commit()
+
+        summary = summarize_personal_tags(connection=con)
+        assert summary == [
+            {
+                "tag": "book club",
+                "read_count": 1,
+                "shortlist_count": 0,
+                "total_count": 1,
+                "preset_count": 0,
+                "smart_list_count": 0,
+            }
+        ]
+        renamed = rename_personal_tag("book club", "book-club", connection=con)
+        assert renamed["updated_reads"] == 1
+        assert renamed["updated_smart_lists"] == 0
+        deleted = delete_personal_tag("book-club", connection=con)
+        assert deleted["updated_reads"] == 1
+        assert deleted["updated_smart_lists"] == 0
