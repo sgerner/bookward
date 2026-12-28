@@ -349,7 +349,9 @@ def test_classification_can_come_from_a_separate_linked_edition_row(database, wi
 
 
 @pytest.mark.parametrize("swap", [True, False])
-def test_equivalent_isbns_preserve_codes_without_rewriting_an_isbn_lookup(swap, database):
+@pytest.mark.parametrize("unverified_attempt", [True, False])
+def test_equivalent_isbns_preserve_codes_without_rewriting_an_isbn_lookup(swap, unverified_attempt, database):
+    from afterword_engine.ingestion import ExistingReadReconciler, _persist_read_metadata_attempt
     from afterword_engine.isbn import isbn_parts
 
     short, long = "0307474275", "9780307474278"
@@ -357,6 +359,7 @@ def test_equivalent_isbns_preserve_codes_without_rewriting_an_isbn_lookup(swap, 
     work_id = "/works/OL456W"
     with transaction() as con:
         keeper = _insert_read(con, title="One Book", author="A Writer", rating=5, isbn=keeper_isbn)
+        con.execute("UPDATE reads SET additional_authors='Original Contributor' WHERE id=?", (keeper,))
         absorbed = _insert_read(con, title="One Book: Edition", author="A Writer", rating=4, isbn=source_isbn)
         _seed_verified_merge_metadata(con, absorbed, work_id)
         evidence = {
@@ -372,6 +375,26 @@ def test_equivalent_isbns_preserve_codes_without_rewriting_an_isbn_lookup(swap, 
         assert meta is not None and meta["identity_hash"] == read_metadata_identity_hash(row)
         assert (meta["ddc"], meta["lcc"]) == ("813.6", "PS3552")
         assert (meta["verified_work_id"], meta["identity_evidence"]) == ("", "{}")
+        assert _verified_subjects(con, keeper) == []
+    if unverified_attempt:
+        _persist_read_metadata_attempt(
+            row, {}, {}, "", "", "", {"attempt_status": "no_verified_record", "source_payloads": []},
+            "", "", [], [], [], "", "", "", "2026-12-01T12:00:00+00:00",
+        )
+    with transaction() as con:
+        if unverified_attempt:
+            assert con.execute(
+                "SELECT metadata_checked_at FROM read_metadata WHERE read_id=?", (keeper,),
+            ).fetchone()[0]
+        ExistingReadReconciler(con).upsert_import_batch([
+            ("One Book", "A Writer", "Updated Contributor", 5, None, keeper_isbn, "goodreads_csv")
+        ])
+        assert con.execute("SELECT additional_authors FROM reads WHERE id=?", (keeper,)).fetchone()[0] == "Updated Contributor"
+        codes = con.execute(
+            "SELECT ddc,lcc,metadata_checked_at,metadata_provenance,identity_hash "
+            "FROM read_metadata WHERE read_id=?", (keeper,),
+        ).fetchone()
+        assert codes is not None and tuple(codes) == ("813.6", "PS3552", None, "{}", read_metadata_identity_hash(row))
         assert _verified_subjects(con, keeper) == []
 
 
