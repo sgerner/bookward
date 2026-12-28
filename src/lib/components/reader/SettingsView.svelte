@@ -3840,6 +3840,15 @@
       Choose a default format for the waitlist, or search Librarr
       and add a result immediately.
     </p>
+    {#if profile.librarr_delivery_last_status === "failed"}
+      <p class="mt-3 border-l-2 border-error-500 preset-tonal-error p-3 text-sm leading-6" role="alert">
+        Librarr delivery check failed{#if profile.librarr_delivery_last_attempt_at} on <time datetime={profile.librarr_delivery_last_attempt_at}>{profile.librarr_delivery_last_attempt_at}</time> UTC{/if}.
+        {profile.librarr_delivery_last_error || "Check your Librarr URL and API key."}
+        {#if profile.librarr_delivery_next_retry_at}
+          Next automatic retry at <time datetime={profile.librarr_delivery_next_retry_at}>{profile.librarr_delivery_next_retry_at}</time> UTC.
+        {/if}
+      </p>
+    {/if}
     {#if hasUnreadableSecret("librarr_api_key")}
       <p class="mt-3 border-l-2 border-warning-500 preset-tonal-warning p-3 text-sm leading-6" role="alert">
         Saved Librarr API key could not be decrypted with the current encryption key. Enter a new API key or disconnect Librarr.
