@@ -320,7 +320,6 @@ def _cache_items(
 ) -> tuple[dict[int, np.ndarray], dict[int, np.ndarray]]:
     # Current serving looks up event vectors by candidate ID. The legacy path
     # retains the historical event-ID behavior for frozen audit reproduction.
-    cache_items = [*base_rows, *events]
     if corrected_event_key:
         # Diagnostic only: normalize lookup IDs, but keep the original events
         # intact so event.id continues to define ordering and supersession.
@@ -328,6 +327,13 @@ def _cache_items(
             *base_rows,
             *[{**event, "id": int(event["candidate_id"])} for event in events],
         ]
+    else:
+        # The original loader took the last row for each ID *before*
+        # rejecting events whose primary key differed from the book ID.
+        # Reproduce that collision only in the historical comparison.
+        cache_items = list({
+            int(item["id"]): item for item in [*base_rows, *events] if item.get("id") is not None
+        }.values())
     cached = load_cached_candidate_vectors(cache_items, connection)
     interaction_vectors = {
         int(event["candidate_id"]): cached[int(event["candidate_id"])]

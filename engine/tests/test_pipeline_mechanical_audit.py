@@ -1,10 +1,4 @@
-"""Small reproducer for the production interaction-vector ID mismatch.
-
-Interaction event rows expose the event primary key as ``id``. The request
-path currently passes those rows to a helper that treats ``id`` as the
-candidate embedding key, so this fixture keeps the relevant collision tiny and
-deterministic.
-"""
+"""A colliding event primary key must not mask an unrelated candidate."""
 
 import sqlite3
 
@@ -13,7 +7,7 @@ from afterword_engine.interaction_personalization import load_cached_candidate_v
 from afterword_engine.scoring import document
 
 
-def test_event_primary_key_collision_drops_both_candidate_vectors():
+def test_event_primary_key_collision_keeps_ranked_vector_and_skips_miskeyed_event():
     connection = sqlite3.connect(":memory:")
     connection.row_factory = sqlite3.Row
     connection.execute(
@@ -65,12 +59,12 @@ def test_event_primary_key_collision_drops_both_candidate_vectors():
             ),
         )
 
-    # This is the shape passed by tracked_recommendations:
-    # [*ranked, *interaction_events]. The event's id=1 overwrites ranked id=1,
-    # then the loader queries candidate 1 with the event book's content hash;
-    # candidate 44 is never queried at all.
-    loaded = load_cached_candidate_vectors([ranked, event], connection)
-    assert loaded == {}
+    # Historical inputs mixed two ID spaces. Neither input order should
+    # let an event borrow or displace the current vector for candidate 1.
+    for items in ([ranked, event], [event, ranked]):
+        loaded = load_cached_candidate_vectors(items, connection)
+        assert set(loaded) == {1}
+        assert loaded[1].tolist() == [1.0, 0.0]
 
     # Re-keying the event row to candidate_id restores the expected coverage.
     normalized_event = {**event, "id": event["candidate_id"]}
