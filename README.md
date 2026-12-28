@@ -170,7 +170,9 @@ All experiment findings, corrected measurements and adoption decisions are in th
 
 Marking a recommendation or shortlisted book Read preserves its valid catalog ISBN even without a rating. Matching editions stay excluded when another source uses a different title or author spelling. Fresh, provider-consistent verified metadata work IDs also exclude matching editions, with identity proof retained in scoring evidence. The [already-read audit and completed repair](docs/recommendation-experiments.md#already-read-exclusion-audit-2026-10-03) distinguish missing history from exclusion defects.
 
-Association providers select bounded favorite seeds from the complete reading library and exclude known reads outside that seed set, including disliked and unrated books. Their shared checks use title/author, provider-scoped work IDs and valid ISBNs. Known-author title collisions alone do not suppress a different work; an unknown author on either side retains a conservative title fallback. See [the association identity findings](docs/recommendation-experiments.md#association-source-identity).
+Optional association providers start from a limited number of books rated four stars or higher. If you have logged a work more than once, the latest non-excluded entry decides whether it qualifies. A later low or missing rating keeps an older five-star copy out of the search. LibraryThing checks for an ISBN before applying the book and author limits. Run history counts the books selected for the provider, even if a lookup later fails.
+
+Results still exclude your entire reading history, including disliked, unrated and excluded books. Shared checks use title and author, provider-scoped work IDs and valid ISBNs. Different known authors can share a title. An unknown author on either side retains a conservative title fallback. See [the association identity findings](docs/recommendation-experiments.md#association-source-identity).
 
 ### Catalog enrichment
 

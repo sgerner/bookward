@@ -122,6 +122,8 @@ describe("Curated personal lists picker and reorderable panel in Chromium", () =
             id: number;
             name: string;
             description: string;
+            list_kind: 'manual' | 'smart';
+            rules: Record<string, unknown> | null;
             items: MockItem[];
             created_at: string;
             updated_at: string;
@@ -143,6 +145,8 @@ describe("Curated personal lists picker and reorderable panel in Chromium", () =
               id: 1,
               name: '2026 Sci-Fi',
               description: 'Cross-status sci-fi',
+              list_kind: 'manual',
+              rules: null,
               created_at: '2026-01-01',
               updated_at: '2026-01-01',
               items: [
@@ -197,8 +201,10 @@ describe("Curated personal lists picker and reorderable panel in Chromium", () =
               id: list.id,
               name: list.name,
               description: list.description,
+              list_kind: list.list_kind,
+              rules: list.rules,
               item_count: list.items.length,
-              members: list.items.map((item) => ({
+              members: list.list_kind === 'smart' ? [] : list.items.map((item) => ({
                 id: item.id,
                 candidate_id: item.candidate_id,
                 read_id: item.read_id,
@@ -233,16 +239,45 @@ describe("Curated personal lists picker and reorderable panel in Chromium", () =
                   { status: 400, headers: { 'content-type': 'application/json' } },
                 );
               }
+              const isSmart = body.list_kind === 'smart';
+              const createdId = nextListId++;
+              const smartItems: MockItem[] = isSmart
+                ? [
+                    {
+                      id: 202,
+                      list_id: createdId,
+                      book_type: 'candidate',
+                      candidate_id: 101,
+                      read_id: null,
+                      position: 1,
+                      note: '',
+                      title: 'The Dispossessed',
+                      author: 'Ursula K. Le Guin',
+                      status: 'saved',
+                      rating: null,
+                      read_at: null,
+                      cover_url: '',
+                      isbn13: '9780061054884',
+                      isbn10: '0061054887',
+                      isbn: '9780061054884',
+                      book_format: 'ebook',
+                      created_at: '2026-01-02',
+                      updated_at: '2026-01-02',
+                    },
+                  ]
+                : [];
               const created: MockList = {
-                id: nextListId++,
+                id: createdId,
                 name: String(body.name ?? '').trim(),
                 description: String(body.description ?? '').trim(),
-                items: [],
+                list_kind: isSmart ? 'smart' : 'manual',
+                rules: isSmart ? (body.rules ?? null) : null,
+                items: smartItems,
                 created_at: '2026-01-02',
                 updated_at: '2026-01-02',
               };
               dbLists.push(created);
-              return new Response(JSON.stringify({ ...created, item_count: 0 }), {
+              return new Response(JSON.stringify({ ...created, item_count: created.items.length }), {
                 status: 201,
                 headers: { 'content-type': 'application/json' },
               });
@@ -264,6 +299,9 @@ describe("Curated personal lists picker and reorderable panel in Chromium", () =
               if (method === 'PUT') {
                 if (typeof body.name === 'string') list.name = body.name.trim();
                 if (typeof body.description === 'string') list.description = body.description.trim();
+                if (list.list_kind === 'smart' && body.rules && typeof body.rules === 'object') {
+                  list.rules = body.rules;
+                }
                 return new Response(
                   JSON.stringify({ ...list, item_count: list.items.length }),
                   { status: 200, headers: { 'content-type': 'application/json' } },
@@ -714,5 +752,132 @@ describe("Curated personal lists picker and reorderable panel in Chromium", () =
       hasError: false,
       showsEmptyPrompt: true,
     });
+
+    // 7. Create a Smart list via the Manual/Smart toggle, verify rule summary, hidden manual controls, Edit rules, and CustomListPicker exclusion
+    await session.evaluate(`
+      document.querySelector('[data-custom-lists-new-button]').click()
+    `);
+    await waitForExpr(
+      `Boolean(document.querySelector('[data-custom-list-kind-smart]'))`,
+    );
+    await session.evaluate(`
+      document.querySelector('[data-custom-list-kind-smart]').click()
+    `);
+    await waitForExpr(
+      `Boolean(document.querySelector('[data-custom-list-create-rules]'))`,
+    );
+
+    await session.evaluate(`(() => {
+      const setVal = (sel, val) => {
+        const el = document.querySelector(sel);
+        el.value = val;
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+      };
+      setVal('[data-custom-list-create-name]', 'Unread Owned Ebooks');
+      setVal('[data-custom-list-create-description]', 'Owned ebooks waiting on my shortlist');
+      setVal('[data-custom-list-rule-scope]', 'shortlist');
+      setVal('[data-custom-list-rule-format]', 'ebook');
+      setVal('[data-custom-list-rule-include-tags]', 'sci-fi, essays');
+      setVal('[data-custom-list-rule-sort]', 'score_high');
+      const ownedBox = document.querySelector('[data-custom-list-rule-owned]');
+      if (!ownedBox.checked) ownedBox.click();
+      document.querySelector('[data-custom-list-create-submit]').click();
+    })()`);
+
+    await waitForExpr(
+      `Boolean(document.querySelector('[data-custom-list-rule-summary]')) && document.querySelectorAll('[data-custom-list-item]').length === 1`,
+    );
+
+    const smartView = await session.evaluate<{
+      tabHasSmartBadge: boolean;
+      detailHasSmartBadge: boolean;
+      summaryText: string;
+      editBtnText: string;
+      reorderBars: number;
+      noteButtons: number;
+      removeButtons: number;
+      hasCiteButton: boolean;
+      hasExportToolbar: boolean;
+    }>(`(() => ({
+      tabHasSmartBadge: Boolean(document.querySelector('[data-custom-list-tab] [data-custom-list-smart-badge]')),
+      detailHasSmartBadge: Boolean(document.querySelector('[data-custom-list-detail-smart-badge]')),
+      summaryText: document.querySelector('[data-custom-list-rule-summary]')?.textContent ?? '',
+      editBtnText: document.querySelector('[data-custom-list-edit-button]')?.textContent?.trim() ?? '',
+      reorderBars: document.querySelectorAll('[data-list-reorder-bar]').length,
+      noteButtons: document.querySelectorAll('[data-list-item-edit-note]').length,
+      removeButtons: document.querySelectorAll('[data-list-item-remove]').length,
+      hasCiteButton: Boolean(document.querySelector('[data-custom-list-item] button')),
+      hasExportToolbar: Boolean(document.querySelector('[data-custom-list-print-checklist-btn]') && document.querySelector('[data-custom-list-copy-bibliography-btn]') && document.querySelector('[data-custom-list-find-similar-button]')),
+    }))()`);
+    expect(smartView.tabHasSmartBadge).toBe(true);
+    expect(smartView.detailHasSmartBadge).toBe(true);
+    expect(smartView.summaryText).toContain("Scope: Shortlist");
+    expect(smartView.summaryText).toContain("Format: Ebook");
+    expect(smartView.summaryText).toContain("Owned only");
+    expect(smartView.summaryText).toContain("Tags: sci-fi, essays");
+    expect(smartView.summaryText).toContain("Sort: Highest score");
+    expect(smartView.summaryText).toContain("Updates automatically");
+    expect(smartView.editBtnText).toBe("Edit rules");
+    expect(smartView.reorderBars).toBe(0);
+    expect(smartView.noteButtons).toBe(0);
+    expect(smartView.removeButtons).toBe(0);
+    expect(smartView.hasCiteButton).toBe(true);
+    expect(smartView.hasExportToolbar).toBe(true);
+
+    // Edit smart rules inline and save
+    await session.evaluate(`
+      document.querySelector('[data-custom-list-edit-button]').click()
+    `);
+    await waitForExpr(
+      `Boolean(document.querySelector('[data-custom-list-edit-rules]'))`,
+    );
+    // Shortlist books have no rating, so the form refuses that combination
+    await session.evaluate(`(() => {
+      const sel = document.querySelector('[data-custom-list-edit-rule-min-rating]');
+      sel.value = '4';
+      sel.dispatchEvent(new Event('change', { bubbles: true }));
+      document.querySelector('[data-custom-list-edit-save]').click();
+    })()`);
+    await waitForExpr(
+      `(document.querySelector('[data-custom-lists-panel] [role="alert"]')?.textContent ?? '').includes('Shortlist books have no rating')`,
+    );
+    await session.evaluate(`(() => {
+      const rating = document.querySelector('[data-custom-list-edit-rule-min-rating]');
+      rating.value = '';
+      rating.dispatchEvent(new Event('change', { bubbles: true }));
+    })()`);
+    await session.evaluate(`(() => {
+      const sel = document.querySelector('[data-custom-list-edit-rule-scope]');
+      sel.value = 'all';
+      sel.dispatchEvent(new Event('change', { bubbles: true }));
+      document.querySelector('[data-custom-list-edit-save]').click();
+    })()`);
+    await waitForExpr(
+      `!document.querySelector('[data-custom-list-edit-form]') && (document.querySelector('[data-custom-list-rule-summary]')?.textContent ?? '').includes('Scope: All books')`,
+    );
+
+    // Verify CustomListPicker excludes smart lists from manual addition targets
+    await session.evaluate(`(() => {
+      if (!document.querySelector('[data-custom-list-picker-panel="candidate-101"]')) {
+        document.querySelector('[data-add-to-list-trigger="candidate-101"]').click();
+      }
+    })()`);
+    await waitForExpr(
+      `Boolean(document.querySelector('[data-custom-list-picker-panel="candidate-101"]'))`,
+    );
+    const pickerState = await session.evaluate<{
+      rowCount: number;
+      panelText: string;
+    }>(`(() => {
+      const panel = document.querySelector('[data-custom-list-picker-panel="candidate-101"]');
+      return {
+        rowCount: panel ? panel.querySelectorAll('[data-picker-list-row]').length : -1,
+        panelText: panel?.textContent ?? '',
+      };
+    })()`);
+    expect(pickerState.rowCount).toBe(0);
+    expect(pickerState.panelText).not.toContain("Unread Owned Ebooks");
+    expect(pickerState.panelText).toContain("No manual lists yet");
   });
 });

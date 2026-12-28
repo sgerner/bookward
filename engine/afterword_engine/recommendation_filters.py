@@ -345,6 +345,27 @@ def _matches_book_awards(
     return False
 
 
+_MAX_SAFE_CHALLENGE_ID = 9_007_199_254_740_991
+
+
+def _normalize_challenge_filter(value: str | None) -> str | None:
+    if value is None:
+        return None
+    cleaned = str(value).strip().lower()
+    if not cleaned or cleaned == "all":
+        return None
+    if cleaned in ("any", "none"):
+        return cleaned
+    if (
+        cleaned.isascii()
+        and cleaned.isdigit()
+        and not cleaned.startswith("0")
+        and 1 <= int(cleaned) <= _MAX_SAFE_CHALLENGE_ID
+    ):
+        return cleaned
+    return None
+
+
 def _matches_recommendation_filter(
     item: dict[str, Any],
     *,
@@ -377,6 +398,7 @@ def _matches_recommendation_filter(
     honor_level: str | None = None,
     moods: Sequence[str] | None = None,
     pace: str | None = None,
+    challenge: str | None = None,
     today: date | None = None,
 ) -> bool:
     clean_search_mode = str(search_mode or "literal").strip().casefold()
@@ -397,6 +419,7 @@ def _matches_recommendation_filter(
     clean_honor_level = normalize_honor_level_filter(honor_level)
     clean_moods = normalize_moods(list(moods or ()))
     clean_pace = normalize_pace(pace)
+    clean_challenge = _normalize_challenge_filter(challenge)
     original_language_norm = (
         normalize_original_language(original_language) or ""
     ).casefold()
@@ -434,8 +457,31 @@ def _matches_recommendation_filter(
         and clean_honor_level is None
         and not clean_moods
         and clean_pace is None
+        and clean_challenge is None
     ):
         return True
+    if clean_challenge is not None:
+        raw_prompts = item.get("challenge_prompts")
+        active_prompts = (
+            raw_prompts
+            if isinstance(raw_prompts, Sequence)
+            and not isinstance(raw_prompts, (str, bytes))
+            else ()
+        )
+        if clean_challenge == "any":
+            if not active_prompts:
+                return False
+        elif clean_challenge == "none":
+            if active_prompts:
+                return False
+        else:
+            target_challenge_id = int(clean_challenge)
+            if not any(
+                isinstance(entry, Mapping)
+                and entry.get("challenge_id") == target_challenge_id
+                for entry in active_prompts
+            ):
+                return False
     if owned_only and not bool(item.get("owned")):
         return False
     if clean_book_format is not None:

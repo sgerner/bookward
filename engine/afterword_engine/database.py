@@ -222,6 +222,9 @@ LIBRARR_DELIVERY_MIGRATION_VERSION = 98
 OPENLIBRARY_AVAILABILITY_CACHE_MIGRATION_VERSION = 99
 CONTRIBUTOR_ENTITY_NOTES_MIGRATION_VERSION = 100
 RERANK_INPUT_GENERATION_MIGRATION_VERSION = 101
+OPENING_LINE_PREVIEW_MIGRATION_VERSION = 102
+BOOK_COMPANION_LINKS_MIGRATION_VERSION = 103
+SMART_CUSTOM_LISTS_MIGRATION_VERSION = 104
 CALIBRE_DB_EPUB_SHELF_SOURCES_MIGRATION_MARKER = (
     "-- DYNAMIC_CALIBRE_DB_EPUB_SHELF_SOURCES_V94"
 )
@@ -3738,6 +3741,48 @@ MIGRATIONS = [
         END;
         """,
     ),
+    (
+        OPENING_LINE_PREVIEW_MIGRATION_VERSION,
+        """
+        ALTER TABLE read_metadata ADD COLUMN opening_sentence TEXT NOT NULL DEFAULT '';
+        ALTER TABLE read_metadata ADD COLUMN preview_url TEXT NOT NULL DEFAULT '';
+        ALTER TABLE candidate_quality ADD COLUMN opening_sentence TEXT NOT NULL DEFAULT '';
+        ALTER TABLE candidate_quality ADD COLUMN preview_url TEXT NOT NULL DEFAULT '';
+        """,
+    ),
+    (
+        BOOK_COMPANION_LINKS_MIGRATION_VERSION,
+        """
+        CREATE TABLE IF NOT EXISTS book_companion_links (
+            id INTEGER PRIMARY KEY,
+            candidate_id INTEGER REFERENCES candidates(id) ON DELETE SET NULL,
+            read_id INTEGER REFERENCES reads(id) ON DELETE SET NULL,
+            title TEXT NOT NULL,
+            url TEXT NOT NULL,
+            note TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE INDEX IF NOT EXISTS idx_book_companion_links_candidate_id
+            ON book_companion_links(candidate_id);
+        CREATE INDEX IF NOT EXISTS idx_book_companion_links_read_id
+            ON book_companion_links(read_id);
+        -- Deleting the parent sets its foreign key to NULL; drop unowned rows.
+        CREATE TRIGGER IF NOT EXISTS trg_book_companion_links_drop_orphans
+        AFTER UPDATE OF candidate_id, read_id ON book_companion_links
+        WHEN NEW.candidate_id IS NULL AND NEW.read_id IS NULL
+        BEGIN
+            DELETE FROM book_companion_links WHERE id = NEW.id;
+        END;
+        """,
+    ),
+    (
+        SMART_CUSTOM_LISTS_MIGRATION_VERSION,
+        """
+        ALTER TABLE custom_lists ADD COLUMN list_kind TEXT NOT NULL DEFAULT 'manual' CHECK (list_kind IN ('manual', 'smart'));
+        ALTER TABLE custom_lists ADD COLUMN rules_json TEXT;
+        """,
+    ),
 ]
 
 # Digest settings are stored in the same encrypted key/value store as the
@@ -7072,6 +7117,7 @@ CANDIDATE_USER_LINK_RETENTION_REFS: tuple[tuple[str, str], ...] = (
     ("custom_list_items", "candidate_id"),
     ("book_loans", "candidate_id"),
     ("book_awards", "candidate_id"),
+    ("book_companion_links", "candidate_id"),
     ("book_copies", "candidate_id"),
     ("book_components", "candidate_id"),
     ("book_relationships", "source_candidate_id"),
@@ -9370,6 +9416,46 @@ def validate_saved_filter_preset(
     normalized_filters["tags"] = tags
     normalized_filters["exclude_tags"] = exclude_tags
 
+    if view == "saved":
+        challenge_raw = filters_map.get("challenge_filter")
+        challenge_filter = ""
+        if challenge_raw is None or (
+            isinstance(challenge_raw, str)
+            and challenge_raw.strip().lower() in ("", "all")
+        ):
+            challenge_filter = ""
+        elif isinstance(challenge_raw, bool):
+            raise ValueError(
+                "Challenge filter must be all, any, none, or a challenge ID."
+            )
+        elif isinstance(challenge_raw, int):
+            if challenge_raw <= 0 or challenge_raw > 9_007_199_254_740_991:
+                raise ValueError(
+                    "Challenge filter must be all, any, none, or a challenge ID."
+                )
+            challenge_filter = str(challenge_raw)
+        elif isinstance(challenge_raw, str):
+            cleaned_challenge = challenge_raw.strip().lower()
+            if cleaned_challenge in ("any", "none"):
+                challenge_filter = cleaned_challenge
+            elif (
+                cleaned_challenge.isascii()
+                and cleaned_challenge.isdigit()
+                and not cleaned_challenge.startswith("0")
+                and 1 <= int(cleaned_challenge) <= 9_007_199_254_740_991
+            ):
+                challenge_filter = cleaned_challenge
+            else:
+                raise ValueError(
+                    "Challenge filter must be all, any, none, or a challenge ID."
+                )
+        else:
+            raise ValueError(
+                "Challenge filter must be all, any, none, or a challenge ID."
+            )
+        if challenge_filter:
+            normalized_filters["challenge_filter"] = challenge_filter
+
     if view == "history":
         rating_raw = filters_map.get("rating")
         if rating_raw is None or (isinstance(rating_raw, str) and not rating_raw.strip()):
@@ -10475,6 +10561,7 @@ _LEGACY_PERSONAL_TABLES = (
     "held_series",
     "book_relationships",
     "book_awards",
+    "book_companion_links",
     "book_copies",
     "book_components",
     "predicted_ratings",

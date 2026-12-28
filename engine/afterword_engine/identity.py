@@ -1976,15 +1976,16 @@ def _split_title_match_keys_uncached(value: object) -> tuple[set[str], set[str]]
             distinctive_two_word_title = (
                 len(words) == 2 and any(len(word) >= 9 for word in words)
             )
-            subtitle_words = canonical_part(subtitle).split()
+            canonical_subtitle = canonical_part(subtitle)
+            subtitle_words = canonical_subtitle.split()
             is_series_or_collection_subtitle = (
                 bool(_NUMBERED_SERIES_SUBTITLE.match(subtitle))
                 or bool(_PLURAL_COLLECTION_SUBTITLE.match(subtitle))
-                or bool(_COLLECTION_OR_OMNIBUS_SUBTITLE.search(subtitle))
+                or bool(_COLLECTION_OR_OMNIBUS_SUBTITLE.search(canonical_subtitle))
             )
             article_led_subtitle = (
                 bool(_ARTICLE_LED_SUBTITLE.match(subtitle))
-                and not bool(_NUMBERED_SERIES_SUBTITLE.match(subtitle))
+                and not is_series_or_collection_subtitle
             )
             long_descriptive_subtitle = (
                 not is_series_or_collection_subtitle

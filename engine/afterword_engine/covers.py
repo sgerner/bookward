@@ -19,7 +19,7 @@ import math
 import re
 import weakref
 from datetime import UTC, date, datetime
-from urllib.parse import urlencode, urlparse
+from urllib.parse import urlencode, urlparse, urlsplit, urlunsplit
 
 import httpx
 from bs4 import BeautifulSoup
@@ -62,6 +62,68 @@ OPEN_LIBRARY_SEARCH = "https://openlibrary.org/search.json"
 GOOGLE_BOOKS_SEARCH = "https://www.googleapis.com/books/v1/volumes"
 PLACEHOLDER_COVER = "https://placehold.co/640x960"
 OPEN_LIBRARY_WEB = "https://openlibrary.org"
+ALLOWED_GOOGLE_BOOKS_PREVIEW_HOSTS = frozenset({"books.google.com"})
+ALLOWED_PREVIEW_URL_HOSTS = frozenset({"openlibrary.org", "archive.org", "books.google.com"})
+
+
+def _validate_allowed_preview_url(value: object, allowed_hosts: frozenset[str]) -> str:
+    """Validate a preview URL against an allowlist and normalize it to HTTPS.
+
+    Rejects non-HTTP(S) schemes, embedded credentials, non-default ports,
+    control characters or whitespace, overly long URLs, and hosts outside
+    ``allowed_hosts``.
+    """
+
+    if not isinstance(value, str):
+        return ""
+    raw = value.strip()
+    if not raw or len(raw) > 2048:
+        return ""
+    if any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in raw):
+        return ""
+    try:
+        parsed = urlsplit(raw)
+    except ValueError:
+        return ""
+    default_port = {"http": 80, "https": 443}.get(parsed.scheme.casefold())
+    if default_port is None:
+        return ""
+    if parsed.username is not None or parsed.password is not None:
+        return ""
+    try:
+        port = parsed.port
+    except ValueError:
+        return ""
+    if port is not None and port != default_port:
+        return ""
+    host = (parsed.hostname or "").casefold().rstrip(".").removeprefix("www.")
+    if host not in allowed_hosts:
+        return ""
+    path = parsed.path or "/"
+    if not path.startswith("/"):
+        return ""
+    return urlunsplit(("https", host, path, parsed.query, parsed.fragment))
+
+
+def validate_google_books_preview_url(value: object) -> str:
+    """Validate a Google Books ``previewLink`` and normalize it to HTTPS."""
+
+    return _validate_allowed_preview_url(value, ALLOWED_GOOGLE_BOOKS_PREVIEW_HOSTS)
+
+
+def google_books_preview_url(item: dict) -> str:
+    """Return a volume's preview link only when Google says pages can be viewed."""
+
+    access = item.get("accessInfo")
+    if not isinstance(access, dict) or access.get("viewability") not in ("PARTIAL", "ALL_PAGES"):
+        return ""
+    return validate_google_books_preview_url((item.get("volumeInfo") or {}).get("previewLink"))
+
+
+def validate_preview_url(value: object) -> str:
+    """Validate a stored or rendered preview URL against the strict HTTPS allowlist."""
+
+    return _validate_allowed_preview_url(value, ALLOWED_PREVIEW_URL_HOSTS)
 
 # These hosts are common book-cover CDNs.  A source-host image is also allowed
 # by ``safe_cover_url`` so publisher pages can keep their own artwork.
@@ -926,6 +988,7 @@ async def _lookup_open_library_record(
             "description": description,
             "description_kind": description_kind,
             "description_source_field": "description" if synopsis else "first_sentence" if opening_sentence else "",
+            "opening_sentence": opening_sentence,
             "release_date": release_date or "",
             "date_kind": date_kind or "",
             "release_date_source_field": release_date_source_field if release_date else "",
@@ -1120,6 +1183,7 @@ async def _lookup_google_books_record(
         provider_id = str(item.get("id") or "")
         info_languages = sorted(catalog_language_codes(info.get("language")))
         page_count = parse_page_count(info.get("pageCount"))
+        preview_url = google_books_preview_url(item)
         raw_payload: dict[str, object] = {
             "id": provider_id,
             "title": _clean_metadata_text(info.get("title"), 500),
@@ -1135,11 +1199,14 @@ async def _lookup_google_books_record(
             raw_payload["languages"] = info_languages
         if page_count is not None:
             raw_payload["page_count"] = page_count
+        if preview_url:
+            raw_payload["preview_url"] = preview_url
         matched.append({
             "cover_url": _google_cover_url(info.get("imageLinks")),
             "description": description,
             "description_kind": "synopsis" if description else "",
             "description_source_field": "description" if description else "",
+            "preview_url": preview_url,
             "release_date": release_date or "",
             "date_kind": date_kind or "",
             "release_date_source_field": "publishedDate" if release_date else "",
@@ -1405,6 +1472,12 @@ async def resolve_book_metadata(
         "description_provider_id": "",
         "description_kind": "",
         "description_candidate": {},
+        "opening_sentence": "",
+        "opening_sentence_provider": "",
+        "opening_sentence_provider_id": "",
+        "preview_url": "",
+        "preview_url_provider": "",
+        "preview_url_provider_id": "",
         "genres_provider": "",
         "genres_provider_id": "",
         "setting_places_provider": "",
@@ -1595,6 +1668,29 @@ async def resolve_book_metadata(
             result["description_provider"] = description_record.get("provider", "")
             result["description_provider_id"] = description_record.get("provider_id", "")
             result["description_kind"] = description_record.get("description_kind", "")
+
+    opening_candidates = (
+        [description_record, *(record for record in records if record is not description_record)]
+        if description_record
+        else list(records)
+    )
+    for record in opening_candidates:
+        record_opening = _clean_metadata_text(record.get("opening_sentence"), 1500)
+        if not record_opening and isinstance(record.get("_source_payload"), dict):
+            record_opening = _clean_metadata_text(record["_source_payload"].get("opening_sentence"), 1500)
+        if record_opening:
+            result["opening_sentence"] = record_opening
+            result["opening_sentence_provider"] = record.get("provider", "")
+            result["opening_sentence_provider_id"] = record.get("provider_id", "")
+            break
+
+    for record in records:
+        record_preview = validate_preview_url(record.get("preview_url"))
+        if record_preview:
+            result["preview_url"] = record_preview
+            result["preview_url_provider"] = record.get("provider", "")
+            result["preview_url_provider_id"] = record.get("provider_id", "")
+            break
 
     verified_isbn_cover_record = next(
         (
@@ -1821,6 +1917,22 @@ async def resolve_book_metadata(
             kind="subject_times",
             source_field="time",
         )
+    if result["opening_sentence"] and result["opening_sentence_provider"]:
+        fields["opening_sentence"] = _field_provenance(
+            str(result["opening_sentence_provider"]),
+            str(result["opening_sentence_provider_id"]),
+            result["opening_sentence"],
+            kind="opening_sentence",
+            source_field="first_sentence",
+        )
+    if result["preview_url"] and result["preview_url_provider"]:
+        fields["preview_url"] = _field_provenance(
+            str(result["preview_url_provider"]),
+            str(result["preview_url_provider_id"]),
+            result["preview_url"],
+            kind="preview_url",
+            source_field="previewLink",
+        )
     provenance = {
         "fetched_at": _utc_now(),
         "normalization_version": METADATA_NORMALIZATION_VERSION,
@@ -1931,6 +2043,12 @@ async def resolve_openlibrary_work_metadata(
         "description_provider": "",
         "description_provider_id": "",
         "description_kind": "",
+        "opening_sentence": "",
+        "opening_sentence_provider": "",
+        "opening_sentence_provider_id": "",
+        "preview_url": "",
+        "preview_url_provider": "",
+        "preview_url_provider_id": "",
         "genres_provider": "",
         "genres_provider_id": "",
         "setting_places_provider": "",
@@ -2096,6 +2214,9 @@ async def resolve_openlibrary_work_metadata(
                 "description_provider": "openlibrary" if description else "",
                 "description_provider_id": work_id if description else "",
                 "description_kind": description_kind,
+                "opening_sentence": opening_sentence,
+                "opening_sentence_provider": "openlibrary" if opening_sentence else "",
+                "opening_sentence_provider_id": work_id if opening_sentence else "",
                 "release_date": release_date or "",
                 "release_date_source_field": release_date_source_field if release_date else "",
                 "date_kind": date_kind or "",
@@ -2121,6 +2242,11 @@ async def resolve_openlibrary_work_metadata(
                     "openlibrary", work_id, description, kind=description_kind,
                     source_field="description" if synopsis else "first_sentence",
                 )
+            if opening_sentence:
+                fields["opening_sentence"] = _field_provenance(
+                    "openlibrary", work_id, opening_sentence, kind="opening_sentence",
+                    source_field="first_sentence",
+                )
             if genres:
                 fields["genres"] = _field_provenance(
                     "openlibrary", work_id, genres, kind="subjects", source_field="subjects",
@@ -2144,6 +2270,7 @@ async def resolve_openlibrary_work_metadata(
                 field
                 for field in (
                     "description",
+                    "opening_sentence",
                     "genres",
                     "setting_places",
                     "setting_periods",
@@ -2356,6 +2483,7 @@ async def _search_open_library_matches(
             "title": catalog_title,
             "author": catalog_author,
             "description": description,
+            "opening_sentence": opening_sentence,
             "cover_url": cover_url_from_open_library(doc.get("cover_i")),
             "genres": _catalog_genres(doc.get("subject"), limit=METADATA_GENRE_LIMIT),
             "release_date": release_date or None,
@@ -2434,6 +2562,7 @@ async def _search_google_books_matches(
             "title": catalog_title,
             "author": catalog_author,
             "description": _clean_metadata_text(info.get("description")),
+            "preview_url": google_books_preview_url(item),
             "cover_url": _google_cover_url(info.get("imageLinks")),
             "genres": _catalog_genres(info.get("categories"), limit=METADATA_GENRE_LIMIT),
             "release_date": release_date or None,

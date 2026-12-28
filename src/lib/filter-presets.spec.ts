@@ -671,4 +671,44 @@ describe("filter-presets helpers", () => {
       expect(dupRename.error.toLowerCase()).toContain("already exists");
     }
   });
+
+  it("persists and matches Shortlist challenge_filter on saved presets while omitting empty defaults", () => {
+    const defaultSaved = normalizeFilterPresetFilters("saved", {});
+    expect("challenge_filter" in defaultSaved).toBe(false);
+
+    const anyPresetResult = validateNewFilterPreset({
+      name: "Challenge shortlist",
+      view: "saved",
+      filters: { challenge_filter: "any" },
+    });
+    expect(anyPresetResult.ok).toBe(true);
+    if (!anyPresetResult.ok) return;
+    expect(anyPresetResult.filters.challenge_filter).toBe("any");
+
+    const specificPreset: SavedFilterPreset = {
+      id: "challenge-12",
+      name: "Bingo 2026",
+      view: "saved",
+      filters: normalizeFilterPresetFilters("saved", { challenge_filter: "12" }),
+    };
+    expect(specificPreset.filters.challenge_filter).toBe("12");
+    expect(
+      doesPresetMatchCurrentFilters(specificPreset, {
+        ...specificPreset.filters,
+        challenge_filter: "12",
+      }),
+    ).toBe(true);
+    expect(
+      doesPresetMatchCurrentFilters(specificPreset, {
+        ...specificPreset.filters,
+        challenge_filter: "none",
+      }),
+    ).toBe(false);
+
+    // Discover presets ignore challenge_filter
+    const discoverFilters = normalizeFilterPresetFilters("discover", {
+      challenge_filter: "any",
+    });
+    expect("challenge_filter" in discoverFilters).toBe(false);
+  });
 });

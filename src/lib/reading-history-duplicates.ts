@@ -1,5 +1,6 @@
 import type { BookFormat } from "#lib/book-format.js";
 import type { ReadCompletion } from "#lib/components/reader/types.js";
+import { canonicalIsbn } from "#lib/reading-history-metadata.js";
 
 export type DuplicateMatchReason =
   | "isbn"
@@ -149,6 +150,39 @@ export function duplicateMatchReasonLabel(reason: DuplicateMatchReason): string 
   return MATCH_REASON_LABELS[reason] ?? "Possible duplicate";
 }
 
+function selectMergedPageCount(
+  ordered: readonly DuplicateReadCandidate[],
+  targetIsbn: string | null,
+): number | null {
+  if (ordered.length === 0) return null;
+  const targetCanonical = canonicalIsbn(targetIsbn);
+  if (targetCanonical) {
+    for (const entry of ordered) {
+      if (
+        entry.page_count !== null &&
+        canonicalIsbn(entry.isbn) === targetCanonical
+      ) {
+        return entry.page_count;
+      }
+    }
+    const keeper = ordered[0];
+    if (!canonicalIsbn(keeper.isbn) && keeper.page_count !== null) {
+      return keeper.page_count;
+    }
+    return null;
+  }
+  if (ordered.every((entry) => !canonicalIsbn(entry.isbn))) {
+    return (
+      ordered.find((entry) => entry.page_count !== null)?.page_count ?? null
+    );
+  }
+  const keeper = ordered[0];
+  if (!canonicalIsbn(keeper.isbn) && keeper.page_count !== null) {
+    return keeper.page_count;
+  }
+  return null;
+}
+
 export function computeCombinedMergePreview(
   group: DuplicateGroup,
   keeperId: number,
@@ -173,8 +207,7 @@ export function computeCombinedMergePreview(
     ordered.find((entry) => entry.rating !== null)?.rating ?? null;
   const bestIsbn =
     ordered.find((entry) => Boolean(entry.isbn?.trim()))?.isbn ?? null;
-  const bestPageCount =
-    ordered.find((entry) => entry.page_count !== null)?.page_count ?? null;
+  const bestPageCount = selectMergedPageCount(ordered, bestIsbn);
   const bestFormat =
     ordered.find((entry) => entry.book_format !== null)?.book_format ?? null;
   const bestReview =

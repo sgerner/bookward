@@ -1,5 +1,6 @@
 import { normalizeAudioMinutes } from "#lib/audio-duration.js";
 import { normalizeBookFormat, type BookFormat } from "#lib/book-format.js";
+import { isSafePreviewUrl } from "#lib/openlibrary-availability.js";
 import { normalizeContributorCredit } from "#lib/reading-history-metadata.js";
 import {
   normalizeCountry,
@@ -43,6 +44,10 @@ import { normalizeBookLoan, type BookLoan } from "#lib/book-loans.js";
 import { normalizeLibrarrProblem, type LibrarrProblem } from "#lib/librarr.js";
 import { normalizeBookAwards, type BookAward } from "#lib/book-awards.js";
 import {
+  normalizeBookCompanionLinks,
+  type BookCompanionLink,
+} from "#lib/book-companion-links.js";
+import {
   normalizeBookComponents,
   type BookComponent,
 } from "#lib/book-components.js";
@@ -59,6 +64,10 @@ import {
   type BookPace,
 } from "#lib/mood-pace.js";
 import { normalizePersonalTags } from "#lib/personal-tags.js";
+import {
+  normalizeCandidateChallengePrompts,
+  type CandidateChallengePrompt,
+} from "#lib/reading-challenges.js";
 import { normalizeShortlistPosition } from "#lib/shortlist-picker.js";
 import {
   parseSemanticSearchMeta,
@@ -117,6 +126,8 @@ export type Recommendation = {
   country?: string | null;
   setting_places?: string[];
   setting_periods?: string[];
+  opening_sentence?: string | null;
+  preview_url?: string | null;
   audio_minutes?: number | null;
   shelf_location?: string | null;
   work_ddc?: string | null;
@@ -143,6 +154,7 @@ export type Recommendation = {
   copies?: BookCopy[];
   copy_count?: number;
   components?: BookComponent[];
+  companion_links?: BookCompanionLink[];
   shortlist_position?: number | null;
   dnf_reason?: DnfReason | null;
   affects_taste?: boolean | null;
@@ -151,6 +163,7 @@ export type Recommendation = {
   defer_return_status?: DeferReturnStatus | null;
   series_held?: boolean;
   held_series_key?: string;
+  challenge_prompts?: CandidateChallengePrompt[];
 };
 
 export type PageBook = {
@@ -198,6 +211,8 @@ export type PageBook = {
   country: string | null;
   setting_places: string[];
   setting_periods: string[];
+  opening_sentence?: string | null;
+  preview_url?: string | null;
   audio_minutes: number | null;
   shelf_location: string | null;
   work_ddc?: string | null;
@@ -224,6 +239,7 @@ export type PageBook = {
   copies?: BookCopy[];
   copy_count?: number;
   components?: BookComponent[];
+  companion_links?: BookCompanionLink[];
   saved_at?: string | null;
   shortlist_position?: number | null;
   dnf_reason?: DnfReason | null;
@@ -233,6 +249,7 @@ export type PageBook = {
   defer_return_status?: DeferReturnStatus | null;
   series_held?: boolean;
   held_series_key?: string;
+  challenge_prompts?: CandidateChallengePrompt[];
 };
 
 const SERIES_TAG_PREFIX = /^series\s*:\s*/i;
@@ -682,6 +699,13 @@ export function toPageBook(book: Recommendation): PageBook {
     country: normalizeCountry(book.country),
     setting_places: normalizeSettingFacets(book.setting_places, MAX_SETTING_PLACES),
     setting_periods: normalizeSettingFacets(book.setting_periods, MAX_SETTING_PERIODS),
+    opening_sentence:
+      typeof book.opening_sentence === "string" && book.opening_sentence.trim()
+        ? book.opening_sentence.trim().slice(0, 1500)
+        : null,
+    preview_url: isSafePreviewUrl(book.preview_url)
+      ? book.preview_url.trim()
+      : null,
     audio_minutes: normalizeAudioMinutes(book.audio_minutes),
     shelf_location: normalizeShelfLocation(book.shelf_location),
     work_ddc: normalizeDdc(book.work_ddc),
@@ -710,6 +734,7 @@ export function toPageBook(book: Recommendation): PageBook {
     copies: normalizeBookCopies(book.copies),
     copy_count: normalizeBookCopies(book.copies).length,
     components: normalizeBookComponents(book.components),
+    companion_links: normalizeBookCompanionLinks(book.companion_links),
     ...(book.shortlist_position !== undefined
       ? { shortlist_position: normalizeShortlistPosition(book.shortlist_position) }
       : {}),
@@ -735,17 +760,34 @@ export function toPageBook(book: Recommendation): PageBook {
       : {}),
     ...(book.series_held === true ? { series_held: true } : {}),
     ...(book.held_series_key ? { held_series_key: book.held_series_key } : {}),
+    ...(book.challenge_prompts !== undefined
+      ? {
+          challenge_prompts: normalizeCandidateChallengePrompts(
+            book.challenge_prompts,
+          ),
+        }
+      : {}),
   };
 }
 
+export type SimilarAnchorSeed = {
+  entity_type: "read" | "candidate";
+  entity_id: number;
+  title: string;
+  author: string;
+  cache_status: "cached" | "uncached" | "not_found";
+};
+
 export type SimilarAnchor = {
-  entity_type: "read" | "candidate" | "list";
+  entity_type: "read" | "candidate" | "list" | "blend";
   entity_id: number;
   title: string;
   author: string;
   cache_status: "cached" | "uncached" | "not_found";
   seed_count?: number;
   total_seed_count?: number;
+  positive_anchors?: SimilarAnchorSeed[];
+  negative_anchors?: SimilarAnchorSeed[];
 };
 
 export type RecommendationsPagePayload = {
@@ -766,6 +808,40 @@ export type UpstreamRecommendationsPage =
       semantic_search?: SemanticSearchMeta | null;
     };
 
+function parseSimilarAnchorSeedList(raw: unknown): SimilarAnchorSeed[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const parsed: SimilarAnchorSeed[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== "object") continue;
+    const obj = entry as Record<string, unknown>;
+    const entityType =
+      obj.entity_type === "read" || obj.entity_type === "candidate"
+        ? obj.entity_type
+        : null;
+    const entityId =
+      typeof obj.entity_id === "number" &&
+      Number.isSafeInteger(obj.entity_id) &&
+      obj.entity_id > 0
+        ? obj.entity_id
+        : null;
+    const cacheStatus =
+      obj.cache_status === "cached" ||
+      obj.cache_status === "uncached" ||
+      obj.cache_status === "not_found"
+        ? obj.cache_status
+        : null;
+    if (!entityType || entityId === null || !cacheStatus) continue;
+    parsed.push({
+      entity_type: entityType,
+      entity_id: entityId,
+      title: typeof obj.title === "string" ? obj.title : "",
+      author: typeof obj.author === "string" ? obj.author : "",
+      cache_status: cacheStatus,
+    });
+  }
+  return parsed;
+}
+
 export function parseSimilarAnchor(raw: unknown): SimilarAnchor | null {
   let candidate: unknown = raw;
   if (typeof candidate === "string") {
@@ -782,7 +858,8 @@ export function parseSimilarAnchor(raw: unknown): SimilarAnchor | null {
   const entityType =
     obj.entity_type === "read" ||
     obj.entity_type === "candidate" ||
-    obj.entity_type === "list"
+    obj.entity_type === "list" ||
+    obj.entity_type === "blend"
       ? obj.entity_type
       : null;
   const entityId =
@@ -810,6 +887,8 @@ export function parseSimilarAnchor(raw: unknown): SimilarAnchor | null {
     obj.total_seed_count >= 0
       ? obj.total_seed_count
       : undefined;
+  const positiveAnchors = parseSimilarAnchorSeedList(obj.positive_anchors);
+  const negativeAnchors = parseSimilarAnchorSeedList(obj.negative_anchors);
   return {
     entity_type: entityType,
     entity_id: entityId,
@@ -819,6 +898,12 @@ export function parseSimilarAnchor(raw: unknown): SimilarAnchor | null {
     ...(seedCount !== undefined ? { seed_count: seedCount } : {}),
     ...(totalSeedCount !== undefined
       ? { total_seed_count: totalSeedCount }
+      : {}),
+    ...(positiveAnchors !== undefined
+      ? { positive_anchors: positiveAnchors }
+      : {}),
+    ...(negativeAnchors !== undefined
+      ? { negative_anchors: negativeAnchors }
       : {}),
   };
 }

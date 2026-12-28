@@ -53,6 +53,12 @@ export const PUT: RequestHandler = async ({ params, request }) => {
   if (Object.prototype.hasOwnProperty.call(record, "description")) {
     outbound.description = record.description;
   }
+  if (Object.prototype.hasOwnProperty.call(record, "list_kind")) {
+    outbound.list_kind = record.list_kind;
+  }
+  if (Object.prototype.hasOwnProperty.call(record, "rules")) {
+    outbound.rules = record.rules;
+  }
   try {
     const updated = await engine<CustomListDetail>(
       `/api/lists/${parsedId.value}`,
