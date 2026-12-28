@@ -210,9 +210,8 @@ def test_provider_default_resolution_matches_across_scoring_serving_maintenance_
         assert verify_decision_evidence_replay(loaded)["matches_archived"] is True
 
 
-def test_same_model_fallback_vectors_preserve_e12_and_e16_while_logging_cache_mismatch(
-    database,
-):
+@pytest.mark.parametrize("lagging", ["none", "candidates", "feedback", "both"])
+def test_only_current_documents_influence_semantic_feedback_and_variety(database, lagging):
     with transaction() as con:
         source_id = con.execute(
             "SELECT id FROM sources WHERE is_default=1 LIMIT 1"
@@ -224,7 +223,8 @@ def test_same_model_fallback_vectors_preserve_e12_and_e16_while_logging_cache_mi
         )
         # 3 recommended candidates + 10 interacted candidates (5 saved, 5 rejected so E12 activates):
         # 1 & 2 are near-duplicates in vector space (cosine > 0.75 E16 threshold) and match saved events.
-        # 3 is orthogonal in vector space so E16 swaps #2 out for #3 in a 2-slot slate.
+        # When current, the first pair are near duplicates and the third
+        # book is orthogonal, so it replaces the second on a two-book page.
         specs: list[tuple[str, str, str, float, list[float]]] = [
             ("Starship Alpha", "Author A", "recommended", 80.0, [1.0, 0.0, 0.0, 0.0]),
             ("Starship Beta", "Author B", "recommended", 79.0, [0.99, 0.14, 0.0, 0.0]),
@@ -251,7 +251,6 @@ def test_same_model_fallback_vectors_preserve_e12_and_e16_while_logging_cache_mi
                 )
             )
         ids: list[int] = []
-        prior_hashes: dict[int, str] = {}
         for idx, (title, author, status, score, vec) in enumerate(specs, start=1):
             genres = json.dumps(["UniqueGenre" + str(idx)])
             cid = con.execute(
@@ -285,7 +284,6 @@ def test_same_model_fallback_vectors_preserve_e12_and_e16_while_logging_cache_mi
                     }
                 )
             )
-            prior_hashes[cid] = initial_hash
             con.execute(
                 "INSERT INTO embeddings(entity_type,entity_id,backend,model,vector,dimensions,content_hash) "
                 "VALUES('candidate',?,'ollama','qwen3-embedding:0.6b',?,?,?)",
@@ -309,7 +307,12 @@ def test_same_model_fallback_vectors_preserve_e12_and_e16_while_logging_cache_mi
             )
 
         # Simulate mid-sync metadata update editing descriptions before rebuild/score_all runs.
-        for cid in (*ids[:2], ids[3]):
+        changed = set()
+        if lagging in ("candidates", "both"):
+            changed.update(ids[:2])
+        if lagging in ("feedback", "both"):
+            changed.add(ids[3])
+        for cid in changed:
             con.execute(
                 "UPDATE candidates SET description='Mid-sync expanded publisher synopsis' WHERE id=?",
                 (cid,),
@@ -322,7 +325,8 @@ def test_same_model_fallback_vectors_preserve_e12_and_e16_while_logging_cache_mi
             connection=con,
         )
 
-    assert [int(item["id"]) for item in served] == [ids[0], ids[2]]
+    expected = [ids[0], ids[1]] if ids[0] in changed else [ids[0], ids[2]]
+    assert [int(item["id"]) for item in served] == expected
     assert run_id
 
     with connect() as con:
@@ -331,28 +335,24 @@ def test_same_model_fallback_vectors_preserve_e12_and_e16_while_logging_cache_mi
         assert loaded["capture_status"] == "complete"
         ranking_diag = loaded["decision"]["policy"]["ranking"]
         slate_diag = loaded["decision"]["policy"]["discovery_slate"]
-        assert ranking_diag["semantic_adjusted_candidates"] >= 2
-        assert slate_diag["similarity_swaps"] >= 1
-        assert float(served[0]["score"]) > 80.0
-        vectors_by_entity = {
-            int(v["entity_id"]): v
-            for v in loaded["decision"]["vectors"]
-            if v["entity_type"] == "candidate"
-        }
-        assert vectors_by_entity[ids[0]]["source_hash_status"] == "cache_mismatch"
-        assert (
-            vectors_by_entity[ids[0]]["stored_cache_content_hash"]
-            == prior_hashes[ids[0]]
-        )
-        assert vectors_by_entity[ids[0]]["dimension_status"] == "cache_match"
-        assert vectors_by_entity[ids[2]]["source_hash_status"] == "cache_match"
-        assert vectors_by_entity[ids[2]]["dimension_status"] == "cache_match"
+        if changed:
+            assert ranking_diag["semantic_adjusted_candidates"] == 0
+            assert float(served[0]["score"]) == 80.0
+        else:
+            assert ranking_diag["semantic_adjusted_candidates"] >= 2
+            assert float(served[0]["score"]) > 80.0
+        assert bool(slate_diag["similarity_swaps"]) == (ids[0] not in changed)
+        vectors = loaded["decision"]["vectors"]
+        assert {int(v["entity_id"]) for v in vectors} == set(ids) - changed
+        assert {v["source_hash_status"] for v in vectors} == {"cache_match"}
+        assert {v["dimension_status"] for v in vectors} == {"cache_match"}
+        assert loaded["decision"]["policy"]["version"].endswith("-slate-v6")
         replay_check = verify_decision_evidence_replay(loaded)
         assert replay_check["matches_archived"] is True
         assert replay_check["max_score_drift"] == 0.0
 
 
-def test_fallback_vector_dimension_validation_and_fallback_only_model_agreement(
+def test_current_vectors_require_complete_matching_documents_and_valid_dimensions(
     database,
 ):
     with transaction() as con:
@@ -375,15 +375,15 @@ def test_fallback_vector_dimension_validation_and_fallback_only_model_agreement(
             }
 
         fresh_item = _insert_candidate("fresh", "Desc fresh")
-        good_fallback = _insert_candidate("good-fb")
-        wrong_dim_fallback = _insert_candidate("wrong-dim")
+        lagging_item = _insert_candidate("good-fb")
+        different_size = _insert_candidate("wrong-dim")
         corrupt_col_dim = _insert_candidate("corrupt-col")
         zero_col_dim = _insert_candidate("zero-col")
         zero_norm_item = _insert_candidate("zero-norm")
         nan_item = _insert_candidate("nan")
         collided_event_item = {
-            **good_fallback,
-            "candidate_id": int(good_fallback["id"]) + 9999,
+            **lagging_item,
+            "candidate_id": int(lagging_item["id"]) + 9999,
         }
 
         con.executemany(
@@ -397,42 +397,42 @@ def test_fallback_vector_dimension_validation_and_fallback_only_model_agreement(
                     content_hash(document(fresh_item)),
                 ),
                 (
-                    good_fallback["id"],
+                    lagging_item["id"],
                     vector_blob([0.0, 1.0, 0.0, 0.0]),
                     4,
                     "lagging-valid-hash",
                 ),
                 (
-                    wrong_dim_fallback["id"],
+                    different_size["id"],
                     vector_blob([1.0, 0.0]),
                     2,
-                    "lagging-2d-hash",
+                    content_hash(document(different_size)),
                 ),
                 # Stored dimensions=4 disagrees with 2-float payload.
                 (
                     corrupt_col_dim["id"],
                     vector_blob([1.0, 0.0]),
                     4,
-                    "lagging-corrupt-col-hash",
+                    content_hash(document(corrupt_col_dim)),
                 ),
                 # Stored dimensions=0 disagrees with 4-float payload.
                 (
                     zero_col_dim["id"],
                     vector_blob([0.0, 0.0, 1.0, 0.0]),
                     0,
-                    "lagging-zero-col-hash",
+                    content_hash(document(zero_col_dim)),
                 ),
                 (
                     zero_norm_item["id"],
                     vector_blob([0.0, 0.0, 0.0, 0.0]),
                     4,
-                    "lagging-zero-norm-hash",
+                    content_hash(document(zero_norm_item)),
                 ),
                 (
                     nan_item["id"],
                     vector_blob([1.0, float("nan"), 0.0, 0.0]),
                     4,
-                    "lagging-nan-hash",
+                    content_hash(document(nan_item)),
                 ),
             ],
         )
@@ -441,8 +441,7 @@ def test_fallback_vector_dimension_validation_and_fallback_only_model_agreement(
         loaded = load_cached_candidate_vectors(
             [
                 fresh_item,
-                good_fallback,
-                wrong_dim_fallback,
+                lagging_item,
                 corrupt_col_dim,
                 zero_col_dim,
                 zero_norm_item,
@@ -450,28 +449,31 @@ def test_fallback_vector_dimension_validation_and_fallback_only_model_agreement(
             ],
             connection=con,
         )
-        assert set(loaded.keys()) == {int(fresh_item["id"]), int(good_fallback["id"])}
+        assert set(loaded) == {int(fresh_item["id"])}
+        assert set(load_cached_candidate_vectors([{**fresh_item, "rating": 3}], con)) == {fresh_item["id"]}
+        conflicting = {**fresh_item, "candidate_id": fresh_item["id"], "description": "Changed"}
+        for docs in ((fresh_item, conflicting), (conflicting, fresh_item)):
+            disputed = load_cached_candidate_vectors(docs, con)
+            assert not disputed and fresh_item["id"] not in disputed.document_hashes
+        # Representations that produce the same embedding input can share a vector.
+        equivalent = {**fresh_item, "genres": [], "candidate_id": fresh_item["id"]}
+        assert set(load_cached_candidate_vectors([fresh_item, equivalent], con)) == {fresh_item["id"]}
+        for field in ("title", "author", "description", "genres"):
+            incomplete = {k: v for k, v in fresh_item.items() if k != field}
+            assert not load_cached_candidate_vectors([fresh_item, incomplete], con)
+            changed_item = {**fresh_item, field: '["mystery"]' if field == "genres" else "Edited"}
+            assert not load_cached_candidate_vectors([changed_item], con)
         # Event rows whose id collides with another candidate_id must be ignored.
         assert load_cached_candidate_vectors([collided_event_item], connection=con) == {}
 
-        # Fallback-only query where the sole queried candidate has 2-dim while the model's
-        # other stored vectors are 4-dim must reject the wrong-dimension fallback.
-        assert load_cached_candidate_vectors([wrong_dim_fallback], connection=con) == {}
+        # Two current entries for this model disagree about the dimensions.
+        assert load_cached_candidate_vectors([fresh_item, different_size], connection=con) == {}
 
-        # Mixed fallback-only pool (4-dim + 2-dim) must reject all rather than mix dimensions.
-        assert (
-            load_cached_candidate_vectors(
-                [good_fallback, wrong_dim_fallback], connection=con
-            )
-            == {}
-        )
-
-    # Remove the 2-dim row and add a 4-dim read embedding: fallback-only 4-dim pool now
-    # agrees with the model's stored dimension and succeeds.
+    # Even a matching dimension across the whole model cannot validate stale text.
     with transaction() as con:
         con.execute(
             "DELETE FROM embeddings WHERE entity_type='candidate' AND entity_id=?",
-            (wrong_dim_fallback["id"],),
+            (different_size["id"],),
         )
         read_id = con.execute(
             "INSERT INTO reads(title,author,rating,source) VALUES('Read Anchor','R. Author',5,'manual')"
@@ -483,17 +485,18 @@ def test_fallback_vector_dimension_validation_and_fallback_only_model_agreement(
         )
 
     with connect() as con:
-        fallback_only = load_cached_candidate_vectors([good_fallback], connection=con)
-        assert set(fallback_only.keys()) == {int(good_fallback["id"])}
+        stale_only = load_cached_candidate_vectors([lagging_item], connection=con)
+        assert not stale_only
 
         # Direct decision-evidence provenance round-trip for cache_row_missing and dimension mismatch.
         missing_row_item = {
-            **wrong_dim_fallback,
+            **different_size,
             "status": "recommended",
             "score": 71.0,
         }
         corrupt_dim_item = {
             **corrupt_col_dim,
+            "description": "Changed since the malformed vector was stored",
             "status": "recommended",
             "score": 72.0,
         }
@@ -748,7 +751,28 @@ def test_replay_provenance_through_embedding_configuration_change(
             (rec_ids[0],),
         )
 
-    with connect() as con:
+    # Recreate the original v5 input explicitly. A v5 run could use the old
+    # vector during a text edit. Only replay should see that vector today.
+    from afterword_engine import decision_evidence, learning
+
+    def legacy_vectors(items, connection):
+        vectors = load_cached_candidate_vectors(items, connection)
+        cid = rec_ids[0]
+        assert cid not in vectors
+        row = connection.execute(
+            "SELECT vector,dimensions,content_hash FROM embeddings WHERE entity_type='candidate' "
+            "AND entity_id=? AND backend=? AND model=?",
+            (cid, vectors.embedding_backend, vectors.embedding_model),
+        ).fetchone()
+        vectors[cid] = np.frombuffer(row["vector"], dtype=np.float32).copy()
+        vectors.embedding_rows[cid] = (row["content_hash"], row["dimensions"])
+        return vectors
+
+    legacy_policy = "rating-kernel-recency-era-confidence-interaction-installation-slate-v5"
+    with monkeypatch.context() as old, connect() as con:
+        old.setattr(decision_evidence, "POLICY_VERSION", legacy_policy)
+        old.setattr(learning, "POLICY_VERSION", legacy_policy)
+        old.setattr(main_module, "load_cached_candidate_vectors", legacy_vectors)
         served_before, run_before_switch = tracked_recommendations(
             status="recommended",
             limit=2,
@@ -851,6 +875,7 @@ def test_replay_provenance_through_embedding_configuration_change(
         reloaded_before = load_decision_evidence(con, run_before_switch)
         assert reloaded_before is not None
         before_decision = reloaded_before["decision"]
+        assert before_decision["policy"]["version"] == legacy_policy
         assert before_decision["policy"]["embedding_backend"] == "ollama"
         assert before_decision["policy"]["embedding_model"] == "qwen3-embedding:0.6b"
         before_vectors = {

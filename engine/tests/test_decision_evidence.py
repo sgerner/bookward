@@ -3921,7 +3921,7 @@ def test_replay_decision_evidence_legacy_v3_and_v4_explanation_and_post_clamp_pa
     legacy_v3 = "rating-kernel-recency-era-confidence-interaction-installation-slate-v3"
     assert (
         decision_evidence_module.POLICY_VERSION
-        == "rating-kernel-recency-era-confidence-interaction-installation-slate-v5"
+        == "rating-kernel-recency-era-confidence-interaction-installation-slate-v6"
     )
 
     with transaction() as con:

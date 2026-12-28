@@ -112,6 +112,19 @@ def test_contrast_uses_cached_vectors_like_discover(contrast_catalog, monkeypatc
     assert [item["id"] for item in sent[0]["body"]["books"]] == [ids[0], ids[2]]
 
 
+def test_contrast_ignores_the_previous_synopsis_until_its_vector_is_current(contrast_catalog):
+    ids, values = contrast_catalog
+    _store_vectors(ids, ([1, 0], [1, 0], [0, 1]))
+    with transaction() as con:
+        con.execute("UPDATE candidates SET description='Corrected synopsis' WHERE id=?", (ids[0],))
+    assert _discover_ids() == _preview_ids(values) == ids[:2]
+
+    with transaction() as con:
+        con.execute("DELETE FROM embeddings WHERE entity_type='candidate' AND entity_id=?", (ids[0],))
+    _store_vectors(ids[:1], ([1, 0],))
+    assert _discover_ids() == _preview_ids(values) == [ids[0], ids[2]]
+
+
 @pytest.mark.parametrize("cache", ["absent", "incompatible"])
 def test_contrast_without_compatible_vectors_falls_back(contrast_catalog, cache):
     ids, values = contrast_catalog

@@ -102,7 +102,7 @@ from .shelf_evidence_index import (
 LOGGER = logging.getLogger(__name__)
 
 POLICY = "rating-neighborhood"
-POLICY_VERSION = "rating-kernel-recency-era-confidence-interaction-installation-slate-v5"
+POLICY_VERSION = "rating-kernel-recency-era-confidence-interaction-installation-slate-v6"
 _LEGACY_AUTHOR_POLICY_VERSIONS = frozenset(
     {
         "",

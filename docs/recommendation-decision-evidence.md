@@ -93,10 +93,14 @@ Serving remains a separate policy. Archive loaders support schema v1, v2
 full-pool snapshots and compact stage deltas. The archived `policy_version`
 selects the applicable personalization rounding and explanation rules.
 Composite policy v4 introduced post-clamp rounding and identifies LLM reductions as caveats.
-The current policy, `rating-kernel-recency-era-confidence-interaction-installation-slate-v5`,
-keeps those rules. Its visible-day count can also include an accepted
-listing hidden as a duplicate. Both versions replay the archived counts
-directly. No alias list or additional browsing history is needed.
+Composite policy v5 added visible days from a linked listing hidden as
+a duplicate. The current policy,
+`rating-kernel-recency-era-confidence-interaction-installation-slate-v6`,
+also requires a current embedding input for each candidate and feedback
+vector used in a live run. Earlier runs sometimes used an older vector
+from the same model after a text edit. Replay uses the exact vector set,
+bytes and visible-day counts the run captured. It does not fill in a
+missing vector from the current cache or drop one used by an older policy.
 Scores without a valid complete batch link remain `unknown`, `incomplete`, or
 `partial`. A serving run is complete when its own online stages are replayable,
 regardless of older unlinked base scores. Runtime source hashes identify
