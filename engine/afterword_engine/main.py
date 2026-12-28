@@ -12960,11 +12960,9 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
         rating_changed = updated.get("rating") != existing["rating"]
         if excluded_now or rating_changed:
             _scrub_stale_read_explanations_in_connection(con, updated)
-    if affects_scoring:
+        job_id = enqueue_followup_job("score", connection=con) if affects_scoring else None
+    if job_id is not None:
         clear_llm_rerank_cache(current_profile_id() or "legacy")
-        job_id = enqueue_followup_job("score")
-    else:
-        job_id = None
     return {
         **_serialize_reading_history_read_row(
             updated,
@@ -13162,11 +13160,13 @@ def bulk_edit_reading_history(payload: BulkReadingHistoryEditIn):
                     con, excluded_read, active_reads
                 )
 
-    if exclusion_changed_count > 0:
+        job_id = (
+            enqueue_followup_job("score", connection=con)
+            if exclusion_changed_count > 0
+            else None
+        )
+    if job_id is not None:
         clear_llm_rerank_cache(current_profile_id() or "legacy")
-        job_id: str | None = enqueue_followup_job("score")
-    else:
-        job_id = None
 
     return {
         "updated": updated_count,
@@ -13255,11 +13255,11 @@ def merge_reading_history(payload: ReadingHistoryMergeIn):
                 _scrub_deleted_read_explanations_in_connection(
                     con, scrub_read, active_reads
                 )
+            job_id = enqueue_followup_job("score", connection=con)
     except DuplicateMergeError as exc:
         raise HTTPException(exc.status_code, exc.message) from exc
 
     clear_llm_rerank_cache(current_profile_id() or "legacy")
-    job_id = enqueue_followup_job("score")
     return {
         "merged": _serialize_reading_history_read_row(
             result["keeper_row"],
@@ -13422,11 +13422,13 @@ def create_reading_history_completion(read_id: int, payload: ReadCompletionCreat
                 raise HTTPException(400, str(exc)) from exc
         if rating_changed:
             _scrub_stale_read_explanations_in_connection(con, updated)
-    if read_at_changed or rating_changed:
+        job_id = (
+            enqueue_followup_job("score", connection=con)
+            if read_at_changed or rating_changed
+            else None
+        )
+    if job_id is not None:
         clear_llm_rerank_cache(current_profile_id() or "legacy")
-        job_id = enqueue_followup_job("score")
-    else:
-        job_id = None
     return {
         "completion": serialize_read_completion(created_row),
         "item": _serialize_reading_history_read_row(updated, completions),
@@ -13519,11 +13521,13 @@ def update_reading_history_completion(
                 raise HTTPException(400, str(exc)) from exc
         if rating_changed:
             _scrub_stale_read_explanations_in_connection(con, updated)
-    if read_at_changed or rating_changed:
+        job_id = (
+            enqueue_followup_job("score", connection=con)
+            if read_at_changed or rating_changed
+            else None
+        )
+    if job_id is not None:
         clear_llm_rerank_cache(current_profile_id() or "legacy")
-        job_id = enqueue_followup_job("score")
-    else:
-        job_id = None
     return {
         "completion": serialize_read_completion(updated_completion_row),
         "item": _serialize_reading_history_read_row(updated, completions),
@@ -13590,11 +13594,13 @@ def delete_reading_history_completion(read_id: int, completion_id: int):
             )
         if rating_changed:
             _scrub_stale_read_explanations_in_connection(con, updated)
-    if read_at_changed or rating_changed:
+        job_id = (
+            enqueue_followup_job("score", connection=con)
+            if read_at_changed or rating_changed
+            else None
+        )
+    if job_id is not None:
         clear_llm_rerank_cache(current_profile_id() or "legacy")
-        job_id = enqueue_followup_job("score")
-    else:
-        job_id = None
     return {
         "deleted_id": completion_id,
         "item": _serialize_reading_history_read_row(updated, completions),
@@ -15679,9 +15685,10 @@ def delete_reading_history_entry(
                     if final_status in {"recommended", "new", "saved", "imported"}:
                         restored_candidates.append({"id": cid, "status": final_status})
 
+        job_id = enqueue_followup_job("score", connection=con)
+
     _evict_profile_rated_read_vector_cache()
     clear_llm_rerank_cache(current_profile_id() or "legacy")
-    job_id = enqueue_followup_job("score")
     return {
         "deleted_id": read_id,
         "id": read_id,
@@ -20328,9 +20335,9 @@ def _apply_feedback(
         check_ids = _collect_rescore_check_ids(con, [candidate_id, *sorted(unhidden_ids)])
         if check_ids:
             needs_rescore = _candidates_need_rescore(con, check_ids)
+        if needs_rescore:
+            schedule_eager_rescore_if_needed(connection=con)
     clear_llm_rerank_cache(current_profile_id() or "legacy")
-    if needs_rescore:
-        schedule_eager_rescore_if_needed()
     result: dict[str, Any] = {
         "id": candidate_id,
         "status": status,
@@ -22257,9 +22264,9 @@ def _apply_undo_feedback(
         check_ids = _collect_rescore_check_ids(con, [candidate_id, *sorted(unhidden_ids)])
         if check_ids:
             needs_rescore = _candidates_need_rescore(con, check_ids)
+        if needs_rescore:
+            schedule_eager_rescore_if_needed(connection=con)
     clear_llm_rerank_cache(current_profile_id() or "legacy")
-    if needs_rescore:
-        schedule_eager_rescore_if_needed()
     return restored
 
 
@@ -22439,8 +22446,8 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
             candidate_ids=[candidate_id, *transitioned_shortlist_ids],
             read_identities=[shortlist_read],
         )
+        job_id = enqueue_followup_job("score", connection=con)
 
-    job_id = enqueue_followup_job("score")
     clear_llm_rerank_cache(current_profile_id() or "legacy")
     read_work_identities_job_id = (
         enqueue_followup_job("read_work_identities") if read["isbn"] else None
@@ -22737,9 +22744,9 @@ def _apply_bulk_feedback(
             )
         check_ids = _collect_rescore_check_ids(con, [*found, *sorted(unhidden_ids)])
         needs_rescore = bool(check_ids) and _candidates_need_rescore(con, check_ids)
+        if needs_rescore:
+            schedule_eager_rescore_if_needed(connection=con)
     clear_llm_rerank_cache(current_profile_id() or "legacy")
-    if needs_rescore:
-        schedule_eager_rescore_if_needed()
     effective_status = (
         next(iter(applied_statuses))
         if payload.action == "restore" and len(applied_statuses) == 1
@@ -22858,9 +22865,9 @@ def _apply_bulk_undo_feedback(
         )
         if check_ids:
             needs_rescore = _candidates_need_rescore(con, check_ids)
+        if needs_rescore:
+            schedule_eager_rescore_if_needed(connection=con)
     clear_llm_rerank_cache(current_profile_id() or "legacy")
-    if needs_rescore:
-        schedule_eager_rescore_if_needed()
     bulk_undo_result: dict[str, Any] = {"undone": len(restored), "items": restored}
     if any_shortlist_position_changed:
         bulk_undo_result["positions"] = final_positions or []

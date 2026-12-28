@@ -5357,9 +5357,9 @@ def test_cross_state_restore_undo_paused_source_and_eager_rescore(database, monk
     eager_rescore_calls: list[int] = []
     orig_schedule = engine_main.schedule_eager_rescore_if_needed
 
-    def track_eager_rescore():
+    def track_eager_rescore(connection=None):
         eager_rescore_calls.append(1)
-        return orig_schedule()
+        return orig_schedule(connection=connection)
 
     monkeypatch.setattr(
         engine_main, "schedule_eager_rescore_if_needed", track_eager_rescore

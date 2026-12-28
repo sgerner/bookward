@@ -149,6 +149,12 @@ book's publication date. A single-book check and a full scoring pass use
 the original read details to check that date, even when a lookup has since
 identified the Open Library work.
 
+When a reading history edit or feedback action needs a new score, Bookward
+saves the edit and queues the work in one transaction. A queue failure
+rolls back the edit. A pending refresh can cover several changes. Existing
+scores can stay visible while the refresh runs, but a scheduled sync treats
+them as stale until a scoring pass finishes with current inputs.
+
 If you enable paid predictions, their influence can outweigh the local
 signals. Editing or excluding a read changes the local profile when scores
 refresh. Cached predictions can still reflect earlier preferences until
