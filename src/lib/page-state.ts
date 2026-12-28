@@ -506,6 +506,7 @@ const SERIES_STARTER_NUMERIC_PATTERN = /^\d+(?:\.\d+)?$/;
 
 export function isSeriesStarter(book: {
   is_standalone?: boolean | null;
+  is_series_starter?: boolean | null;
   series_label?: string | null;
   series_name?: string | null;
   series_volume?: string | null;
@@ -515,6 +516,7 @@ export function isSeriesStarter(book: {
       ? book.is_standalone
       : !book.series_label && !book.series_name && !book.series_volume;
   if (isStandalone) return false;
+  if (book.is_series_starter === false) return false;
   const raw =
     typeof book.series_volume === "string" ? book.series_volume.trim() : "";
   if (!raw || !SERIES_STARTER_NUMERIC_PATTERN.test(raw)) return false;

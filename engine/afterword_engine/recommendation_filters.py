@@ -23,6 +23,7 @@ from .identity import (
     StartedSeriesIndex,
     derive_series_label,
     derive_series_metadata_from_label,
+    has_nonstarter_series_evidence,
     is_series_starter_volume,
 )
 from .ingestion import parse_page_count
@@ -628,7 +629,10 @@ def _matches_recommendation_filter(
         if clean_series_mode == "started_series" and not is_continuation:
             return False
         if clean_series_mode == "series_starter" and (
-            is_standalone or not is_series_starter_volume(series_volume)
+            is_standalone
+            or not is_series_starter_volume(series_volume)
+            or item.get("is_series_starter") is False
+            or has_nonstarter_series_evidence(item.get("title"), series_sources)
         ):
             return False
     if clean_author_familiarity is not None:
@@ -730,11 +734,12 @@ def hydrate_recommendation_series_labels(
     load_provenance = provenance_loader or load_candidate_provenance_series_tags
     parse_list = parse_json_list or _parse_json_list
     derive_label_fn = derive_label or derive_series_label
-    pending: list[tuple[dict[str, Any], list[Any]]] = []
+    pending: list[tuple[dict[str, Any], list[Any], bool]] = []
     missing_ids: list[int] = []
     for item in items:
         popped_raw = item.pop("_raw_genres", None)
-        if "series_label" in item and item["series_label"] != "":
+        has_label = "series_label" in item and item["series_label"] != ""
+        if has_label:
             existing_label = item["series_label"]
             if (
                 "series_name" not in item
@@ -756,13 +761,12 @@ def hydrate_recommendation_series_labels(
             else:
                 item.setdefault("series_continuation", False)
                 item.setdefault("series_context", None)
-            continue
-        raw_genres = (
-            popped_raw
-            if isinstance(popped_raw, list)
-            else parse_list(item.get("genres"))
-        )
-        pending.append((item, raw_genres))
+            if item["is_standalone"] or not is_series_starter_volume(item["series_volume"]):
+                item["is_series_starter"] = False
+            if isinstance(item.get("is_series_starter"), bool):
+                continue
+        raw_genres = popped_raw if isinstance(popped_raw, list) else parse_list(item.get("genres"))
+        pending.append((item, raw_genres, has_label))
         if item.get("id") is not None:
             missing_ids.append(int(item["id"]))
     if not pending:
@@ -770,7 +774,7 @@ def hydrate_recommendation_series_labels(
     provenance_series_map = (
         load_provenance(missing_ids, connection) if missing_ids else {}
     )
-    for item, raw_genres in pending:
+    for item, raw_genres, has_label in pending:
         prov_tags = (
             provenance_series_map.get(int(item["id"]), [])
             if item.get("id") is not None
@@ -784,12 +788,20 @@ def hydrate_recommendation_series_labels(
             raw_subjects: list[Any] | None = [*raw_genres, *prov_tags]
         else:
             raw_subjects = None
+        if has_label:
+            item["is_series_starter"] = not has_nonstarter_series_evidence(item.get("title"), raw_subjects)
+            continue
         series_label = derive_label_fn(item.get("title"), raw_subjects)
         meta = derive_series_metadata_from_label(series_label)
         item["series_label"] = series_label
         item["series_name"] = meta.series_name
         item["series_volume"] = meta.series_volume
         item["is_standalone"] = meta.is_standalone
+        item["is_series_starter"] = (
+            not meta.is_standalone
+            and is_series_starter_volume(meta.series_volume)
+            and not has_nonstarter_series_evidence(item.get("title"), raw_subjects)
+        )
         if started_series is not None:
             is_cont, context = started_series.match_candidate(
                 item,

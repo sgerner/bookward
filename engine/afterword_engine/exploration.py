@@ -1,6 +1,6 @@
 """Pure, opt-in tail exploration for recommendation responses.
 
-The first four results are always kept in their ranked order.  When enabled,
+By default the first eight results keep their ranked order. When enabled,
 the remaining tail is sampled from a mixture of the deterministic ranking and
 a uniformly shuffled tail.  The returned ``propensity`` is the exact
 marginal probability of the observed item occupying its observed tail slot;
@@ -11,11 +11,17 @@ from __future__ import annotations
 
 import hashlib
 import random
-from collections.abc import Iterable, MutableMapping
+from collections.abc import Iterable, Mapping, MutableMapping
 from typing import Any
 
 
-DEFAULT_STABLE_TOP_K = 4
+DEFAULT_STABLE_TOP_K = 8
+
+
+def recorded_stable_top_k(context: Mapping[str, Any]) -> int:
+    """Use the recorded prefix, including zero, or the original standalone default."""
+    value = context.get("exploration_stable_top_k")
+    return 4 if value is None else int(value)
 
 
 def exploration_rng(scope: str, exploration_seed: str) -> random.Random:

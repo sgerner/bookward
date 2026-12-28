@@ -52,6 +52,23 @@ def test_source_removal_precedes_confidence_and_neutralization_is_pure():
     assert candidate["source_weight"] == .6
 
 
+@pytest.mark.parametrize("context,protected", [
+    ({"exploration_stable_top_k": 0}, 0),
+    ({"exploration_stable_top_k": 8}, 8),
+    ({}, 4),
+])
+def test_audit_uses_recorded_exploration_prefix(context, protected):
+    rows, _, _ = audit._apply_serving_stages(
+        [{"id": i} for i in range(12)], [], {},
+        now=audit._as_datetime("2026-10-02T00:00:00Z"),
+        runtime={"exploration_enabled": True, "exploration_epsilon": 1.0, **context},
+        interaction_enabled=False, slate_enabled=False,
+    )
+    assert [item["id"] for item in rows[:protected]] == list(range(protected))
+    assert all(item["propensity"] == 1 for item in rows[:protected])
+    assert all(item["propensity"] == pytest.approx(1 / (12 - protected)) for item in rows[protected:])
+
+
 def test_inactive_interaction_ablation_preserves_recomputed_sql_order():
     snapshot = fixture_snapshot()
     with audit._fixture_connection(snapshot) as con:

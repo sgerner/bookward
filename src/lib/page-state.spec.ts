@@ -5099,6 +5099,21 @@ describe("genre exclusion URL state and query serialization", () => {
     expect(
       isSeriesStarter({
         is_standalone: false,
+        series_name: "Witches",
+        series_volume: "1",
+        is_series_starter: false,
+      }),
+    ).toBe(false);
+    expect(
+      isSeriesStarter({
+        is_standalone: false,
+        series_volume: "2",
+        is_series_starter: true,
+      }),
+    ).toBe(false);
+    expect(
+      isSeriesStarter({
+        is_standalone: false,
         series_name: "The Locked Tomb",
         series_volume: "1.0",
       }),
