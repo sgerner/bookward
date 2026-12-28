@@ -156,6 +156,17 @@ from .book_awards import (
     normalize_honor_level,
     update_book_award,
 )
+from .book_companion_links import (
+    create_book_companion_link,
+    delete_book_companion_link,
+    fetch_companion_links_by_candidate_ids,
+    fetch_companion_links_by_read_ids,
+    list_book_companion_links,
+    normalize_companion_link_note,
+    normalize_companion_link_title,
+    normalize_companion_link_url,
+    update_book_companion_link,
+)
 from .book_components import (
     create_book_component,
     delete_book_component,
@@ -5563,6 +5574,78 @@ class BookAwardIn(BaseModel):
             return normalize_award_category(value)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
+
+
+class BookCompanionLinkIn(BaseModel):
+    title: str
+    url: str
+    note: str | None = ""
+
+    @field_validator("title", mode="before")
+    @classmethod
+    def validate_title(cls, value: Any) -> str:
+        try:
+            return normalize_companion_link_title(value)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @field_validator("url", mode="before")
+    @classmethod
+    def validate_url(cls, value: Any) -> str:
+        try:
+            return normalize_companion_link_url(value)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @field_validator("note", mode="before")
+    @classmethod
+    def validate_note(cls, value: Any) -> str:
+        try:
+            return normalize_companion_link_note(value)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+
+class BookCompanionLinkPatchIn(BaseModel):
+    title: str | None = None
+    url: str | None = None
+    note: str | None = None
+
+    @field_validator("title", mode="before")
+    @classmethod
+    def validate_title(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        try:
+            return normalize_companion_link_title(value)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @field_validator("url", mode="before")
+    @classmethod
+    def validate_url(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        try:
+            return normalize_companion_link_url(value)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @field_validator("note", mode="before")
+    @classmethod
+    def validate_note(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        try:
+            return normalize_companion_link_note(value)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @model_validator(mode="after")
+    def require_at_least_one_field(self) -> "BookCompanionLinkPatchIn":
+        if self.title is None and self.url is None and self.note is None:
+            raise HTTPException(400, "Provide at least one field to update.")
+        return self
 
 
 class BookComponentIn(BaseModel):
@@ -11547,6 +11630,10 @@ def reading_history():
             connection,
             [int(raw["id"]) for raw in raw_reads],
         )
+        companion_links_by_read_id = fetch_companion_links_by_read_ids(
+            connection,
+            [int(raw["id"]) for raw in raw_reads],
+        )
         preceding_impression_cache: dict[tuple[int, int], dict[str, Any] | None] = {}
         items = []
         for raw in raw_reads:
@@ -11706,6 +11793,7 @@ def reading_history():
                     "awards": awards_by_read_id.get(read_id, []),
                     "copies": read_copies,
                     "components": components_by_read_id.get(read_id, []),
+                    "companion_links": companion_links_by_read_id.get(read_id, []),
                     "copy_count": len(read_copies),
                     "content_warnings": _normalize_content_warnings_note(
                         raw.get("content_warnings")
@@ -12502,6 +12590,117 @@ def delete_reading_history_award(read_id: int, award_id: int):
         "id": read_id,
         "deleted_id": award_id,
         "awards": awards,
+        "job_id": None,
+    }
+
+
+@app.get("/api/reading-history/{read_id}/companion-links")
+def list_reading_history_companion_links(read_id: int):
+    """List per-book companion web links attached to a read entry."""
+    if read_id <= 0:
+        raise HTTPException(404, "Read entry not found")
+    with connect() as con:
+        existing = con.execute(
+            "SELECT id FROM reads WHERE id=?",
+            (read_id,),
+        ).fetchone()
+        if not existing:
+            raise HTTPException(404, "Read entry not found")
+        companion_links = list_book_companion_links(con, read_id=read_id)
+    return {
+        "id": read_id,
+        "companion_links": companion_links,
+    }
+
+
+@app.post("/api/reading-history/{read_id}/companion-links")
+def create_reading_history_companion_link(read_id: int, payload: BookCompanionLinkIn):
+    """Add a companion web link to a read entry without rescoring."""
+    if read_id <= 0:
+        raise HTTPException(404, "Read entry not found")
+    with transaction() as con:
+        existing = con.execute(
+            "SELECT id FROM reads WHERE id=?",
+            (read_id,),
+        ).fetchone()
+        if not existing:
+            raise HTTPException(404, "Read entry not found")
+        link = create_book_companion_link(
+            con,
+            read_id=read_id,
+            title=payload.title,
+            url=payload.url,
+            note=payload.note or "",
+        )
+        companion_links = list_book_companion_links(con, read_id=read_id)
+    return {
+        "id": read_id,
+        "companion_link": link,
+        "companion_links": companion_links,
+        "job_id": None,
+    }
+
+
+@app.patch("/api/reading-history/{read_id}/companion-links/{link_id}")
+def update_reading_history_companion_link(
+    read_id: int, link_id: int, payload: BookCompanionLinkPatchIn
+):
+    """Update an existing companion web link on a read entry without rescoring."""
+    if read_id <= 0:
+        raise HTTPException(404, "Read entry not found")
+    if link_id <= 0:
+        raise HTTPException(404, "Companion link not found")
+    with transaction() as con:
+        existing = con.execute(
+            "SELECT id FROM reads WHERE id=?",
+            (read_id,),
+        ).fetchone()
+        if not existing:
+            raise HTTPException(404, "Read entry not found")
+        try:
+            updated = update_book_companion_link(
+                con,
+                link_id,
+                read_id=read_id,
+                title=payload.title,
+                url=payload.url,
+                note=payload.note,
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        if updated is None:
+            raise HTTPException(404, "Companion link not found")
+        companion_links = list_book_companion_links(con, read_id=read_id)
+    return {
+        "id": read_id,
+        "companion_link": updated,
+        "companion_links": companion_links,
+        "job_id": None,
+    }
+
+
+@app.delete("/api/reading-history/{read_id}/companion-links/{link_id}")
+def delete_reading_history_companion_link(read_id: int, link_id: int):
+    """Delete a companion web link from a read entry without rescoring."""
+    if read_id <= 0:
+        raise HTTPException(404, "Read entry not found")
+    if link_id <= 0:
+        raise HTTPException(404, "Companion link not found")
+    with transaction() as con:
+        existing = con.execute(
+            "SELECT id FROM reads WHERE id=?",
+            (read_id,),
+        ).fetchone()
+        if not existing:
+            raise HTTPException(404, "Read entry not found")
+        deleted = delete_book_companion_link(con, link_id, read_id=read_id)
+        if not deleted:
+            raise HTTPException(404, "Companion link not found")
+        companion_links = list_book_companion_links(con, read_id=read_id)
+    return {
+        "id": read_id,
+        "deleted_id": link_id,
+        "companion_links": companion_links,
         "job_id": None,
     }
 
@@ -18464,6 +18663,9 @@ def _eligible_recommendation_rows(
                     if shortlist_visible_ids
                     else {}
                 )
+                companion_links_by_cid = fetch_companion_links_by_candidate_ids(
+                    connection, visible_ids
+                )
                 undelivered_by_cid = _undelivered_librarr_handoffs(connection, visible)
             else:
                 with connect() as pub_con:
@@ -18486,6 +18688,9 @@ def _eligible_recommendation_rows(
                         )
                         if shortlist_visible_ids
                         else {}
+                    )
+                    companion_links_by_cid = fetch_companion_links_by_candidate_ids(
+                        pub_con, visible_ids
                     )
                     undelivered_by_cid = _undelivered_librarr_handoffs(pub_con, visible)
             for item in visible:
@@ -18521,6 +18726,9 @@ def _eligible_recommendation_rows(
                         if cid is not None
                         else []
                     )
+                item["companion_links"] = (
+                    companion_links_by_cid.get(cid, []) if cid is not None else []
+                )
     return visible
 
 
@@ -21214,6 +21422,125 @@ def delete_candidate_award(candidate_id: int, award_id: int):
         "id": candidate_id,
         "deleted_id": award_id,
         "awards": awards,
+        "status": status,
+        "job_id": None,
+    }
+
+
+@app.get("/api/recommendations/{candidate_id}/companion-links")
+def list_candidate_companion_links(candidate_id: int):
+    """List per-book companion web links attached to a candidate."""
+    if candidate_id <= 0:
+        raise HTTPException(404, "Candidate not found")
+    with connect() as con:
+        existing = con.execute(
+            "SELECT id, status FROM candidates WHERE id=?",
+            (candidate_id,),
+        ).fetchone()
+        if not existing:
+            raise HTTPException(404, "Candidate not found")
+        companion_links = list_book_companion_links(con, candidate_id=candidate_id)
+        status = str(existing["status"] or "")
+    return {
+        "id": candidate_id,
+        "companion_links": companion_links,
+        "status": status,
+    }
+
+
+@app.post("/api/recommendations/{candidate_id}/companion-links")
+def create_candidate_companion_link(candidate_id: int, payload: BookCompanionLinkIn):
+    """Add a companion web link to a candidate without rescoring."""
+    if candidate_id <= 0:
+        raise HTTPException(404, "Candidate not found")
+    with transaction() as con:
+        existing = con.execute(
+            "SELECT id, status FROM candidates WHERE id=?",
+            (candidate_id,),
+        ).fetchone()
+        if not existing:
+            raise HTTPException(404, "Candidate not found")
+        link = create_book_companion_link(
+            con,
+            candidate_id=candidate_id,
+            title=payload.title,
+            url=payload.url,
+            note=payload.note or "",
+        )
+        companion_links = list_book_companion_links(con, candidate_id=candidate_id)
+        status = str(existing["status"] or "")
+    return {
+        "id": candidate_id,
+        "companion_link": link,
+        "companion_links": companion_links,
+        "status": status,
+        "job_id": None,
+    }
+
+
+@app.patch("/api/recommendations/{candidate_id}/companion-links/{link_id}")
+def update_candidate_companion_link(
+    candidate_id: int, link_id: int, payload: BookCompanionLinkPatchIn
+):
+    """Update a companion web link on a candidate without rescoring."""
+    if candidate_id <= 0:
+        raise HTTPException(404, "Candidate not found")
+    if link_id <= 0:
+        raise HTTPException(404, "Companion link not found")
+    with transaction() as con:
+        existing = con.execute(
+            "SELECT id, status FROM candidates WHERE id=?",
+            (candidate_id,),
+        ).fetchone()
+        if not existing:
+            raise HTTPException(404, "Candidate not found")
+        try:
+            updated = update_book_companion_link(
+                con,
+                link_id,
+                candidate_id=candidate_id,
+                title=payload.title,
+                url=payload.url,
+                note=payload.note,
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        if updated is None:
+            raise HTTPException(404, "Companion link not found")
+        companion_links = list_book_companion_links(con, candidate_id=candidate_id)
+        status = str(existing["status"] or "")
+    return {
+        "id": candidate_id,
+        "companion_link": updated,
+        "companion_links": companion_links,
+        "status": status,
+        "job_id": None,
+    }
+
+
+@app.delete("/api/recommendations/{candidate_id}/companion-links/{link_id}")
+def delete_candidate_companion_link(candidate_id: int, link_id: int):
+    """Delete a companion web link from a candidate without rescoring."""
+    if candidate_id <= 0:
+        raise HTTPException(404, "Candidate not found")
+    if link_id <= 0:
+        raise HTTPException(404, "Companion link not found")
+    with transaction() as con:
+        existing = con.execute(
+            "SELECT id, status FROM candidates WHERE id=?",
+            (candidate_id,),
+        ).fetchone()
+        if not existing:
+            raise HTTPException(404, "Candidate not found")
+        deleted = delete_book_companion_link(con, link_id, candidate_id=candidate_id)
+        if not deleted:
+            raise HTTPException(404, "Companion link not found")
+        companion_links = list_book_companion_links(con, candidate_id=candidate_id)
+        status = str(existing["status"] or "")
+    return {
+        "id": candidate_id,
+        "deleted_id": link_id,
+        "companion_links": companion_links,
         "status": status,
         "job_id": None,
     }

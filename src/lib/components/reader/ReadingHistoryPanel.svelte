@@ -307,6 +307,7 @@
   import ExternalLookupControl from "./ExternalLookupControl.svelte";
   import BookLoanControls from "./BookLoanControls.svelte";
   import BookAwardControls from "./BookAwardControls.svelte";
+  import BookCompanionLinksControl from "./BookCompanionLinksControl.svelte";
   import BookComponentsControl from "./BookComponentsControl.svelte";
   import BookCoverPicker from "./BookCoverPicker.svelte";
   import StarRatingBadge from "#lib/components/StarRatingBadge.svelte";
@@ -10621,6 +10622,17 @@
               {profileHeaders}
               onRelationshipsChanged={refreshHistoryBookRelationships}
               onNavigateToBook={(book) => leaveReadDetails(() => handleNavigateToLinkedBook(book))}
+            />
+            <BookCompanionLinksControl
+              itemId={item.id}
+              scope="history"
+              bookTitle={item.title}
+              links={item.companion_links ?? []}
+              {profileHeaders}
+              onLinksChange={(nextLinks) =>
+                markCachedReadingHistoryMetadata(cacheKey, item.id, {
+                  companion_links: nextLinks,
+                })}
             />
             <div class="flex flex-wrap items-center gap-2">
               <button

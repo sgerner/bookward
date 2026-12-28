@@ -8,6 +8,7 @@ import type {
   InventoryStatus,
 } from "#lib/shelf-acquisition.js";
 import type { BookAward } from "#lib/book-awards.js";
+import type { BookCompanionLink } from "#lib/book-companion-links.js";
 import type { BookComponent } from "#lib/book-components.js";
 import type { BookCopy } from "#lib/book-copies.js";
 import type { BookMood, BookPace } from "#lib/mood-pace.js";
@@ -556,6 +557,7 @@ export type ReadingHistoryItem = {
   copies?: BookCopy[];
   copy_count?: number;
   components?: BookComponent[];
+  companion_links?: BookCompanionLink[];
   content_warnings?: string | null;
   page_count: number | null;
   genres: string[];

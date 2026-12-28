@@ -10,6 +10,10 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from .book_awards import award_dedupe_key, fetch_awards_by_read_ids
+from .book_companion_links import (
+    companion_link_dedupe_key,
+    fetch_companion_links_by_read_ids,
+)
 from .book_components import (
     component_dedupe_key,
     fetch_components_by_read_ids,
@@ -1578,6 +1582,31 @@ def merge_reading_history_entries(
                 con.execute(
                     "UPDATE book_awards SET read_id=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
                     (keeper_id, award["id"]),
+                )
+
+    # 2c-ter. Re-parent book_companion_links (dropping duplicate normalized URLs).
+    if _table_exists(con, "book_companion_links"):
+        links_by_read = fetch_companion_links_by_read_ids(
+            con, [keeper_id, *absorbed_ids]
+        )
+        seen_links = {
+            companion_link_dedupe_key(link)
+            for link in links_by_read.get(keeper_id, [])
+        }
+        for absorbed_id in absorbed_ids:
+            for link in links_by_read.get(absorbed_id, []):
+                link_key = companion_link_dedupe_key(link)
+                if link_key in seen_links:
+                    con.execute(
+                        "DELETE FROM book_companion_links WHERE id=?",
+                        (link["id"],),
+                    )
+                    continue
+                seen_links.add(link_key)
+                con.execute(
+                    "UPDATE book_companion_links "
+                    "SET read_id=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                    (keeper_id, link["id"]),
                 )
 
     # 2c-quater. Re-parent book_components (dropping exact duplicates and preserving order).

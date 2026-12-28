@@ -223,6 +223,7 @@ OPENLIBRARY_AVAILABILITY_CACHE_MIGRATION_VERSION = 99
 CONTRIBUTOR_ENTITY_NOTES_MIGRATION_VERSION = 100
 RERANK_INPUT_GENERATION_MIGRATION_VERSION = 101
 OPENING_LINE_PREVIEW_MIGRATION_VERSION = 102
+BOOK_COMPANION_LINKS_MIGRATION_VERSION = 103
 CALIBRE_DB_EPUB_SHELF_SOURCES_MIGRATION_MARKER = (
     "-- DYNAMIC_CALIBRE_DB_EPUB_SHELF_SOURCES_V94"
 )
@@ -3748,6 +3749,32 @@ MIGRATIONS = [
         ALTER TABLE candidate_quality ADD COLUMN preview_url TEXT NOT NULL DEFAULT '';
         """,
     ),
+    (
+        BOOK_COMPANION_LINKS_MIGRATION_VERSION,
+        """
+        CREATE TABLE IF NOT EXISTS book_companion_links (
+            id INTEGER PRIMARY KEY,
+            candidate_id INTEGER REFERENCES candidates(id) ON DELETE SET NULL,
+            read_id INTEGER REFERENCES reads(id) ON DELETE SET NULL,
+            title TEXT NOT NULL,
+            url TEXT NOT NULL,
+            note TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE INDEX IF NOT EXISTS idx_book_companion_links_candidate_id
+            ON book_companion_links(candidate_id);
+        CREATE INDEX IF NOT EXISTS idx_book_companion_links_read_id
+            ON book_companion_links(read_id);
+        -- Deleting the parent sets its foreign key to NULL; drop unowned rows.
+        CREATE TRIGGER IF NOT EXISTS trg_book_companion_links_drop_orphans
+        AFTER UPDATE OF candidate_id, read_id ON book_companion_links
+        WHEN NEW.candidate_id IS NULL AND NEW.read_id IS NULL
+        BEGIN
+            DELETE FROM book_companion_links WHERE id = NEW.id;
+        END;
+        """,
+    ),
 ]
 
 # Digest settings are stored in the same encrypted key/value store as the
@@ -7082,6 +7109,7 @@ CANDIDATE_USER_LINK_RETENTION_REFS: tuple[tuple[str, str], ...] = (
     ("custom_list_items", "candidate_id"),
     ("book_loans", "candidate_id"),
     ("book_awards", "candidate_id"),
+    ("book_companion_links", "candidate_id"),
     ("book_copies", "candidate_id"),
     ("book_components", "candidate_id"),
     ("book_relationships", "source_candidate_id"),
@@ -10525,6 +10553,7 @@ _LEGACY_PERSONAL_TABLES = (
     "held_series",
     "book_relationships",
     "book_awards",
+    "book_companion_links",
     "book_copies",
     "book_components",
     "predicted_ratings",
