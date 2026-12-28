@@ -20,6 +20,8 @@ from .subjects import preference_subjects
 Book = Mapping[str, Any]
 Feature = tuple[str, str | int]
 NEGATIVE_SEED_WEIGHT = 0.5
+# Each (backend, model, dimension) must pass both semantic retrieval phases.
+HYBRID_TARGETS: frozenset[tuple[str, str, int]] = frozenset()
 
 
 _FORMAT_WORDS = frozenset(
@@ -196,3 +198,23 @@ def adjust_for_fit(similarities: np.ndarray, candidates: Sequence[Book]) -> np.n
     # multiplier on both sides and leave the original Discover score intact.
     fit = np.array([c["score"] if c.get("score") is not None else 54 for c in candidates], dtype=float)
     return similarities * (1 + np.clip((fit - 54) * 0.02, -0.4, 0.4))
+
+
+def uses_hybrid(
+    backend: str, model: str, dimensions: int, anchor_type: str, pool_size: int,
+) -> bool:
+    return (
+        60 <= pool_size <= 4800 and anchor_type in {"candidate", "read"}
+        and (backend, model, dimensions) in HYBRID_TARGETS
+    )
+
+
+def typical_similarity(candidates: np.ndarray) -> np.ndarray:
+    """Mean cosine of each unit vector to the pool, without a square matrix."""
+    return candidates @ candidates.mean(axis=0, dtype=np.float64)
+
+
+def hybrid_similarities(cosines: np.ndarray, typical: np.ndarray, local: np.ndarray) -> np.ndarray:
+    """Reward specific matches and downweight books close to almost everything."""
+    spread = np.std(cosines, axis=-1, keepdims=True, dtype=np.float64)
+    return cosines - 0.5 * typical + 8.0 * spread * np.sqrt(np.maximum(local, 0.0))

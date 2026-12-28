@@ -14,9 +14,10 @@ from semantic_reader_data import POPULATIONS, prepare
 
 BLOCK = 120
 RAW_CAPS = {"development": 22_000, "validation": 80_000, "test": 160_000}
+SEMANTIC_CAPS = {"development": 4_000, "validation": 40_000, "test": 72_000}
 
 
-def _eligible(source, phase, counts):
+def _eligible(source, phase, counts, *, semantic=False):
     for identifier, rows in _groups(source):
         if len(rows) != 2:
             continue
@@ -24,24 +25,25 @@ def _eligible(source, phase, counts):
         if amazon_phase(name) != phase:
             continue
         key = reader_key(name)
-        if key[-1] % 2:
-            continue  # Reserve an independent panel for semantic retrieval.
+        if key[-1] % 2 != int(semantic):
+            continue  # Odd final hash bytes are reserved for semantic retrieval.
         first, second = (int(r.rpartition(b",")[2]) // DAY_MS for r in rows)
         if first != second:
             counts["eligible"] += 1
             yield key, identifier, rows
 
 
-def sample(directory: Path, population: str, phase: str, *, raw_limit: int = 0):
+def sample(directory: Path, population: str, phase: str, *, raw_limit: int = 0, semantic: bool = False):
     """Use both reviews as-is. Do not select on stars, topics or description coverage."""
+    caps = SEMANTIC_CAPS if semantic else RAW_CAPS
     if (population not in POPULATIONS or phase not in PHASES or raw_limit < 0
-            or (raw_limit and (phase != "development" or raw_limit > RAW_CAPS[phase]))):
+            or (raw_limit and (phase != "development" or raw_limit > caps[phase]))):
         raise ValueError("Invalid population, partition, or raw limit")
     kindle = population == "kindle"
     metadata = _review_metadata(directory, kindle)
     source, other = (KINDLE, AMAZON_UNFILTERED) if kindle else (AMAZON_UNFILTERED, KINDLE)
     counts = Counter()
-    raw = heapq.nsmallest(raw_limit or RAW_CAPS[phase], _eligible(directory / source, phase, counts))
+    raw = heapq.nsmallest(raw_limit or caps[phase], _eligible(directory / source, phase, counts, semantic=semantic))
     counts["before_exclusions"] = len(raw)
     selected = {identifier for _, identifier, _ in raw}
     if len(selected) != len(raw):

@@ -39,7 +39,9 @@ from .book_reference import configured_book_reference
 from .open_catalog import configured_open_catalog
 from .reader_model import configured_reader_model
 from .lexical import document, uses_local_words, uses_short_semantic_model, vectors_use_short_semantic_model
-from .similar_books import adjust_for_fit, local_similarities
+from .similar_books import (
+    adjust_for_fit, hybrid_similarities, local_similarities, typical_similarity, uses_hybrid,
+)
 from .rating_picks import PICK_LIMIT, rating_picks
 from .config import settings
 from .atom_feed import (
@@ -18150,22 +18152,28 @@ def _apply_similarity_filter_in_connection(
         return [], anchor_meta
 
     local_words = uses_local_words(backend_name, model_name)
-    if local_words:
+    hybrid = uses_hybrid(
+        backend_name, model_name, anchor_dims, anchor_meta["entity_type"], len(scored_items),
+    )
+    if local_words or hybrid:
         # Keep catalog text transient. Vector validity above uses the original rows.
         seeds = [dict(seed) for seed in seeds]
         negative_seeds = [dict(seed) for seed in negative_seeds]
         reads = [seed for seed in (*seeds, *negative_seeds) if "rating" in seed]
         attach_verified_read_subjects(con, reads)
         attach_verified_read_synopses(con, reads)
-        similarities = local_similarities(
+        lexical = local_similarities(
             seeds, scored_items, configured_book_reference(),
             negative_seeds=negative_seeds, catalog=configured_open_catalog(),
         )
-        similarities = adjust_for_fit(similarities, scored_items)
+    if local_words:
+        similarities = adjust_for_fit(lexical, scored_items)
     else:
         candidate_matrix = normalized_vector_matrix(scored_vectors, dimensions=anchor_dims)
         similarities = candidate_matrix @ anchor_unit
         similarities = np.nan_to_num(similarities, nan=0.0, posinf=0.0, neginf=0.0)
+        if hybrid:
+            similarities = hybrid_similarities(similarities, typical_similarity(candidate_matrix), lexical)
     # A zero score here means no positive local evidence after any exclusions.
     # Semantic cosines have no equivalent universal threshold.
     order = sorted(
