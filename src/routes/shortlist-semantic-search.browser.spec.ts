@@ -255,6 +255,8 @@ describe("Shortlist semantic search forwards ownership/format filters, paginates
                   requested_mode: "semantic",
                   effective_mode: "semantic",
                   status: "active",
+                  reason: null,
+                  literal_candidates: 1,
                 },
               }),
             };
@@ -327,6 +329,14 @@ describe("Shortlist semantic search forwards ownership/format filters, paginates
     await waitForCondition(
       `document.querySelectorAll('article[data-book-card]').length === 24 && document.querySelector('[data-pagination-footer] button')?.textContent?.includes('Load more shortlist results')`,
       "first 24 semantic results and Load more shortlist results button rendered",
+    );
+    await waitForCondition(
+      `document.querySelector('[data-semantic-search-notice]')?.textContent?.includes('Semantic search is on. We searched 1 book by text because its index wasn’t ready.')`,
+      "partial semantic coverage status rendered",
+    );
+    await waitForCondition(
+      `Array.from(document.querySelectorAll('[role="status"][aria-live="polite"]')).some(el => el.textContent.includes('We searched 1 book by text'))`,
+      "the persistent status region announces partial search coverage",
     );
 
     // Trigger a pagination error on page 2 and verify inline error recovery without wiping page 1.

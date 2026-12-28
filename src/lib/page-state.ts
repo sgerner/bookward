@@ -53,6 +53,17 @@ import {
   type BookPaceFilter,
   type MoodStrictness,
 } from "./mood-pace.js";
+import {
+  parseSemanticSearchMeta,
+  type SearchMode,
+  type SemanticSearchMeta,
+} from "./semantic-search.js";
+
+export type {
+  SemanticSearchFallbackReason,
+  SemanticSearchMeta,
+  SearchMode,
+} from "./semantic-search.js";
 
 export type View = "discover" | "saved" | "decisions" | "sources" | "settings";
 export type DecisionFilter = "all" | "waiting" | "rejected" | "dnf" | "read";
@@ -63,24 +74,6 @@ export type AuthorFamiliarity =
   | "new_authors"
   | "followed_authors";
 export type ReleaseStatus = "all" | "published" | "upcoming";
-export type SearchMode = "literal" | "semantic";
-export type SemanticSearchFallbackReason =
-  | "unsupported_backend"
-  | "provider_error"
-  | "timeout"
-  | "invalid_vector"
-  | "target_changed"
-  | "missing_embeddings";
-export type SemanticSearchMeta = {
-  requested_mode: "semantic";
-  effective_mode: SearchMode;
-  status: "active" | "fallback";
-  reason: SemanticSearchFallbackReason | null;
-  backend: string;
-  model: string;
-  cached: boolean;
-};
-
 export function readSearchMode(value: unknown): SearchMode {
   if (typeof value !== "string") return "literal";
   return value.trim().toLowerCase() === "semantic" ? "semantic" : "literal";
@@ -2985,55 +2978,6 @@ export function buildRecommendationsSearchParams(
   return params;
 }
 
-const VALID_CLIENT_SEMANTIC_FALLBACK_REASONS = new Set<SemanticSearchFallbackReason>([
-  "unsupported_backend",
-  "provider_error",
-  "timeout",
-  "invalid_vector",
-  "target_changed",
-  "missing_embeddings",
-]);
-
-function parseClientSemanticSearchMeta(raw: unknown): SemanticSearchMeta | null {
-  let candidate: unknown = raw;
-  if (typeof candidate === "string") {
-    const trimmed = candidate.trim();
-    if (!trimmed) return null;
-    try {
-      candidate = JSON.parse(trimmed);
-    } catch {
-      return null;
-    }
-  }
-  if (!candidate || typeof candidate !== "object") return null;
-  const obj = candidate as Record<string, unknown>;
-  if (obj.requested_mode !== "semantic") return null;
-  const effectiveMode =
-    obj.effective_mode === "semantic" || obj.effective_mode === "literal"
-      ? obj.effective_mode
-      : null;
-  const status =
-    obj.status === "active" || obj.status === "fallback" ? obj.status : null;
-  if (!effectiveMode || !status) return null;
-  const rawReason = obj.reason;
-  const reason =
-    typeof rawReason === "string" &&
-    VALID_CLIENT_SEMANTIC_FALLBACK_REASONS.has(
-      rawReason as SemanticSearchFallbackReason,
-    )
-      ? (rawReason as SemanticSearchFallbackReason)
-      : null;
-  return {
-    requested_mode: "semantic",
-    effective_mode: effectiveMode,
-    status,
-    reason,
-    backend: typeof obj.backend === "string" ? obj.backend : "",
-    model: typeof obj.model === "string" ? obj.model : "",
-    cached: obj.cached === true,
-  };
-}
-
 function parseClientSimilarAnchor(raw: unknown): SimilarAnchor | null {
   let candidate: unknown = raw;
   if (typeof candidate === "string") {
@@ -3201,8 +3145,8 @@ export async function fetchRecommendationsPage<T>(params: {
       response.headers?.get?.("x-bookward-similar-anchor"),
     );
   const semanticSearch =
-    parseClientSemanticSearchMeta(payload.semantic_search) ??
-    parseClientSemanticSearchMeta(
+    parseSemanticSearchMeta(payload.semantic_search) ??
+    parseSemanticSearchMeta(
       response.headers?.get?.("x-bookward-semantic-search"),
     );
   return {
