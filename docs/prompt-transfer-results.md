@@ -2,8 +2,10 @@
 
 **Keep the compact prompt opt-in.** Its star estimates were closer to readers'
 ratings, yet it put fewer of their four- and five-star books in the first eight.
-Compared with the full-history prompt, readers lost an average of 0.10 such books
-per page on Goodbooks and 0.25 on Kindle. Both samples missed the [predeclared
+Compared with the full-history prompt, the compact prompt placed 0.10 fewer such
+books per page on Goodbooks and 0.25 fewer on Kindle 25. The 95% interval
+includes zero on Goodbooks and lies below zero on Kindle 25.
+Both samples missed the [predeclared
 threshold](prompt-transfer.md#decision-and-sample-sizes-fixed-before-validation)
 for a paid follow-up.
 
@@ -139,8 +141,10 @@ books.
 | Kindle 10 | 0.787 | 0.764 | 0.744 | 0.786 | 0.758 | 0.744 |
 
 Raw MAE uses each arm's own valid judged predictions, so its set of books can
-differ by arm. Lower matched MAE for compact does not establish better first-page
-ranking.
+differ by arm. The shuffled control nearly matched the compact prompt on Goodbooks
+and Books 10, and had lower error on Kindle 10. Only Kindle 25 showed a clear
+numerical advantage for the correctly paired ratings over the shuffled ratings.
+Lower matched MAE alone cannot establish better first-page ranking.
 
 ## Coverage and local request measurements
 
