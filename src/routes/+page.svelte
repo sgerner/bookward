@@ -77,7 +77,6 @@
   import BookRelationshipsControl from "#lib/components/reader/BookRelationshipsControl.svelte";
   import CustomListPicker from "#lib/components/reader/CustomListPicker.svelte";
   import CustomListsPanel from "#lib/components/reader/CustomListsPanel.svelte";
-  import LibrarySearchModal from "#lib/components/reader/LibrarySearchModal.svelte";
   import PrintableChecklistSheet from "#lib/components/reader/PrintableChecklistSheet.svelte";
   import {
     canOpenQuickJumpShortcut,
@@ -2431,11 +2430,23 @@
     fallbackTitle: string;
   } | null>(null);
 
-  function openLibrarySearch(opener?: Element | null) {
+  let LibrarySearchModalComponent = $state.raw<
+    typeof import("#lib/components/reader/LibrarySearchModal.svelte").default | null
+  >(null);
+
+  async function openLibrarySearch(opener?: Element | null) {
     if (restoreFenced) return;
     librarySearchOpener =
       opener ?? (typeof document !== "undefined" ? document.activeElement : null);
     librarySearchOpen = true;
+    try {
+      LibrarySearchModalComponent ??= (
+        await import("#lib/components/reader/LibrarySearchModal.svelte")
+      ).default;
+    } catch {
+      librarySearchOpen = false;
+      announceActionError("Library search could not be loaded. Try again.");
+    }
   }
 
   function closeLibrarySearch() {
@@ -21712,13 +21723,16 @@
       onClose={closeRemoveRead}
     />
   {/if}
-  <LibrarySearchModal
-    open={librarySearchOpen}
-    opener={librarySearchOpener}
-    {profileHeaders}
-    onClose={closeLibrarySearch}
-    onSelect={handleLibrarySearchSelect}
-  />
+  {#if LibrarySearchModalComponent}
+    {const LibrarySearchModal = $derived(LibrarySearchModalComponent)}
+    <LibrarySearchModal
+      open={librarySearchOpen}
+      opener={librarySearchOpener}
+      {profileHeaders}
+      onClose={closeLibrarySearch}
+      onSelect={handleLibrarySearchSelect}
+    />
+  {/if}
 </div>
 
 <style>
