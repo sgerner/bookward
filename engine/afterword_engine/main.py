@@ -355,6 +355,8 @@ from .database import (
     set_quote_review_state,
     validate_reading_goal_year,
     summarize_personal_tags,
+    READ_COMPLETION_SELECT_COLUMNS,
+    completion_recency_key,
     serialize_book_quote,
     serialize_read_completion,
     sync_latest_completion_from_read,
@@ -6592,6 +6594,10 @@ class ReadCompletionCreateIn(BaseModel):
     read_at: str | None = Field(default=None, max_length=64)
     rating: int | float | None = None
     review: str = ""
+    book_format: str | None = None
+    narrator: str | None = None
+    audio_minutes: int | None = None
+    review_dimensions: dict[str, int | float] | None = None
     timezone: str | None = Field(default=None, max_length=64)
 
     @field_validator("rating", mode="before")
@@ -6618,11 +6624,37 @@ class ReadCompletionCreateIn(BaseModel):
         validated = _validate_read_review(value)
         return validated or ""
 
+    @field_validator("book_format", mode="before")
+    @classmethod
+    def validate_book_format(cls, value: Any) -> str | None:
+        return _validate_book_format_input(value)
+
+    @field_validator("narrator", mode="before")
+    @classmethod
+    def validate_narrator(cls, value: Any) -> str | None:
+        return _validate_contributor_credit_input(value, "narrator")
+
+    @field_validator("audio_minutes", mode="before")
+    @classmethod
+    def validate_audio_minutes(cls, value: Any) -> int | None:
+        return validate_audio_minutes_input(value)
+
+    @field_validator("review_dimensions", mode="before")
+    @classmethod
+    def validate_review_dimensions(cls, value: Any) -> dict[str, int | float] | None:
+        if value is None:
+            return None
+        return _validate_review_dimensions_http(value)
+
 
 class ReadCompletionUpdateIn(BaseModel):
     read_at: str | None = Field(default=None, max_length=64)
     rating: int | float | None = None
     review: str | None = None
+    book_format: str | None = None
+    narrator: str | None = None
+    audio_minutes: int | None = None
+    review_dimensions: dict[str, int | float] | None = None
     timezone: str | None = Field(default=None, max_length=64)
 
     @field_validator("rating", mode="before")
@@ -6646,10 +6678,45 @@ class ReadCompletionUpdateIn(BaseModel):
     def validate_review(cls, value: Any) -> str | None:
         return _validate_read_review(value)
 
+    @field_validator("book_format", mode="before")
+    @classmethod
+    def validate_book_format(cls, value: Any) -> str | None:
+        return _validate_book_format_input(value)
+
+    @field_validator("narrator", mode="before")
+    @classmethod
+    def validate_narrator(cls, value: Any) -> str | None:
+        return _validate_contributor_credit_input(value, "narrator")
+
+    @field_validator("audio_minutes", mode="before")
+    @classmethod
+    def validate_audio_minutes(cls, value: Any) -> int | None:
+        return validate_audio_minutes_input(value)
+
+    @field_validator("review_dimensions", mode="before")
+    @classmethod
+    def validate_review_dimensions(cls, value: Any) -> dict[str, int | float] | None:
+        if value is None:
+            return None
+        return _validate_review_dimensions_http(value)
+
     @model_validator(mode="after")
     def require_at_least_one_field(self) -> "ReadCompletionUpdateIn":
-        if not ({"read_at", "rating", "review"} & self.model_fields_set):
-            raise ValueError("Provide read_at, rating, or review to update")
+        if not (
+            {
+                "read_at",
+                "rating",
+                "review",
+                "book_format",
+                "narrator",
+                "audio_minutes",
+                "review_dimensions",
+            }
+            & self.model_fields_set
+        ):
+            raise ValueError(
+                "Provide read_at, rating, review, book_format, narrator, audio_minutes, or review_dimensions to update"
+            )
         return self
 
 
@@ -13413,7 +13480,15 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
             or last_verified_at_updated
         ):
             sync_primary_copy_from_parent(con, read_id=read_id)
-        if rating_updated or read_at_updated or review_updated:
+        if (
+            rating_updated
+            or read_at_updated
+            or review_updated
+            or book_format_updated
+            or narrator_updated
+            or audio_minutes_updated
+            or review_dimensions_updated
+        ):
             sync_latest_completion_from_read(
                 con,
                 read_id,
@@ -13421,11 +13496,29 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
                 rating=new_rating,
                 review=new_review,
                 source=new_source,
+                book_format=new_book_format,
+                narrator=new_narrator,
+                audio_minutes=new_audio_minutes,
+                review_dimensions=new_review_dimensions,
                 read_at_updated=read_at_updated,
                 rating_updated=rating_updated,
                 review_updated=review_updated,
+                book_format_updated=book_format_updated,
+                narrator_updated=narrator_updated,
+                audio_minutes_updated=audio_minutes_updated,
+                review_dimensions_updated=review_dimensions_updated,
             )
-            sync_read_from_completions(con, read_id)
+            force_sync_fields = [
+                field
+                for field, updated_flag in (
+                    ("book_format", book_format_updated),
+                    ("narrator", narrator_updated),
+                    ("audio_minutes", audio_minutes_updated),
+                    ("review_dimensions", review_dimensions_updated),
+                )
+                if updated_flag
+            ]
+            sync_read_from_completions(con, read_id, force_fields=force_sync_fields)
         updated = dict(
             con.execute(
                 "SELECT * FROM reads WHERE id=?",
@@ -13888,6 +13981,11 @@ def create_reading_history_completion(read_id: int, payload: ReadCompletionCreat
         else None
     )
     normalized_review = payload.review or ""
+    serialized_dimensions = (
+        serialize_review_dimensions_for_storage(payload.review_dimensions)
+        if payload.review_dimensions
+        else None
+    )
     with transaction() as con:
         existing = con.execute(
             "SELECT * FROM reads WHERE id=?",
@@ -13901,12 +13999,42 @@ def create_reading_history_completion(read_id: int, payload: ReadCompletionCreat
             dict(existing), fetch_earliest_read_at_map(con, [read_id])
         )
         cursor = con.execute(
-            "INSERT INTO read_completions (read_id, read_at, rating, review, source) "
-            "VALUES (?, ?, ?, ?, ?)",
-            (read_id, normalized_read_at, payload.rating, normalized_review, "manual"),
+            "INSERT INTO read_completions ("
+            "read_id, read_at, rating, review, source, book_format, narrator, audio_minutes, review_dimensions"
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                read_id,
+                normalized_read_at,
+                payload.rating,
+                normalized_review,
+                "manual",
+                payload.book_format,
+                payload.narrator,
+                payload.audio_minutes,
+                serialized_dimensions,
+            ),
         )
         completion_id = int(cursor.lastrowid or 0)
-        sync_read_from_completions(con, read_id)
+        all_rows_after = [
+            dict(row)
+            for row in con.execute(
+                f"SELECT {READ_COMPLETION_SELECT_COLUMNS} FROM read_completions WHERE read_id=?",
+                (read_id,),
+            ).fetchall()
+        ]
+        newest_after = max(all_rows_after, key=completion_recency_key) if all_rows_after else None
+        force_fields: set[str] = set()
+        if newest_after is not None and int(newest_after["id"]) == completion_id:
+            force_fields.update(
+                {"book_format", "narrator", "audio_minutes", "review_dimensions"}
+                & payload.model_fields_set
+            )
+            if payload.book_format in ("print", "ebook"):
+                if payload.narrator is None:
+                    force_fields.add("narrator")
+                if payload.audio_minutes is None:
+                    force_fields.add("audio_minutes")
+        sync_read_from_completions(con, read_id, force_fields=force_fields)
         updated = dict(
             con.execute(
                 "SELECT * FROM reads WHERE id=?",
@@ -13915,7 +14043,7 @@ def create_reading_history_completion(read_id: int, payload: ReadCompletionCreat
         )
         created_row = dict(
             con.execute(
-                "SELECT id, read_id, read_at, rating, review, source, created_at "
+                f"SELECT {READ_COMPLETION_SELECT_COLUMNS} "
                 "FROM read_completions WHERE id=?",
                 (completion_id,),
             ).fetchone()
@@ -13966,6 +14094,10 @@ def update_reading_history_completion(
     read_at_updated = "read_at" in payload.model_fields_set
     rating_updated = "rating" in payload.model_fields_set
     review_updated = "review" in payload.model_fields_set
+    book_format_updated = "book_format" in payload.model_fields_set
+    narrator_updated = "narrator" in payload.model_fields_set
+    audio_minutes_updated = "audio_minutes" in payload.model_fields_set
+    review_dimensions_updated = "review_dimensions" in payload.model_fields_set
     normalized_read_at = (
         _normalize_read_at_input(payload.read_at, payload.timezone)
         if read_at_updated
@@ -13978,13 +14110,21 @@ def update_reading_history_completion(
         ).fetchone()
         if not existing_read:
             raise HTTPException(404, "Read entry not found")
-        existing_completion = con.execute(
-            "SELECT id, read_id, read_at, rating, review, source, created_at "
-            "FROM read_completions WHERE id=? AND read_id=?",
-            (completion_id, read_id),
-        ).fetchone()
+        all_rows_before = [
+            dict(row)
+            for row in con.execute(
+                f"SELECT {READ_COMPLETION_SELECT_COLUMNS} "
+                "FROM read_completions WHERE read_id=?",
+                (read_id,),
+            ).fetchall()
+        ]
+        existing_completion = next(
+            (row for row in all_rows_before if int(row["id"]) == completion_id),
+            None,
+        )
         if not existing_completion:
             raise HTTPException(404, "Completion entry not found")
+        newest_before = max(all_rows_before, key=completion_recency_key) if all_rows_before else None
         old_read_at = existing_read["read_at"]
         old_rating = existing_read["rating"]
         old_earliest_read_at = resolve_earliest_read_at(
@@ -14001,11 +14141,69 @@ def update_reading_history_completion(
             if review_updated
             else str(existing_completion["review"] or "")
         )
-        con.execute(
-            "UPDATE read_completions SET read_at=?, rating=?, review=? WHERE id=? AND read_id=?",
-            (next_read_at, next_rating, next_review, completion_id, read_id),
+        next_book_format = (
+            payload.book_format
+            if book_format_updated
+            else existing_completion["book_format"]
         )
-        sync_read_from_completions(con, read_id)
+        next_narrator = (
+            payload.narrator
+            if narrator_updated
+            else existing_completion["narrator"]
+        )
+        next_audio_minutes = (
+            payload.audio_minutes
+            if audio_minutes_updated
+            else existing_completion["audio_minutes"]
+        )
+        next_review_dimensions = (
+            (
+                serialize_review_dimensions_for_storage(payload.review_dimensions)
+                if payload.review_dimensions
+                else None
+            )
+            if review_dimensions_updated
+            else existing_completion["review_dimensions"]
+        )
+        con.execute(
+            "UPDATE read_completions SET read_at=?, rating=?, review=?, book_format=?, "
+            "narrator=?, audio_minutes=?, review_dimensions=? WHERE id=? AND read_id=?",
+            (
+                next_read_at,
+                next_rating,
+                next_review,
+                next_book_format,
+                next_narrator,
+                next_audio_minutes,
+                next_review_dimensions,
+                completion_id,
+                read_id,
+            ),
+        )
+        all_rows_after = [
+            dict(row)
+            for row in con.execute(
+                f"SELECT {READ_COMPLETION_SELECT_COLUMNS} "
+                "FROM read_completions WHERE read_id=?",
+                (read_id,),
+            ).fetchall()
+        ]
+        newest_after = max(all_rows_after, key=completion_recency_key) if all_rows_after else None
+        force_fields: set[str] = set()
+        if newest_after is not None and int(newest_after["id"]) == completion_id:
+            force_fields.update(
+                {"book_format", "narrator", "audio_minutes", "review_dimensions"}
+                & payload.model_fields_set
+            )
+        if (
+            newest_before is not None
+            and newest_after is not None
+            and int(newest_before["id"]) != int(newest_after["id"])
+        ):
+            for field in ("book_format", "narrator", "audio_minutes", "review_dimensions"):
+                if newest_before.get(field) is not None:
+                    force_fields.add(field)
+        sync_read_from_completions(con, read_id, force_fields=force_fields)
         updated = dict(
             con.execute(
                 "SELECT * FROM reads WHERE id=?",
@@ -14014,7 +14212,7 @@ def update_reading_history_completion(
         )
         updated_completion_row = dict(
             con.execute(
-                "SELECT id, read_id, read_at, rating, review, source, created_at "
+                f"SELECT {READ_COMPLETION_SELECT_COLUMNS} "
                 "FROM read_completions WHERE id=?",
                 (completion_id,),
             ).fetchone()
@@ -14066,7 +14264,7 @@ def delete_reading_history_completion(read_id: int, completion_id: int):
         if not existing_read:
             raise HTTPException(404, "Read entry not found")
         existing_completion = con.execute(
-            "SELECT id FROM read_completions WHERE id=? AND read_id=?",
+            f"SELECT {READ_COMPLETION_SELECT_COLUMNS} FROM read_completions WHERE id=? AND read_id=?",
             (completion_id, read_id),
         ).fetchone()
         if not existing_completion:
@@ -14085,11 +14283,16 @@ def delete_reading_history_completion(read_id: int, completion_id: int):
         old_earliest_read_at = resolve_earliest_read_at(
             dict(existing_read), fetch_earliest_read_at_map(con, [read_id])
         )
+        deleted_metadata_fields = [
+            field
+            for field in ("book_format", "narrator", "audio_minutes", "review_dimensions")
+            if existing_completion[field] is not None
+        ]
         con.execute(
             "DELETE FROM read_completions WHERE id=? AND read_id=?",
             (completion_id, read_id),
         )
-        sync_read_from_completions(con, read_id)
+        sync_read_from_completions(con, read_id, force_fields=deleted_metadata_fields)
         updated = dict(
             con.execute(
                 "SELECT * FROM reads WHERE id=?",
@@ -20487,6 +20690,9 @@ def _mark_candidate_read_in_connection(
             rating=target_rating,
             review=review or "",
             source=target_source,
+            book_format=target_book_format,
+            narrator=target_narrator,
+            audio_minutes=target_audio_minutes,
         )
     else:
         assert existing is not None
@@ -20667,6 +20873,9 @@ def _mark_candidate_read_in_connection(
             rating=target_rating,
             review=target_review,
             source=target_source,
+            book_format=target_book_format,
+            narrator=target_narrator,
+            audio_minutes=target_audio_minutes,
         )
     transfer_summary = transfer_book_links_in_connection(
         con,

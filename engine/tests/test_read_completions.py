@@ -7,6 +7,7 @@ from afterword_engine import backups, database as db_module, ingestion, read_pro
 from afterword_engine.config import settings
 from afterword_engine.database import (
     MIGRATIONS,
+    READ_COMPLETION_METADATA_MIGRATION_VERSION,
     READ_COMPLETIONS_MIGRATION_VERSION,
     connect,
     initialize,
@@ -792,3 +793,270 @@ def test_completion_mutations_preserve_explanations_when_rating_unchanged_or_bac
                 "This author has mixed ratings in your reading history",
                 "From Test Feed",
             ]
+
+
+def test_migration_105_backfills_single_completion_metadata_and_leaves_multireads_nullable(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(settings, "db", str(tmp_path / "upgrade_v104.db"))
+    full_migrations = list(MIGRATIONS)
+    monkeypatch.setattr(
+        db_module,
+        "MIGRATIONS",
+        [
+            entry
+            for entry in full_migrations
+            if entry[0] < READ_COMPLETION_METADATA_MIGRATION_VERSION
+        ],
+    )
+    initialize(seed_demo=False)
+    with connect() as con:
+        cur_single = con.execute(
+            "INSERT INTO reads("
+            "title, author, rating, read_at, source, review, book_format, narrator, audio_minutes, review_dimensions"
+            ") VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "Project Hail Mary",
+                "Andy Weir",
+                5.0,
+                "2024-03-12",
+                "manual",
+                "Phenomenal narration.",
+                "audiobook",
+                "Ray Porter",
+                970,
+                json.dumps({"plot": 5, "characters": 4.5}),
+            ),
+        )
+        single_read_id = int(cur_single.lastrowid or 0)
+        con.execute(
+            "INSERT INTO read_completions(read_id, read_at, rating, review, source) "
+            "VALUES(?, ?, ?, ?, ?)",
+            (single_read_id, "2024-03-12", 5.0, "Phenomenal narration.", "manual"),
+        )
+
+        cur_multi = con.execute(
+            "INSERT INTO reads("
+            "title, author, rating, read_at, source, review, book_format, narrator, audio_minutes, review_dimensions"
+            ") VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "Dune",
+                "Frank Herbert",
+                5.0,
+                "2025-07-01",
+                "manual",
+                "Second read.",
+                "audiobook",
+                "Scott Brick",
+                1260,
+                json.dumps({"atmosphere": 5}),
+            ),
+        )
+        multi_read_id = int(cur_multi.lastrowid or 0)
+        con.execute(
+            "INSERT INTO read_completions(read_id, read_at, rating, review, source) "
+            "VALUES(?, ?, ?, ?, ?)",
+            (multi_read_id, "2021-04-01", 4.5, "First read.", "manual"),
+        )
+        con.execute(
+            "INSERT INTO read_completions(read_id, read_at, rating, review, source) "
+            "VALUES(?, ?, ?, ?, ?)",
+            (multi_read_id, "2025-07-01", 5.0, "Second read.", "manual"),
+        )
+        con.commit()
+
+    monkeypatch.setattr(db_module, "MIGRATIONS", full_migrations)
+    initialize(seed_demo=False)
+
+    with connect() as con:
+        single_comp = con.execute(
+            "SELECT book_format, narrator, audio_minutes, review_dimensions "
+            "FROM read_completions WHERE read_id=?",
+            (single_read_id,),
+        ).fetchone()
+        assert single_comp is not None
+        assert single_comp["book_format"] == "audiobook"
+        assert single_comp["narrator"] == "Ray Porter"
+        assert single_comp["audio_minutes"] == 970
+        assert json.loads(single_comp["review_dimensions"]) == {
+            "plot": 5,
+            "characters": 4.5,
+        }
+
+        multi_comps = con.execute(
+            "SELECT read_at, book_format, narrator, audio_minutes, review_dimensions "
+            "FROM read_completions WHERE read_id=? ORDER BY read_at ASC",
+            (multi_read_id,),
+        ).fetchall()
+        assert len(multi_comps) == 2
+        for comp in multi_comps:
+            assert comp["book_format"] is None
+            assert comp["narrator"] is None
+            assert comp["audio_minutes"] is None
+            assert comp["review_dimensions"] is None
+
+
+def test_read_completions_format_audio_rubric_crud_validation_and_parent_sync(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(settings, "db", str(tmp_path / "completions_meta_api.db"))
+    with TestClient(app) as client:
+        client.headers.update(authenticated_headers())
+        with connect() as con:
+            cur = con.execute(
+                "INSERT INTO reads("
+                "title, author, rating, read_at, source, review, book_format, review_dimensions"
+                ") VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    "The Blade Itself",
+                    "Joe Abercrombie",
+                    4.0,
+                    "2024-05-10",
+                    "manual",
+                    "First print read",
+                    "print",
+                    json.dumps({"plot": 4, "characters": 4.5}),
+                ),
+            )
+            read_id = int(cur.lastrowid or 0)
+            cur_comp = con.execute(
+                "INSERT INTO read_completions("
+                "read_id, read_at, rating, review, source, book_format, review_dimensions"
+                ") VALUES(?, ?, ?, ?, ?, ?, ?)",
+                (
+                    read_id,
+                    "2024-05-10",
+                    4.0,
+                    "First print read",
+                    "manual",
+                    "print",
+                    json.dumps({"plot": 4, "characters": 4.5}),
+                ),
+            )
+            first_comp_id = int(cur_comp.lastrowid or 0)
+            con.commit()
+
+        # Validation rejects invalid format and invalid review_dimensions key
+        bad_format = client.post(
+            f"/api/reading-history/{read_id}/completions",
+            json={"read_at": "2026-01-15", "book_format": "cassette", "timezone": "UTC"},
+        )
+        assert bad_format.status_code == 400
+
+        bad_rubric = client.post(
+            f"/api/reading-history/{read_id}/completions",
+            json={
+                "read_at": "2026-01-15",
+                "review_dimensions": {"pacing": 4},
+                "timezone": "UTC",
+            },
+        )
+        assert bad_rubric.status_code == 400
+
+        # Logging a 2026 audiobook re-read preserves the 2024 print completion and syncs parent
+        reread_resp = client.post(
+            f"/api/reading-history/{read_id}/completions",
+            json={
+                "read_at": "2026-02-20",
+                "rating": 5,
+                "review": "Incredible audiobook reread.",
+                "book_format": "audiobook",
+                "narrator": "Steven Pacey",
+                "audio_minutes": 1335,
+                "review_dimensions": {"plot": 4.5, "characters": 5, "writing": 4.75},
+                "timezone": "UTC",
+            },
+        )
+        assert reread_resp.status_code == 201
+        reread_body = reread_resp.json()
+        newest_comp = reread_body["completion"]
+        assert newest_comp["book_format"] == "audiobook"
+        assert newest_comp["narrator"] == "Steven Pacey"
+        assert newest_comp["audio_minutes"] == 1335
+        assert newest_comp["review_dimensions"] == {
+            "plot": 4.5,
+            "characters": 5,
+            "writing": 4.75,
+        }
+        assert reread_body["item"]["book_format"] == "audiobook"
+        assert reread_body["item"]["narrator"] == "Steven Pacey"
+        assert reread_body["item"]["audio_minutes"] == 1335
+        assert reread_body["item"]["review_dimensions"] == {
+            "plot": 4.5,
+            "characters": 5,
+            "writing": 4.75,
+        }
+        completions_by_id = {c["id"]: c for c in reread_body["item"]["completions"]}
+        assert completions_by_id[first_comp_id]["book_format"] == "print"
+        assert completions_by_id[first_comp_id]["narrator"] is None
+        assert completions_by_id[first_comp_id]["audio_minutes"] is None
+        assert completions_by_id[first_comp_id]["review_dimensions"] == {
+            "plot": 4,
+            "characters": 4.5,
+        }
+
+        # PUT /api/reading-history/{read_id} updates ONLY the newest completion, not older ones
+        parent_put = client.put(
+            f"/api/reading-history/{read_id}",
+            json={
+                "narrator": "Steven Pacey (Unabridged)",
+                "audio_minutes": 1340,
+                "review_dimensions": {"plot": 5, "characters": 5},
+            },
+        )
+        assert parent_put.status_code == 200
+        parent_body = parent_put.json()
+        assert parent_body["narrator"] == "Steven Pacey (Unabridged)"
+        assert parent_body["audio_minutes"] == 1340
+        assert parent_body["review_dimensions"] == {"plot": 5, "characters": 5}
+        parent_comps = {c["id"]: c for c in parent_body["completions"]}
+        assert parent_comps[newest_comp["id"]]["narrator"] == "Steven Pacey (Unabridged)"
+        assert parent_comps[newest_comp["id"]]["audio_minutes"] == 1340
+        assert parent_comps[newest_comp["id"]]["review_dimensions"] == {
+            "plot": 5,
+            "characters": 5,
+        }
+        # Older 2024 print completion remains untouched
+        assert parent_comps[first_comp_id]["book_format"] == "print"
+        assert parent_comps[first_comp_id]["narrator"] is None
+        assert parent_comps[first_comp_id]["audio_minutes"] is None
+        assert parent_comps[first_comp_id]["review_dimensions"] == {
+            "plot": 4,
+            "characters": 4.5,
+        }
+
+        # Switching newest completion from audiobook to ebook allows clearing narrator & audio_minutes
+        switch_resp = client.put(
+            f"/api/reading-history/{read_id}/completions/{newest_comp['id']}",
+            json={
+                "book_format": "ebook",
+                "narrator": None,
+                "audio_minutes": None,
+                "review_dimensions": None,
+            },
+        )
+        assert switch_resp.status_code == 200
+        switch_body = switch_resp.json()
+        assert switch_body["completion"]["book_format"] == "ebook"
+        assert switch_body["completion"]["narrator"] is None
+        assert switch_body["completion"]["audio_minutes"] is None
+        assert switch_body["completion"]["review_dimensions"] is None
+        assert switch_body["item"]["book_format"] == "ebook"
+        assert switch_body["item"]["narrator"] is None
+        assert switch_body["item"]["audio_minutes"] is None
+        assert switch_body["item"]["review_dimensions"] == {}
+
+        # Deleting newest completion restores parent summary to the remaining 2024 print completion
+        del_resp = client.delete(
+            f"/api/reading-history/{read_id}/completions/{newest_comp['id']}"
+        )
+        assert del_resp.status_code == 200
+        del_body = del_resp.json()
+        assert del_body["item"]["book_format"] == "print"
+        assert del_body["item"]["narrator"] is None
+        assert del_body["item"]["audio_minutes"] is None
+        assert del_body["item"]["review_dimensions"] == {
+            "plot": 4,
+            "characters": 4.5,
+        }
+

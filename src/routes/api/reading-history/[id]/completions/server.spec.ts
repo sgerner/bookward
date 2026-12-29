@@ -236,4 +236,102 @@ describe("reading-history completions proxy routes", () => {
     expect(body.deleted_id).toBe(11);
     expect(body.job_id).toBe("job-del");
   });
+
+  it("POST and PUT validate and forward format, narrator, audio_minutes, and review_dimensions", async () => {
+    mockedEngine.mockReset();
+    mockedEngine.mockResolvedValueOnce({
+      item: {
+        id: 7,
+        title: "Piranesi",
+        author: "Susanna Clarke",
+        rating: 5,
+        read_at: "2026-02-14",
+        source: "manual",
+        created_at: "2026-02-14T00:00:00Z",
+        book_format: "audiobook",
+        narrator: "Chiwetel Ejiofor",
+        audio_minutes: 418,
+        review_dimensions: { atmosphere: 5, writing: 4.5 },
+        completions: [],
+      },
+      completion: {
+        id: 23,
+        read_id: 7,
+        read_at: "2026-02-14",
+        rating: 5,
+        review: "",
+        source: "manual",
+        created_at: "2026-02-14T12:00:00Z",
+        book_format: "audiobook",
+        narrator: "Chiwetel Ejiofor",
+        audio_minutes: 418,
+        review_dimensions: { atmosphere: 5, writing: 4.5 },
+      },
+      job_id: null,
+    });
+
+    const postResp = await POST(
+      makePostEvent("7", {
+        read_at: "2026-02-14",
+        rating: 5,
+        book_format: "audiobook",
+        narrator: "  Chiwetel Ejiofor ",
+        audio_minutes: 418,
+        review_dimensions: { atmosphere: 5, writing: 4.5 },
+      }),
+    );
+    expect(postResp.status).toBe(201);
+    expect(mockedEngine).toHaveBeenCalledWith(
+      "/api/reading-history/7/completions",
+      {
+        method: "POST",
+        body: JSON.stringify({
+          read_at: "2026-02-14",
+          rating: 5,
+          book_format: "audiobook",
+          narrator: "Chiwetel Ejiofor",
+          audio_minutes: 418,
+          review_dimensions: { writing: 4.5, atmosphere: 5 },
+        }),
+      },
+    );
+
+    mockedEngine.mockResolvedValueOnce({
+      item: { id: 7, completions: [] },
+      completion: { id: 23, book_format: "print", narrator: null, audio_minutes: null, review_dimensions: null },
+      job_id: null,
+    });
+
+    const putResp = await PUT(
+      makePutEvent("7", "23", {
+        book_format: "print",
+        narrator: null,
+        audio_minutes: null,
+        review_dimensions: null,
+      }),
+    );
+    expect(putResp.status).toBe(200);
+    expect(mockedEngine).toHaveBeenCalledWith(
+      "/api/reading-history/7/completions/23",
+      {
+        method: "PUT",
+        body: JSON.stringify({
+          book_format: "print",
+          narrator: null,
+          audio_minutes: null,
+          review_dimensions: null,
+        }),
+      },
+    );
+
+    const badFormat = await POST(
+      makePostEvent("7", { read_at: "2026-02-14", book_format: "vinyl" }),
+    );
+    expect(badFormat.status).toBe(400);
+
+    const badRubric = await PUT(
+      makePutEvent("7", "23", { review_dimensions: { unknown_key: 4 } }),
+    );
+    expect(badRubric.status).toBe(400);
+  });
 });

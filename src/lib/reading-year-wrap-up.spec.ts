@@ -269,8 +269,8 @@ describe("reading-year-wrap-up", () => {
     expect(wrapUp.months[1].count).toBe(1);
     expect(wrapUp.months[5].count).toBe(1);
     expect(wrapUp.months[9].count).toBe(1);
-    // Format and ownership are counted per unique book finished
-    expect(wrapUp.formatMix.find((f) => f.key === "print")?.count).toBe(1);
+    // Format is counted per completion in the year; ownership is counted per unique book finished
+    expect(wrapUp.formatMix.find((f) => f.key === "print")?.count).toBe(2);
     expect(wrapUp.formatMix.find((f) => f.key === "ebook")?.count).toBe(1);
     expect(wrapUp.ownership.ownedCount).toBe(1);
     expect(wrapUp.ownership.notOwnedCount).toBe(1);
@@ -685,5 +685,133 @@ describe("reading-year-wrap-up", () => {
     expect(markdown).toContain("**Free / zero-cost acquisitions:** 1 book");
     expect(markdown).toContain("1 purchase price could not be parsed");
     expect(markdown).toContain("- Powell's: 2");
+  });
+
+  it("attributes format mix and listening minutes per completion across years without distorting earlier print reads", () => {
+    const items: WrapUpSourceItem[] = [
+      {
+        id: 101,
+        title: "The Blade Itself",
+        author: "Joe Abercrombie",
+        rating: 5,
+        read_at: "2026-03-10",
+        book_format: "audiobook",
+        audio_minutes: 1335,
+        page_count: 515,
+        completions: [
+          {
+            id: 2,
+            read_at: "2026-03-10",
+            rating: 5,
+            book_format: "audiobook",
+            narrator: "Steven Pacey",
+            audio_minutes: 1335,
+          },
+          {
+            id: 1,
+            read_at: "2024-06-15",
+            rating: 4,
+            book_format: "print",
+            narrator: null,
+            audio_minutes: null,
+          },
+        ],
+      },
+    ];
+
+    const wrapUp2024 = computeReadingYearWrapUp(items, "2024");
+    expect(wrapUp2024.totalCompletions).toBe(1);
+    expect(wrapUp2024.totalListeningMinutes).toBe(0);
+    expect(wrapUp2024.completionsWithAudioMinutes).toBe(0);
+    expect(wrapUp2024.longestAudiobook).toBeNull();
+    expect(wrapUp2024.formatMix.find((b) => b.key === "print")).toMatchObject({
+      count: 1,
+      percentage: 100,
+      meanRating: 4,
+    });
+    expect(wrapUp2024.formatMix.find((b) => b.key === "audiobook")).toMatchObject({
+      count: 0,
+      percentage: 0,
+    });
+
+    const wrapUp2026 = computeReadingYearWrapUp(items, "2026");
+    expect(wrapUp2026.totalCompletions).toBe(1);
+    expect(wrapUp2026.totalListeningMinutes).toBe(1335);
+    expect(wrapUp2026.completionsWithAudioMinutes).toBe(1);
+    expect(wrapUp2026.longestAudiobook?.title).toBe("The Blade Itself");
+    expect(wrapUp2026.longestAudiobook?.audioMinutes).toBe(1335);
+    expect(wrapUp2026.formatMix.find((b) => b.key === "audiobook")).toMatchObject({
+      count: 1,
+      percentage: 100,
+      meanRating: 5,
+    });
+    expect(wrapUp2026.formatMix.find((b) => b.key === "print")).toMatchObject({
+      count: 0,
+      percentage: 0,
+    });
+  });
+
+  it("counts format stats per completion for same-year multi-format rereads and falls back to parent for legacy null fields", () => {
+    const items: WrapUpSourceItem[] = [
+      {
+        id: 201,
+        title: "Piranesi",
+        author: "Susanna Clarke",
+        rating: 5,
+        read_at: "2026-11-01",
+        book_format: "audiobook",
+        audio_minutes: 420,
+        completions: [
+          {
+            id: 11,
+            read_at: "2026-11-01",
+            rating: 5,
+            book_format: "audiobook",
+            audio_minutes: 420,
+          },
+          {
+            id: 10,
+            read_at: "2026-02-01",
+            rating: 4.5,
+            book_format: "print",
+            audio_minutes: null,
+          },
+        ],
+      },
+      {
+        id: 202,
+        title: "Legacy Audio Book",
+        author: "Author Legacy",
+        rating: 4,
+        read_at: "2026-05-01",
+        book_format: "audiobook",
+        audio_minutes: 300,
+        completions: [
+          {
+            id: 20,
+            read_at: "2026-05-01",
+            rating: 4,
+            book_format: null,
+            audio_minutes: null,
+          },
+        ],
+      },
+    ];
+
+    const wrapUp = computeReadingYearWrapUp(items, "2026");
+    expect(wrapUp.uniqueBooksFinished).toBe(2);
+    expect(wrapUp.totalCompletions).toBe(3);
+    expect(wrapUp.totalListeningMinutes).toBe(720);
+    expect(wrapUp.completionsWithAudioMinutes).toBe(2);
+    expect(wrapUp.formatMix.find((b) => b.key === "print")).toMatchObject({
+      count: 1,
+      meanRating: 4.5,
+    });
+    expect(wrapUp.formatMix.find((b) => b.key === "audiobook")).toMatchObject({
+      count: 2,
+      meanRating: 4.5,
+    });
+    const totalPct = wrapUp.formatMix.reduce((sum, b) => sum + b.percentage, 0);
+    expect(totalPct).toBeCloseTo(100, 5);
   });
 });

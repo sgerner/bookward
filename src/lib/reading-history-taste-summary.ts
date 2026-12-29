@@ -42,6 +42,8 @@ export type ReadingHistoryYearFilter = "all" | "undated" | string;
 
 export type TasteSummaryCompletionLike = {
   read_at: string | null;
+  book_format?: BookFormat | string | null;
+  audio_minutes?: number | null;
 };
 
 export type StarBandDefinition = {
@@ -810,9 +812,25 @@ export function computeYearlyReadingGoalProgress(
   let booksWithAudioMinutes = 0;
 
   for (const item of items) {
-    const completionsInYear = extractItemCompletionYears(item).filter(
-      (entryYear) => entryYear === year,
-    ).length;
+    const parentAudio = normalizeAudioMinutes(item.audio_minutes);
+    const matchedCompletions: Array<{ audioMinutes: number | null }> = [];
+    if (Array.isArray(item.completions) && item.completions.length > 0) {
+      for (const completion of item.completions) {
+        if (extractCompletionYear(completion.read_at) !== year) continue;
+        const explicitFormat = normalizeBookFormat(completion.book_format);
+        const explicitAudio = normalizeAudioMinutes(completion.audio_minutes);
+        const effectiveAudio =
+          explicitAudio ??
+          (explicitFormat !== null && explicitFormat !== "audiobook"
+            ? null
+            : parentAudio);
+        matchedCompletions.push({ audioMinutes: effectiveAudio });
+      }
+    } else if (extractCompletionYear(item.read_at) === year) {
+      matchedCompletions.push({ audioMinutes: parentAudio });
+    }
+
+    const completionsInYear = matchedCompletions.length;
     if (completionsInYear <= 0) continue;
     booksRead += completionsInYear;
     const validPages = parseValidPageCount(item.page_count);
@@ -820,10 +838,11 @@ export function computeYearlyReadingGoalProgress(
       pagesRead += validPages * completionsInYear;
       booksWithPageCount += completionsInYear;
     }
-    const validAudio = normalizeAudioMinutes(item.audio_minutes);
-    if (validAudio !== null) {
-      listeningMinutes += validAudio * completionsInYear;
-      booksWithAudioMinutes += completionsInYear;
+    for (const completion of matchedCompletions) {
+      if (completion.audioMinutes !== null) {
+        listeningMinutes += completion.audioMinutes;
+        booksWithAudioMinutes += 1;
+      }
     }
   }
 

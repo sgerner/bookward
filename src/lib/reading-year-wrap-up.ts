@@ -70,6 +70,9 @@ export type WrapUpCompletionLike = {
   id?: number;
   read_at: string | null;
   rating?: number | null;
+  book_format?: BookFormat | string | null;
+  narrator?: string | null;
+  audio_minutes?: number | null;
 };
 
 export type WrapUpSourceItem = Omit<TasteSummarySourceItem, "completions"> &
@@ -329,24 +332,55 @@ export function extractCompletionDatePrecision(
 export type IndexedCompletion = {
   parsed: ParsedCompletionDate | null;
   rating: number | null;
+  format: BookFormat | null;
+  audioMinutes: number | null;
   originalIndex: number;
 };
 
+function resolveCompletionAudioMinutes(
+  completionAudioMinutes: number | null | undefined,
+  completionFormat: BookFormat | null,
+  parentAudioMinutes: number | null,
+): number | null {
+  const explicit = normalizeAudioMinutes(completionAudioMinutes);
+  if (explicit !== null) return explicit;
+  if (completionFormat !== null && completionFormat !== "audiobook") {
+    return null;
+  }
+  return parentAudioMinutes;
+}
+
 export function resolveChronologicalCompletions(
-  item: Pick<WrapUpSourceItem, "read_at" | "rating" | "completions">,
+  item: Pick<
+    WrapUpSourceItem,
+    "read_at" | "rating" | "completions" | "book_format" | "audio_minutes"
+  >,
 ): IndexedCompletion[] {
   const itemRating = parseValidRating(item.rating);
+  const parentFormat = normalizeBookFormat(item.book_format);
+  const parentAudioMinutes = normalizeAudioMinutes(item.audio_minutes);
   const rawList: IndexedCompletion[] =
     Array.isArray(item.completions) && item.completions.length > 0
-      ? item.completions.map((completion, index) => ({
-          parsed: extractCompletionDatePrecision(completion.read_at),
-          rating: parseValidRating(completion.rating) ?? itemRating,
-          originalIndex: index,
-        }))
+      ? item.completions.map((completion, index) => {
+          const explicitFormat = normalizeBookFormat(completion.book_format);
+          return {
+            parsed: extractCompletionDatePrecision(completion.read_at),
+            rating: parseValidRating(completion.rating) ?? itemRating,
+            format: explicitFormat ?? parentFormat,
+            audioMinutes: resolveCompletionAudioMinutes(
+              completion.audio_minutes,
+              explicitFormat,
+              parentAudioMinutes,
+            ),
+            originalIndex: index,
+          };
+        })
       : [
           {
             parsed: extractCompletionDatePrecision(item.read_at),
             rating: itemRating,
+            format: parentFormat,
+            audioMinutes: parentAudioMinutes,
             originalIndex: 0,
           },
         ];
@@ -511,6 +545,8 @@ export function computeReadingYearWrapUp(
     const matchedInYear: Array<{
       parsed: ParsedCompletionDate;
       rating: number | null;
+      format: BookFormat | null;
+      audioMinutes: number | null;
       isReread: boolean;
     }> = [];
 
@@ -520,6 +556,8 @@ export function computeReadingYearWrapUp(
       matchedInYear.push({
         parsed: entry.parsed,
         rating: entry.rating,
+        format: entry.format,
+        audioMinutes: entry.audioMinutes,
         isReread: index > 0,
       });
     }
@@ -529,8 +567,8 @@ export function computeReadingYearWrapUp(
     uniqueBooksFinished += 1;
     finishedSourceItems.push(item);
     const validPages = parseValidPageCount(item.page_count);
-    const validAudioMinutes = normalizeAudioMinutes(item.audio_minutes);
     let bestBookRating: number | null = null;
+    let bestBookAudioMinutes: number | null = null;
 
     for (const completion of matchedInYear) {
       totalCompletions += 1;
@@ -549,9 +587,15 @@ export function computeReadingYearWrapUp(
         completionsWithPageCount += 1;
       }
 
-      if (validAudioMinutes !== null) {
-        totalListeningMinutes += validAudioMinutes;
+      if (completion.audioMinutes !== null) {
+        totalListeningMinutes += completion.audioMinutes;
         completionsWithAudioMinutes += 1;
+        if (
+          bestBookAudioMinutes === null ||
+          completion.audioMinutes > bestBookAudioMinutes
+        ) {
+          bestBookAudioMinutes = completion.audioMinutes;
+        }
       }
 
       if (completion.rating !== null) {
@@ -561,14 +605,13 @@ export function computeReadingYearWrapUp(
           bestBookRating = completion.rating;
         }
       }
-    }
 
-    const format = normalizeBookFormat(item.book_format);
-    const formatBucket = formatStats[format ?? "unspecified"];
-    formatBucket.count += 1;
-    if (bestBookRating !== null) {
-      formatBucket.ratedCount += 1;
-      formatBucket.ratingSum += bestBookRating;
+      const formatBucket = formatStats[completion.format ?? "unspecified"];
+      formatBucket.count += 1;
+      if (completion.rating !== null) {
+        formatBucket.ratedCount += 1;
+        formatBucket.ratingSum += completion.rating;
+      }
     }
 
     if (item.owned === true) {
@@ -658,7 +701,7 @@ export function computeReadingYearWrapUp(
       author: item.author,
       rating: bestBookRating,
       pageCount: validPages,
-      audioMinutes: validAudioMinutes,
+      audioMinutes: bestBookAudioMinutes,
     });
   }
 
@@ -697,8 +740,8 @@ export function computeReadingYearWrapUp(
         meanRating:
           bucket.ratedCount > 0 ? bucket.ratingSum / bucket.ratedCount : null,
         percentage:
-          uniqueBooksFinished > 0
-            ? (bucket.count / uniqueBooksFinished) * 100
+          totalCompletions > 0
+            ? (bucket.count / totalCompletions) * 100
             : 0,
       };
     }),
@@ -713,8 +756,8 @@ export function computeReadingYearWrapUp(
             formatStats.unspecified.ratedCount
           : null,
       percentage:
-        uniqueBooksFinished > 0
-          ? (formatStats.unspecified.count / uniqueBooksFinished) * 100
+        totalCompletions > 0
+          ? (formatStats.unspecified.count / totalCompletions) * 100
           : 0,
     },
   ];
