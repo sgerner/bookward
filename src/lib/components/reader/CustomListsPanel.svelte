@@ -21,6 +21,8 @@
   import ExportReferencesControl from "#lib/components/reader/ExportReferencesControl.svelte";
   import PrintableChecklistSheet from "#lib/components/reader/PrintableChecklistSheet.svelte";
   import StatusRegion from "#lib/components/StatusRegion.svelte";
+  import { resolveFocusTarget } from "#lib/actions/modal-focus.js";
+  import { isDocumentFocusLost } from "#lib/pending-focus.js";
   import {
     BOOK_FORMAT_OPTIONS,
     formatBookFormatLabel,
@@ -363,6 +365,24 @@
     const id = effectiveListId;
     void reloadDetail(id);
   });
+
+  let panelEl = $state<HTMLElement | null>(null);
+
+  // Retrying removes the pressed button, so put focus back inside the panel.
+  async function retryKeepingFocus(retry: () => Promise<void> | void) {
+    await retry();
+    await tick();
+    if (!panelEl || !isDocumentFocusLost(document)) return;
+    resolveFocusTarget(
+      [
+        "[data-custom-lists-retry]",
+        "[data-custom-list-detail-retry]",
+        '[data-custom-list-tab][aria-pressed="true"]',
+        "[data-custom-lists-new-button]",
+      ],
+      panelEl,
+    )?.focus({ preventScroll: true });
+  }
 
   async function handleCreateList(event: SubmitEvent) {
     event.preventDefault();
@@ -780,6 +800,7 @@
 </script>
 
 <section
+  bind:this={panelEl}
   data-custom-lists-panel
   aria-label="Curated personal lists"
   class="mb-6 rounded-container bg-surface-50-950/60 p-4 shadow-sm sm:p-5"
@@ -1149,7 +1170,7 @@
             type="button"
             data-custom-lists-retry
             class="btn btn-xs min-h-9 shrink-0 gap-1.5 preset-tonal-surface"
-            onclick={() => void onRetryLists()}
+            onclick={() => void retryKeepingFocus(onRetryLists)}
           >
             <RefreshCw size={14} aria-hidden="true" />
             <span>Retry</span>
@@ -1176,7 +1197,7 @@
             disabled={listsLoading}
             aria-busy={listsLoading}
             class="btn btn-xs min-h-9 shrink-0 gap-1.5 preset-tonal-surface"
-            onclick={() => void onRetryLists()}
+            onclick={() => void retryKeepingFocus(onRetryLists)}
           >
             <RefreshCw size={14} aria-hidden="true" />
             <span>Retry</span>
@@ -1239,7 +1260,7 @@
           disabled={detailLoading}
           aria-busy={detailLoading}
           class="btn btn-xs min-h-9 shrink-0 gap-1.5 preset-tonal-surface"
-          onclick={() => void reloadDetail()}
+          onclick={() => void retryKeepingFocus(reloadDetail)}
         >
           <RefreshCw size={14} aria-hidden="true" />
           <span>Retry</span>
