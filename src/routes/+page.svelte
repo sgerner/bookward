@@ -2340,7 +2340,6 @@
       }
     >
   >({});
-  let bookDnfStoppedAtOverrides = $state<Record<number, string | null>>({});
   let pendingClearDnfStoppedAtIds = $state<Set<number>>(new Set());
   let openDnfSelectorBookId = $state<number | null>(null);
   let openDeferBookId = $state<number | null>(null);
@@ -3857,10 +3856,6 @@
       book.id in bookPaceOverrides ? bookPaceOverrides[book.id] : undefined;
     const dnfOverride =
       book.id in bookDnfOverrides ? bookDnfOverrides[book.id] : undefined;
-    const dnfStoppedAtOverride =
-      book.id in bookDnfStoppedAtOverrides
-        ? bookDnfStoppedAtOverrides[book.id]
-        : undefined;
     const loanOverride =
       book.id in bookLoanOverrides ? bookLoanOverrides[book.id] : undefined;
     const awardOverride =
@@ -3901,7 +3896,6 @@
       moodsOverride === undefined &&
       paceOverride === undefined &&
       dnfOverride === undefined &&
-      dnfStoppedAtOverride === undefined &&
       loanOverride === undefined &&
       awardOverride === undefined &&
       copyOverride === undefined &&
@@ -3966,9 +3960,6 @@
                     ? { defer_return_status: dnfOverride.defer_return_status }
                     : {}),
                 }
-              : {}),
-            ...(dnfStoppedAtOverride !== undefined
-              ? { dnf_stopped_at: dnfStoppedAtOverride }
               : {}),
             ...(loanOverride !== undefined ? { active_loan: loanOverride } : {}),
             ...(awardOverride !== undefined ? { awards: awardOverride } : {}),
@@ -4035,10 +4026,6 @@
       book.id in bookPaceOverrides ? bookPaceOverrides[book.id] : undefined;
     const dnfOverride =
       book.id in bookDnfOverrides ? bookDnfOverrides[book.id] : undefined;
-    const dnfStoppedAtOverride =
-      book.id in bookDnfStoppedAtOverrides
-        ? bookDnfStoppedAtOverrides[book.id]
-        : undefined;
     const loanOverride =
       book.id in bookLoanOverrides ? bookLoanOverrides[book.id] : undefined;
     const awardOverride =
@@ -4079,7 +4066,6 @@
       moodsOverride === undefined &&
       paceOverride === undefined &&
       dnfOverride === undefined &&
-      dnfStoppedAtOverride === undefined &&
       loanOverride === undefined &&
       awardOverride === undefined &&
       copyOverride === undefined &&
@@ -4144,9 +4130,6 @@
                     ? { defer_return_status: dnfOverride.defer_return_status }
                     : {}),
                 }
-              : {}),
-            ...(dnfStoppedAtOverride !== undefined
-              ? { dnf_stopped_at: dnfStoppedAtOverride }
               : {}),
             ...(loanOverride !== undefined ? { active_loan: loanOverride } : {}),
             ...(awardOverride !== undefined ? { awards: awardOverride } : {}),
@@ -4240,7 +4223,6 @@
     bookCoverUrlOverrides = {};
     openCoverPickerBookId = null;
     bookDnfOverrides = {};
-    bookDnfStoppedAtOverrides = {};
     pendingClearDnfStoppedAtIds = new Set();
     openDnfSelectorBookId = null;
     dnfDraftReason = null;
@@ -11573,6 +11555,13 @@
     if (overridesChanged) {
       bookStatusOverrides = cleanedOverrides;
     }
+    // Committed data replaces the optimistic DNF guess, which would otherwise
+    // keep masking later stopping notes and return dates.
+    if (updates.some((item) => item.id in bookDnfOverrides)) {
+      const cleanedDnf = { ...bookDnfOverrides };
+      for (const item of updates) delete cleanedDnf[item.id];
+      bookDnfOverrides = cleanedDnf;
+    }
     pruneShortlistPositionOverrides(updates.map((item) => item.id));
     if (!commitOptions?.skipRefill) {
       refillDrainedActiveSlice(
@@ -13450,10 +13439,11 @@
           payloadErrorMessage(payload, "Stopping note could not be cleared."),
         );
       }
-      bookDnfStoppedAtOverrides = {
-        ...bookDnfStoppedAtOverrides,
-        [book.id]: null,
-      };
+      // Commit into the book data: a lasting override would hide later notes.
+      commitBookStatusDeltas(
+        [{ id: book.id, status: book.status, dnf_stopped_at: null }],
+        new Map([[book.id, book]]),
+      );
       announceActionSuccess(`Cleared stopping note for ${book.title}.`);
     } catch (error) {
       if (
