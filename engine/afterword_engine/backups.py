@@ -4880,6 +4880,8 @@ def _run_scheduled_profile_backup(
 def _prune_disabled_profile_backups(
     profile_id: str, expire_before: datetime | None
 ) -> None:
+    from .profiles import disabled_profile_ids
+
     with profile_scope(profile_id):
         live_path = profile_database_path()
         if is_database_deleted(live_path):
@@ -4914,6 +4916,9 @@ def _prune_disabled_profile_backups(
                         )
                     return
                 if recovery_hold_active() or auth_recovery_hold_active():
+                    return
+                # The account can be re-enabled while earlier profiles are pruned.
+                if profile_id not in disabled_profile_ids():
                     return
                 _prune_backups(expire_before=expire_before)
 
