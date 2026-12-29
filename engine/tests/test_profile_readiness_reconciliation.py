@@ -429,6 +429,7 @@ def test_up_to_date_profile_queues_zero_extra_jobs_across_all_three_paths():
         {},
         {},
         set(),
+        on_profile_ready=queue_post_upgrade_reconciliation,
     )
     assert status == "idle"
     assert job is None

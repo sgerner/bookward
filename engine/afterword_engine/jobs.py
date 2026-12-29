@@ -679,9 +679,10 @@ def _claim_profile_job(
     last_quality_recovery_at: Mapping[str, float] | float | None = None,
     on_profile_ready: Callable[[], None] | None = None,
     *,
-    reconcile_on_lazy_init: bool = True,
+    reconcile_on_lazy_init: bool | None = None,
 ):
     from .backups import has_restore_journal, recover_interrupted_restore
+    from .config import settings
     from .database import row
     from .profile_readiness import prepare_profile_ready
     from .tenancy import profile_scope
@@ -727,10 +728,18 @@ def _claim_profile_job(
                 ready_profile_epochs.pop(profile_id, None)
                 last_reaped_at.pop(profile_id, None)
             if recovered or profile_id not in ready_profiles:
+                should_reconcile_lazy = (
+                    reconcile_on_lazy_init
+                    if reconcile_on_lazy_init is not None
+                    else (
+                        on_profile_ready is not None
+                        or settings.enable_background_loops
+                    )
+                )
                 epoch = prepare_profile_ready(
                     profile_id=profile_id,
                     seed_demo=False,
-                    reconcile=recovered or reconcile_on_lazy_init,
+                    reconcile=recovered or should_reconcile_lazy,
                     reconcile_fn=on_profile_ready,
                     logger=LOGGER,
                 )
