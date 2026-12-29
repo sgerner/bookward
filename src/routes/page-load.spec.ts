@@ -4177,14 +4177,16 @@ describe("rejected lazy chunk imports across Reading History, Librarr, and view 
       } as never,
     });
     expect(body).toContain('role="alert"');
-    expect(body.replace(/<!--[\s\S]*?-->/g, "")).toContain(
-      "Embedding scoring failed on <time",
+    expect(body).toContain("Embedding scoring failed");
+    expect(body).toContain(
+      'on <time datetime="2026-12-29T11:42:10+00:00">2026-12-29T11:42:10+00:00</time> UTC',
     );
-    expect(body).toContain("2026-12-29T11:42:10+00:00");
     expect(body).toContain(
       "Could not connect to http://ollama:11434 (All connection attempts failed).",
     );
-    expect(body).toContain("2026-12-29T11:52:10+00:00");
+    expect(body).toContain(
+      'Next automatic retry at <time datetime="2026-12-29T11:52:10+00:00">2026-12-29T11:52:10+00:00</time> UTC.',
+    );
     expect(body).toContain('action="?/rebuildEmbeddings"');
     expect(body).toContain("Retry now");
 
