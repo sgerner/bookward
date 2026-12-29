@@ -201,6 +201,7 @@
   } from "#lib/reading-history-quotes.js";
   import {
     BOOK_FORMAT_OPTIONS,
+    formatBookFormatLabel,
     normalizeBookFormat,
     type BookFormat,
     type BookFormatFilter,
@@ -344,8 +345,10 @@
     type BookPaceFilter,
   } from "#lib/mood-pace.js";
   import {
+    REVIEW_DIMENSION_OPTIONS,
     hasReviewDimensions,
     normalizeReviewDimensions,
+    type ReviewDimensionKey,
     type ReviewDimensions,
   } from "#lib/review-dimensions.js";
   import {
@@ -1021,15 +1024,27 @@
   let historyBulkSelectAllButtonEl = $state<HTMLButtonElement | null>(null);
   let historyBulkClearButtonEl = $state<HTMLButtonElement | null>(null);
   let historyBulkDoneButtonEl = $state<HTMLButtonElement | null>(null);
+  type ReadthroughDraft = {
+    read_at: string;
+    rating: number | null;
+    review: string;
+    book_format: BookFormat | "";
+    narrator: string;
+    audio_minutes_input: string;
+    review_dimensions: ReviewDimensions;
+  };
+  type EditingCompletionDraft = ReadthroughDraft & { id: number };
+
+  const COMPLETION_RUBRIC_SCORES: readonly number[] = Array.from(
+    { length: 20 },
+    (_, idx) => (idx + 1) * 0.25,
+  );
+
   let openReadHistoryIds = $state<Set<number>>(new Set());
   let openNewReadthroughIds = $state<Set<number>>(new Set());
-  let newReadthroughDrafts = $state<
-    Record<number, { read_at: string; rating: number | null; review: string }>
-  >({});
+  let newReadthroughDrafts = $state<Record<number, ReadthroughDraft>>({});
   let newReadthroughErrors = $state<Record<number, string>>({});
-  let editingCompletionByReadId = $state<
-    Record<number, { id: number; read_at: string; rating: number | null; review: string }>
-  >({});
+  let editingCompletionByReadId = $state<Record<number, EditingCompletionDraft>>({});
   let editCompletionErrors = $state<Record<number, string>>({});
   let completionActionErrors = $state<Record<number, string>>({});
   let pendingCompletionReadIds = $state<Set<number>>(new Set());
@@ -2452,6 +2467,10 @@
           read_at: formatLocalIsoDate(),
           rating: item.rating,
           review: "",
+          book_format: "",
+          narrator: "",
+          audio_minutes_input: "",
+          review_dimensions: {},
         },
       };
     }
@@ -2506,6 +2525,10 @@
         read_at: toReadAtInputValue(completion.read_at),
         rating: completion.rating,
         review: completion.review ?? "",
+        book_format: normalizeBookFormat(completion.book_format) ?? "",
+        narrator: completion.narrator ?? "",
+        audio_minutes_input: formatAudioDuration(completion.audio_minutes),
+        review_dimensions: normalizeReviewDimensions(completion.review_dimensions),
       },
     };
     clearEditCompletionError(item.id);
@@ -2562,6 +2585,22 @@
       ...(committedItem.review !== undefined
         ? { review: committedItem.review ?? "" }
         : {}),
+      ...(committedItem.book_format !== undefined
+        ? { book_format: normalizeBookFormat(committedItem.book_format) }
+        : {}),
+      ...(committedItem.narrator !== undefined
+        ? { narrator: normalizeContributorCredit(committedItem.narrator) }
+        : {}),
+      ...(committedItem.audio_minutes !== undefined
+        ? { audio_minutes: normalizeAudioMinutes(committedItem.audio_minutes) }
+        : {}),
+      ...(committedItem.review_dimensions !== undefined
+        ? {
+            review_dimensions: normalizeReviewDimensions(
+              committedItem.review_dimensions,
+            ),
+          }
+        : {}),
       source: committedItem.source || item.source,
       ...(committedItem.completions !== undefined
         ? { completions: committedItem.completions }
@@ -2609,6 +2648,10 @@
       read_at: "",
       rating: null,
       review: "",
+      book_format: "" as const,
+      narrator: "",
+      audio_minutes_input: "",
+      review_dimensions: {},
     };
     onRefreshToday?.();
     const timeZone = resolveBrowserTimeZone() || browserTimeZone;
@@ -2648,6 +2691,22 @@
         ?.focus({ preventScroll: true });
       return;
     }
+    const parsedAudio = parseAudioDurationInput(draft.audio_minutes_input);
+    if (!parsedAudio.ok) {
+      newReadthroughErrors = {
+        ...newReadthroughErrors,
+        [item.id]: parsedAudio.message,
+      };
+      ensureReadHistoryItemVisible(item.id);
+      await tick();
+      doc
+        ?.getElementById(`new-readthrough-audio-${item.id}`)
+        ?.focus({ preventScroll: true });
+      return;
+    }
+    const normalizedFormat = normalizeBookFormat(draft.book_format);
+    const normalizedNarrator = normalizeContributorCredit(draft.narrator);
+    const normalizedDimensions = normalizeReviewDimensions(draft.review_dimensions);
 
     const requestCacheKey = activeCacheKey;
     const generation = readingHistoryGeneration;
@@ -2674,6 +2733,12 @@
           read_at: parsedDate.value ?? null,
           rating: draft.rating,
           review: normalizedNote,
+          ...(normalizedFormat !== null ? { book_format: normalizedFormat } : {}),
+          ...(normalizedNarrator !== null ? { narrator: normalizedNarrator } : {}),
+          ...(parsedAudio.value !== null ? { audio_minutes: parsedAudio.value } : {}),
+          ...(hasReviewDimensions(normalizedDimensions)
+            ? { review_dimensions: normalizedDimensions }
+            : {}),
           ...(timeZone ? { timezone: timeZone } : {}),
         }),
       });
@@ -2768,6 +2833,22 @@
         ?.focus({ preventScroll: true });
       return;
     }
+    const parsedAudio = parseAudioDurationInput(draft.audio_minutes_input);
+    if (!parsedAudio.ok) {
+      editCompletionErrors = {
+        ...editCompletionErrors,
+        [item.id]: parsedAudio.message,
+      };
+      ensureReadHistoryItemVisible(item.id);
+      await tick();
+      doc
+        ?.getElementById(`edit-completion-audio-${item.id}-${draft.id}`)
+        ?.focus({ preventScroll: true });
+      return;
+    }
+    const normalizedFormat = normalizeBookFormat(draft.book_format);
+    const normalizedNarrator = normalizeContributorCredit(draft.narrator);
+    const normalizedDimensions = normalizeReviewDimensions(draft.review_dimensions);
 
     const requestCacheKey = activeCacheKey;
     const generation = readingHistoryGeneration;
@@ -2823,6 +2904,12 @@
             read_at: nextReadAtValue,
             rating: draft.rating,
             review: normalizedNote,
+            book_format: normalizedFormat,
+            narrator: normalizedNarrator,
+            audio_minutes: parsedAudio.value,
+            review_dimensions: hasReviewDimensions(normalizedDimensions)
+              ? normalizedDimensions
+              : null,
             ...(timeZone ? { timezone: timeZone } : {}),
           }),
         },
@@ -3335,6 +3422,7 @@
           moods?: BookMood[];
           pace?: BookPace | null;
           review_dimensions?: ReviewDimensions;
+          completions?: ReadCompletion[];
           copies?: unknown;
           copy_count?: number;
           cover_url?: string | null;
@@ -3498,6 +3586,15 @@
             }
           : {}),
       });
+      if (Array.isArray(payload.item?.completions)) {
+        const nextCompletions = payload.item.completions;
+        markCachedReadingHistoryItem(requestCacheKey, item.id, {
+          completions: nextCompletions,
+        });
+        readingHistory = readingHistory.map((entry) =>
+          entry.id === item.id ? { ...entry, completions: nextCompletions } : entry,
+        );
+      }
       if (patch.cover_url !== undefined) {
         announceActionSuccess(
           patch.cover_url !== null
@@ -11169,6 +11266,126 @@
                               }}
                               class="input min-h-8 w-full rounded-lg px-2.5 py-1 text-xs preset-tonal-surface"
                             />
+                            <div class="grid grid-cols-1 gap-1.5 sm:grid-cols-3">
+                              <select
+                                id={`edit-completion-format-${item.id}-${completion.id}`}
+                                data-edit-completion-format={completion.id}
+                                aria-label={`Edit readthrough format for ${item.title}`}
+                                disabled={completionPending}
+                                value={editingCompletion.book_format}
+                                onchange={(event) => {
+                                  const nextVal = (event.currentTarget as HTMLSelectElement).value;
+                                  editingCompletionByReadId = {
+                                    ...editingCompletionByReadId,
+                                    [item.id]: {
+                                      ...editingCompletion,
+                                      book_format: normalizeBookFormat(nextVal) ?? "",
+                                    },
+                                  };
+                                  clearEditCompletionError(item.id);
+                                }}
+                                class="select focus-ring min-h-8 w-full rounded-lg px-2 py-1 text-xs preset-tonal-surface"
+                              >
+                                <option value="">Format…</option>
+                                {#each BOOK_FORMAT_OPTIONS as opt (opt.value)}
+                                  <option value={opt.value}>{opt.label}</option>
+                                {/each}
+                              </select>
+                              {#if editingCompletion.book_format === "audiobook" || editingCompletion.narrator.trim() !== "" || editingCompletion.audio_minutes_input.trim() !== ""}
+                                <input
+                                  id={`edit-completion-narrator-${item.id}-${completion.id}`}
+                                  data-edit-completion-narrator={completion.id}
+                                  type="text"
+                                  aria-label={`Edit readthrough narrator for ${item.title}`}
+                                  placeholder="Narrator…"
+                                  maxlength={MAX_CONTRIBUTOR_CREDIT_LENGTH}
+                                  value={editingCompletion.narrator}
+                                  readonly={completionPending}
+                                  oninput={(event) => {
+                                    if (completionPending) return;
+                                    editingCompletionByReadId = {
+                                      ...editingCompletionByReadId,
+                                      [item.id]: {
+                                        ...editingCompletion,
+                                        narrator: (event.currentTarget as HTMLInputElement).value,
+                                      },
+                                    };
+                                    clearEditCompletionError(item.id);
+                                  }}
+                                  class="input focus-ring min-h-8 w-full rounded-lg px-2.5 py-1 text-xs preset-tonal-surface"
+                                />
+                                <input
+                                  id={`edit-completion-audio-${item.id}-${completion.id}`}
+                                  data-edit-completion-audio={completion.id}
+                                  type="text"
+                                  aria-label={`Edit readthrough audio duration for ${item.title}`}
+                                  placeholder="Duration (e.g. 12h 30m)…"
+                                  maxlength={32}
+                                  value={editingCompletion.audio_minutes_input}
+                                  readonly={completionPending}
+                                  oninput={(event) => {
+                                    if (completionPending) return;
+                                    editingCompletionByReadId = {
+                                      ...editingCompletionByReadId,
+                                      [item.id]: {
+                                        ...editingCompletion,
+                                        audio_minutes_input: (event.currentTarget as HTMLInputElement).value,
+                                      },
+                                    };
+                                    clearEditCompletionError(item.id);
+                                  }}
+                                  class="input focus-ring min-h-8 w-full rounded-lg px-2.5 py-1 text-xs tabular-nums preset-tonal-surface"
+                                />
+                              {/if}
+                            </div>
+                            <fieldset class="grid grid-cols-2 gap-1.5 sm:grid-cols-4">
+                              <legend class="sr-only">
+                                Edit rubric scores for {item.title}
+                              </legend>
+                              {#each REVIEW_DIMENSION_OPTIONS as dim (dim.key)}
+                                <div class="flex flex-col gap-0.5">
+                                  <label
+                                    for={`edit-completion-rubric-${dim.key}-${item.id}-${completion.id}`}
+                                    class="text-[11px] font-medium text-surface-700-300"
+                                  >
+                                    {dim.label}
+                                  </label>
+                                  <select
+                                    id={`edit-completion-rubric-${dim.key}-${item.id}-${completion.id}`}
+                                    data-edit-completion-rubric={`${completion.id}:${dim.key}`}
+                                    disabled={completionPending}
+                                    value={editingCompletion.review_dimensions[dim.key] !== undefined
+                                      ? String(editingCompletion.review_dimensions[dim.key])
+                                      : ""}
+                                    onchange={(event) => {
+                                      const rawVal = (event.currentTarget as HTMLSelectElement).value;
+                                      const nextDims: ReviewDimensions = {
+                                        ...editingCompletion.review_dimensions,
+                                      };
+                                      if (!rawVal) {
+                                        delete nextDims[dim.key as ReviewDimensionKey];
+                                      } else {
+                                        nextDims[dim.key as ReviewDimensionKey] = Number(rawVal);
+                                      }
+                                      editingCompletionByReadId = {
+                                        ...editingCompletionByReadId,
+                                        [item.id]: {
+                                          ...editingCompletion,
+                                          review_dimensions: nextDims,
+                                        },
+                                      };
+                                      clearEditCompletionError(item.id);
+                                    }}
+                                    class="select focus-ring min-h-8 w-full rounded-lg px-2 py-1 text-xs tabular-nums preset-tonal-surface"
+                                  >
+                                    <option value="">—</option>
+                                    {#each COMPLETION_RUBRIC_SCORES as score (score)}
+                                      <option value={String(score)}>{score}★</option>
+                                    {/each}
+                                  </select>
+                                </div>
+                              {/each}
+                            </fieldset>
                             <div class="flex flex-wrap items-center gap-1.5">
                               <button
                                 type="submit"
@@ -11204,6 +11421,46 @@
                                   </span>
                                 {/if}
                               </div>
+                              {#if completion.book_format || completion.narrator || (completion.audio_minutes != null && completion.audio_minutes > 0) || (completion.review_dimensions && hasReviewDimensions(completion.review_dimensions))}
+                                <div class="mt-1 flex flex-wrap items-center gap-1">
+                                  {#if completion.book_format}
+                                    <span
+                                      data-completion-format={completion.id}
+                                      class="inline-flex items-center rounded-full bg-surface-200-800 px-2 py-0.5 text-[11px] font-medium text-surface-800-200"
+                                    >
+                                      {formatBookFormatLabel(completion.book_format)}
+                                    </span>
+                                  {/if}
+                                  {#if completion.audio_minutes != null && completion.audio_minutes > 0}
+                                    <span
+                                      data-completion-audio={completion.id}
+                                      class="inline-flex items-center rounded-full bg-surface-200-800 px-2 py-0.5 text-[11px] font-medium tabular-nums text-surface-800-200"
+                                    >
+                                      {formatAudioDuration(completion.audio_minutes)}
+                                    </span>
+                                  {/if}
+                                  {#if completion.narrator}
+                                    <span
+                                      data-completion-narrator={completion.id}
+                                      class="inline-flex items-center rounded-full bg-surface-200-800 px-2 py-0.5 text-[11px] text-surface-700-300"
+                                    >
+                                      Narrated by {completion.narrator}
+                                    </span>
+                                  {/if}
+                                  {#if completion.review_dimensions && hasReviewDimensions(completion.review_dimensions)}
+                                    {#each REVIEW_DIMENSION_OPTIONS as dim (dim.key)}
+                                      {#if completion.review_dimensions[dim.key] !== undefined}
+                                        <span
+                                          data-completion-rubric={`${completion.id}:${dim.key}`}
+                                          class="inline-flex items-center rounded-full bg-primary-500/10 px-2 py-0.5 text-[11px] font-medium tabular-nums text-primary-900-100"
+                                        >
+                                          {dim.label} {completion.review_dimensions[dim.key]}★
+                                        </span>
+                                      {/if}
+                                    {/each}
+                                  {/if}
+                                </div>
+                              {/if}
                               {#if completion.review}
                                 <p class="mt-0.5 text-xs leading-4 text-surface-700-300 text-reflow">
                                   {completion.review}
@@ -11372,6 +11629,126 @@
                         }}
                         class="input min-h-8 w-full rounded-lg px-2.5 py-1 text-xs preset-tonal-surface"
                       />
+                      <div class="grid grid-cols-1 gap-1.5 sm:grid-cols-3">
+                        <select
+                          id={`new-readthrough-format-${item.id}`}
+                          data-new-readthrough-format={item.id}
+                          aria-label={`Readthrough format for ${item.title}`}
+                          disabled={completionPending}
+                          value={newReadthroughDraft.book_format}
+                          onchange={(event) => {
+                            const nextVal = (event.currentTarget as HTMLSelectElement).value;
+                            newReadthroughDrafts = {
+                              ...newReadthroughDrafts,
+                              [item.id]: {
+                                ...newReadthroughDraft,
+                                book_format: normalizeBookFormat(nextVal) ?? "",
+                              },
+                            };
+                            clearNewReadthroughError(item.id);
+                          }}
+                          class="select focus-ring min-h-8 w-full rounded-lg px-2 py-1 text-xs preset-tonal-surface"
+                        >
+                          <option value="">Format…</option>
+                          {#each BOOK_FORMAT_OPTIONS as opt (opt.value)}
+                            <option value={opt.value}>{opt.label}</option>
+                          {/each}
+                        </select>
+                        {#if newReadthroughDraft.book_format === "audiobook" || newReadthroughDraft.narrator.trim() !== "" || newReadthroughDraft.audio_minutes_input.trim() !== ""}
+                          <input
+                            id={`new-readthrough-narrator-${item.id}`}
+                            data-new-readthrough-narrator={item.id}
+                            type="text"
+                            aria-label={`Readthrough narrator for ${item.title}`}
+                            placeholder="Narrator…"
+                            maxlength={MAX_CONTRIBUTOR_CREDIT_LENGTH}
+                            value={newReadthroughDraft.narrator}
+                            readonly={completionPending}
+                            oninput={(event) => {
+                              if (completionPending) return;
+                              newReadthroughDrafts = {
+                                ...newReadthroughDrafts,
+                                [item.id]: {
+                                  ...newReadthroughDraft,
+                                  narrator: (event.currentTarget as HTMLInputElement).value,
+                                },
+                              };
+                              clearNewReadthroughError(item.id);
+                            }}
+                            class="input focus-ring min-h-8 w-full rounded-lg px-2.5 py-1 text-xs preset-tonal-surface"
+                          />
+                          <input
+                            id={`new-readthrough-audio-${item.id}`}
+                            data-new-readthrough-audio={item.id}
+                            type="text"
+                            aria-label={`Readthrough audio duration for ${item.title}`}
+                            placeholder="Duration (e.g. 12h 30m)…"
+                            maxlength={32}
+                            value={newReadthroughDraft.audio_minutes_input}
+                            readonly={completionPending}
+                            oninput={(event) => {
+                              if (completionPending) return;
+                              newReadthroughDrafts = {
+                                ...newReadthroughDrafts,
+                                [item.id]: {
+                                  ...newReadthroughDraft,
+                                  audio_minutes_input: (event.currentTarget as HTMLInputElement).value,
+                                },
+                              };
+                              clearNewReadthroughError(item.id);
+                            }}
+                            class="input focus-ring min-h-8 w-full rounded-lg px-2.5 py-1 text-xs tabular-nums preset-tonal-surface"
+                          />
+                        {/if}
+                      </div>
+                      <fieldset class="grid grid-cols-2 gap-1.5 sm:grid-cols-4">
+                        <legend class="sr-only">
+                          Rubric scores for {item.title} readthrough
+                        </legend>
+                        {#each REVIEW_DIMENSION_OPTIONS as dim (dim.key)}
+                          <div class="flex flex-col gap-0.5">
+                            <label
+                              for={`new-readthrough-rubric-${dim.key}-${item.id}`}
+                              class="text-[11px] font-medium text-surface-700-300"
+                            >
+                              {dim.label}
+                            </label>
+                            <select
+                              id={`new-readthrough-rubric-${dim.key}-${item.id}`}
+                              data-new-readthrough-rubric={`${item.id}:${dim.key}`}
+                              disabled={completionPending}
+                              value={newReadthroughDraft.review_dimensions[dim.key] !== undefined
+                                ? String(newReadthroughDraft.review_dimensions[dim.key])
+                                : ""}
+                              onchange={(event) => {
+                                const rawVal = (event.currentTarget as HTMLSelectElement).value;
+                                const nextDims: ReviewDimensions = {
+                                  ...newReadthroughDraft.review_dimensions,
+                                };
+                                if (!rawVal) {
+                                  delete nextDims[dim.key as ReviewDimensionKey];
+                                } else {
+                                  nextDims[dim.key as ReviewDimensionKey] = Number(rawVal);
+                                }
+                                newReadthroughDrafts = {
+                                  ...newReadthroughDrafts,
+                                  [item.id]: {
+                                    ...newReadthroughDraft,
+                                    review_dimensions: nextDims,
+                                  },
+                                };
+                                clearNewReadthroughError(item.id);
+                              }}
+                              class="select focus-ring min-h-8 w-full rounded-lg px-2 py-1 text-xs tabular-nums preset-tonal-surface"
+                            >
+                              <option value="">—</option>
+                              {#each COMPLETION_RUBRIC_SCORES as score (score)}
+                                <option value={String(score)}>{score}★</option>
+                              {/each}
+                            </select>
+                          </div>
+                        {/each}
+                      </fieldset>
                       <div class="flex flex-wrap items-center gap-1.5">
                         <button
                           type="submit"

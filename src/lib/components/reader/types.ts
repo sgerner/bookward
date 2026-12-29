@@ -412,6 +412,10 @@ export type ReadCompletion = {
   review: string;
   source: string;
   created_at: string;
+  book_format?: BookFormat | null;
+  narrator?: string | null;
+  audio_minutes?: number | null;
+  review_dimensions?: ReviewDimensions | null;
 };
 
 export type BookQuoteLocationType = "page" | "chapter" | "percent";

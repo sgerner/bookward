@@ -813,4 +813,57 @@ describe("reading-history-taste-summary", () => {
     });
   });
 
+  it("attributes yearly listening-hour goal progress per completion with parent fallback for legacy nulls", () => {
+    const items: TasteSummarySourceItem[] = [
+      {
+        author: "Joe Abercrombie",
+        rating: 5,
+        read_at: "2026-03-10",
+        book_format: "audiobook",
+        audio_minutes: 720,
+        page_count: 500,
+        completions: [
+          {
+            read_at: "2026-03-10",
+            book_format: "audiobook",
+            audio_minutes: 720,
+          },
+          {
+            read_at: "2024-06-15",
+            book_format: "print",
+            audio_minutes: null,
+          },
+        ],
+      },
+      {
+        author: "Legacy Narrator Author",
+        rating: 4,
+        read_at: "2024-08-01",
+        book_format: "audiobook",
+        audio_minutes: 180,
+        completions: [
+          {
+            read_at: "2024-08-01",
+            book_format: null,
+            audio_minutes: null,
+          },
+        ],
+      },
+    ];
+
+    const goal = { year: "2026", books_target: 10, pages_target: null, hours_target: 24 };
+    const progress2024 = computeYearlyReadingGoalProgress(items, "2024", goal);
+    expect(progress2024.booksRead).toBe(2);
+    expect(progress2024.listeningMinutes).toBe(180);
+    expect(progress2024.listeningHours).toBe(3);
+    expect(progress2024.booksWithAudioMinutes).toBe(1);
+
+    const progress2026 = computeYearlyReadingGoalProgress(items, "2026", goal);
+    expect(progress2026.booksRead).toBe(1);
+    expect(progress2026.listeningMinutes).toBe(720);
+    expect(progress2026.listeningHours).toBe(12);
+    expect(progress2026.booksWithAudioMinutes).toBe(1);
+    expect(progress2026.hoursPercent).toBe(50);
+  });
+
 });
