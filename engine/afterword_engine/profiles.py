@@ -4443,6 +4443,16 @@ def profile_ids(active_only: bool = True) -> list[str]:
         return [row[0] for row in con.execute(f"SELECT id FROM profiles {where} ORDER BY created_at,id")]
 
 
+def disabled_profile_ids() -> list[str]:
+    with auth_connect() as con:
+        return [
+            row[0]
+            for row in con.execute(
+                "SELECT id FROM profiles WHERE status='disabled' ORDER BY created_at,id"
+            )
+        ]
+
+
 def profiles_journal_summary(*, include_recovery_hold: bool = True) -> list[dict]:
     from .backups import _profile_id_from_profiles_entry
     from .database import is_profile_tombstoned
