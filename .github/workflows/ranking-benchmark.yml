@@ -1,0 +1,90 @@
+name: Ranking benchmark
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'engine/afterword_engine/ranking.py'
+      - 'engine/afterword_engine/scoring.py'
+      - 'engine/afterword_engine/read_profile.py'
+      - 'engine/afterword_engine/read_dates.py'
+      - 'engine/afterword_engine/reader_*.py'
+      - 'engine/afterword_engine/rating_preferences.py'
+      - 'engine/afterword_engine/lexical.py'
+      - 'engine/afterword_engine/embeddings.py'
+      - 'engine/afterword_engine/discovery_slate.py'
+      - 'engine/afterword_engine/identity.py'
+      - 'engine/afterword_engine/isbn.py'
+      - 'engine/afterword_engine/subjects.py'
+      - 'engine/afterword_engine/catalog_ratings.py'
+      - 'engine/afterword_engine/book_reference.py'
+      - 'engine/afterword_engine/open_catalog.py'
+      - 'engine/afterword_engine/reference/*.npz'
+      - 'engine/scripts/benchmark_ranking.py'
+      - 'engine/scripts/build_ranking_fixture.py'
+      - 'engine/scripts/evaluate_reader_*.py'
+      - 'engine/scripts/reader_model_data.py'
+      - 'engine/scripts/goodbooks_data.py'
+      - 'benchmarks/ranking/*.json.gz'
+      - '.github/workflows/ranking-*.yml'
+      - 'scripts/ranking_comment.py'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ranking-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.10"
+          checksum: "bf65ac1a0af10f92c522d91ac096c7c0a39657647b155577e7836c2cbbb4526c"
+          working-directory: engine
+          require-checksums: true
+          enable-cache: false
+      - name: Compare the same readers against the PR base
+        id: measure
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          PR: ${{ github.event.pull_request.number }}
+          UV_PYTHON: "3.12"
+        run: |
+          mkdir "$RUNNER_TEMP/panel"
+          echo "$PR" > "$RUNNER_TEMP/panel/number"
+          bench() {
+            local status=0
+            uv run --project engine --locked python engine/scripts/benchmark_ranking.py --base "$BASE" "$@" || status=$?
+            if [[ "$status" == 3 ]]; then
+              echo "regression=true" >> "$GITHUB_OUTPUT"
+            elif [[ "$status" != 0 ]]; then
+              exit "$status"
+            fi
+          }
+          bench > "$RUNNER_TEMP/panel/default.json"
+          bench --no-reference > "$RUNNER_TEMP/panel/opt-out.json"
+          bench --rotate > "$RUNNER_TEMP/panel/rotated.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ranking-panel
+          path: ${{ runner.temp }}/panel
+          if-no-files-found: error
+          retention-days: 7
+      - name: Fail on significant quality loss after saving every comparison
+        if: steps.measure.outputs.regression == 'true'
+        run: |
+          echo "::error::Ranking quality regressed. See the comparison output for affected metrics."
+          exit 1
