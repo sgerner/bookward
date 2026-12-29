@@ -1,6 +1,8 @@
 # Recommendation experiments and findings
 
-Last reviewed December 25, 2026. This is the central record of completed recommendation experiments, corrections, and historical proposals. Operational guides remain separate. Private captures, individual books, ratings, vectors, and judgments remain outside Git; aggregate JSON reports and executable evaluators remain available where already tracked.
+For a ranking PR, [compare your branch with main](contributing-ranking.md) using the [public regression panel](../benchmarks/ranking/README.md). The guide explains which metrics to report and when more evidence is needed.
+
+Last reviewed December 25, 2026. This is the central record of completed recommendation experiments, corrections, and historical proposals. Operational guides remain separate. Private captures, personal ratings, vectors and judgments remain outside Git; aggregate JSON reports and executable evaluators remain available where already tracked.
 
 ## Current decisions
 
