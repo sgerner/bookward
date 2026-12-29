@@ -2229,6 +2229,7 @@ def _prepare_send_digest_state(
                 "channels": [],
                 "upcoming_deadlines": [],
                 "resurfaced_quote": None,
+                "reading_anniversaries": [],
             }
         if retry_ids is None:
             retry_ids = previous
@@ -2268,6 +2269,7 @@ def _prepare_send_digest_state(
         "channels": channels,
         "upcoming_deadlines": upcoming_deadlines,
         "resurfaced_quote": resurfaced_quote,
+        "reading_anniversaries": _reading_anniversaries(config),
     }
 
 
@@ -2433,7 +2435,7 @@ async def send_digest(
     resurfaced_quote_id = (
         int(resurfaced_quote["id"]) if resurfaced_quote is not None else None
     )
-    reading_anniversaries = _reading_anniversaries(config) if not test else []
+    reading_anniversaries = prepared["reading_anniversaries"]
     body = _lines(
         items,
         config,

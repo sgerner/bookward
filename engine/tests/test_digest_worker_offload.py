@@ -500,3 +500,23 @@ def test_send_digest_drains_fenced_write_stage_cleanly_on_cancellation(
         assert len(database_lock()._active_write_stages) == 0
 
     asyncio.run(_exercise())
+
+
+def test_send_digest_reads_anniversaries_off_the_event_loop(isolated_env, monkeypatch):
+    _seed_candidate()
+    reader_threads: list[threading.Thread] = []
+
+    def record(_config, **_kwargs):
+        reader_threads.append(threading.current_thread())
+        return []
+
+    async def fake_send(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(digest, "_reading_anniversaries", record)
+    monkeypatch.setattr(digest, "_send_webhook", fake_send)
+
+    asyncio.run(digest.send_digest(_digest_values()))
+
+    assert reader_threads
+    assert threading.main_thread() not in reader_threads
