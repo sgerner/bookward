@@ -64,6 +64,7 @@ export type PageProfile = Omit<
   | "saved_filter_presets"
   | "reading_goals"
   | "feed_tokens"
+  | "llm_scoring"
 > & {
   default_source_id?: number | null;
   muted_authors?: MutedAuthor[];
@@ -77,6 +78,7 @@ export type PageProfile = Omit<
   saved_filter_presets?: SavedFilterPreset[];
   reading_goals?: ReadingGoalsMap;
   feed_tokens?: FeedTokenEntry[];
+  llm_scoring?: ReaderPageData["profile"]["llm_scoring"];
   librarr_delivery_last_status?: string;
   librarr_delivery_last_attempt_at?: string;
   librarr_delivery_last_success_at?: string;

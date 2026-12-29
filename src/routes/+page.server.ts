@@ -300,6 +300,21 @@ type Overview = {
       last_success_at?: string;
       cooldown_until?: string;
     };
+    llm_scoring?: {
+      enabled?: boolean;
+      model?: string;
+      api_key_set?: boolean;
+      monthly_budget_usd?: number;
+      month_spend_usd?: number;
+      last_status?: string;
+      last_error?: string;
+      last_attempt_at?: string;
+      last_success_at?: string;
+      retry_count?: number;
+      max_retries?: number;
+      next_retry_at?: string;
+      hold_until?: string;
+    };
     api_tokens: Array<{
       id: number;
       name: string;
@@ -409,6 +424,36 @@ const toProfileLlmRerank = (
   last_attempt_at: raw?.last_attempt_at ?? "",
   last_success_at: raw?.last_success_at ?? "",
   cooldown_until: raw?.cooldown_until ?? "",
+});
+
+const toProfileLlmScoring = (
+  raw: Overview["settings"]["llm_scoring"] | undefined,
+) => ({
+  enabled: raw?.enabled ?? false,
+  model: raw?.model ?? "",
+  api_key_set: raw?.api_key_set ?? false,
+  monthly_budget_usd:
+    typeof raw?.monthly_budget_usd === "number" && Number.isFinite(raw.monthly_budget_usd)
+      ? raw.monthly_budget_usd
+      : 0,
+  month_spend_usd:
+    typeof raw?.month_spend_usd === "number" && Number.isFinite(raw.month_spend_usd)
+      ? raw.month_spend_usd
+      : 0,
+  last_status: raw?.last_status ?? "",
+  last_error: raw?.last_error ?? "",
+  last_attempt_at: raw?.last_attempt_at ?? "",
+  last_success_at: raw?.last_success_at ?? "",
+  retry_count:
+    typeof raw?.retry_count === "number" && Number.isFinite(raw.retry_count)
+      ? raw.retry_count
+      : 0,
+  max_retries:
+    typeof raw?.max_retries === "number" && Number.isFinite(raw.max_retries)
+      ? raw.max_retries
+      : 3,
+  next_retry_at: raw?.next_retry_at ?? "",
+  hold_until: raw?.hold_until ?? "",
 });
 
 const NON_DISCOVER_VIEWS = new Set(["saved", "decisions", "sources", "settings"]);
@@ -1050,6 +1095,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
           source_sync_interval_hours: 24,
           digest: defaultDigest,
           llm_rerank: toProfileLlmRerank(undefined),
+          llm_scoring: toProfileLlmScoring(undefined),
           api_tokens: [],
           feed_tokens: [],
           muted_authors: [] as MutedAuthor[],
@@ -1556,6 +1602,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
       librar_connected: overview.settings.librarr_api_key_set ? 1 : 0,
       ...overview.settings,
       llm_rerank: toProfileLlmRerank(overview.settings.llm_rerank),
+      llm_scoring: toProfileLlmScoring(overview.settings.llm_scoring),
       source_sync_interval_hours: overview.settings.source_sync_interval_hours ?? 24,
       digest: overview.settings.digest,
       // Keep the UI compatible while an already-running engine is being
@@ -6821,6 +6868,46 @@ export const actions: Actions = {
               delta: {
                 profile: {
                   llm_rerank: toProfileLlmRerank(result.llm_rerank),
+                },
+              },
+            }
+          : {}),
+      };
+    } catch (error) {
+      return fail(engineStatus(error), { message: message(error) });
+    }
+  },
+  retryLlmScoring: async ({ request }) => {
+    try {
+      const result = await engine<{
+        job_id?: string | null;
+        queued?: boolean;
+        skipped?: string | null;
+        llm_scoring?: Overview["settings"]["llm_scoring"];
+      }>("/api/settings/llm-scoring/retry", {
+        method: "POST",
+        body: "{}",
+        ...(request.signal ? { signal: request.signal } : {}),
+      });
+      let statusMessage = "Claude LLM scoring retry queued.";
+      if (result.skipped === "already_running") {
+        statusMessage = "Claude LLM scoring is already queued or running.";
+      } else if (result.skipped === "monthly_budget_reached") {
+        statusMessage =
+          "Claude LLM scoring is paused because the monthly budget has been reached.";
+      } else if (result.skipped === "nothing_pending") {
+        statusMessage =
+          "Claude scoring hold cleared. No books currently need scoring.";
+      } else if (result.job_id) {
+        statusMessage = `Claude LLM scoring retry queued (${result.job_id.slice(0, 8)}).`;
+      }
+      return {
+        message: statusMessage,
+        ...(result.llm_scoring
+          ? {
+              delta: {
+                profile: {
+                  llm_scoring: toProfileLlmScoring(result.llm_scoring),
                 },
               },
             }

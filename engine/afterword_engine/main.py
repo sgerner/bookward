@@ -736,6 +736,7 @@ from .llm_scoring import (
     queue_due_llm_scoring_retry,
     queue_llm_scoring_if_needed,
     refresh_llm_scores,
+    retry_llm_scoring,
     safe_llm_scoring_settings,
 )
 from .llm_reranker import (
@@ -27003,6 +27004,17 @@ def test_llm_endpoint_alias(payload: LLMRerankTestIn = LLMRerankTestIn()):
         default_use_saved_key=False,
         default_missing_mode="ollama",
     )
+
+
+@app.post("/api/settings/llm-scoring/retry")
+def retry_llm_scoring_settings():
+    result = retry_llm_scoring()
+    if result.get("skipped") == "not_configured":
+        raise HTTPException(
+            400,
+            "Claude LLM scoring is not configured on the server",
+        )
+    return result
 
 
 _MODELS_DEV_CACHE: dict[str, object] = {"expires_at": 0.0, "providers": []}
