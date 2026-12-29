@@ -85,7 +85,30 @@ def score(engine, references, count, rotate):
     return records
 
 
-def paired(base, head):
+# Five outcomes in each of two real configurations. Neither rotated ratings
+# nor subgroup tables are additional opportunities to fail a PR.
+QUALITY = ("hits", "low", "new_author_hits", "auc", "avoid_low_auc")
+ALPHA = .05
+
+
+def adjusted_regression_p(losses):
+    """One-sided paired randomization test, positive differences mean harm."""
+    losses = losses[losses != 0]
+    observed = losses.sum()
+    if observed <= 0:
+        return 1.0
+    rng = np.random.default_rng(2612)
+    extreme = 0
+    draws = 19_999
+    for start in range(0, draws, 512):
+        flips = rng.integers(0, 2, (min(512, draws - start), len(losses)), dtype=np.int8)
+        simulated = ((2 * flips - 1) * losses).sum(axis=1)
+        extreme += int(np.count_nonzero(simulated >= observed - 1e-12))
+    # Include the observed assignment. Bonferroni works across correlated outcomes.
+    return min(1.0, (extreme + 1) * (2 * len(QUALITY)) / (draws + 1))
+
+
+def paired(base, head, *, test_quality=False):
     if len(base) != len(head):
         raise ValueError("Different panel sizes")
     result = {}
@@ -105,6 +128,8 @@ def paired(base, head):
         result[name] = {"n": len(valid), "base": float(values[:, 0].mean()),
                         "head": float(values[:, 1].mean()), "delta": float(diffs.mean()),
                         "ci95": np.quantile(boot, [.025, .975]).tolist()}
+        if test_quality and name in QUALITY:
+            result[name]["adjusted_p"] = adjusted_regression_p(diffs if name == "low" else -diffs)
     return result
 
 
@@ -140,7 +165,11 @@ def main():
     after = run(ROOT / "engine")
     if len(before) != len(after) or len(after) != count * len(LENGTHS):
         raise ValueError("Incomplete benchmark")
-    groups = {"all": paired(before, after)}
+    testing = not (args.quick or args.rotate)
+    groups = {"all": paired(before, after, test_quality=testing)}
+    failures = []
+    if testing:
+        failures = [k for k in QUALITY if groups["all"][k]["adjusted_p"] <= ALPHA]
     for i, length in enumerate(LENGTHS):
         group = slice(i * count, (i + 1) * count)
         groups[str(length)] = paired(before[group], after[group])
@@ -148,10 +177,12 @@ def main():
         "base": base, "head": git("rev-parse", "HEAD").decode().strip(),
         "dirty": bool(git("status", "--porcelain")), "fixture_sha256": DIGEST,
         "references": not args.no_reference, "quick": args.quick, "groups": groups,
-        "rotate": args.rotate,
+        "rotate": args.rotate, "regressions": failures if testing else None,
     }
     if args.markdown:
         print(f"Base `{base}` → head `{report['head']}` (dirty={report['dirty']})")
+        if testing:
+            print("\nSignificant regressions: " + (", ".join(failures) or "none detected"))
         print(f"\nPanel `{DIGEST}`, quick={args.quick}, references={not args.no_reference}, rotate={args.rotate}")
         print("\n| History | Metric | Readers | Base | Head | Change | Paired 95% interval |")
         print("|---|---|---:|---:|---:|---:|---:|")
@@ -165,6 +196,12 @@ def main():
                     print(f"| {group} | {name} | 0 | — | — | — | — |")
     else:
         print(json.dumps(report, indent=2, allow_nan=False))
+    if failures:
+        for key in failures:
+            metric = groups["all"][key]
+            print(f"Ranking regression: {key} {metric['delta']:+.5f}, "
+                  f"adjusted p={metric['adjusted_p']:.5f}", file=sys.stderr)
+        raise SystemExit(3)
 
 
 if __name__ == "__main__":

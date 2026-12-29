@@ -26,7 +26,7 @@ def context(tmp_path, monkeypatch):
         groups = {}
         for group in ("all", "5", "25", "100"):
             row = {"n": 384 if group == "all" else 128, "base": .5, "head": .6,
-                   "delta": .1, "ci95": [-.01, .22]}
+                   "delta": .1, "adjusted_p": 1., "ci95": [-.01, .22]}
             groups[group] = dict.fromkeys(publisher.METRICS, row)
         report = {"base": pr["base"]["sha"], "head": RUN["head_sha"], "fixture_sha256": "d" * 64,
                   "references": refs, "rotate": rotate, "quick": False, "dirty": False,
@@ -81,9 +81,20 @@ def test_publisher_uses_default_branch_and_originating_run_only():
     assert workflow["permissions"] == {"actions": "read", "contents": "read", "pull-requests": "write"}
     assert list(workflow["on"]) == ["workflow_run"]
     job = workflow["jobs"]["comment"]
-    assert "event == 'pull_request'" in job["if"] and "conclusion == 'success'" in job["if"]
+    assert "event == 'pull_request'" in job["if"] and "success" in job["if"] and "failure" in job["if"]
     checkout, download, publish = job["steps"]
     assert checkout["with"]["ref"] == "${{ github.sha }}"
     assert checkout["with"]["persist-credentials"] == "false"
     assert download["with"]["run-id"] == "${{ github.event.workflow_run.id }}"
     assert publish["run"] == "python3 -I scripts/ranking_comment.py"
+
+
+def test_comment_explains_loss_in_opt_out(tmp_path, context):
+    path = tmp_path / "opt-out.json"
+    report = json.loads(path.read_text())
+    report["groups"]["all"]["low"]["adjusted_p"] = .003
+    path.write_text(json.dumps(report))
+    body = publisher.render(tmp_path, context["base"]["sha"], RUN["head_sha"], RUN["html_url"])
+    assert "Significant regression detected" in body
+    assert "opt-out · Low hits ↑" not in body
+    assert "opt-out · Low hits ↓ +0.10000 (adjusted p=0.00300)" in body

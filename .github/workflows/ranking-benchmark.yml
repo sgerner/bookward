@@ -57,6 +57,7 @@ jobs:
           require-checksums: true
           enable-cache: false
       - name: Compare the same readers against the PR base
+        id: measure
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
           PR: ${{ github.event.pull_request.number }}
@@ -64,7 +65,15 @@ jobs:
         run: |
           mkdir "$RUNNER_TEMP/panel"
           echo "$PR" > "$RUNNER_TEMP/panel/number"
-          bench() { uv run --project engine --locked python engine/scripts/benchmark_ranking.py --base "$BASE" "$@"; }
+          bench() {
+            local status=0
+            uv run --project engine --locked python engine/scripts/benchmark_ranking.py --base "$BASE" "$@" || status=$?
+            if [[ "$status" == 3 ]]; then
+              echo "regression=true" >> "$GITHUB_OUTPUT"
+            elif [[ "$status" != 0 ]]; then
+              exit "$status"
+            fi
+          }
           bench > "$RUNNER_TEMP/panel/default.json"
           bench --no-reference > "$RUNNER_TEMP/panel/opt-out.json"
           bench --rotate > "$RUNNER_TEMP/panel/rotated.json"
@@ -74,3 +83,8 @@ jobs:
           path: ${{ runner.temp }}/panel
           if-no-files-found: error
           retention-days: 7
+      - name: Fail on significant quality loss after saving every comparison
+        if: steps.measure.outputs.regression == 'true'
+        run: |
+          echo "::error::Ranking quality regressed. See the comparison output for affected metrics."
+          exit 1

@@ -13,7 +13,7 @@ COMPOSE_PATH = REPO_ROOT / "compose.yaml"
 COMPOSE_GPU_PATH = REPO_ROOT / "compose.gpu.yaml"
 DOTENV_EXAMPLE_PATH = REPO_ROOT / ".env.example"
 AGENTS_DOC_PATH = REPO_ROOT / "docs/agent-verification.md"
-README_DOC_PATH = REPO_ROOT / "README.md"
+DEVELOPMENT_DOC_PATH = REPO_ROOT / "docs" / "development.md"
 WEB_DOCKERFILE_PATH = REPO_ROOT / "Dockerfile"
 ENGINE_DOCKERFILE_PATH = REPO_ROOT / "engine" / "Dockerfile"
 
@@ -139,7 +139,7 @@ def test_compose_configures_fast_startup_probes_while_dockerfiles_keep_steady_st
     assert "--start-interval" not in engine_dockerfile
 
 
-def test_dotenv_example_and_readme_document_host_port():
+def test_dotenv_example_and_configuration_document_host_port():
     dotenv_text = DOTENV_EXAMPLE_PATH.read_text(encoding="utf-8")
     dotenv_entries = _parse_dotenv(dotenv_text)
     assert dotenv_entries.get("BIND_ADDRESS") == "127.0.0.1"
@@ -148,10 +148,10 @@ def test_dotenv_example_and_readme_document_host_port():
     dotenv_keys = list(dotenv_entries)
     assert dotenv_keys.index("HOST_PORT") == dotenv_keys.index("BIND_ADDRESS") + 1
 
-    readme_text = README_DOC_PATH.read_text(encoding="utf-8")
+    config_text = (REPO_ROOT / "docs" / "configuration.md").read_text(encoding="utf-8")
     host_port_rows = [
         line
-        for line in readme_text.splitlines()
+        for line in config_text.splitlines()
         if line.startswith("|") and "`HOST_PORT`" in line
     ]
     assert len(host_port_rows) == 1
@@ -160,7 +160,7 @@ def test_dotenv_example_and_readme_document_host_port():
     assert "`AFTERWORD_PUBLIC_URL`" in host_port_rows[0]
 
 
-@pytest.mark.parametrize("doc_path", [AGENTS_DOC_PATH, README_DOC_PATH], ids=["agent-verification.md", "README.md"])
+@pytest.mark.parametrize("doc_path", [AGENTS_DOC_PATH, DEVELOPMENT_DOC_PATH], ids=["agent-verification.md", "development.md"])
 def test_smoke_docs_isolate_dotenv_port_and_auth_overrides(doc_path: Path):
     doc_text = doc_path.read_text(encoding="utf-8")
     smoke_lines = _extract_smoke_section(doc_text)
@@ -206,10 +206,10 @@ def test_smoke_docs_isolate_dotenv_port_and_auth_overrides(doc_path: Path):
     assert len(down_cmds) == 1
 
 
-def test_agents_and_readme_smoke_blocks_remain_identical():
+def test_agents_and_development_smoke_blocks_remain_identical():
     agents_smoke = _extract_smoke_section(AGENTS_DOC_PATH.read_text(encoding="utf-8"))
-    readme_smoke = _extract_smoke_section(README_DOC_PATH.read_text(encoding="utf-8"))
-    assert agents_smoke == readme_smoke
+    development_smoke = _extract_smoke_section(DEVELOPMENT_DOC_PATH.read_text(encoding="utf-8"))
+    assert agents_smoke == development_smoke
 
 
 @pytest.mark.skipif(not _has_docker_compose(), reason="docker compose CLI not installed")

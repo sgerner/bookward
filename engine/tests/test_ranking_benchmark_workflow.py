@@ -35,4 +35,6 @@ def test_benchmark_paths_and_permissions():
     assert checkout["ref"] == "${{ github.event.pull_request.head.sha }}"
     assert checkout["persist-credentials"] == "false"
     assert checkout["fetch-depth"] == "0"
-    assert job["steps"][-1]["with"]["name"] == publisher["jobs"]["comment"]["steps"][1]["with"]["name"]
+    assert job["steps"][-2]["with"]["name"] == publisher["jobs"]["comment"]["steps"][1]["with"]["name"]
+    assert "regression" in job["steps"][-1]["if"]
+    assert "exit 1" in job["steps"][-1]["run"]

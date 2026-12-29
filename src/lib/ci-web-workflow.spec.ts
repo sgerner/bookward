@@ -78,7 +78,7 @@ function validateCiWebWorkflowPolicy(options: {
   ciSource: string;
   publishSource: string;
   agentsSource: string;
-  readmeSource: string;
+  guideSource: string;
   dockerfileSource: string;
   pageLoadSpecSource: string;
 }): string[] {
@@ -295,25 +295,25 @@ function validateCiWebWorkflowPolicy(options: {
     }
   }
 
-  const readmeFence = extractFirstTildeFence(
-    options.readmeSource,
+  const guideFence = extractFirstTildeFence(
+    options.guideSource,
     "## Testing and quality checks",
   );
-  if (readmeFence === null) {
-    errors.push("README.md missing fenced block under ## Testing and quality checks");
+  if (guideFence === null) {
+    errors.push("docs/development.md missing fenced block under ## Testing and quality checks");
   } else {
-    const readmeCommands = extractFrontendChecklistCommands(readmeFence);
-    const expectedReadmeCommands = [
+    const guideCommands = extractFrontendChecklistCommands(guideFence);
+    const expectedDevelopmentCommands = [
       "npm run check",
       "npm run build",
       "BOOKWARD_REQUIRE_CLIENT_MANIFEST=1 npm test",
     ];
     if (
-      readmeCommands.length !== expectedReadmeCommands.length ||
-      readmeCommands.some((cmd, idx) => cmd !== expectedReadmeCommands[idx])
+      guideCommands.length !== expectedDevelopmentCommands.length ||
+      guideCommands.some((cmd, idx) => cmd !== expectedDevelopmentCommands[idx])
     ) {
       errors.push(
-        `README.md frontend checklist must be ${JSON.stringify(expectedReadmeCommands)}, got ${JSON.stringify(readmeCommands)}`,
+        `docs/development.md frontend checklist must be ${JSON.stringify(expectedDevelopmentCommands)}, got ${JSON.stringify(guideCommands)}`,
       );
     }
   }
@@ -470,11 +470,11 @@ function runPageLoadClosureSpec(
 }
 
 describe("CI web build-before-test workflow and client manifest guardrails", () => {
-  it("runs npm run build ahead of BOOKWARD_REQUIRE_CLIENT_MANIFEST=1 npm test in ci.yml, publish.yml, AGENTS.md, and README.md", () => {
+  it("runs npm run build ahead of BOOKWARD_REQUIRE_CLIENT_MANIFEST=1 npm test in ci.yml, publish.yml, AGENTS.md, and docs/development.md", () => {
     const ciSource = readRepoFile(".github/workflows/ci.yml");
     const publishSource = readRepoFile(".github/workflows/publish.yml");
     const agentsSource = readRepoFile("docs/agent-verification.md");
-    const readmeSource = readRepoFile("README.md");
+    const guideSource = readRepoFile("docs/development.md");
     const dockerfileSource = readRepoFile("Dockerfile");
     const pageLoadSpecSource = readRepoFile("src/routes/page-load.spec.ts");
 
@@ -483,7 +483,7 @@ describe("CI web build-before-test workflow and client manifest guardrails", () 
         ciSource,
         publishSource,
         agentsSource,
-        readmeSource,
+        guideSource,
         dockerfileSource,
         pageLoadSpecSource,
       }),
@@ -517,7 +517,7 @@ describe("CI web build-before-test workflow and client manifest guardrails", () 
       ciSource: readRepoFile(".github/workflows/ci.yml"),
       publishSource: readRepoFile(".github/workflows/publish.yml"),
       agentsSource: readRepoFile("docs/agent-verification.md"),
-      readmeSource: readRepoFile("README.md"),
+      guideSource: readRepoFile("docs/development.md"),
       dockerfileSource: readRepoFile("Dockerfile"),
       pageLoadSpecSource: readRepoFile("src/routes/page-load.spec.ts"),
     };
@@ -733,14 +733,14 @@ describe("CI web build-before-test workflow and client manifest guardrails", () 
       'AGENTS.md frontend checklist must be ["npm ci","npm run check","npm run build","BOOKWARD_REQUIRE_CLIENT_MANIFEST=1 npm test"], got ["npm ci","npm run check","npm test","npm run build"]',
     );
 
-    const regressedReadmeUnguardedTest = live.readmeSource.replace(
+    const regressedDevelopmentUnguardedTest = live.guideSource.replace(
       "BOOKWARD_REQUIRE_CLIENT_MANIFEST=1 npm test",
       "npm test",
     );
     expect(
-      validateCiWebWorkflowPolicy({ ...live, readmeSource: regressedReadmeUnguardedTest }),
+      validateCiWebWorkflowPolicy({ ...live, guideSource: regressedDevelopmentUnguardedTest }),
     ).toContain(
-      'README.md frontend checklist must be ["npm run check","npm run build","BOOKWARD_REQUIRE_CLIENT_MANIFEST=1 npm test"], got ["npm run check","npm run build","npm test"]',
+      'docs/development.md frontend checklist must be ["npm run check","npm run build","BOOKWARD_REQUIRE_CLIENT_MANIFEST=1 npm test"], got ["npm run check","npm run build","npm test"]',
     );
 
     const regressedDockerfileTests = live.dockerfileSource.replace(

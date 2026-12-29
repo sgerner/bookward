@@ -18,7 +18,7 @@ jobs:
   comment:
     if: >-
       github.event.workflow_run.event == 'pull_request' &&
-      github.event.workflow_run.conclusion == 'success' &&
+      contains(fromJSON('["success","failure"]'), github.event.workflow_run.conclusion) &&
       github.event.workflow_run.path == '.github/workflows/ranking-benchmark.yml'
     runs-on: ubuntu-latest
     timeout-minutes: 5

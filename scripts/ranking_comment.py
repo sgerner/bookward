@@ -54,6 +54,7 @@ def render(folder, base, head, url):
              f"Base `{base[:8]}` → PR `{head[:8]}` · [Benchmark run]({url})",
              "Mean counts in the first eight and raw-score AUC. Changes are PR minus base. "
              "Arrows show the preferred direction. Unrated books are unjudged."]
+    failures = []
     digest = None
     for mode, (references, rotate) in MODES.items():
         report = read(folder, mode + ".json")
@@ -64,12 +65,25 @@ def render(folder, base, head, url):
         digest = digest or report["fixture_sha256"]
         if not re.fullmatch("[0-9a-f]{64}", digest) or report["fixture_sha256"] != digest:
             raise ValueError("Invalid or inconsistent fixture")
+        if mode != "rotated":
+            for key, label in METRICS.items():
+                if key == "judged":
+                    continue
+                metric = report["groups"]["all"][key]
+                p = metric["adjusted_p"]
+                if type(p) not in (float, int) or not 0 < p <= 1:
+                    raise ValueError("Invalid adjusted probability")
+                if p <= .05:
+                    failures.append(f"- {mode} · {label} {metric['delta']:+.5f} (adjusted p={p:.5f})")
         if mode == "default":
             lines.append(table(report["groups"], ["all"]))
         title = {"default": "Default by history length", "opt-out": "Community references disabled",
                  "rotated": "History ratings rotated"}[mode]
         histories = ["5", "25", "100"] if mode == "default" else ["all", "5", "25", "100"]
         lines.extend([f"<details><summary>{title}</summary>", table(report["groups"], histories), "</details>"])
+    summary = ("**Significant regression detected**\n\n" + "\n".join(failures)
+               if failures else "**No significant regression detected** across the ten quality checks.")
+    lines.insert(3, summary)
     lines.append(f"Goodbooks panel `{digest[:12]}`. PR-generated regression evidence only. "
                  "[How to interpret results](https://github.com/"
                  + os.environ["GITHUB_REPOSITORY"] + "/blob/main/docs/contributing-ranking.md)")

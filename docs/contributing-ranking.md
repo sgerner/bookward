@@ -51,11 +51,12 @@ check the path list and its [coverage test](../engine/tests/test_ranking_benchma
 Run locally if the change falls outside this list. Keep this path-filtered
 check optional in branch protection.
 
-After a successful run, GitHub Actions posts or updates one **Discover
+After all reports finish, even on a significant regression, GitHub Actions
+posts or updates one **Discover
 ranking** comment. Check the base and PR commits at the top before using
 it. Expand the tables for all three history lengths and the opt-out and
 rotation controls. Aggregate JSON is available for seven days in the
-`ranking-panel` artifact linked from the run. If a run fails or is
+`ranking-panel` artifact linked from the run. If a run stops before upload or is
 cancelled, a previous comment can still describe an older commit.
 Inspect the Actions logs and rerun on the current code.
 
@@ -64,8 +65,41 @@ The comparison runs with read-only repository access. A separate
 code from the default branch and formats numeric fields from the report.
 The report is produced by the PR and can change with the evaluator.
 Review those changes and reproduce surprising results before adopting a
-new default. A green check means the benchmark completed, regardless of
-the direction of the numbers.
+new default. A green check means no significant loss was detected on this
+panel. Small losses can go undetected. Use the adoption criteria below
+before claiming an improvement.
+
+### When the benchmark fails
+
+The check fails if **any** of these outcomes gets significantly worse
+across the full reader panel, with community references either on or off.
+
+| Outcome | Worse means |
+| --- | --- |
+| Four- or five-star books in the first eight | Fewer |
+| One- or two-star books in the first eight | More |
+| Four- or five-star books by unfamiliar authors in the first eight | Fewer |
+| High-rating AUC | Lower |
+| Low-rating avoidance AUC | Lower |
+
+We compare the same readers on both revisions. Under the null we assume
+the labels “base” and “PR” can be swapped independently within each reader.
+We count how often 19,999 random permutations (seed 2612) produce at
+least as much average harm as observed. We include the observed assignment
+in both the count and denominator, then multiply the one-sided p-value by
+ten (Bonferroni, five outcomes across two settings, capped at one).
+An **adjusted p-value ≤ 0.05** fails the check. Improvements and ties pass.
+
+The local command prints the report before exiting with code 3 on a
+regression. In a shell with `set -e`, run each comparison separately.
+The 95% bootstrap intervals describe uncertainty for individual metrics.
+They do not determine the check. History-length breakdowns, judged
+coverage, quick runs and rotated histories are diagnostic only.
+
+If the check fails, reproduce the reported commits, inspect the affected
+history lengths and isolate the change that hurt readers. Include the
+result in your PR. Repeatedly tuning on this public panel can overfit it.
+The correction covers one comparison of two revisions.
 
 ## 2. Know what you are changing
 
