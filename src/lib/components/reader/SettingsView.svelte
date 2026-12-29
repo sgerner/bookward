@@ -1172,6 +1172,16 @@
         `${preview.shelfItems} shelf item${preview.shelfItems === 1 ? "" : "s"}`,
       );
     }
+    if ((preview.activeLoans ?? 0) > 0) {
+      parts.push(
+        `${preview.activeLoans} active loan${preview.activeLoans === 1 ? "" : "s"}`,
+      );
+    }
+    if ((preview.activeHolds ?? 0) > 0) {
+      parts.push(
+        `${preview.activeHolds} active hold${preview.activeHolds === 1 ? "" : "s"}`,
+      );
+    }
     if ((preview.uniqueTags ?? 0) > 0 && (preview.taggedBooks ?? 0) > 0) {
       parts.push(
         `${preview.uniqueTags} custom tag${preview.uniqueTags === 1 ? "" : "s"} across ${preview.taggedBooks} book${preview.taggedBooks === 1 ? "" : "s"}`,
@@ -1200,6 +1210,16 @@
     if (imp.shelfItems > 0) {
       parts.push(
         `${imp.shelfItems} shelf item${imp.shelfItems === 1 ? "" : "s"}`,
+      );
+    }
+    if ((imp.activeLoans ?? 0) > 0) {
+      parts.push(
+        `${imp.activeLoans} active loan${imp.activeLoans === 1 ? "" : "s"}`,
+      );
+    }
+    if ((imp.activeHolds ?? 0) > 0) {
+      parts.push(
+        `${imp.activeHolds} active hold${imp.activeHolds === 1 ? "" : "s"}`,
       );
     }
     if ((imp.uniqueTags ?? 0) > 0 && (imp.taggedBooks ?? 0) > 0) {
@@ -3537,7 +3557,7 @@
       </div>
     </div>
     <p class="mt-1 text-sm leading-6 text-surface-700-300">
-      Import completed books, ratings, and read dates from 9 built-in trackers, a Calibre <code>metadata.db</code> catalog, local <code>.epub</code> or <code>.opf</code> files, or any custom CSV/TSV with <code>Title</code> and <code>Author</code> columns. Bookward detects built-in formats automatically (including plain-text <code>.txt</code> TSV exports), syncs <code>to-read</code> and <code>currently-reading</code> shelf priors, and extracts <code>.epub</code>/<code>.opf</code> metadata locally in your browser without uploading full ebook binaries.
+      Import completed books, ratings, and read dates from 9 built-in trackers, a Libby Timeline CSV or JSON export, a Calibre <code>metadata.db</code> catalog, local <code>.epub</code> or <code>.opf</code> files, or any custom CSV/TSV with <code>Title</code> and <code>Author</code> columns. Bookward detects built-in formats automatically (including plain-text <code>.txt</code> TSV exports and Libby <code>.json</code> timeline exports), syncs <code>to-read</code> and <code>currently-reading</code> shelf priors, imports active Libby loans and holds, and extracts <code>.epub</code>/<code>.opf</code> metadata locally in your browser without uploading full ebook binaries.
     </p>
     <div
       class="mt-3.5 flex flex-wrap items-center gap-1.5 rounded-container bg-surface-500/10 px-3 py-2"
@@ -3556,7 +3576,7 @@
     <div class="mt-4 min-w-0">
       <label
         class="block text-sm font-medium text-surface-800-200"
-        for="csv-import-file">CSV or TSV export</label
+        for="csv-import-file">CSV, TSV, or JSON export</label
       >
       <div class="mt-2 flex flex-col gap-2.5 sm:flex-row sm:items-center">
         <input
@@ -3565,7 +3585,7 @@
           class="input min-w-0 flex-1"
           name="file"
           type="file"
-          accept=".csv,.tsv,.txt,.db,text/csv,text/tab-separated-values,text/plain,application/x-sqlite3,application/vnd.sqlite3"
+          accept=".csv,.tsv,.txt,.json,.db,text/csv,text/tab-separated-values,text/plain,application/json,application/x-sqlite3,application/vnd.sqlite3"
           onchange={handleCsvFileChange}
           required={selectedEpubOpfCount === 0}
         />
@@ -3626,7 +3646,7 @@
         data-csv-preview-panel
       >
         <div
-          class={`rounded-r-lg border-l-4 px-3.5 py-2.5 ${activeCsvPreview.readyToImport === 0 && activeCsvPreview.shelfItems === 0 ? "border-warning-500 preset-tonal-warning" : "border-success-500 preset-tonal-success"}`}
+          class={`rounded-r-lg border-l-4 px-3.5 py-2.5 ${activeCsvPreview.readyToImport === 0 && activeCsvPreview.shelfItems === 0 && (activeCsvPreview.activeLoans ?? 0) === 0 && (activeCsvPreview.activeHolds ?? 0) === 0 ? "border-warning-500 preset-tonal-warning" : "border-success-500 preset-tonal-success"}`}
         >
           <p class="text-reflow font-medium">
             {formatCsvPreviewSummary(activeCsvPreview)}

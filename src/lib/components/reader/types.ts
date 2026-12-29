@@ -271,6 +271,8 @@ export type FormState =
         readyToImport: number;
         shelves: Record<string, number>;
         shelfItems: number;
+        activeLoans?: number;
+        activeHolds?: number;
         duplicatesMerged: number;
         skipped: number;
         invalidRatings: number;
@@ -317,6 +319,8 @@ export type FormState =
         totalRows: number;
         shelves: Record<string, number>;
         shelfItems: number;
+        activeLoans?: number;
+        activeHolds?: number;
         duplicatesMerged: number;
         skipped: number;
         invalidRatings: number;

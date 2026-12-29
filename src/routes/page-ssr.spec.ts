@@ -633,6 +633,62 @@ describe("+page.svelte URL state & Read history initial render", () => {
       expect(idx).toBeGreaterThan(previousIndex);
       previousIndex = idx;
     }
+    expect(panel).toContain(".json");
+    expect(panel).toContain("application/json");
+  });
+
+  it("renders Libby preview summary with active loan and hold counts in SettingsView", async () => {
+    mockPage.url = new URL("http://bookward.test/?view=settings");
+    mockPage.shallow = null;
+    const rawData = createPageData();
+    const data = await load({
+      url: mockPage.url,
+      data: rawData as never,
+    } as never);
+    const { body } = render(Page, {
+      props: {
+        data: data as never,
+        form: {
+          csvPreview: {
+            source: "libby_timeline",
+            provider: "Libby",
+            totalRows: 5,
+            readyToImport: 1,
+            shelves: { "to-read": 1, "currently-reading": 1, "did-not-finish": 0 },
+            shelfItems: 2,
+            activeLoans: 1,
+            activeHolds: 1,
+            duplicatesMerged: 2,
+            skipped: 1,
+            invalidRatings: 0,
+            importableInvalidRatings: 0,
+            uniqueTags: 0,
+            taggedBooks: 0,
+            items: [
+              {
+                title: "The Left Hand of Darkness",
+                author: "Ursula K. Le Guin",
+                rating: null,
+                readAt: "2026-01-28",
+              },
+            ],
+            skipReasons: [
+              {
+                rowNumber: 5,
+                title: "Sampled Book",
+                reason: "Unsupported activity type: Sampled",
+              },
+            ],
+            invalidRatingRows: [],
+            duplicateRows: [],
+          },
+        },
+      } as never,
+    });
+    expect(body).toContain(
+      "Detected format: Libby · 1 book ready · 2 shelf items · 1 active loan · 1 active hold · 2 duplicates merged · 1 skipped",
+    );
+    expect(body).toContain("Unsupported activity type: Sampled");
   });
 
   it("resets readingHistory, readingHistoryState, score state, and paged lists after a restore-backup action", async () => {
@@ -1462,7 +1518,7 @@ describe("+page.svelte URL state & Read history initial render", () => {
     expect(settingsRender.body).toContain('id="csv-import-settings"');
     expect(settingsRender.body).toContain('action="?/importCsv"');
     expect(settingsRender.body).toContain(
-      'accept=".csv,.tsv,.txt,.db,text/csv,text/tab-separated-values,text/plain,application/x-sqlite3,application/vnd.sqlite3"',
+      'accept=".csv,.tsv,.txt,.json,.db,text/csv,text/tab-separated-values,text/plain,application/json,application/x-sqlite3,application/vnd.sqlite3"',
     );
     expect(settingsRender.body).not.toContain('id="epub-import-file"');
     expect(settingsRender.body).not.toContain("application/epub+zip");

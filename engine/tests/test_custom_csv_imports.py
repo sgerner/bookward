@@ -79,28 +79,28 @@ def test_libby_export_imports_as_custom_csv(database):
     ).encode("utf-8")
 
     result = import_csv(libby_csv, include_shelves=True)
-    assert result["source"] == "custom_csv"
-    assert result["imported"] == 2
-    assert result["shelves"] == {"to-read": 0, "currently-reading": 0, "did-not-finish": 0}
+    assert result["source"] == "libby_timeline"
+    assert result["imported"] == 0
+    assert result["shelves"] == {"to-read": 0, "currently-reading": 2, "did-not-finish": 0}
 
-    stored = rows(
-        "SELECT title, author, isbn, read_at, source FROM reads "
-        "WHERE source='custom_csv' ORDER BY title"
+    stored_shelves = rows(
+        "SELECT title, author, isbn, shelf, source FROM goodreads_shelf_items "
+        "WHERE source='libby_timeline' ORDER BY title"
     )
-    assert stored == [
+    assert stored_shelves == [
         {
             "title": "Project Hail Mary",
             "author": "Andy Weir",
             "isbn": "9780593135204",
-            "read_at": "2025-03-01T12:00:00Z",
-            "source": "custom_csv",
+            "shelf": "currently-reading",
+            "source": "libby_timeline",
         },
         {
             "title": "Sea of Tranquility",
             "author": "Emily St. John Mandel",
             "isbn": "9780593321447",
-            "read_at": "2025-02-14",
-            "source": "custom_csv",
+            "shelf": "currently-reading",
+            "source": "libby_timeline",
         },
     ]
 
@@ -360,7 +360,7 @@ def test_detect_csv_source_preserves_all_9_trackers_and_falls_back_to_custom_csv
     assert _detect_csv_source(["Title", "Authors", "Read Status", "Date Read", "ISBN13", "Rating"]) == "custom_csv"
     assert _detect_csv_source(["Book", "Creator", "Stars"]) == "custom_csv"
     assert _detect_csv_source(["Book Title", "Writer", "Score", "State"]) == "custom_csv"
-    assert _detect_csv_source(["cover", "title", "author", "publisher", "isbn", "timestamp", "activity"]) == "custom_csv"
+    assert _detect_csv_source(["cover", "title", "author", "publisher", "isbn", "timestamp", "activity"]) == "libby_timeline"
 
     # Rejects missing title or missing author
     with pytest.raises(ValueError, match="Title and Author"):

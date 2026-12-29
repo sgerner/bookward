@@ -6259,6 +6259,13 @@ describe("page actions", () => {
         type: "text/csv",
         expected: "Imported 2 books from Fable.",
       },
+      {
+        source: "libby_timeline",
+        imported: 3,
+        filename: "libbytimeline-activities.json",
+        type: "application/json",
+        expected: "Imported 3 books from Libby.",
+      },
     ];
 
     for (const item of cases) {
@@ -6293,6 +6300,67 @@ describe("page actions", () => {
         "http://127.0.0.1:8000/api/import/csv",
       );
     }
+  });
+
+  it("proxies Libby Timeline JSON preview with active loans and active holds counts", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          source: "libby_timeline",
+          total_rows: 5,
+          ready_to_import: 1,
+          shelves: { "to-read": 1, "currently-reading": 1, "did-not-finish": 0 },
+          shelf_items: 2,
+          active_loans: 1,
+          active_holds: 1,
+          duplicates_merged: 2,
+          skipped: 0,
+          invalid_ratings: 0,
+          importable_invalid_ratings: 0,
+          unique_tags: 0,
+          tagged_books: 0,
+          items: [
+            {
+              title: "The Left Hand of Darkness",
+              author: "Ursula K. Le Guin",
+              rating: null,
+              read_at: "2026-01-28",
+            },
+          ],
+          skip_reasons: [],
+          invalid_rating_rows: [],
+          duplicate_rows: [],
+        }),
+        {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        },
+      ),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const body = new FormData();
+    body.set(
+      "file",
+      new File([JSON.stringify({ version: 1, timeline: [] })], "libbytimeline-activities.json", {
+        type: "application/json",
+      }),
+    );
+    const result = await actions.previewCsv!({
+      request: new Request("http://afterword.test", { method: "POST", body }),
+    } as never);
+    expect(result).toMatchObject({
+      message:
+        "Detected Libby · 1 book ready · 2 shelf items · 1 active loan · 1 active hold.",
+      csvPreview: {
+        source: "libby_timeline",
+        provider: "Libby",
+        readyToImport: 1,
+        shelfItems: 2,
+        activeLoans: 1,
+        activeHolds: 1,
+        duplicatesMerged: 2,
+      },
+    });
   });
 
   async function advanceCsvJobTimers<T>(pending: T | Promise<T>, ms: number): Promise<T> {
