@@ -563,6 +563,28 @@ def _load_llm_scoring_settings(connection: Any = None) -> dict[str, str]:
     return {str(item["key"]): str(item["value"] or "") for item in rows(query)}
 
 
+def _active_hold_until(stored: Mapping[str, str]) -> datetime | None:
+    """Return the active failure/retry hold expiry timestamp, or None if not held."""
+    until = _parse_iso_datetime(stored.get(NEXT_RETRY_AT_SETTING_KEY))
+    if until is None:
+        if _parse_retry_count(stored.get(RETRY_COUNT_SETTING_KEY)) >= MAX_AUTO_RETRIES:
+            last = _parse_iso_datetime(stored.get(LAST_ATTEMPT_AT_SETTING_KEY))
+            if last is not None:
+                until = last + timedelta(seconds=RETRY_BACKOFF_SECONDS[-1])
+        elif stored.get(LAST_STATUS_SETTING_KEY) == "failed":
+            stored_config_hash = stored.get(FAILURE_CONFIG_HASH_SETTING_KEY, "").strip()
+            if stored_config_hash and not hmac.compare_digest(
+                stored_config_hash, _config_fingerprint()
+            ):
+                return None
+            last = _parse_iso_datetime(stored.get(LAST_ATTEMPT_AT_SETTING_KEY))
+            if last is not None:
+                until = last + timedelta(seconds=RETRY_BACKOFF_SECONDS[-1])
+    if until is not None and _utc_now() < until:
+        return until
+    return None
+
+
 def safe_llm_scoring_settings(
     connection: Any = None,
     private: Mapping[str, str] | None = None,
@@ -573,6 +595,7 @@ def safe_llm_scoring_settings(
         if private is not None
         else _load_llm_scoring_settings(connection)
     )
+    hold_until = _active_hold_until(stored)
     return {
         "enabled": scoring_enabled(),
         "model": str(settings.llm_scoring_model or ""),
@@ -586,6 +609,7 @@ def safe_llm_scoring_settings(
         "retry_count": _parse_retry_count(stored.get(RETRY_COUNT_SETTING_KEY)),
         "max_retries": MAX_AUTO_RETRIES,
         "next_retry_at": str(stored.get(NEXT_RETRY_AT_SETTING_KEY, "") or ""),
+        "hold_until": hold_until.isoformat(timespec="seconds") if hold_until is not None else "",
     }
 
 
@@ -604,23 +628,7 @@ def _held_after_failure() -> bool:
     a permanent client failure under the same API key and model, attempts are
     spaced by the longest backoff. An unreadable timestamp does not hold.
     """
-    stored = _load_llm_scoring_settings()
-    until = _parse_iso_datetime(stored.get(NEXT_RETRY_AT_SETTING_KEY))
-    if until is None:
-        if _parse_retry_count(stored.get(RETRY_COUNT_SETTING_KEY)) >= MAX_AUTO_RETRIES:
-            last = _parse_iso_datetime(stored.get(LAST_ATTEMPT_AT_SETTING_KEY))
-            if last is not None:
-                until = last + timedelta(seconds=RETRY_BACKOFF_SECONDS[-1])
-        elif stored.get(LAST_STATUS_SETTING_KEY) == "failed":
-            stored_config_hash = stored.get(FAILURE_CONFIG_HASH_SETTING_KEY, "").strip()
-            if stored_config_hash and not hmac.compare_digest(
-                stored_config_hash, _config_fingerprint()
-            ):
-                return False
-            last = _parse_iso_datetime(stored.get(LAST_ATTEMPT_AT_SETTING_KEY))
-            if last is not None:
-                until = last + timedelta(seconds=RETRY_BACKOFF_SECONDS[-1])
-    return until is not None and _utc_now() < until
+    return _active_hold_until(_load_llm_scoring_settings()) is not None
 
 
 def queue_llm_scoring_if_needed() -> str | None:
@@ -631,6 +639,82 @@ def queue_llm_scoring_if_needed() -> str | None:
     ):
         return None
     return enqueue_job(JOB_KIND, dedupe=True)
+
+
+def retry_llm_scoring() -> dict[str, Any]:
+    """Clear active failure holds and manually queue an llm_scores job when eligible."""
+    if not scoring_enabled():
+        return {
+            "job_id": None,
+            "queued": False,
+            "skipped": "not_configured",
+            "llm_scoring": safe_llm_scoring_settings(),
+        }
+    active = rows(
+        "SELECT id FROM jobs WHERE kind=? AND status IN ('queued','running') "
+        "ORDER BY created_at DESC, id DESC LIMIT 1",
+        (JOB_KIND,),
+    )
+    if active:
+        return {
+            "job_id": str(active[0]["id"]),
+            "queued": False,
+            "skipped": "already_running",
+            "llm_scoring": safe_llm_scoring_settings(),
+        }
+    if current_month_spend() >= float(settings.llm_scoring_monthly_budget_usd):
+        with transaction() as con:
+            stored = _load_llm_scoring_settings(con)
+            if stored.get(LAST_STATUS_SETTING_KEY) != "monthly_budget_reached":
+                upsert_settings(
+                    {LAST_STATUS_SETTING_KEY: "monthly_budget_reached"},
+                    connection=con,
+                )
+        return {
+            "job_id": None,
+            "queued": False,
+            "skipped": "monthly_budget_reached",
+            "llm_scoring": safe_llm_scoring_settings(),
+        }
+    has_pending = bool(_load_work(settings.llm_scoring_model)[2])
+    with transaction() as con:
+        existing = con.execute(
+            "SELECT id FROM jobs WHERE kind=? AND status IN ('queued','running') "
+            "ORDER BY created_at DESC, id DESC LIMIT 1",
+            (JOB_KIND,),
+        ).fetchone()
+        if existing is not None:
+            return {
+                "job_id": str(existing["id"]),
+                "queued": False,
+                "skipped": "already_running",
+                "llm_scoring": safe_llm_scoring_settings(connection=con),
+            }
+        upsert_settings(
+            {
+                NEXT_RETRY_AT_SETTING_KEY: "",
+                RETRY_COUNT_SETTING_KEY: "0",
+                FAILURE_CONFIG_HASH_SETTING_KEY: "",
+                LAST_ERROR_SETTING_KEY: "",
+                LAST_STATUS_SETTING_KEY: "",
+            },
+            connection=con,
+        )
+        if has_pending:
+            job_id: str | None = enqueue_job(JOB_KIND, dedupe=True, connection=con)
+            queued = True
+            skipped: str | None = None
+        else:
+            job_id = None
+            queued = False
+            skipped = "nothing_pending"
+        state = safe_llm_scoring_settings(connection=con)
+    return {
+        "job_id": job_id,
+        "queued": queued,
+        "skipped": skipped,
+        "llm_scoring": state,
+    }
 
 
 @scheduler_fenced()

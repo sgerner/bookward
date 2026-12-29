@@ -104,6 +104,7 @@
   import {
     applyLlmRerankFormOverrides,
     llmCardStatus,
+    llmScoringCardStatus,
     pairwiseSettingsIssue,
     resetLlmRerankOverrides,
     selectLlmCatalogProvider,
@@ -1595,6 +1596,41 @@
       last_status: llmRerank.last_status,
       last_error: llmRerank.last_error,
     }),
+  );
+  const llmScoring = $derived(
+    profile.llm_scoring ?? {
+      enabled: false,
+      model: "",
+      api_key_set: false,
+      monthly_budget_usd: 0,
+      month_spend_usd: 0,
+      last_status: "",
+      last_error: "",
+      last_attempt_at: "",
+      last_success_at: "",
+      retry_count: 0,
+      max_retries: 3,
+      next_retry_at: "",
+      hold_until: "",
+    },
+  );
+  const llmScoringStatus = $derived(
+    llmScoringCardStatus({
+      enabled: llmScoring.enabled,
+      last_status: llmScoring.last_status,
+      last_error: llmScoring.last_error,
+    }),
+  );
+  const llmScoringHasHold = $derived(
+    Boolean(
+      llmScoring.hold_until ||
+        llmScoring.next_retry_at ||
+        llmScoring.last_status === "failed" ||
+        llmScoring.last_status === "retry_scheduled",
+    ),
+  );
+  const llmScoringSpendSummary = $derived(
+    `$${llmScoring.month_spend_usd.toFixed(2)} / $${llmScoring.monthly_budget_usd.toFixed(2)}`,
   );
   const filteredLocalLlmModels = $derived.by(() => {
     const q = llmLocalModelSearch.trim().toLowerCase();
@@ -5263,6 +5299,123 @@
             />{:else}<Check size={16} />{/if} Save LLM reranker</button
         >
       </div>
+    </form>
+  </section>
+  <section
+    hidden={visibleTab !== "recommendations"}
+    aria-labelledby="settings-claude-scoring-heading"
+    in:fly={{
+      y: 12,
+      duration: motionDuration(300),
+      delay: motionDelay(5),
+    }}
+    class="card bg-surface-50-950/60 p-5 sm:p-6"
+  >
+    <div class="mb-4 flex flex-wrap items-center justify-between gap-3">
+      <div class="flex min-w-0 flex-wrap items-center gap-3">
+        <span
+          class="grid size-10 shrink-0 place-items-center preset-tonal-secondary"
+          ><Sparkles size={19} /></span
+        >
+        <h2
+          id="settings-claude-scoring-heading"
+          class="text-reflow text-lg font-semibold text-surface-950-50"
+        >
+          Claude LLM scoring
+        </h2>
+      </div>
+      <div class="flex flex-wrap items-center gap-2">
+        {#if llmScoring.model}
+          <span class="badge shrink-0 preset-tonal-surface">{llmScoring.model}</span>
+        {/if}
+        <span class={`badge shrink-0 ${llmScoringStatus.badgeClass}`}
+          >{#if llmScoringStatus.alert}<TriangleAlert
+              size={13}
+            /> {/if}{llmScoringStatus.label}</span
+        >
+      </div>
+    </div>
+    <p class="text-sm leading-6 text-surface-700-300">
+      Background Claude scoring predicts ratings and save likelihood for new recommendations using your server environment configuration.
+    </p>
+    <div
+      class="mt-4 grid grid-cols-1 gap-4 rounded-container border border-surface-500/20 bg-surface-500/10 p-4 sm:grid-cols-3"
+    >
+      <div class="flex min-w-0 flex-col gap-0.5">
+        <span class="text-xs font-medium text-surface-700-300">API key</span>
+        <span class="text-sm font-medium text-surface-950-50">
+          {llmScoring.api_key_set ? "Configured on server" : "Not configured"}
+        </span>
+      </div>
+      <div class="flex min-w-0 flex-col gap-0.5 sm:border-l sm:border-surface-500/20 sm:pl-4">
+        <span class="text-xs font-medium text-surface-700-300">Monthly spend</span>
+        <span class="text-sm font-medium tabular-nums text-surface-950-50">
+          {llmScoringSpendSummary}
+        </span>
+      </div>
+      <div class="flex min-w-0 flex-col gap-0.5 sm:border-l sm:border-surface-500/20 sm:pl-4">
+        <span class="text-xs font-medium text-surface-700-300">Last succeeded (UTC)</span>
+        <span class="text-sm font-medium tabular-nums text-surface-950-50">
+          {#if llmScoring.last_success_at}
+            <time datetime={llmScoring.last_success_at}>{llmScoring.last_success_at}</time>
+          {:else}
+            Never
+          {/if}
+        </span>
+      </div>
+    </div>
+    {#if llmScoring.last_status === "monthly_budget_reached"}
+      <p
+        class="mt-4 break-words border-l-2 border-warning-500 preset-tonal-warning p-3 text-sm leading-6"
+        role="alert"
+      >
+        Monthly Claude scoring budget reached ({llmScoringSpendSummary}). Automatic scoring is paused until next month or until <code class="code-reflow">LLM_SCORING_MONTHLY_BUDGET_USD</code> is raised.
+      </p>
+    {:else if llmScoring.last_status === "retry_scheduled"}
+      <p
+        class="mt-4 break-words border-l-2 border-warning-500 preset-tonal-warning p-3 text-sm leading-6"
+        role="alert"
+      >
+        Claude scoring hit a transient error{#if llmScoring.last_attempt_at}{" "}on <time datetime={llmScoring.last_attempt_at}>{llmScoring.last_attempt_at}</time> UTC{/if}: {llmScoring.last_error || "Temporary provider failure."} Retry {llmScoring.retry_count} of {llmScoring.max_retries}{#if llmScoring.next_retry_at}{" "}scheduled for <time datetime={llmScoring.next_retry_at}>{llmScoring.next_retry_at}</time> UTC{/if}.
+      </p>
+    {:else if llmScoring.last_status === "failed" || llmScoring.last_error}
+      <p
+        class="mt-4 break-words border-l-2 border-error-500 preset-tonal-error p-3 text-sm leading-6"
+        role="alert"
+      >
+        Claude scoring failed{#if llmScoring.last_attempt_at}{" "}on <time datetime={llmScoring.last_attempt_at}>{llmScoring.last_attempt_at}</time> UTC{/if}: {llmScoring.last_error || "Check the server Anthropic API key and model configuration."}{#if llmScoring.hold_until}{llmScoring.last_error && !llmScoring.last_error.trim().endsWith(".") ? "." : ""}{" "}Automatic runs are paused until <time datetime={llmScoring.hold_until}>{llmScoring.hold_until}</time> UTC.{/if}
+      </p>
+    {/if}
+    <form
+      class="mt-4 flex flex-wrap items-center gap-3"
+      method="POST"
+      action="?/retryLlmScoring"
+      aria-labelledby="settings-claude-scoring-heading"
+      {@attach enhance(setPending("llm-scoring-retry"))}
+    >
+      <ProfileField profileId={data.user?.profile_id} view={activeView} />
+      <button
+        class="btn btn-reflow min-h-11 preset-tonal-surface border border-surface-500/30"
+        type="submit"
+        disabled={!llmScoring.enabled}
+        aria-disabled={!llmScoring.enabled || isPending("llm-scoring-retry")}
+        aria-busy={isPending("llm-scoring-retry")}
+      >
+        {#if isPending("llm-scoring-retry")}<RefreshCw
+            size={16}
+            class="animate-spin"
+          />{:else}<RefreshCw size={16} />{/if}
+        {llmScoringHasHold ? "Clear hold and retry" : "Run Claude scoring now"}
+      </button>
+      <span class="text-xs leading-5 text-surface-700-300">
+        {#if !llmScoring.enabled}
+          Configure <code class="code-reflow">ANTHROPIC_API_KEY</code> and <code class="code-reflow">LLM_SCORING_MODEL</code> on the server to enable.
+        {:else if llmScoringHasHold}
+          Clears the failure hold and queues a fresh scoring run.
+        {:else}
+          Queues a background Claude scoring run for pending recommendations.
+        {/if}
+      </span>
     </form>
   </section>
   <section
