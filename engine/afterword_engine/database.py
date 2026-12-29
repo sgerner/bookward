@@ -230,6 +230,7 @@ RERANK_INPUT_GENERATION_MIGRATION_VERSION = 101
 OPENING_LINE_PREVIEW_MIGRATION_VERSION = 102
 BOOK_COMPANION_LINKS_MIGRATION_VERSION = 103
 SMART_CUSTOM_LISTS_MIGRATION_VERSION = 104
+DNF_STOPPED_AT_MIGRATION_VERSION = 105
 CALIBRE_DB_EPUB_SHELF_SOURCES_MIGRATION_MARKER = (
     "-- DYNAMIC_CALIBRE_DB_EPUB_SHELF_SOURCES_V94"
 )
@@ -351,7 +352,7 @@ def wake_due_deferrals() -> int:
     snoozed is. Nothing is written unless a row is due.
     """
     pending = (
-        "FROM candidates WHERE status='maybe_later' AND defer_until IS NOT NULL"
+        "FROM candidates WHERE status IN ('maybe_later','dnf') AND defer_until IS NOT NULL"
     )
     with connect() as con:
         earliest = con.execute(f"SELECT MIN(defer_until) {pending}").fetchone()[0]
@@ -369,10 +370,13 @@ def wake_due_deferrals() -> int:
         return 0
     with transaction() as con:
         return con.execute(
-            "UPDATE candidates SET status=COALESCE(defer_return_status,'recommended'),"
+            "UPDATE candidates SET "
+            "status=COALESCE(defer_return_status, CASE WHEN status='dnf' THEN 'saved' ELSE 'recommended' END),"
+            "dnf_reason=CASE WHEN status='dnf' THEN NULL ELSE dnf_reason END,"
+            "affects_taste=CASE WHEN status='dnf' THEN NULL ELSE affects_taste END,"
             "defer_until=NULL,defer_reason=NULL,defer_return_status=NULL,"
             "updated_at=CURRENT_TIMESTAMP "
-            "WHERE status='maybe_later' AND defer_until IS NOT NULL AND defer_until<=?",
+            "WHERE status IN ('maybe_later','dnf') AND defer_until IS NOT NULL AND defer_until<=?",
             (today,),
         ).rowcount
 
@@ -3786,6 +3790,14 @@ MIGRATIONS = [
         """
         ALTER TABLE custom_lists ADD COLUMN list_kind TEXT NOT NULL DEFAULT 'manual' CHECK (list_kind IN ('manual', 'smart'));
         ALTER TABLE custom_lists ADD COLUMN rules_json TEXT;
+        """,
+    ),
+    (
+        DNF_STOPPED_AT_MIGRATION_VERSION,
+        """
+        ALTER TABLE candidates ADD COLUMN dnf_stopped_at TEXT;
+        ALTER TABLE feedback ADD COLUMN dnf_stopped_at TEXT;
+        ALTER TABLE feedback ADD COLUMN previous_dnf_stopped_at TEXT;
         """,
     ),
 ]
@@ -10869,6 +10881,7 @@ def reset_profile_history(
                         score_batch_id=NULL,
                         dnf_reason=NULL,
                         affects_taste=NULL,
+                        dnf_stopped_at=NULL,
                         status=CASE
                             WHEN status IN ('saved','imported') THEN status
                             WHEN EXISTS (

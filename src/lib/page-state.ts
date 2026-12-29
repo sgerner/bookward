@@ -4035,6 +4035,7 @@ export type BookStatusDelta = {
   shortlist_position?: number | null;
   dnf_reason?: DnfReason | null;
   affects_taste?: boolean | null;
+  dnf_stopped_at?: string | null;
   defer_until?: string | null;
   defer_reason?: DeferReason | null;
   defer_return_status?: DeferReturnStatus | null;
@@ -4280,6 +4281,7 @@ export function applyBookStatusDeltas<
   const shortlistPosById = new Map<number, number | null>();
   const dnfReasonById = new Map<number, DnfReason | null>();
   const affectsTasteById = new Map<number, boolean | null>();
+  const dnfStoppedAtById = new Map<number, string | null>();
   const deferUntilById = new Map<number, string | null>();
   const deferReasonById = new Map<number, DeferReason | null>();
   const deferReturnStatusById = new Map<number, DeferReturnStatus | null>();
@@ -4297,6 +4299,9 @@ export function applyBookStatusDeltas<
       }
       if (item.affects_taste !== undefined) {
         affectsTasteById.set(item.id, item.affects_taste);
+      }
+      if (item.dnf_stopped_at !== undefined) {
+        dnfStoppedAtById.set(item.id, item.dnf_stopped_at);
       }
       if (item.defer_until !== undefined) {
         deferUntilById.set(item.id, item.defer_until);
@@ -4405,13 +4410,28 @@ export function applyBookStatusDeltas<
       nextAffectsTaste !== undefined
         ? { affects_taste: nextAffectsTaste }
         : {};
+    const hasDnfStoppedAtField = "dnf_stopped_at" in book;
+    const currentDnfStoppedAt = hasDnfStoppedAtField
+      ? ((book as { dnf_stopped_at?: string | null }).dnf_stopped_at ?? null)
+      : undefined;
+    const nextDnfStoppedAt = dnfStoppedAtById.has(book.id)
+      ? dnfStoppedAtById.get(book.id)
+      : undefined;
+    const hasDnfStoppedAtUpdate =
+      nextDnfStoppedAt !== undefined &&
+      (!hasDnfStoppedAtField || currentDnfStoppedAt !== nextDnfStoppedAt);
+    const dnfStoppedAtPatch =
+      nextDnfStoppedAt !== undefined ? { dnf_stopped_at: nextDnfStoppedAt } : {};
     const hasDeferUntilField = "defer_until" in book;
     const currentDeferUntil = hasDeferUntilField
       ? ((book as { defer_until?: string | null }).defer_until ?? null)
       : undefined;
     const nextDeferUntil = deferUntilById.has(book.id)
       ? deferUntilById.get(book.id)
-      : nextStatus !== "maybe_later" && hasDeferUntilField && currentDeferUntil !== null
+      : nextStatus !== "maybe_later" &&
+          nextStatus !== "dnf" &&
+          hasDeferUntilField &&
+          currentDeferUntil !== null
         ? null
         : undefined;
     const hasDeferUntilUpdate =
@@ -4425,7 +4445,10 @@ export function applyBookStatusDeltas<
       : undefined;
     const nextDeferReason = deferReasonById.has(book.id)
       ? deferReasonById.get(book.id)
-      : nextStatus !== "maybe_later" && hasDeferReasonField && currentDeferReason !== null
+      : nextStatus !== "maybe_later" &&
+          nextStatus !== "dnf" &&
+          hasDeferReasonField &&
+          currentDeferReason !== null
         ? null
         : undefined;
     const hasDeferReasonUpdate =
@@ -4439,7 +4462,10 @@ export function applyBookStatusDeltas<
       : undefined;
     const nextDeferReturn = deferReturnStatusById.has(book.id)
       ? deferReturnStatusById.get(book.id)
-      : nextStatus !== "maybe_later" && hasDeferReturnField && currentDeferReturn !== null
+      : nextStatus !== "maybe_later" &&
+          nextStatus !== "dnf" &&
+          hasDeferReturnField &&
+          currentDeferReturn !== null
         ? null
         : undefined;
     const hasDeferReturnUpdate =
@@ -4450,6 +4476,7 @@ export function applyBookStatusDeltas<
     const hasDnfMetaUpdate =
       hasDnfReasonUpdate ||
       hasAffectsTasteUpdate ||
+      hasDnfStoppedAtUpdate ||
       hasDeferUntilUpdate ||
       hasDeferReasonUpdate ||
       hasDeferReturnUpdate;
@@ -4478,6 +4505,7 @@ export function applyBookStatusDeltas<
         ...shortlistPosPatch,
         ...dnfReasonPatch,
         ...affectsTastePatch,
+        ...dnfStoppedAtPatch,
         ...deferUntilPatch,
         ...deferReasonPatch,
         ...deferReturnPatch,
@@ -4503,6 +4531,7 @@ export function applyBookStatusDeltas<
         ...shortlistPosPatch,
         ...dnfReasonPatch,
         ...affectsTastePatch,
+        ...dnfStoppedAtPatch,
         ...deferUntilPatch,
         ...deferReasonPatch,
         ...deferReturnPatch,
@@ -4523,6 +4552,7 @@ export function applyBookStatusDeltas<
             ...shortlistPosPatch,
             ...dnfReasonPatch,
             ...affectsTastePatch,
+            ...dnfStoppedAtPatch,
             ...deferUntilPatch,
             ...deferReasonPatch,
             ...deferReturnPatch,
@@ -4562,20 +4592,28 @@ export function applyBookStatusDeltas<
     if (!hasRunField && !targetRunId) {
       return nextStatus === book.status &&
         !hasSavedAtUpdate &&
-        !hasShortlistPosUpdate
+        !hasShortlistPosUpdate &&
+        !hasDnfMetaUpdate
         ? book
         : ({
             ...book,
             status: nextStatus,
             ...savedAtPatch,
             ...shortlistPosPatch,
+            ...dnfReasonPatch,
+            ...affectsTastePatch,
+            ...dnfStoppedAtPatch,
+            ...deferUntilPatch,
+            ...deferReasonPatch,
+            ...deferReturnPatch,
           } as T);
     }
     if (
       nextStatus === book.status &&
       currentRun === targetRunId &&
       !hasSavedAtUpdate &&
-      !hasShortlistPosUpdate
+      !hasShortlistPosUpdate &&
+      !hasDnfMetaUpdate
     ) {
       return book;
     }
@@ -4585,6 +4623,12 @@ export function applyBookStatusDeltas<
       recommendation_run_id: targetRunId,
       ...savedAtPatch,
       ...shortlistPosPatch,
+      ...dnfReasonPatch,
+      ...affectsTastePatch,
+      ...dnfStoppedAtPatch,
+      ...deferUntilPatch,
+      ...deferReasonPatch,
+      ...deferReturnPatch,
     } as T;
   };
 

@@ -69,12 +69,17 @@ export function normalizeDeferReturnStatus(
   return null;
 }
 
-/** Snoozed books carry the `maybe_later` status until their return date. */
+/** Snoozed books and scheduled situational DNF pauses wait until their return date. */
 export function isBookDeferred(book: {
   status: string;
   series_held?: boolean | null;
+  defer_until?: string | null;
 }): boolean {
-  return book.series_held === true || book.status === "maybe_later";
+  return (
+    book.series_held === true ||
+    book.status === "maybe_later" ||
+    (book.status === "dnf" && Boolean(book.defer_until))
+  );
 }
 
 /** Series-held books keep their saved status but are off the shortlist. */

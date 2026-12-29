@@ -31,6 +31,7 @@ import {
 import {
   normalizeDnfAffectsTaste,
   normalizeDnfReason,
+  normalizeDnfStoppedAt,
   type DnfReason,
 } from "#lib/dnf-reasons.js";
 import {
@@ -159,6 +160,7 @@ export type Recommendation = {
   shortlist_position?: number | null;
   dnf_reason?: DnfReason | null;
   affects_taste?: boolean | null;
+  dnf_stopped_at?: string | null;
   defer_until?: string | null;
   defer_reason?: DeferReason | null;
   defer_return_status?: DeferReturnStatus | null;
@@ -246,6 +248,7 @@ export type PageBook = {
   shortlist_position?: number | null;
   dnf_reason?: DnfReason | null;
   affects_taste?: boolean | null;
+  dnf_stopped_at?: string | null;
   defer_until?: string | null;
   defer_reason?: DeferReason | null;
   defer_return_status?: DeferReturnStatus | null;
@@ -753,6 +756,9 @@ export function toPageBook(book: Recommendation): PageBook {
       : {}),
     ...(book.affects_taste !== undefined
       ? { affects_taste: normalizeDnfAffectsTaste(book.affects_taste) }
+      : {}),
+    ...(book.dnf_stopped_at !== undefined
+      ? { dnf_stopped_at: normalizeDnfStoppedAt(book.dnf_stopped_at) }
       : {}),
     ...(book.defer_until !== undefined
       ? { defer_until: normalizeDeferUntil(book.defer_until) }
