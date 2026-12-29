@@ -24686,7 +24686,7 @@ def _apply_bulk_feedback(
         placeholders = ",".join("?" for _ in ids)
         rows_found = con.execute(
             "SELECT c.id, c.title, c.author, c.source_url, c.genres, c.source_id, c.status, c.score, "
-            "c.shortlist_position, c.defer_until, c.defer_reason, c.defer_return_status, "
+            "c.shortlist_position, c.dnf_stopped_at, c.defer_until, c.defer_reason, c.defer_return_status, "
             "COALESCE(s.enabled, 0) AS source_enabled, s.name AS source_name, "
             "COALESCE(q.quality_status, 'pending') AS quality_status, "
             "COALESCE(q.flags_json, '[]') AS flags_json "
@@ -24786,15 +24786,25 @@ def _apply_bulk_feedback(
             )
             leaving_shortlist = was_on_shortlist and not stays_on_shortlist
             is_pause = stays_on_shortlist and payload.action in {"restore", "maybe_later"}
+            # As in _apply_feedback: the stopping note lasts while the book stays saved.
+            previous_dnf_stopped_at = normalize_dnf_stopped_at(previous["dnf_stopped_at"])
+            next_dnf_stopped_at = (
+                previous_dnf_stopped_at
+                if payload.action == "save"
+                or stays_on_shortlist
+                or target_status in {"saved", "imported"}
+                else None
+            )
             if leaving_shortlist:
                 any_left_shortlist = True
                 if previous_shortlist_position is not None:
                     any_ranked_left_shortlist = True
                 con.execute(
-                    "UPDATE candidates SET status=?,shortlist_position=NULL,dnf_reason=NULL,affects_taste=NULL,"
+                    "UPDATE candidates SET status=?,shortlist_position=NULL,dnf_reason=NULL,affects_taste=NULL,dnf_stopped_at=?,"
                     "defer_until=?,defer_reason=?,defer_return_status=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
                     (
                         target_status,
+                        next_dnf_stopped_at,
                         next_defer_until,
                         next_defer_reason,
                         next_defer_return_status,
@@ -24810,10 +24820,11 @@ def _apply_bulk_feedback(
                 recorded_previous_shortlist_position = previous_shortlist_position
             else:
                 con.execute(
-                    "UPDATE candidates SET status=?,dnf_reason=NULL,affects_taste=NULL,"
+                    "UPDATE candidates SET status=?,dnf_reason=NULL,affects_taste=NULL,dnf_stopped_at=?,"
                     "defer_until=?,defer_reason=?,defer_return_status=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
                     (
                         target_status,
+                        next_dnf_stopped_at,
                         next_defer_until,
                         next_defer_reason,
                         next_defer_return_status,
@@ -24824,14 +24835,17 @@ def _apply_bulk_feedback(
                 recorded_cleared_prompt_ids = None
             feedback_id = con.execute(
                 "INSERT INTO feedback(candidate_id,action,previous_status,previous_shortlist_position,cleared_challenge_prompt_ids,"
+                "dnf_stopped_at,previous_dnf_stopped_at,"
                 "defer_until,defer_reason,defer_return_status,"
-                "previous_defer_until,previous_defer_reason,previous_defer_return_status) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                "previous_defer_until,previous_defer_reason,previous_defer_return_status) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     candidate_id,
                     "pause" if is_pause else payload.action,
                     previous_status,
                     recorded_previous_shortlist_position,
                     recorded_cleared_prompt_ids,
+                    next_dnf_stopped_at,
+                    previous_dnf_stopped_at,
                     next_defer_until,
                     next_defer_reason,
                     next_defer_return_status,

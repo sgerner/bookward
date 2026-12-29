@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import date, timedelta
 
+import pytest
 from fastapi.testclient import TestClient
 
 from auth_helpers import authenticated_headers
@@ -360,3 +361,39 @@ def test_dnf_stopped_at_validation_and_wake_now_undo() -> None:
         assert undone_body["defer_until"] == retry_date
         assert undone_body["defer_return_status"] == "saved"
         assert undone_body["dnf_stopped_at"] == "Chapter 4"
+
+
+@pytest.mark.parametrize("action", ["restore", "reject", "maybe_later"])
+def test_bulk_feedback_and_undo_keep_stopping_note(action: str) -> None:
+    initialize(seed_demo=False)
+    cid = _insert_candidate(title="The Kept Page", author="A. Okafor")
+    with transaction() as con:
+        con.execute(
+            "UPDATE candidates SET dnf_stopped_at='Chapter 8' WHERE id=?", (cid,)
+        )
+
+    def _note() -> str | None:
+        with connect() as con:
+            return con.execute(
+                "SELECT dnf_stopped_at FROM candidates WHERE id=?", (cid,)
+            ).fetchone()[0]
+
+    with TestClient(app) as client:
+        headers = authenticated_headers()
+        body = {"ids": [cid], "action": action}
+        if action == "maybe_later":
+            body |= {"defer_until": _future_iso(30), "defer_reason": "date"}
+        resp = client.post(
+            "/api/recommendations/bulk-feedback", json=body, headers=headers
+        )
+        assert resp.status_code == 200, resp.text
+        # Same outcome as the single-book action: only a snooze keeps the note.
+        assert _note() == ("Chapter 8" if action == "maybe_later" else None)
+
+        undo = client.post(
+            "/api/recommendations/bulk-undo",
+            json={"decisions": resp.json()["decisions"]},
+            headers=headers,
+        )
+        assert undo.status_code == 200, undo.text
+        assert _note() == "Chapter 8"
