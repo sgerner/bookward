@@ -396,6 +396,7 @@ from .library_search import (
     DEFAULT_LIMIT as LIBRARY_SEARCH_DEFAULT_LIMIT,
     MAX_LIMIT as LIBRARY_SEARCH_MAX_LIMIT,
     MIN_QUERY_LENGTH as LIBRARY_SEARCH_MIN_QUERY_LENGTH,
+    matching_candidate_ids,
     parse_search_types,
     search_library,
     validate_search_limit,
@@ -15115,14 +15116,22 @@ def search_book_quotes(
 
 def _library_search_candidate_sets(
     connection: sqlite3.Connection,
+    term: str,
 ) -> tuple[frozenset[int], frozenset[int]]:
-    """Compute canonical visible and waiting candidate IDs for library search."""
+    """Compute visible and waiting candidate IDs among those matching a search."""
+    # Judging the whole catalog costs seconds per keystroke; judge only the
+    # matches. Very broad terms fall back to it to stay within SQLite's limits.
+    matched = matching_candidate_ids(connection, term)
+    if not matched:
+        return frozenset(), frozenset()
+    candidate_ids = matched if len(matched) <= 10_000 else None
     identity_context = _recommendation_identity_context(connection)
     discover_rows = _eligible_recommendation_rows(
         connection=connection,
         statuses=("recommended", "new"),
         identity_context=identity_context,
         include_enrichments=False,
+        candidate_ids=candidate_ids,
     )
     shortlist_rows = _eligible_recommendation_rows(
         connection=connection,
@@ -15131,6 +15140,7 @@ def _library_search_candidate_sets(
         include_imported=True,
         include_content_warnings=False,
         include_enrichments=False,
+        candidate_ids=candidate_ids,
     )
     waiting_rows = _eligible_recommendation_rows(
         connection=connection,
@@ -15138,6 +15148,7 @@ def _library_search_candidate_sets(
         identity_context=identity_context,
         include_content_warnings=False,
         include_enrichments=False,
+        candidate_ids=candidate_ids,
     )
     decision_rows = _eligible_recommendation_rows(
         connection=connection,
@@ -15145,6 +15156,7 @@ def _library_search_candidate_sets(
         identity_context=identity_context,
         include_content_warnings=False,
         include_enrichments=False,
+        candidate_ids=candidate_ids,
     )
     waiting_ids = frozenset(
         int(item["id"]) for item in waiting_rows if item.get("id") is not None
@@ -15188,7 +15200,7 @@ def unified_library_search(
         waiting_candidate_ids: frozenset[int] | None = None
         if needs_candidates:
             allowed_candidate_ids, waiting_candidate_ids = (
-                _library_search_candidate_sets(con)
+                _library_search_candidate_sets(con, term)
             )
         return search_library(
             con,
