@@ -381,6 +381,7 @@ type DigestSettings = {
   include_quote_resurface?: boolean;
   include_deadlines?: boolean;
   deadline_lookahead_days?: number;
+  include_reading_anniversaries?: boolean;
   filter_preset_id?: string;
   filter_preset_name?: string | null;
   filter_preset_missing?: boolean;
@@ -1018,6 +1019,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
         include_quote_resurface: false,
         include_deadlines: false,
         deadline_lookahead_days: 14,
+        include_reading_anniversaries: false,
         app_url: url.origin,
         discord_webhook_set: false,
         email_to: "",
@@ -7279,6 +7281,7 @@ export const actions: Actions = {
       include_quote_resurface: data.get("includeQuoteResurface") === "on",
       include_deadlines: data.get("includeDeadlines") === "on",
       deadline_lookahead_days: deadlineLookaheadDays.data,
+      include_reading_anniversaries: data.get("includeReadingAnniversaries") === "on",
       filter_preset_id: filterPresetId.data,
       app_url: appUrl.data,
       email_to: emailTo,

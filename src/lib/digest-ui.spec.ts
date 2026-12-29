@@ -113,6 +113,21 @@ describe("digest settings dirty guard and action controls", () => {
     expect(hasUnsavedDigestChanges(savedWith21, draft)).toBe(false);
   });
 
+  it("tracks includeReadingAnniversaries in hasUnsavedDigestChanges", () => {
+    const saved = baseSaved();
+    const draft = {
+      ...draftFromSaved(saved),
+      includeReadingAnniversaries: false,
+    };
+    expect(hasUnsavedDigestChanges(saved, draft)).toBe(false);
+
+    draft.includeReadingAnniversaries = true;
+    expect(hasUnsavedDigestChanges(saved, draft)).toBe(true);
+
+    const savedEnabled = { ...saved, include_reading_anniversaries: true };
+    expect(hasUnsavedDigestChanges(savedEnabled, draft)).toBe(false);
+  });
+
   it("enables channel test and manual run once channel is saved even when schedule stays off", () => {
     const saved: SavedDigestSettings = {
       ...baseSaved(),

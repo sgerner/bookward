@@ -2065,6 +2065,7 @@
   let digestIncludeQuoteResurfaceOverride = $state<boolean | null>(null);
   let digestIncludeDeadlinesOverride = $state<boolean | null>(null);
   let digestDeadlineLookaheadDaysOverride = $state<string | null>(null);
+  let digestIncludeReadingAnniversariesOverride = $state<boolean | null>(null);
   let digestDiscordOverride = $state<boolean | null>(null);
   let digestEmailOverride = $state<boolean | null>(null);
   let digestDayOverride = $state<number | null>(null);
@@ -2123,6 +2124,18 @@
     direction: "lent" | "borrowed" | "hold" | null;
     hold_status: "waiting" | "ready" | "suspended" | null;
   };
+  type DigestPreviewAnniversary = {
+    completion_id: number;
+    read_id: number;
+    title: string;
+    author: string;
+    read_at: string;
+    anniversary_date: string;
+    day_offset: number;
+    years_ago: number;
+    rating: number | null;
+    review_excerpt: string;
+  };
   type DigestPreviewData = {
     period: string;
     items: DigestPreviewBook[];
@@ -2137,6 +2150,8 @@
     include_deadlines: boolean;
     deadline_lookahead_days: number;
     upcoming_deadlines: DigestPreviewDeadline[];
+    include_reading_anniversaries: boolean;
+    reading_anniversaries: DigestPreviewAnniversary[];
   };
 
   function digestDeadlineKindLabel(deadline: DigestPreviewDeadline): string {
@@ -2312,6 +2327,10 @@
     digestDeadlineLookaheadDaysOverride ??
       String(digestSettings.deadline_lookahead_days ?? 14),
   );
+  const digestIncludeReadingAnniversaries = $derived(
+    digestIncludeReadingAnniversariesOverride ??
+      Boolean(digestSettings.include_reading_anniversaries),
+  );
   const digestDiscord = $derived(
     digestDiscordOverride ?? digestSettings.channels.includes("discord"),
   );
@@ -2365,6 +2384,7 @@
     includeQuoteResurface: digestIncludeQuoteResurface,
     includeDeadlines: digestIncludeDeadlines,
     deadlineLookaheadDays: digestDeadlineLookaheadDays,
+    includeReadingAnniversaries: digestIncludeReadingAnniversaries,
     filterPresetId: digestFilterPresetId,
     appUrl: digestAppUrl,
     discordWebhook: digestDiscordWebhook,
@@ -2539,6 +2559,32 @@
                     : null,
               }))
           : [],
+        include_reading_anniversaries: Boolean(
+          body?.include_reading_anniversaries,
+        ),
+        reading_anniversaries: Array.isArray(body?.reading_anniversaries)
+          ? (body.reading_anniversaries as unknown[])
+              .filter(
+                (entry): entry is Record<string, unknown> =>
+                  Boolean(entry) && typeof entry === "object",
+              )
+              .map((entry) => ({
+                completion_id: Number(entry.completion_id ?? 0),
+                read_id: Number(entry.read_id ?? 0),
+                title: String(entry.title ?? ""),
+                author: String(entry.author ?? ""),
+                read_at: String(entry.read_at ?? ""),
+                anniversary_date: String(entry.anniversary_date ?? ""),
+                day_offset: Number(entry.day_offset ?? 0),
+                years_ago: Number(entry.years_ago ?? 0),
+                rating:
+                  typeof entry.rating === "number" &&
+                  Number.isFinite(entry.rating)
+                    ? entry.rating
+                    : null,
+                review_excerpt: String(entry.review_excerpt ?? ""),
+              }))
+          : [],
       };
     } catch (error) {
       if (controller.signal.aborted) return;
@@ -2650,6 +2696,7 @@
       includeQuoteResurface: digestIncludeQuoteResurfaceOverride,
       includeDeadlines: digestIncludeDeadlinesOverride,
       deadlineLookaheadDays: digestDeadlineLookaheadDaysOverride,
+      includeReadingAnniversaries: digestIncludeReadingAnniversariesOverride,
       discord: digestDiscordOverride,
       email: digestEmailOverride,
       webhook: digestWebhookOverride,
@@ -2672,6 +2719,8 @@
     const nextIncludeQuoteResurface =
       formData.get("includeQuoteResurface") === "on";
     const nextIncludeDeadlines = formData.get("includeDeadlines") === "on";
+    const nextIncludeReadingAnniversaries =
+      formData.get("includeReadingAnniversaries") === "on";
     const rawDeadlineLookahead = formData.get("deadlineLookaheadDays");
     const nextDeadlineLookaheadDays =
       rawDeadlineLookahead !== null && String(rawDeadlineLookahead).trim() !== ""
@@ -2687,6 +2736,7 @@
     digestIncludeQuoteResurfaceOverride = nextIncludeQuoteResurface;
     digestIncludeDeadlinesOverride = nextIncludeDeadlines;
     digestDeadlineLookaheadDaysOverride = nextDeadlineLookaheadDays;
+    digestIncludeReadingAnniversariesOverride = nextIncludeReadingAnniversaries;
     digestFilterPresetIdOverride = nextFilterPresetId;
     digestDiscordOverride = nextDiscord;
     digestEmailOverride = nextEmail;
@@ -2698,6 +2748,7 @@
         digestIncludeQuoteResurfaceOverride = null;
         digestIncludeDeadlinesOverride = null;
         digestDeadlineLookaheadDaysOverride = null;
+        digestIncludeReadingAnniversariesOverride = null;
         digestDiscordOverride = null;
         digestEmailOverride = null;
         digestWebhookOverride = null;
@@ -2736,6 +2787,8 @@
         digestIncludeDeadlinesOverride = previousOverrides.includeDeadlines;
         digestDeadlineLookaheadDaysOverride =
           previousOverrides.deadlineLookaheadDays;
+        digestIncludeReadingAnniversariesOverride =
+          previousOverrides.includeReadingAnniversaries;
         digestDiscordOverride = previousOverrides.discord;
         digestEmailOverride = previousOverrides.email;
         digestWebhookOverride = previousOverrides.webhook;
@@ -6069,6 +6122,23 @@
                 />
               {/if}
             </div>
+            <div class="relative mt-4 flex min-w-0 items-center justify-between gap-4 border-t border-surface-300-700/40 pt-4 text-sm font-medium text-surface-800-200">
+              <div class="min-w-0 flex-1">
+                <label id="digest-include-reading-anniversaries-label" for="digest-include-reading-anniversaries" class="block cursor-pointer text-surface-950-50 after:absolute after:inset-0 after:z-10 after:content-['']">Include reading anniversaries</label>
+                <p id="digest-include-reading-anniversaries-description" class="mt-1 text-xs font-normal text-surface-700-300">Include books you finished this week in earlier years, along with star ratings and short review excerpts. Omitted automatically when no completions match.</p>
+              </div>
+              <SwitchControl
+                id="digest-include-reading-anniversaries"
+                name="includeReadingAnniversaries"
+                ariaLabelledBy="digest-include-reading-anniversaries-label"
+                ariaDescribedBy="digest-include-reading-anniversaries-description"
+                class="z-20"
+                bind:checked={
+                  () => digestIncludeReadingAnniversaries,
+                  (next) => (digestIncludeReadingAnniversariesOverride = next)
+                }
+              />
+            </div>
           </section>
 
           <section aria-labelledby="settings-digest-delivery-heading" class="min-w-0">
@@ -6326,6 +6396,41 @@
             {:else}
               <p class="mt-1 text-xs text-surface-700-300">
                 No loan due dates, hold expirations, or snoozed books due in the next {digestPreview.deadline_lookahead_days} {digestPreview.deadline_lookahead_days === 1 ? "day" : "days"}.
+              </p>
+            {/if}
+          </div>
+        {/if}
+        {#if digestPreview.include_reading_anniversaries}
+          <div
+            data-digest-preview-anniversaries
+            class="border-t border-surface-300-700/40 pt-3"
+          >
+            <p class="text-xs font-medium text-surface-700-300">
+              On this week in your reading history
+            </p>
+            {#if digestPreview.reading_anniversaries.length > 0}
+              <ul class="mt-2 space-y-2">
+                {#each digestPreview.reading_anniversaries as anniversary (`${anniversary.read_id}-${anniversary.completion_id}-${anniversary.read_at}`)}
+                  <li class="min-w-0 space-y-1 text-surface-800-200">
+                    <div class="flex min-w-0 flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
+                      <span class="min-w-0 break-words">
+                        <strong class="font-medium text-surface-950-50">{anniversary.title}</strong>{#if anniversary.author}{" — "}{anniversary.author}{/if}
+                      </span>
+                      <span class="shrink-0 text-xs text-surface-700-300 tabular-nums">
+                        {anniversary.years_ago} {anniversary.years_ago === 1 ? "year" : "years"} ago{#if anniversary.rating !== null}{` · ${anniversary.rating}/5`}{/if}
+                      </span>
+                    </div>
+                    {#if anniversary.review_excerpt}
+                      <p class="text-xs leading-5 text-surface-700-300 break-words">
+                        “{anniversary.review_excerpt}”
+                      </p>
+                    {/if}
+                  </li>
+                {/each}
+              </ul>
+            {:else}
+              <p class="mt-1 text-xs text-surface-700-300">
+                No prior-year completions match this week — this section will be omitted from the digest.
               </p>
             {/if}
           </div>

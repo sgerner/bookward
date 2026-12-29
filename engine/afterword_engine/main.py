@@ -354,6 +354,7 @@ from .database import (
     reading_goals_map,
     rename_personal_tag,
     saved_filter_presets_list,
+    fetch_reading_anniversaries,
     select_resurfaced_quote_with_stats,
     set_quote_review_state,
     validate_reading_goal_year,
@@ -5135,6 +5136,7 @@ class DigestSettingsIn(BaseModel):
     include_quote_resurface: bool = False
     include_deadlines: bool = False
     deadline_lookahead_days: int = Field(default=14, ge=1, le=90)
+    include_reading_anniversaries: bool = False
     filter_preset_id: str | None = Field(default=None, max_length=MAX_FILTER_PRESET_ID_LENGTH)
     app_url: str | None = None
     # Optional secrets preserve the existing value when omitted and clear it
@@ -15224,6 +15226,42 @@ def advance_resurfaced_book_quote(
                 result["quote"] = serialize_book_quote(dict(refreshed))
 
     return result
+
+
+@app.get("/api/reads/anniversaries")
+def list_reading_anniversaries(
+    date: str | None = None,
+    window: str = "week",
+):
+    """Return prior-year reading completions matching a reference date or 7-day window."""
+    normalized_window = str(window or "week").strip().lower()
+    if normalized_window not in {"day", "week"}:
+        raise HTTPException(400, "window must be 'day' or 'week'.")
+
+    if date is not None and str(date).strip() != "":
+        raw_date = str(date).strip()
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw_date):
+            raise HTTPException(400, "date must be in YYYY-MM-DD format.")
+        try:
+            reference_date = datetime.strptime(raw_date, "%Y-%m-%d").date()
+        except ValueError as exc:
+            raise HTTPException(400, "date must be a valid calendar date.") from exc
+    else:
+        reference_date = datetime.now(UTC).date()
+
+    with connect() as con:
+        items = fetch_reading_anniversaries(
+            con,
+            reference_date=reference_date,
+            window=normalized_window,
+        )
+
+    return {
+        "reference_date": reference_date.isoformat(),
+        "window": normalized_window,
+        "items": items,
+        "count": len(items),
+    }
 
 
 def _resolve_canonical_entity_key(
@@ -28914,6 +28952,9 @@ def _save_digest_settings(updates: dict):
         ),
         "digest_deadline_lookahead_days": str(
             merged.get("deadline_lookahead_days", 14)
+        ),
+        "digest_include_reading_anniversaries": (
+            "1" if merged.get("include_reading_anniversaries") else "0"
         ),
         "digest_filter_preset_id": str(merged.get("filter_preset_id") or "").strip(),
         "digest_app_url": next_app_url,
