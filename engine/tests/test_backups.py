@@ -7591,3 +7591,38 @@ def test_scheduler_handles_disabled_profile_ids_error_without_crashing(
     )
 
 
+
+
+def test_scheduler_does_not_prune_profile_reenabled_after_disabled_enumeration(
+    database, monkeypatch
+):
+    profiles.initialize_auth()
+    profiles.create_account("owner-late", f"owner-late-{uuid.uuid4().hex}", role="admin")
+    reader = profiles.create_account("late-enable", f"late-enable-{uuid.uuid4().hex}")
+    with profile_scope(reader["profile_id"]):
+        initialize(seed_demo=False)
+        snapshot = backups.create_backup(trigger="scheduled")
+        aged = _backdate_profile_snapshot(
+            snapshot["id"], datetime.now(UTC) - timedelta(days=30)
+        )
+    profiles.set_account_status(reader["id"], "disabled")
+    monkeypatch.setattr(settings, "backup_interval_hours", 24)
+    monkeypatch.setattr(settings, "backup_retention_count", 1)
+
+    original = profiles.disabled_profile_ids
+    calls = 0
+
+    def reenable_after_enumeration() -> list[str]:
+        nonlocal calls
+        found = original()
+        calls += 1
+        if calls == 1:
+            profiles.set_account_status(reader["id"], "active")
+        return found
+
+    monkeypatch.setattr(profiles, "disabled_profile_ids", reenable_after_enumeration)
+    monkeypatch.setattr(backups, "_run_scheduled_profile_backup", lambda *a, **k: None)
+    _run_scheduler_one_tick(monkeypatch)
+
+    with profile_scope(reader["profile_id"]):
+        assert aged in {item["id"] for item in backups.list_backups()}

@@ -926,3 +926,109 @@ def test_put_settings_clears_embedding_failure_status_and_returns_cleared_fields
             assert fetched["embedding_next_retry_at"] == ""
             assert fetched["embedding_last_failed_job_kind"] == ""
 
+
+
+def _failed_embedding_profile(tmp_path, monkeypatch):
+    from afterword_engine import profiles
+    from afterword_engine.database import initialize, transaction, upsert_settings
+    from afterword_engine.tenancy import profile_scope
+
+    monkeypatch.setattr(settings, "db", str(tmp_path / "afterword.db"))
+    monkeypatch.setattr(settings, "backup_dir", str(tmp_path / "backups"))
+    monkeypatch.setattr(settings, "service_secret", "test-service-secret")
+    monkeypatch.delenv("AFTERWORD_SECRET_KEY", raising=False)
+    profiles.initialize_auth()
+    admin = profiles.create_first_admin("embed-cap-admin", "test-passphrase-123456")
+    session_id, _ = profiles.create_session(admin["id"])
+    headers = {
+        "x-bookward-service": "test-service-secret",
+        "x-bookward-session": session_id,
+    }
+    with profile_scope(admin["profile_id"]):
+        initialize(seed_demo=False)
+        with transaction() as con:
+            upsert_settings(
+                {
+                    "embedding_backend": "ollama",
+                    "embedding_model": "qwen3-embedding:0.6b",
+                    "embedding_url": "http://ollama:11434",
+                    "embedding_last_status": "failed",
+                    "embedding_last_error": "Request failed",
+                    "embedding_failure_count": "2",
+                    "embedding_last_failed_job_kind": "score",
+                },
+                connection=con,
+            )
+    return admin, headers
+
+
+def test_embedding_automatic_retries_stop_after_limit(tmp_path, monkeypatch):
+    from afterword_engine import main as main_module
+    from afterword_engine.database import private_settings
+    from afterword_engine.tenancy import profile_scope
+
+    admin, _ = _failed_embedding_profile(tmp_path, monkeypatch)
+    with profile_scope(admin["profile_id"]):
+        fence = main_module.embedding_target_fence_from_settings(private_settings())
+        for _ in range(getattr(main_module, "EMBEDDING_MAX_AUTO_RETRIES", 30)):
+            main_module._record_embedding_failure(fence, job_kind="score", error="boom")
+        stored = private_settings()
+        assert stored["embedding_last_status"] == "failed"
+        assert stored["embedding_next_retry_at"] == ""
+
+
+def test_put_settings_without_changes_keeps_embedding_failure(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from afterword_engine import main as main_module
+    from afterword_engine.database import private_settings
+    from afterword_engine.tenancy import profile_scope
+
+    admin, headers = _failed_embedding_profile(tmp_path, monkeypatch)
+    with profile_scope(admin["profile_id"]):
+        with TestClient(main_module.app) as client:
+            response = client.put(
+                "/api/settings",
+                headers=headers,
+                json={
+                    "embedding_backend": "ollama",
+                    "embedding_model": "qwen3-embedding:0.6b",
+                    "embedding_url": "http://ollama:11434",
+                    "embedding_api_key": "",
+                },
+            )
+        assert response.status_code == 200, response.text
+        assert private_settings()["embedding_last_status"] == "failed"
+
+
+def test_put_settings_with_new_key_reruns_the_failed_embedding_job(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from afterword_engine import main as main_module
+    from afterword_engine.database import private_settings, rows
+    from afterword_engine.tenancy import profile_scope
+
+    admin, headers = _failed_embedding_profile(tmp_path, monkeypatch)
+
+    class HealthyEmbedder:
+        model = "qwen3-embedding:0.6b"
+
+        async def health(self):
+            return {"ok": True, "model": self.model}
+
+    monkeypatch.setattr(main_module, "get_embedder", lambda *a, **k: HealthyEmbedder())
+    with profile_scope(admin["profile_id"]):
+        with TestClient(main_module.app) as client:
+            response = client.put(
+                "/api/settings",
+                headers=headers,
+                json={
+                    "embedding_backend": "ollama",
+                    "embedding_model": "qwen3-embedding:0.6b",
+                    "embedding_url": "http://ollama:11434",
+                    "embedding_api_key": "replacement-key",
+                },
+            )
+        assert response.status_code == 200, response.text
+        assert private_settings()["embedding_last_status"] == ""
+        assert [r["kind"] for r in rows("SELECT kind FROM jobs WHERE status='queued'")] == ["score"]

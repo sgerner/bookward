@@ -2232,6 +2232,7 @@ def _prepare_send_digest_state(
                 "channels": [],
                 "upcoming_deadlines": [],
                 "resurfaced_quote": None,
+                "reading_anniversaries": [],
             }
         if retry_ids is None:
             retry_ids = previous

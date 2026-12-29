@@ -1863,6 +1863,9 @@ async def check_librarr_deliveries(
 
 EMBEDDING_RETRY_BACKOFF_INITIAL_SECONDS = 10 * 60
 EMBEDDING_RETRY_BACKOFF_MAX_SECONDS = 6 * 60 * 60
+# A rebuild re-embeds the whole library, so a persistent failure must not
+# repeat forever. Later attempts are started by the reader.
+EMBEDDING_MAX_AUTO_RETRIES = 8
 
 EMBEDDING_STATUS_KEYS = (
     "embedding_last_status",
@@ -1947,8 +1950,10 @@ def _record_embedding_failure(
                     ),
                     "embedding_last_error": sanitized_error,
                     "embedding_failure_count": str(failure_count),
-                    "embedding_next_retry_at": next_retry_at.isoformat(
-                        timespec="seconds"
+                    "embedding_next_retry_at": (
+                        next_retry_at.isoformat(timespec="seconds")
+                        if failure_count <= EMBEDDING_MAX_AUTO_RETRIES
+                        else ""
                     ),
                     "embedding_last_failed_job_kind": job_kind,
                 },
@@ -31336,13 +31341,24 @@ async def update_settings(payload: EngineSettings, request: Request):
             )
             upsert_settings(to_write, connection=con)
             embedding_status_after: dict[str, str] | None = None
-            if has_embedding_fields:
+            # An unchanged save fixes nothing, so it keeps the failure and retry.
+            if embedding_changed:
+                target_changed = should_schedule_embedding_rebuild(
+                    before_values, final_values
+                )
+                # A new key or option queues no rebuild, so rerun what failed.
+                if (
+                    not target_changed
+                    and stored_before.get("embedding_last_status") == "failed"
+                ):
+                    enqueue_followup_job(
+                        stored_before.get("embedding_last_failed_job_kind") or "score",
+                        connection=con,
+                    )
                 embedding_status_after = _clear_embedding_status_on_connection(
                     con,
                     stored_before,
-                    clear_history=should_schedule_embedding_rebuild(
-                        before_values, final_values
-                    ),
+                    clear_history=target_changed,
                 )
             if has_librarr_fields:
                 _clear_librarr_delivery_status_on_connection(
