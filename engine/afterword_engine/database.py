@@ -230,6 +230,7 @@ RERANK_INPUT_GENERATION_MIGRATION_VERSION = 101
 OPENING_LINE_PREVIEW_MIGRATION_VERSION = 102
 BOOK_COMPANION_LINKS_MIGRATION_VERSION = 103
 SMART_CUSTOM_LISTS_MIGRATION_VERSION = 104
+OPENLIBRARY_AUTHOR_BACKLIST_CACHE_MIGRATION_VERSION = 105
 CALIBRE_DB_EPUB_SHELF_SOURCES_MIGRATION_MARKER = (
     "-- DYNAMIC_CALIBRE_DB_EPUB_SHELF_SOURCES_V94"
 )
@@ -3786,6 +3787,21 @@ MIGRATIONS = [
         """
         ALTER TABLE custom_lists ADD COLUMN list_kind TEXT NOT NULL DEFAULT 'manual' CHECK (list_kind IN ('manual', 'smart'));
         ALTER TABLE custom_lists ADD COLUMN rules_json TEXT;
+        """,
+    ),
+    (
+        OPENLIBRARY_AUTHOR_BACKLIST_CACHE_MIGRATION_VERSION,
+        """
+        CREATE TABLE IF NOT EXISTS openlibrary_author_backlist_cache (
+            cache_key TEXT PRIMARY KEY,
+            ol_author_id TEXT NOT NULL DEFAULT '',
+            ol_author_name TEXT NOT NULL DEFAULT '',
+            resolution_source TEXT NOT NULL DEFAULT '',
+            total_works INTEGER NOT NULL DEFAULT 0,
+            payload_json TEXT NOT NULL DEFAULT '{}',
+            fetched_at TEXT NOT NULL,
+            expires_at TEXT NOT NULL
+        );
         """,
     ),
 ]
@@ -10575,6 +10591,7 @@ _LEGACY_PERSONAL_TABLES = (
     "association_requests",
     "association_cache",
     "openlibrary_availability_cache",
+    "openlibrary_author_backlist_cache",
     "read_metadata",
     "candidate_quality",
     "metadata_field_provenance",

@@ -21749,6 +21749,14 @@
           : undefined
       }
       onFilterInView={(target, name) => leaveProfile(() => filterAuthorInView(target, name))}
+      onShortlistWorkAdded={(_candidate, alreadyShortlisted) => {
+        if (!alreadyShortlisted) {
+          workspaceShortlistCount += 1;
+        }
+        if (hydratedSlices.saved) {
+          hydratedSlices = { ...hydratedSlices, saved: false };
+        }
+      }}
       onClose={closeAuthorBacklistModal}
     />
   {/if}
