@@ -15,25 +15,59 @@ describe("Curated personal lists picker and reorderable panel in Chromium", () =
           <script lang="ts">
             import CustomListPicker from './CustomListPicker.svelte';
             import CustomListsPanel from './CustomListsPanel.svelte';
+            import { clientFetchErrorMessage, payloadErrorMessage } from '#lib/client-errors.js';
             import type { CustomListSummary } from '#lib/custom-lists.js';
 
             let lists = $state<CustomListSummary[]>([]);
+            let listsLoading = $state(false);
+            let listsError = $state('');
+            let listsFetchSeq = 0;
             let selectedListId = $state<number | null>(null);
             let panelRef = $state<{ reloadDetail: (id?: number | null) => Promise<void> } | null>(null);
             const findSimilarCalls: Array<{ id: number; name: string; itemCount: number }> = [];
 
             async function refreshLists() {
-              const res = await fetch('/api/lists');
-              const data = await res.json();
-              lists = data.lists ?? [];
-              if (panelRef) {
-                await panelRef.reloadDetail(selectedListId);
+              const seq = ++listsFetchSeq;
+              listsLoading = true;
+              listsError = '';
+              try {
+                const res = await fetch('/api/lists');
+                const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+                if (seq !== listsFetchSeq) return;
+                if (!res.ok) {
+                  listsError = payloadErrorMessage(data, 'Custom lists could not be loaded.');
+                  return;
+                }
+                lists = Array.isArray(data.lists) ? (data.lists as CustomListSummary[]) : [];
+                listsError = '';
+                if (panelRef) {
+                  await panelRef.reloadDetail(selectedListId);
+                }
+              } catch (error) {
+                if (seq !== listsFetchSeq) return;
+                listsError = clientFetchErrorMessage(error, 'Custom lists could not be loaded.');
+              } finally {
+                if (seq === listsFetchSeq) {
+                  listsLoading = false;
+                }
               }
             }
 
             (window as unknown as Record<string, unknown>).__listsHost = {
               refreshLists,
+              clearListsState: () => {
+                listsFetchSeq += 1;
+                lists = [];
+                listsLoading = false;
+                listsError = '';
+                selectedListId = null;
+              },
+              setListsLoading: (flag: boolean) => {
+                listsLoading = flag;
+              },
+              reloadDetail: (id?: number | null) => panelRef?.reloadDetail(id),
               getListsCount: () => lists.length,
+              getListsError: () => listsError,
               getFindSimilarCalls: () => [...findSimilarCalls],
             };
 
@@ -66,10 +100,13 @@ describe("Curated personal lists picker and reorderable panel in Chromium", () =
             <CustomListsPanel
               bind:this={panelRef}
               {lists}
+              {listsLoading}
+              {listsError}
               {selectedListId}
               profileHeaders={{}}
               onSelectList={(id) => (selectedListId = id)}
               onListsChanged={refreshLists}
+              onRetryLists={refreshLists}
               onFindSimilarList={(list) => findSimilarCalls.push(list)}
             />
           </main>
@@ -132,6 +169,8 @@ describe("Curated personal lists picker and reorderable panel in Chromium", () =
           let nextListId = 2;
           let nextItemId = 12;
           let failNextCreate = false;
+          let failNextListsLoad: string | null = null;
+          let failNextDetailLoad: string | null = null;
 
           const booksByCandidate: Record<number, { title: string; author: string; status: string }> = {
             101: { title: 'The Dispossessed', author: 'Ursula K. Le Guin', status: 'saved' },
@@ -219,6 +258,12 @@ describe("Curated personal lists picker and reorderable panel in Chromium", () =
           (window as unknown as Record<string, unknown>).__setFailNextCreate = (flag: boolean) => {
             failNextCreate = flag;
           };
+          (window as unknown as Record<string, unknown>).__setFailNextListsLoad = (message: string | null) => {
+            failNextListsLoad = message;
+          };
+          (window as unknown as Record<string, unknown>).__setFailNextDetailLoad = (message: string | null) => {
+            failNextDetailLoad = message;
+          };
 
           window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
             const url = typeof input === 'string' ? input : input.toString();
@@ -226,6 +271,14 @@ describe("Curated personal lists picker and reorderable panel in Chromium", () =
             const body = init?.body ? JSON.parse(String(init.body)) : {};
 
             if (url === '/api/lists' && method === 'GET') {
+              if (failNextListsLoad) {
+                const message = failNextListsLoad;
+                failNextListsLoad = null;
+                return new Response(
+                  JSON.stringify({ message }),
+                  { status: 503, headers: { 'content-type': 'application/json' } },
+                );
+              }
               return new Response(
                 JSON.stringify({ lists: dbLists.map(summaryFor) }),
                 { status: 200, headers: { 'content-type': 'application/json' } },
@@ -291,6 +344,14 @@ describe("Curated personal lists picker and reorderable panel in Chromium", () =
                 return new Response(JSON.stringify({ message: 'Not found' }), { status: 404 });
               }
               if (method === 'GET') {
+                if (failNextDetailLoad) {
+                  const message = failNextDetailLoad;
+                  failNextDetailLoad = null;
+                  return new Response(
+                    JSON.stringify({ message }),
+                    { status: 503, headers: { 'content-type': 'application/json' } },
+                  );
+                }
                 return new Response(
                   JSON.stringify({ ...list, item_count: list.items.length }),
                   { status: 200, headers: { 'content-type': 'application/json' } },
@@ -879,5 +940,128 @@ describe("Curated personal lists picker and reorderable panel in Chromium", () =
     expect(pickerState.rowCount).toBe(0);
     expect(pickerState.panelText).not.toContain("Unread Owned Ebooks");
     expect(pickerState.panelText).toContain("No manual lists yet");
+  });
+
+  it("surfaces list index loading/error states and retries failed list and detail loads", async () => {
+    const waitForExpr = async (expr: string, timeoutMs = 4000) => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        if (await session.evaluate<boolean>(`Boolean(${expr})`)) return;
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      throw new Error(`Timed out waiting for: ${expr}`);
+    };
+
+    // 1. Loading state with empty lists hides the first-list onboarding prompt
+    await session.evaluate(`(() => {
+      window.__listsHost.clearListsState();
+      window.__listsHost.setListsLoading(true);
+    })()`);
+    await waitForExpr(`Boolean(document.querySelector('[data-custom-lists-loading]'))`);
+    const loadingState = await session.evaluate<{
+      loadingText: string;
+      panelText: string;
+    }>(`(() => ({
+      loadingText: document.querySelector('[data-custom-lists-loading]')?.textContent?.trim() ?? '',
+      panelText: document.querySelector('[data-custom-lists-panel]')?.textContent ?? '',
+    }))()`);
+    expect(loadingState.loadingText).toContain("Loading personal lists");
+    expect(loadingState.panelText).not.toContain("Create your first curated list");
+
+    // 2. Failed GET /api/lists with empty lists shows alert + Retry instead of onboarding prompt
+    await session.evaluate(`(() => {
+      window.__listsHost.clearListsState();
+      window.__setFailNextListsLoad('Lists service temporarily unavailable.');
+      void window.__listsHost.refreshLists();
+    })()`);
+    await waitForExpr(
+      `Boolean(document.querySelector('[data-custom-lists-load-error]') && document.querySelector('[data-custom-lists-retry]'))`,
+    );
+    const emptyErrorState = await session.evaluate<{
+      role: string | null;
+      alertText: string;
+      panelText: string;
+      retryLabel: string;
+    }>(`(() => {
+      const alert = document.querySelector('[data-custom-lists-load-error]');
+      const retry = document.querySelector('[data-custom-lists-retry]');
+      return {
+        role: alert?.getAttribute('role') ?? null,
+        alertText: alert?.textContent?.trim() ?? '',
+        panelText: document.querySelector('[data-custom-lists-panel]')?.textContent ?? '',
+        retryLabel: retry?.textContent?.trim() ?? '',
+      };
+    })()`);
+    expect(emptyErrorState.role).toBe("alert");
+    expect(emptyErrorState.alertText).toContain("Lists service temporarily unavailable.");
+    expect(emptyErrorState.retryLabel).toBe("Retry");
+    expect(emptyErrorState.panelText).not.toContain("Create your first curated list");
+
+    // Clicking Retry loads the lists and clears the error
+    await session.evaluate(`
+      document.querySelector('[data-custom-lists-retry]').click()
+    `);
+    await waitForExpr(
+      `!document.querySelector('[data-custom-lists-load-error]') && document.querySelectorAll('[data-custom-list-tab]').length > 0 && Boolean(document.querySelector('[data-custom-list-detail]'))`,
+    );
+
+    // 3. Failed GET /api/lists when cached lists exist keeps tabs visible with retry banner
+    await session.evaluate(`(() => {
+      window.__setFailNextListsLoad('Background list refresh failed.');
+      void window.__listsHost.refreshLists();
+    })()`);
+    await waitForExpr(
+      `Boolean(document.querySelector('[data-custom-lists-load-error]') && document.querySelectorAll('[data-custom-list-tab]').length > 0)`,
+    );
+    const cachedErrorState = await session.evaluate<{
+      alertText: string;
+      tabCount: number;
+      hasRetry: boolean;
+    }>(`(() => ({
+      alertText: document.querySelector('[data-custom-lists-load-error]')?.textContent?.trim() ?? '',
+      tabCount: document.querySelectorAll('[data-custom-list-tab]').length,
+      hasRetry: Boolean(document.querySelector('[data-custom-lists-retry]')),
+    }))()`);
+    expect(cachedErrorState.alertText).toContain("Background list refresh failed.");
+    expect(cachedErrorState.tabCount).toBeGreaterThan(0);
+    expect(cachedErrorState.hasRetry).toBe(true);
+
+    // Clicking Retry clears the banner
+    await session.evaluate(`
+      document.querySelector('[data-custom-lists-retry]').click()
+    `);
+    await waitForExpr(`!document.querySelector('[data-custom-lists-load-error]')`);
+
+    // 4. Failed GET /api/lists/{id} shows detail error with Retry button, and clicking Retry recovers
+    await session.evaluate(`(() => {
+      window.__setFailNextDetailLoad('List details timed out.');
+      void window.__listsHost.reloadDetail();
+    })()`);
+    await waitForExpr(
+      `Boolean(document.querySelector('[data-custom-list-detail-error]') && document.querySelector('[data-custom-list-detail-retry]'))`,
+    );
+    const detailErrorState = await session.evaluate<{
+      role: string | null;
+      alertText: string;
+      retryLabel: string;
+    }>(`(() => {
+      const alert = document.querySelector('[data-custom-list-detail-error]');
+      const retry = document.querySelector('[data-custom-list-detail-retry]');
+      return {
+        role: alert?.getAttribute('role') ?? null,
+        alertText: alert?.textContent?.trim() ?? '',
+        retryLabel: retry?.textContent?.trim() ?? '',
+      };
+    })()`);
+    expect(detailErrorState.role).toBe("alert");
+    expect(detailErrorState.alertText).toContain("List details timed out.");
+    expect(detailErrorState.retryLabel).toBe("Retry");
+
+    await session.evaluate(`
+      document.querySelector('[data-custom-list-detail-retry]').click()
+    `);
+    await waitForExpr(
+      `!document.querySelector('[data-custom-list-detail-error]') && Boolean(document.querySelector('[data-custom-list-detail]')) && document.querySelectorAll('[data-custom-list-item]').length > 0`,
+    );
   });
 });
