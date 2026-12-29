@@ -10003,6 +10003,11 @@
         });
       }
     }
+
+    if (customListsLoaded || shortlistPanel === "lists") {
+      customListsLoaded = false;
+      void loadCustomLists(true);
+    }
   }
   async function goToFollowedAuthorsSettings() {
     await jumpToSettingsSection("followed-authors-settings");
