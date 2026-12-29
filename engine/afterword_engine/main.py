@@ -510,7 +510,7 @@ from .ingestion import (
     parse_pasted_book_list_detailed,
     preview_source,
     read_metadata_refresh_remaining,
-    read_work_identities_refresh_remaining,
+    read_work_identities_refresh_remaining as read_work_identities_refresh_remaining,
     read_identity_rows_with_current_verified_work_ids,
     refresh_read_metadata,
     refresh_read_work_identities,
@@ -578,6 +578,13 @@ _SCORING_CACHED_VECTORS = cached_vectors
 from .secret_diagnostics import (
     decode_setting_value,
     filter_untouched_unreadable_writes,
+)
+from .profile_readiness import (
+    ENRICHMENT_RETRY_POLL_SECONDS,
+    QUALITY_RECOVERY_CHAIN_DEFERRED_UNTIL_KEY,
+    prepare_profile_ready,
+    queue_post_upgrade_reconciliation,
+    queue_score_policy_upgrade,
 )
 from .secret_migration import migrate_profile_secrets
 from .secrets import (
@@ -805,10 +812,8 @@ GOODREADS_RSS_RETRY_COOLDOWN_SECONDS = 15 * 60
 SCHEDULER_INITIAL_DELAY_SECONDS = 5
 SCHEDULER_POLL_SECONDS = 60
 LIFESPAN_SHUTDOWN_TIMEOUT_SECONDS = 20.0
-ENRICHMENT_RETRY_POLL_SECONDS = 300
 QUALITY_RECOVERY_CHAIN_BUDGET_SECONDS = 120.0
 QUALITY_RECOVERY_CHAIN_STARTED_AT_KEY = "candidate_quality_recovery_chain_started_at"
-QUALITY_RECOVERY_CHAIN_DEFERRED_UNTIL_KEY = "candidate_quality_recovery_deferred_until"
 from .read_dates import GOODREADS_RSS_SYNC_HOUR_UTC
 LOGGER = logging.getLogger(__name__)
 
@@ -973,17 +978,23 @@ def _profile_needs_initial_sync() -> bool:
         return bool(has_enabled_source)
 
 
-def _ensure_profile_database(profile_id: str, *, queue_initial_sync: bool = True):
+def _ensure_profile_database(
+    profile_id: str,
+    *,
+    queue_initial_sync: bool = True,
+    reconcile: bool = True,
+):
     with profile_scope(profile_id):
         recover_interrupted_restore()
-        initialize(seed_demo=profile_id == "legacy")
-        try:
-            migrate_profile_secrets()
-        except Exception:
-            LOGGER.warning(
-                "Could not complete profile secret migration for %s; compatibility fallback keys remain active",
-                profile_id,
-            )
+        prepare_profile_ready(
+            profile_id=profile_id,
+            seed_demo=profile_id == "legacy",
+            reconcile=reconcile,
+            reconcile_fn=_queue_post_upgrade_reconciliation,
+            initialize_fn=initialize,
+            migrate_secrets_fn=migrate_profile_secrets,
+            logger=LOGGER,
+        )
         if (
             queue_initial_sync
             and profile_id != "legacy"
@@ -2512,28 +2523,14 @@ def _finish_current_scores(scored: int, revision: int) -> str | None:
 
 
 def _queue_score_policy_upgrade() -> None:
-    if not active_job("score") and source_fetch_state.stored_scores_need_new_policy():
-        enqueue_job("score", dedupe=True)
+    queue_score_policy_upgrade()
 
 
 def _queue_post_upgrade_reconciliation() -> None:
-    _queue_score_policy_upgrade()
-    if not active_job("metadata") and candidate_metadata_refresh_remaining():
-        enqueue_job("metadata", dedupe=True)
-    if (
-        not active_job("candidate_quality")
-        and not active_job("candidate_quality_recovery")
-        and not _is_quality_recovery_deferred()
-        and _has_due_quality_recovery()
-    ):
-        enqueue_job("candidate_quality_recovery", dedupe=True)
-    if (
-        not active_job("read_work_identities")
-        and read_work_identities_refresh_remaining()
-    ):
-        enqueue_job("read_work_identities", dedupe=True)
-    if not active_job("read_metadata") and read_metadata_refresh_remaining():
-        enqueue_job("read_metadata", dedupe=True)
+    queue_post_upgrade_reconciliation(
+        is_quality_recovery_deferred_fn=_is_quality_recovery_deferred,
+        has_due_quality_recovery_fn=_has_due_quality_recovery,
+    )
 
 
 @fenced_async
@@ -3138,13 +3135,15 @@ async def _engine_lifespan(app):
         try:
             with profile_scope("legacy"):
                 recover_interrupted_restore()
-                initialize(seed_demo=True)
-                try:
-                    migrate_profile_secrets()
-                except Exception:
-                    LOGGER.warning(
-                        "Could not complete profile secret migration for legacy; compatibility fallback keys remain active"
-                    )
+                prepare_profile_ready(
+                    profile_id="legacy",
+                    seed_demo=True,
+                    reconcile=False,
+                    reconcile_fn=_queue_post_upgrade_reconciliation,
+                    initialize_fn=initialize,
+                    migrate_secrets_fn=migrate_profile_secrets,
+                    logger=LOGGER,
+                )
                 legacy_tokens = rows("SELECT id,name,token_prefix,token_hash,created_at,last_used_at,revoked_at FROM api_tokens")
             migrate_auth_registry_key()
             identity_store.migrate_legacy_api_tokens(legacy_tokens)
@@ -3159,7 +3158,11 @@ async def _engine_lifespan(app):
     for profile_id in identity_store.profile_ids():
         if profile_id != "legacy":
             try:
-                _ensure_profile_database(profile_id, queue_initial_sync=False)
+                _ensure_profile_database(
+                    profile_id,
+                    queue_initial_sync=False,
+                    reconcile=False,
+                )
                 ready_profiles.add(profile_id)
             except Exception:
                 # A broken profile must not prevent the rest of the installation
@@ -3206,15 +3209,15 @@ async def _engine_lifespan(app):
     loop_liveness: dict[str, str] = {name: "running" for name in _BACKGROUND_LOOP_NAMES}
     app.state.background_loop_liveness = loop_liveness
     worker_params = inspect.signature(worker_loop).parameters
-    worker_kwargs = (
-        {"max_concurrency": settings.worker_max_concurrency}
-        if "max_concurrency" in worker_params
-        or any(
-            param.kind is inspect.Parameter.VAR_KEYWORD
-            for param in worker_params.values()
-        )
-        else {}
+    has_var_keyword = any(
+        param.kind is inspect.Parameter.VAR_KEYWORD
+        for param in worker_params.values()
     )
+    worker_kwargs: dict[str, Any] = {}
+    if "max_concurrency" in worker_params or has_var_keyword:
+        worker_kwargs["max_concurrency"] = settings.worker_max_concurrency
+    if "on_profile_ready" in worker_params or has_var_keyword:
+        worker_kwargs["on_profile_ready"] = _queue_post_upgrade_reconciliation
     worker = asyncio.create_task(worker_loop(handle_job, stop, **worker_kwargs))
     worker.add_done_callback(
         partial(

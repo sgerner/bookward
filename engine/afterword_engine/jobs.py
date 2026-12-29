@@ -1,7 +1,7 @@
 import json
 import uuid
 import asyncio
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 import contextvars
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -677,9 +677,13 @@ def _claim_profile_job(
     profile_retry_after: dict[str, float],
     fenced_profiles: set[str],
     last_quality_recovery_at: Mapping[str, float] | float | None = None,
+    on_profile_ready: Callable[[], None] | None = None,
+    *,
+    reconcile_on_lazy_init: bool = True,
 ):
     from .backups import has_restore_journal, recover_interrupted_restore
-    from .database import initialize, row
+    from .database import row
+    from .profile_readiness import prepare_profile_ready
     from .tenancy import profile_scope
 
     with profile_scope(profile_id):
@@ -723,8 +727,13 @@ def _claim_profile_job(
                 ready_profile_epochs.pop(profile_id, None)
                 last_reaped_at.pop(profile_id, None)
             if recovered or profile_id not in ready_profiles:
-                initialize(seed_demo=False)
-                epoch = current_restore_epoch()
+                epoch = prepare_profile_ready(
+                    profile_id=profile_id,
+                    seed_demo=False,
+                    reconcile=recovered or reconcile_on_lazy_init,
+                    reconcile_fn=on_profile_ready,
+                    logger=LOGGER,
+                )
                 ready_profiles.add(profile_id)
                 ready_profile_epochs[profile_id] = epoch
                 seen_restore_generations[profile_id] = profile_restore_generation()
@@ -1338,8 +1347,15 @@ async def _run_claimed_profile_job(
         LOGGER.exception("Worker skipped unavailable profile %s", profile_id)
 
 
-async def worker_loop(handler, stop, *, max_concurrency: int | None = None):
+async def worker_loop(
+    handler,
+    stop,
+    *,
+    max_concurrency: int | None = None,
+    on_profile_ready: Callable[[], None] | None = None,
+):
     from .backups import has_restore_journal
+    from .config import settings
     from .profiles import profile_ids
     from .tenancy import profile_scope
 
@@ -1444,6 +1460,11 @@ async def worker_loop(handler, stop, *, max_concurrency: int | None = None):
                                 profile_retry_after,
                                 fenced_profiles,
                                 last_quality_recovery_at,
+                                on_profile_ready,
+                                reconcile_on_lazy_init=(
+                                    on_profile_ready is not None
+                                    or settings.enable_background_loops
+                                ),
                             )
                             if status != "claimed":
                                 continue

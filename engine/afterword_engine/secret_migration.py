@@ -421,7 +421,7 @@ def migrate_profile_secrets(db_path: Path | None = None) -> dict[str, int]:
     target_cipher = Fernet(installation_key())
     fallback_ciphers = [Fernet(key) for key in fallback_profile_keys()]
 
-    with database_lock(target_path):
+    with database_lock(target_path).shared():
         if not target_path.is_file() or has_restore_journal(target_path):
             return empty_summary
         con = _connect_migration_db(target_path)
