@@ -16444,6 +16444,7 @@
             <Search size={17} strokeWidth={1.9} aria-hidden="true" />
             <span class="hidden text-xs font-medium sm:inline">Search library</span>
             <kbd
+              aria-hidden="true"
               class="hidden rounded border border-surface-300-700/70 bg-surface-200-800/90 px-1.5 py-0.5 font-sans text-[11px] font-medium text-surface-600-400 sm:inline"
               >⌘K</kbd
             >
@@ -18696,7 +18697,6 @@
                             type="button"
                             data-similar-add-option={`${item.entityType}:${item.entityId}`}
                             class="focus-ring-inset flex min-h-9 w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs hover:bg-surface-200-800/70"
-                            aria-label={`Add ${item.title}${item.author ? ` by ${item.author}` : ""} as ${similarAddMode === "positive" ? "Like" : "Less like"} seed`}
                             onclick={() =>
                               addDiscoverSimilarSeed(similarAddMode, {
                                 entityType: item.entityType,
@@ -18708,11 +18708,18 @@
                             <span class="min-w-0 truncate">
                               <strong class="font-medium text-surface-950-50">{item.title}</strong>
                               {#if item.author}
-                                <span class="text-surface-600-400"> · {item.author}</span>
+                                <span class="text-surface-600-400">
+                                  <span aria-hidden="true"> · </span>{item.author}
+                                </span>
                               {/if}
                             </span>
                             <span class="shrink-0 rounded-full bg-surface-200-800 px-2 py-0.5 text-[11px] text-surface-700-300">
                               {item.sourceLabel}
+                            </span>
+                            <span class="sr-only">
+                              {similarAddMode === "positive"
+                                ? " (Add as Like seed)"
+                                : " (Add as Less like seed)"}
                             </span>
                           </button>
                         </li>

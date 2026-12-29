@@ -221,6 +221,7 @@ describe("shell navigation, reactive $app/state, root layout mounting, chunk ret
       @media (min-width: 40rem) {
         .sm\\:block { display: block; }
         .sm\\:flex { display: flex; }
+        .sm\\:inline { display: inline; }
         .sm\\:hidden { display: none; }
       }
     `;
@@ -260,6 +261,41 @@ describe("shell navigation, reactive $app/state, root layout mounting, chunk ret
       hasThemeStyle: true,
       injectedProfileId: "profile-shell-1",
     });
+
+    // 1b. Verify header library search trigger hides decorative kbd badge from AX name while keeping shortcut metadata
+    const searchTriggerSelector = "button[data-library-search-trigger]";
+    const searchTriggerAx = await session.getAxSummary(searchTriggerSelector);
+    const searchTriggerMeta = await session.evaluate<{
+      kbdAriaHidden: string | null;
+      keyshortcuts: string | null;
+      title: string | null;
+      visibleNonHiddenText: string;
+    }>(`(() => {
+      const btn = document.querySelector(${JSON.stringify(searchTriggerSelector)});
+      const kbd = btn?.querySelector("kbd");
+      const visibleParts = Array.from(btn?.children ?? [])
+        .filter((el) => {
+          if (el.getAttribute("aria-hidden") === "true") return false;
+          return getComputedStyle(el).display !== "none";
+        })
+        .map((el) => el.textContent?.trim() ?? "")
+        .filter(Boolean);
+      return {
+        kbdAriaHidden: kbd?.getAttribute("aria-hidden") ?? null,
+        keyshortcuts: btn?.getAttribute("aria-keyshortcuts") ?? null,
+        title: btn?.getAttribute("title") ?? null,
+        visibleNonHiddenText: visibleParts.join(" "),
+      };
+    })()`);
+    expect(searchTriggerAx.role).toBe("button");
+    expect(searchTriggerAx.name).toBe("Search library");
+    expect(searchTriggerMeta).toEqual({
+      kbdAriaHidden: "true",
+      keyshortcuts: "Meta+K Control+K",
+      title: "Search library (⌘K / Ctrl+K)",
+      visibleNonHiddenText: "Search library",
+    });
+    expect(searchTriggerAx.name).toContain(searchTriggerMeta.visibleNonHiddenText);
 
     // 2. Verify the cover opens the Details dialog with its rationale, and aria-expanded follows
     const coverSelector = 'article[data-book-card="101"] button[aria-labelledby][aria-expanded]';
