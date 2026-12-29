@@ -554,3 +554,84 @@ def test_recommendations_bulk_feedback_snooze_remove_and_undo(
             {"id": c3, "shortlist_position": 3},
         ]
 
+
+
+def test_bulk_shortlist_actions_handle_dnf_stopping_point_like_single_actions(
+    tmp_path: Path, monkeypatch
+):
+    """Bulk snooze/remove must treat the DNF note as the single actions do."""
+    monkeypatch.setattr(settings, "db", str(tmp_path / "bulk_dnf_note.db"))
+    monkeypatch.setattr(settings, "backup_dir", "")
+
+    with TestClient(app) as client:
+        headers = authenticated_headers()
+        with connect() as con:
+            book = _insert_candidate(con, title="Stopped", author="Writer", status="saved")
+            con.execute(
+                "UPDATE candidates SET dnf_stopped_at='page 90' WHERE id=?", (book,)
+            )
+            con.commit()
+
+        def stored() -> str | None:
+            with connect() as con:
+                return con.execute(
+                    "SELECT dnf_stopped_at FROM candidates WHERE id=?", (book,)
+                ).fetchone()[0]
+
+        for body, expected in (
+            ({"action": "maybe_later", "defer_until": "2099-01-01"}, "page 90"),
+            ({"action": "restore"}, None),
+        ):
+            acted = client.post(
+                "/api/recommendations/bulk-feedback",
+                json={"ids": [book], **body},
+                headers=headers,
+            )
+            assert acted.status_code == 200
+            assert stored() == expected
+            undone = client.post(
+                "/api/recommendations/bulk-undo",
+                json={"decisions": acted.json()["decisions"]},
+                headers=headers,
+            )
+            assert undone.status_code == 200
+            assert stored() == "page 90"
+
+
+def test_bulk_edit_book_format_keeps_primary_copy_in_step(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(settings, "db", str(tmp_path / "bulk_copy.db"))
+    monkeypatch.setattr(settings, "backup_dir", "")
+
+    with TestClient(app) as client:
+        headers = authenticated_headers()
+        with connect() as con:
+            book = _insert_candidate(con, title="Copied", author="Writer", status="saved")
+            con.execute("UPDATE candidates SET book_format='print' WHERE id=?", (book,))
+            con.execute(
+                "INSERT INTO book_copies(candidate_id, book_format, is_primary) "
+                "VALUES(?, 'print', 1)",
+                (book,),
+            )
+            con.commit()
+
+        def copy_format() -> str | None:
+            with connect() as con:
+                return con.execute(
+                    "SELECT book_format FROM book_copies WHERE candidate_id=?", (book,)
+                ).fetchone()[0]
+
+        edited = client.post(
+            "/api/recommendations/bulk-edit",
+            json={"ids": [book], "book_format": "ebook"},
+            headers=headers,
+        )
+        assert edited.status_code == 200
+        assert copy_format() == "ebook"
+
+        restored = client.post(
+            "/api/recommendations/bulk-edit",
+            json={"restore_items": [{"id": book, "book_format": "print"}]},
+            headers=headers,
+        )
+        assert restored.status_code == 200
+        assert copy_format() == "print"

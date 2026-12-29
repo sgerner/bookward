@@ -31,7 +31,6 @@ from .identity import (
 
 OPEN_LIBRARY_SEARCH_URL = "https://openlibrary.org/search.json"
 OPEN_LIBRARY_AUTHOR_SEARCH_URL = "https://openlibrary.org/search/authors.json"
-OPEN_LIBRARY_AUTHORS_BASE = "https://openlibrary.org/authors"
 OPEN_LIBRARY_WORKS_BASE = "https://openlibrary.org/works"
 
 AUTHOR_BACKLIST_SOURCE_NAME = "Open Library · Author backlist"
@@ -448,12 +447,12 @@ def _normalize_works_page(
     *,
     ol_author_name: str,
 ) -> tuple[int, list[dict[str, Any]]]:
-    raw_entries = payload.get("entries")
+    raw_entries = payload.get("docs")
     if not isinstance(raw_entries, list):
         raise OpenLibraryBacklistError(
-            "Open Library author works response did not contain entries."
+            "Open Library author works response did not contain results."
         )
-    raw_size = payload.get("size")
+    raw_size = payload.get("numFound")
     total_works = (
         int(raw_size)
         if isinstance(raw_size, int) and raw_size >= 0
@@ -623,10 +622,18 @@ async def lookup_author_backlist(
             raw_entry_count = int(cached_page["payload"].get("raw_count") or len(works))
             page_cached = True
         else:
-            params = urlencode({"limit": bounded_limit, "offset": bounded_offset})
-            works_url = f"{OPEN_LIBRARY_AUTHORS_BASE}/{ol_author_id}/works.json?{params}"
-            payload = await _ol_get_json(active_client, works_url)
-            raw_entries = payload.get("entries")
+            # Not /authors/{id}/works.json: that lists newest records first
+            # (mostly untitled-year translations), search ranks by readership.
+            params = urlencode(
+                {
+                    "author_key": ol_author_id,
+                    "fields": "key,title,first_publish_year",
+                    "limit": bounded_limit,
+                    "offset": bounded_offset,
+                }
+            )
+            payload = await _ol_get_json(active_client, f"{OPEN_LIBRARY_SEARCH_URL}?{params}")
+            raw_entries = payload.get("docs")
             raw_entry_count = len(raw_entries) if isinstance(raw_entries, list) else 0
             total_works, works = _normalize_works_page(
                 payload,
@@ -701,9 +708,10 @@ def shortlist_author_backlist_work(
     work_id: str | None = None,
     first_publication_year: int | None = None,
 ) -> tuple[int, bool]:
-    """Save an Open Library backlist work to Shortlist without creating duplicates.
+    """Find or create the candidate for a backlist work, without creating duplicates.
 
-    Returns ``(candidate_id, already_shortlisted)``.
+    Returns ``(candidate_id, already_shortlisted)``. When it is not already
+    shortlisted the caller applies the ordinary ``save`` decision.
     """
     cleaned_title = " ".join(str(title or "").split()).strip()[:500]
     cleaned_author = " ".join(str(author or "").split()).strip()[:300]
@@ -785,7 +793,7 @@ def shortlist_author_backlist_work(
             if current_status in ("saved", "imported"):
                 return (cand_id, True)
             con.execute(
-                "UPDATE candidates SET status='saved', "
+                "UPDATE candidates SET "
                 "release_date=CASE WHEN (release_date IS NULL OR trim(release_date)='') AND ? IS NOT NULL THEN ? ELSE release_date END, "
                 "date_kind=CASE WHEN (date_kind IS NULL OR date_kind='' OR date_kind='unknown') AND ?!='unknown' THEN ? ELSE date_kind END, "
                 "source_url=CASE WHEN trim(source_url)='' AND ?!='' THEN ? ELSE source_url END, "
@@ -800,10 +808,6 @@ def shortlist_author_backlist_work(
                     cand_id,
                 ),
             )
-            con.execute(
-                "INSERT INTO feedback(candidate_id, action, previous_status) VALUES(?, 'save', ?)",
-                (cand_id, current_status),
-            )
             return (cand_id, False)
 
         source_id = _ensure_author_backlist_source(con)
@@ -812,7 +816,7 @@ def shortlist_author_backlist_work(
             """INSERT INTO candidates(
                 title, author, description, cover_url, source_url, source_id,
                 release_date, date_kind, genres, score, explanation, status, normalized_key
-            ) VALUES(?, ?, '', '', ?, ?, ?, ?, '[]', 0, '[]', 'saved', ?)""",
+            ) VALUES(?, ?, '', '', ?, ?, ?, ?, '[]', 0, '[]', 'new', ?)""",
             (
                 cleaned_title,
                 cleaned_author,
@@ -836,9 +840,5 @@ def shortlist_author_backlist_work(
                 "openlibrary" if cleaned_work_id else "",
                 cleaned_work_id,
             ),
-        )
-        con.execute(
-            "INSERT INTO feedback(candidate_id, action, previous_status) VALUES(?, 'save', 'new')",
-            (cand_id,),
         )
         return (cand_id, False)

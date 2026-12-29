@@ -13000,6 +13000,9 @@ def shortlist_author_backlist(payload: AuthorBacklistShortlistIn):
         raise HTTPException(400, str(exc)) from exc
     except OpenLibraryBacklistConflictError as exc:
         raise HTTPException(409, str(exc)) from exc
+    if not already_shortlisted:
+        # The same save as everywhere else: clears snooze/DNF state and teaches ranking.
+        _apply_feedback(candidate_id, FeedbackIn(action="save"), source="ui")
 
     with connect() as connection:
         matched_rows = _recommendation_rows(
@@ -24620,6 +24623,8 @@ def bulk_edit_recommendations(payload: BulkCandidateEditIn):
                             candidate_id,
                         ),
                     )
+                if book_format_changed:
+                    sync_primary_copy_from_parent(con, candidate_id=candidate_id)
                 if any_changed:
                     updated_count += 1
                 if capped_tags:
