@@ -346,6 +346,7 @@
   } from "#lib/mood-pace.js";
   import {
     REVIEW_DIMENSION_OPTIONS,
+    areReviewDimensionsEqual,
     hasReviewDimensions,
     normalizeReviewDimensions,
     type ReviewDimensionKey,
@@ -2866,6 +2867,23 @@
 
     const existingCompletions = getItemCompletions(item);
     const originalCompletion = existingCompletions.find((c) => c.id === draft.id);
+    const originalFormat = normalizeBookFormat(originalCompletion?.book_format);
+    const originalNarrator = normalizeContributorCredit(
+      originalCompletion?.narrator,
+    );
+    const originalAudioMinutes = normalizeAudioMinutes(
+      originalCompletion?.audio_minutes,
+    );
+    const originalDimensions = normalizeReviewDimensions(
+      originalCompletion?.review_dimensions,
+    );
+    const bookFormatChanged = normalizedFormat !== originalFormat;
+    const narratorChanged = normalizedNarrator !== originalNarrator;
+    const audioMinutesChanged = parsedAudio.value !== originalAudioMinutes;
+    const reviewDimensionsChanged = !areReviewDimensionsEqual(
+      normalizedDimensions,
+      originalDimensions,
+    );
     const ratingEdited =
       draft.rating !== (originalCompletion?.rating ?? item.rating);
     const previousReadAt = item.read_at;
@@ -2904,12 +2922,16 @@
             read_at: nextReadAtValue,
             rating: draft.rating,
             review: normalizedNote,
-            book_format: normalizedFormat,
-            narrator: normalizedNarrator,
-            audio_minutes: parsedAudio.value,
-            review_dimensions: hasReviewDimensions(normalizedDimensions)
-              ? normalizedDimensions
-              : null,
+            ...(bookFormatChanged ? { book_format: normalizedFormat } : {}),
+            ...(narratorChanged ? { narrator: normalizedNarrator } : {}),
+            ...(audioMinutesChanged ? { audio_minutes: parsedAudio.value } : {}),
+            ...(reviewDimensionsChanged
+              ? {
+                  review_dimensions: hasReviewDimensions(normalizedDimensions)
+                    ? normalizedDimensions
+                    : null,
+                }
+              : {}),
             ...(timeZone ? { timezone: timeZone } : {}),
           }),
         },
