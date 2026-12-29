@@ -1223,6 +1223,9 @@ def _upcoming_deadlines(
     return deadlines
 
 
+MAX_DIGEST_ANNIVERSARIES = 10
+
+
 def _reading_anniversaries(
     config: dict,
     *,
@@ -1236,7 +1239,7 @@ def _reading_anniversaries(
             con,
             reference_date=reference_day,
             window="week",
-        )
+        )[:MAX_DIGEST_ANNIVERSARIES]
 
 
 def digest_preview(values: dict | None = None) -> dict:
@@ -2268,6 +2271,11 @@ def _prepare_send_digest_state(
         "channels": channels,
         "upcoming_deadlines": upcoming_deadlines,
         "resurfaced_quote": resurfaced_quote,
+        "reading_anniversaries": (
+            _reading_anniversaries(config)
+            if (items or upcoming_deadlines) and channels
+            else []
+        ),
     }
 
 
@@ -2433,7 +2441,7 @@ async def send_digest(
     resurfaced_quote_id = (
         int(resurfaced_quote["id"]) if resurfaced_quote is not None else None
     )
-    reading_anniversaries = _reading_anniversaries(config) if not test else []
+    reading_anniversaries = prepared["reading_anniversaries"]
     body = _lines(
         items,
         config,

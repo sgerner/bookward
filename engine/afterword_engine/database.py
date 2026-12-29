@@ -11447,8 +11447,8 @@ def fetch_reading_anniversaries(
     - ``window="day"`` matches only ``reference_date``.
     - ``window="week"`` matches the 7-day rolling window centered on ``reference_date``
       (``reference_date - 3 days`` through ``reference_date + 3 days``).
-    - Completions from ``reference_date.year`` (or later) and undated / partial dates
-      (year-only or year-month) are excluded.
+    - Completions whose matching anniversary is not at least one year later, and
+      undated / partial dates (year-only or year-month), are excluded.
     - February 29 completions match on February 28 in non-leap years and February 29
       in leap years.
     """
@@ -11515,8 +11515,6 @@ def fetch_reading_anniversaries(
     for entry in rows:
         completed_on = exact_read_day(entry["read_at"])
         if completed_on is None:
-            continue
-        if completed_on.year >= reference_date.year:
             continue
 
         matched_anniversary: date | None = None
@@ -12013,6 +12011,40 @@ def resolve_earliest_read_at(
         if read_id > 0 and read_id in earliest_by_read_id:
             return earliest_by_read_id[read_id]
     return read_row.get("read_at")
+
+
+def stamp_completion_metadata_from_parent(con: sqlite3.Connection, read_id: int) -> None:
+    """Freeze parent fallbacks onto completions before the parent values change.
+
+    A completion with no format of its own is shown and counted with the
+    parent's, so copy it down first or a later reread would rewrite history.
+    Rubric scores have no fallback and describe only the newest completion.
+    """
+    rows = [
+        dict(row)
+        for row in con.execute(
+            "SELECT id, read_at, created_at FROM read_completions WHERE read_id=?",
+            (read_id,),
+        ).fetchall()
+    ]
+    if not rows:
+        return
+    con.execute(
+        "UPDATE read_completions SET "
+        "book_format=COALESCE(read_completions.book_format, r.book_format), "
+        "narrator=CASE WHEN COALESCE(read_completions.book_format, r.book_format, 'audiobook')='audiobook' "
+        "THEN COALESCE(read_completions.narrator, r.narrator) ELSE read_completions.narrator END, "
+        "audio_minutes=CASE WHEN COALESCE(read_completions.book_format, r.book_format, 'audiobook')='audiobook' "
+        "THEN COALESCE(read_completions.audio_minutes, r.audio_minutes) ELSE read_completions.audio_minutes END "
+        "FROM reads r WHERE r.id=read_completions.read_id AND read_completions.read_id=?",
+        (read_id,),
+    )
+    con.execute(
+        "UPDATE read_completions SET review_dimensions=COALESCE(review_dimensions, "
+        "(SELECT NULLIF(NULLIF(TRIM(review_dimensions), ''), '{}') FROM reads WHERE id=?)) "
+        "WHERE id=?",
+        (read_id, int(max(rows, key=completion_recency_key)["id"])),
+    )
 
 
 def sync_read_from_completions(

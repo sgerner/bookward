@@ -413,3 +413,29 @@ def test_digest_preview_and_formatters_include_and_omit_reading_anniversaries(
     )
     assert len(discord_payload["content"]) <= 1990
     assert "more reading anniversar" in discord_payload["content"]
+
+
+def test_anniversary_in_early_january_shows_at_the_end_of_december() -> None:
+    initialize(seed_demo=False)
+    _seed_read_with_completion("New Year Book", "A", read_at="2025-01-02")
+    _seed_read_with_completion("This Week Book", "A", read_at="2025-12-30")
+    with connect() as con:
+        items = fetch_reading_anniversaries(con, reference_date=date(2025, 12, 31))
+    assert [(item["title"], item["years_ago"]) for item in items] == [("New Year Book", 1)]
+
+
+def test_send_preparation_gathers_capped_anniversaries_off_the_event_loop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    initialize(seed_demo=False)
+    monkeypatch.setattr(digest, "_digest_today", lambda _cfg: date(2026, 4, 10))
+    for index in range(digest.MAX_DIGEST_ANNIVERSARIES + 3):
+        _seed_read_with_completion(f"Book {index}", "A", read_at="2023-04-10")
+    monkeypatch.setattr(digest, "_upcoming_deadlines", lambda _cfg: [{"title": "Due"}])
+    monkeypatch.setattr(digest, "_preview_resurfaced_quote", lambda _cfg: None)
+    config = digest.digest_config({"digest_include_reading_anniversaries": "1"})
+    # send_digest runs this helper through asyncio.to_thread.
+    prepared = digest._prepare_send_digest_state(
+        config, {}, "2026-W15", ["webhook"], automatic=False
+    )
+    assert len(prepared["reading_anniversaries"]) == digest.MAX_DIGEST_ANNIVERSARIES

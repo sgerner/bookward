@@ -3610,7 +3610,7 @@
       </div>
     </div>
     <p class="mt-1 text-sm leading-6 text-surface-700-300">
-      Import completed books, ratings, and read dates from 9 built-in trackers, a Libby Timeline CSV or JSON export, a Calibre <code>metadata.db</code> catalog, local <code>.epub</code> or <code>.opf</code> files, or any custom CSV/TSV with <code>Title</code> and <code>Author</code> columns. Bookward detects built-in formats automatically (including plain-text <code>.txt</code> TSV exports and Libby <code>.json</code> timeline exports), syncs <code>to-read</code> and <code>currently-reading</code> shelf priors, imports active Libby loans and holds, and extracts <code>.epub</code>/<code>.opf</code> metadata locally in your browser without uploading full ebook binaries.
+      Import completed books, ratings, and read dates from 9 built-in trackers, a Calibre <code>metadata.db</code> catalog, local <code>.epub</code> or <code>.opf</code> files, or any custom CSV/TSV with <code>Title</code> and <code>Author</code> columns. Bookward detects built-in formats automatically (including plain-text <code>.txt</code> TSV exports and Libby <code>.json</code> timeline exports), syncs <code>to-read</code> and <code>currently-reading</code> shelf priors, and extracts <code>.epub</code>/<code>.opf</code> metadata locally in your browser without uploading full ebook binaries. A Libby Timeline CSV or JSON export syncs active loans and holds and closes returned loans; it does not add finished reads.
     </p>
     <div
       class="mt-3.5 flex flex-wrap items-center gap-1.5 rounded-container bg-surface-500/10 px-3 py-2"

@@ -10695,7 +10695,8 @@ def _persist_imported_history(
             batch[0] == "shelf" and bool(batch[1] if len(batch) == 2 else batch[2])
             for batch in batch_items
         )
-        if read_count > 0 or has_shelf_rows or bool(loan_operations):
+        adds_loans = any(op.get("action") == "upsert" for op in loan_operations)
+        if read_count > 0 or has_shelf_rows or adds_loans:
             purge_demo_reads(con)
         scoped_source: str | None = None
         scoped_clear_sources: tuple[str, ...] = ()

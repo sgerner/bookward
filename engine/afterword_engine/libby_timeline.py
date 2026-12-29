@@ -6,7 +6,7 @@ import json
 import re
 import sqlite3
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 from .book_format import normalize_book_format
@@ -18,11 +18,15 @@ from .book_loans import (
 from .database import GOODREADS_SHELF_NAMES
 from .identity import book_identity, normalize_key
 from .isbn import isbn_parts, normalize_isbn_identifier
-from .shelf_acquisition import normalize_acquired_at, normalize_acquisition_source
+from .shelf_acquisition import normalize_acquisition_source
 
 LIBBY_TIMELINE_SOURCE = "libby_timeline"
 MAX_LIBBY_EVENTS = 20_000
 MAX_LIBBY_DIAGNOSTICS = 50
+# Used when a borrow does not state its period ("21 days") in the details column.
+DEFAULT_LIBBY_LOAN_DAYS = 21
+LIBBY_RETURNED_SKIP_REASON = "Returned loan: Libby doesn't record whether it was finished"
+_LOAN_DAYS_RE = re.compile(r"\b(\d{1,3})\s*days?\b", re.IGNORECASE)
 
 LIBBY_ACTIVITY_HEADERS = frozenset({"activity", "activity type", "activity_type"})
 LIBBY_LIBRARY_HEADERS = frozenset({"library", "library name", "library_name"})
@@ -88,6 +92,9 @@ _HUMAN_DATETIME_FORMATS: tuple[str, ...] = (
     "%m/%d/%Y %I:%M:%S %p",
     "%m/%d/%Y %I:%M %p",
     "%m/%d/%Y",
+    # A raw export re-saved by a spreadsheet.
+    "%m/%d/%y %H:%M",
+    "%m/%d/%y",
 )
 
 _AUDIOBOOK_HINT_RE = re.compile(r"\b(audiobook|audio\s*book|overdrive\s+mp3)\b", re.IGNORECASE)
@@ -95,12 +102,23 @@ _EBOOK_HINT_RE = re.compile(r"\b(e-?book|epub|kindle|overdrive\s+read)\b", re.IG
 _WS_RE = re.compile(r"\s+")
 
 
+def _today() -> date:
+    return datetime.now(UTC).date()
+
+
+def _libby_loan_due(event: Mapping[str, Any]) -> date:
+    stated = _LOAN_DAYS_RE.search(event["details"])
+    days = int(stated.group(1)) if stated else DEFAULT_LIBBY_LOAN_DAYS
+    return date.fromisoformat(event["iso_date"]) + timedelta(days=days)
+
+
 def is_libby_timeline_csv_headers(headers: set[str]) -> bool:
     """Return True when normalized CSV headers match a Libby Timeline export."""
     return (
         "title" in headers
         and bool(headers & LIBBY_ACTIVITY_HEADERS)
-        and bool(headers & (LIBBY_LIBRARY_HEADERS | LIBBY_TIMESTAMP_HEADERS))
+        and bool(headers & LIBBY_LIBRARY_HEADERS)
+        and bool(headers & LIBBY_TIMESTAMP_HEADERS)
     )
 
 
@@ -181,7 +199,7 @@ def _parse_libby_timestamp(value: object) -> tuple[datetime, str] | None:
         pass
 
     # Strip trailing timezone abbreviations like "UTC", "EST", "PDT"
-    cleaned = re.sub(r"\s+[A-Z]{2,4}$", "", raw)
+    cleaned = re.sub(r"\s+(?![AP]M$)[A-Z]{2,4}$", "", raw)
     for fmt in _HUMAN_DATETIME_FORMATS:
         try:
             parsed = datetime.strptime(cleaned, fmt).replace(tzinfo=UTC)
@@ -294,7 +312,7 @@ def try_parse_libby_timeline_json(
         raise ValueError("Libby JSON must be valid UTF-8") from exc
     try:
         payload = json.loads(text)
-    except json.JSONDecodeError as exc:
+    except (json.JSONDecodeError, RecursionError) as exc:
         raise ValueError("Libby JSON is malformed") from exc
 
     events_raw: list[Any] | None = None
@@ -401,6 +419,17 @@ def _fold_libby_events(
         raw_format = _lookup_event_field(event, "format", "media type", "media_type", "type")
         raw_cover = _lookup_event_field(event, "cover")
 
+        cover_format = raw_cover.get("format") if isinstance(raw_cover, Mapping) else None
+        if "magazine" in f"{raw_format} {cover_format}".casefold():
+            skipped += 1
+            _append_diagnostic(
+                skip_reasons,
+                row_number=row_number,
+                title=title,
+                reason="Magazines are not imported",
+            )
+            continue
+
         if not title:
             skipped += 1
             _append_diagnostic(
@@ -461,12 +490,11 @@ def _fold_libby_events(
                 "dt_utc": dt_utc,
                 "iso_date": iso_date,
                 "library": library,
+                "details": details,
                 "book_format": book_format,
             }
         )
 
-    parsed_reads: dict[tuple[str, ...], dict[str, Any]] = {}
-    raw_read_keys: list[tuple[str, str]] = []
     shelf_rows: list[tuple[Any, ...]] = []
     shelf_counts: dict[str, int] = {name: 0 for name in GOODREADS_SHELF_NAMES}
     loan_operations: list[dict[str, Any]] = []
@@ -497,78 +525,9 @@ def _fold_libby_events(
         book_format = next((ev["book_format"] for ev in reversed(events) if ev["book_format"]), None)
         latest_library = next((ev["library"] for ev in reversed(events) if ev["library"]), "")
 
-        # Fold per-library chronological streams to detect completed borrows and latest state.
-        completed_dates: list[str] = []
-        last_completed_borrow_date: str | None = None
-        last_completed_library = latest_library
-
         by_library: dict[str, list[dict[str, Any]]] = {}
         for ev in events:
-            lib_key = ev["library"].casefold()
-            by_library.setdefault(lib_key, []).append(ev)
-
-        for lib_events in by_library.values():
-            current_borrow_date: str | None = None
-            for ev in lib_events:
-                act = ev["activity"]
-                if act in {"borrowed", "renewed"}:
-                    if current_borrow_date is None or act == "borrowed":
-                        current_borrow_date = ev["iso_date"]
-                elif act == "returned":
-                    completed_dates.append(ev["iso_date"])
-                    last_completed_borrow_date = current_borrow_date or ev["iso_date"]
-                    if ev["library"]:
-                        last_completed_library = ev["library"]
-                    current_borrow_date = None
-
-        if completed_dates:
-            completed_dates.sort()
-            latest_return_date = completed_dates[-1]
-            acquisition_source = format_libby_acquisition_source(last_completed_library)
-            acquired_at = normalize_acquired_at(last_completed_borrow_date or latest_return_date)
-            completions = [
-                {
-                    "read_at": comp_date,
-                    "rating": None,
-                    "review": "",
-                    "source": LIBBY_TIMELINE_SOURCE,
-                }
-                for comp_date in dict.fromkeys(completed_dates)
-            ]
-            parsed_reads[work_key] = {
-                "title": title,
-                "author": author,
-                "additional_authors": "",
-                "rating": None,
-                "read_at": latest_return_date,
-                "isbn": isbn,
-                "source": LIBBY_TIMELINE_SOURCE,
-                "allow_isbn_update": bool(isbn),
-                "openlibrary_work_id": "",
-                "review": "",
-                "page_count": None,
-                "tags": [],
-                "owned": False,
-                "book_format": book_format,
-                "moods": [],
-                "pace": None,
-                "narrator": None,
-                "translator": None,
-                "original_language": None,
-                "country": None,
-                "shelf_location": None,
-                "acquisition_source": acquisition_source,
-                "acquired_at": acquired_at,
-                "purchase_price": None,
-                "recommended_by": None,
-                "copy_condition": None,
-                "inventory_status": None,
-                "last_verified_at": None,
-                "awards": [],
-                "copies": [],
-                "completions": completions,
-            }
-            raw_read_keys.append((title, author))
+            by_library.setdefault(ev["library"].casefold(), []).append(ev)
 
         # Determine active loan / hold status from the latest chronological event for this book.
         latest_event = events[-1]
@@ -577,7 +536,34 @@ def _fold_libby_events(
         counterparty = _format_libby_counterparty(latest_lib)
         acq_source = format_libby_acquisition_source(latest_lib)
 
-        if latest_act in {"borrowed", "renewed"}:
+        returned_on = None
+        if latest_act in {"returned", "canceled_hold"}:
+            returned_on = latest_event["iso_date"]
+        elif latest_act in {"borrowed", "renewed"} and _libby_loan_due(latest_event) < _today():
+            # Libby need not log a return when a loan simply lapses.
+            returned_on = _libby_loan_due(latest_event).isoformat()
+
+        if returned_on is not None:
+            # A return says nothing about reading, so it only closes the loan:
+            # no read, read date, completion or shelf entry.
+            loan_operations.append(
+                {
+                    "action": "return",
+                    "returned_at": returned_on,
+                    "title": title,
+                    "author": author,
+                    "isbn": isbn,
+                }
+            )
+            if latest_act != "canceled_hold":
+                skipped += 1
+                _append_diagnostic(
+                    skip_reasons,
+                    row_number=latest_event["row_number"],
+                    title=title,
+                    reason=LIBBY_RETURNED_SKIP_REASON,
+                )
+        elif latest_act in {"borrowed", "renewed"}:
             # Find the start of the active borrow cycle at this library.
             active_borrow_date = latest_event["iso_date"]
             for ev in reversed(by_library.get(latest_event["library"].casefold(), events)):
@@ -646,29 +632,20 @@ def _fold_libby_events(
                 }
             )
             active_holds += 1
-        elif latest_act in {"returned", "canceled_hold"}:
-            loan_operations.append(
-                {
-                    "action": "return",
-                    "returned_at": latest_event["iso_date"],
-                    "title": title,
-                    "author": author,
-                    "isbn": isbn,
-                }
-            )
 
     return {
         "source": LIBBY_TIMELINE_SOURCE,
         "has_shelf_column": True,
         "shelf_rows": shelf_rows,
         "shelf_counts": shelf_counts,
-        "parsed_reads": parsed_reads,
-        "raw_read_keys": raw_read_keys,
+        # Borrowing is not reading: a Libby timeline never adds to reading history.
+        "parsed_reads": {},
+        "raw_read_keys": [],
         "loan_operations": loan_operations,
         "active_loans": active_loans,
         "active_holds": active_holds,
         "total_rows": total_rows,
-        "ready_to_import": len(parsed_reads),
+        "ready_to_import": 0,
         "duplicates_merged": duplicates_merged,
         "skipped": skipped,
         "invalid_ratings": 0,
@@ -839,9 +816,30 @@ def persist_imported_book_loans(
         isbn = str(op.get("isbn") or "").strip()
         if not title:
             continue
+        # Nothing to close, so skip the whole-library match below.
+        if action == "return" and not con.execute(
+            "SELECT 1 FROM book_loans WHERE returned_at IS NULL "
+            "AND counterparty LIKE '%libby%' LIMIT 1"
+        ).fetchone():
+            continue
 
         read_id = _find_matching_read_id(con, title=title, author=author, isbn=isbn)
         candidate_id = _find_matching_candidate_id(con, title=title, author=author, isbn=isbn)
+
+        # Never overwrite or close a loan the user recorded themselves, or one
+        # newer than this (possibly stale) export.
+        active = con.execute(
+            "SELECT counterparty, loaned_at FROM book_loans "
+            "WHERE returned_at IS NULL AND (read_id=? OR candidate_id=?)",
+            (read_id, candidate_id),
+        ).fetchall()
+        event_date = str(op.get("returned_at") or op.get("loaned_at") or "")
+        if any(
+            "libby" not in str(loan["counterparty"]).casefold()
+            or str(loan["loaned_at"] or "") > event_date
+            for loan in active
+        ):
+            continue
 
         if action == "return":
             returned_at = str(op.get("returned_at") or "").strip() or None

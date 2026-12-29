@@ -1,13 +1,21 @@
 from __future__ import annotations
 
 import sqlite3
+from datetime import date
 from pathlib import Path
 
 import pytest
 from auth_helpers import authenticated_headers
 from fastapi.testclient import TestClient
 
-from afterword_engine import evaluation, learning, profiles, scoring, shelf_evidence_index
+from afterword_engine import (
+    evaluation,
+    learning,
+    libby_timeline,
+    profiles,
+    scoring,
+    shelf_evidence_index,
+)
 from afterword_engine.config import settings
 from afterword_engine.database import (
     CUSTOM_CSV_SHELF_SOURCE_MIGRATION_VERSION,
@@ -71,7 +79,9 @@ def test_minimal_title_author_rating_csv_imports_as_custom_csv(database):
     ]
 
 
-def test_libby_export_imports_as_custom_csv(database):
+def test_libby_export_imports_as_custom_csv(database, monkeypatch):
+    # Loans lapse after their period, so pin "today" inside both of them.
+    monkeypatch.setattr(libby_timeline, "_today", lambda: date(2025, 2, 28))
     libby_csv = (
         "cover,title,author,publisher,isbn,timestamp,activity,details,library\n"
         'https://example.test/cover.jpg,Sea of Tranquility,Emily St. John Mandel,Knopf,9780593321447,"Feb 14, 2025 15:30",Borrowed,14 days,City Library\n'
@@ -360,7 +370,7 @@ def test_detect_csv_source_preserves_all_9_trackers_and_falls_back_to_custom_csv
     assert _detect_csv_source(["Title", "Authors", "Read Status", "Date Read", "ISBN13", "Rating"]) == "custom_csv"
     assert _detect_csv_source(["Book", "Creator", "Stars"]) == "custom_csv"
     assert _detect_csv_source(["Book Title", "Writer", "Score", "State"]) == "custom_csv"
-    assert _detect_csv_source(["cover", "title", "author", "publisher", "isbn", "timestamp", "activity"]) == "libby_timeline"
+    assert _detect_csv_source(["cover", "title", "author", "publisher", "isbn", "timestamp", "activity"]) == "custom_csv"
 
     # Rejects missing title or missing author
     with pytest.raises(ValueError, match="Title and Author"):

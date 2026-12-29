@@ -6690,8 +6690,8 @@ def test_zero_shelf_reimport_with_completed_reads_clears_stale_shelves_across_al
             ).encode("utf-8"),
             (
                 "cover,title,author,publisher,isbn,timestamp,activity,details,library\n"
-                ",Libby Finished Book,Libby Finisher,Pub,9780143127741,2026-02-10 10:00:00,Borrowed,ebook,Seattle Public Library\n"
-                ",Libby Finished Book,Libby Finisher,Pub,9780143127741,2026-02-14 10:00:00,Returned,ebook,Seattle Public Library\n"
+                ",Libby Returned Book,Libby Returner,Pub,9780143127741,2026-02-10 10:00:00,Borrowed,ebook,Seattle Public Library\n"
+                ",Libby Returned Book,Libby Returner,Pub,9780143127741,2026-02-14 10:00:00,Returned,ebook,Seattle Public Library\n"
             ).encode("utf-8"),
         ),
     ]
@@ -6709,7 +6709,8 @@ def test_zero_shelf_reimport_with_completed_reads_clears_stale_shelves_across_al
     for expected_source, _, reimport_payload in tracker_cases:
         reimport_result = import_csv(reimport_payload, include_shelves=True)
         assert reimport_result == {
-            "imported": 1,
+            # A Libby return closes a loan but is not a finished read.
+            "imported": 0 if expected_source == "libby_timeline" else 1,
             "source": expected_source,
             "shelves": {"to-read": 0, "currently-reading": 0, "did-not-finish": 0},
         }

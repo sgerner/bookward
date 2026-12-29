@@ -3,17 +3,32 @@
 from __future__ import annotations
 
 import json
+from datetime import date
 from pathlib import Path
 
 import pytest
 from auth_helpers import authenticated_headers
 from fastapi.testclient import TestClient
 
-from afterword_engine import evaluation, learning, profiles, scoring, shelf_evidence_index
+from afterword_engine import (
+    evaluation,
+    learning,
+    libby_timeline,
+    profiles,
+    scoring,
+    shelf_evidence_index,
+)
+from afterword_engine.book_loans import upsert_active_loan
 from afterword_engine.config import settings
 from afterword_engine.database import GOODREADS_SHELF_SOURCES, initialize, row, rows, transaction
 from afterword_engine.ingestion import _detect_csv_source, import_csv, preview_csv
 from afterword_engine.main import _SHELF_SOURCE_LABELS, app
+
+
+@pytest.fixture(autouse=True)
+def pinned_today(monkeypatch):
+    # Loans lapse after their period, so the fixtures need a fixed "today".
+    monkeypatch.setattr(libby_timeline, "_today", lambda: date(2026, 2, 20))
 
 
 @pytest.fixture()
@@ -45,7 +60,7 @@ def test_libby_csv_detection_and_preview_counts(database):
     preview = preview_csv(csv_payload)
     assert preview["source"] == "libby_timeline"
     assert preview["total_rows"] == 8
-    assert preview["ready_to_import"] == 1
+    assert preview["ready_to_import"] == 0
     assert preview["shelves"] == {
         "to-read": 1,
         "currently-reading": 1,
@@ -55,14 +70,13 @@ def test_libby_csv_detection_and_preview_counts(database):
     assert preview["active_loans"] == 1
     assert preview["active_holds"] == 1
     assert preview["duplicates_merged"] == 2
-    assert preview["skipped"] == 3
+    assert preview["skipped"] == 4
     reasons = [entry["reason"] for entry in preview["skip_reasons"]]
     assert "Missing title" in reasons
     assert any("Unsupported activity type" in reason for reason in reasons)
     assert "Malformed timestamp" in reasons
-    assert preview["items"][0]["title"] == "The Left Hand of Darkness"
-    assert preview["items"][0]["acquisition_source"] == "Libby (Seattle Public Library)"
-    assert preview["items"][0]["book_format"] == "ebook"
+    assert libby_timeline.LIBBY_RETURNED_SKIP_REASON in reasons
+    assert preview["items"] == []
 
 
 def test_libby_json_detection_and_preview_endpoint(database):
@@ -110,14 +124,14 @@ def test_libby_json_detection_and_preview_endpoint(database):
         assert res.status_code == 200
         body = res.json()
         assert body["source"] == "libby_timeline"
-        assert body["ready_to_import"] == 1
+        assert body["ready_to_import"] == 0
         assert body["shelf_items"] == 1
         assert body["active_loans"] == 0
         assert body["active_holds"] == 1
         assert body["duplicates_merged"] == 1
-        assert body["skipped"] == 0
-        assert body["items"][0]["acquisition_source"] == "Libby (King County Library System)"
-        assert body["items"][0]["book_format"] == "audiobook"
+        assert body["skipped"] == 1
+        assert body["skip_reasons"][0]["title"] == "Station Eleven"
+        assert body["skip_reasons"][0]["reason"] == libby_timeline.LIBBY_RETURNED_SKIP_REASON
 
 
 def test_libby_commit_persists_reads_shelves_loans_and_holds_atomically(database):
@@ -133,7 +147,7 @@ def test_libby_commit_persists_reads_shelves_loans_and_holds_atomically(database
 
     result = import_csv(csv_payload, include_shelves=True, include_diagnostics=True)
     assert result["source"] == "libby_timeline"
-    assert result["imported"] == 1
+    assert result["imported"] == 0
     assert result["shelves"] == {
         "to-read": 1,
         "currently-reading": 1,
@@ -143,19 +157,8 @@ def test_libby_commit_persists_reads_shelves_loans_and_holds_atomically(database
     assert result["active_holds"] == 1
     assert result["duplicates_merged"] == 2
 
-    read_row = row(
-        "SELECT title, author, read_at, source, acquisition_source, acquired_at, book_format "
-        "FROM reads WHERE title='The Left Hand of Darkness'"
-    )
-    assert read_row == {
-        "title": "The Left Hand of Darkness",
-        "author": "Ursula K. Le Guin",
-        "read_at": "2026-01-28",
-        "source": "libby_timeline",
-        "acquisition_source": "Libby (Seattle Public Library)",
-        "acquired_at": "2026-01-10",
-        "book_format": "ebook",
-    }
+    assert rows("SELECT * FROM reads") == []
+    assert rows("SELECT * FROM read_completions") == []
 
     shelf_items = rows(
         "SELECT shelf, source, title FROM goodreads_shelf_items ORDER BY shelf, title"
@@ -200,16 +203,24 @@ def test_libby_reimport_returns_prior_loan_and_preserves_user_ratings_reviews_an
     ).encode("utf-8")
     import_csv(initial_csv, include_shelves=True)
 
-    # Simulate user adding a rating & review to the read book and a manual note to the active hold.
+    # The user already has this book, and adds a note to the hold.
     with transaction() as con:
+        read_id = con.execute(
+            "INSERT INTO reads(title,author,isbn,rating,review,read_at,source) VALUES("
+            "'The Left Hand of Darkness','Ursula K. Le Guin','9780441478125',5.0,"
+            "'Unforgettable winter world','2020-03-01','manual')"
+        ).lastrowid
         con.execute(
-            "UPDATE reads SET rating=5.0, review='Unforgettable winter world' "
-            "WHERE title='The Left Hand of Darkness'"
+            "INSERT INTO read_completions(read_id,read_at,rating,source) "
+            "VALUES(?,'2020-03-01',5.0,'manual')",
+            (read_id,),
         )
         con.execute(
             "UPDATE book_loans SET note='Deliver after vacation' "
             "WHERE direction='hold' AND returned_at IS NULL"
         )
+    reads_before = rows("SELECT * FROM reads")
+    completions_before = rows("SELECT * FROM read_completions")
 
     # Updated export: Piranesi is now returned; The Dispossessed is still on hold.
     updated_csv = (
@@ -222,28 +233,14 @@ def test_libby_reimport_returns_prior_loan_and_preserves_user_ratings_reviews_an
     ).encode("utf-8")
 
     reimport = import_csv(updated_csv, include_shelves=True, include_diagnostics=True)
-    assert reimport["imported"] == 2
+    assert reimport["imported"] == 0
     assert reimport["active_loans"] == 0
     assert reimport["active_holds"] == 1
 
-    # User rating & review on The Left Hand of Darkness must be preserved.
-    preserved_read = row(
-        "SELECT rating, review FROM reads WHERE title='The Left Hand of Darkness'"
-    )
-    assert preserved_read == {
-        "rating": 5.0,
-        "review": "Unforgettable winter world",
-    }
+    # Returns change nothing in reading history, and Piranesi's loan is closed.
+    assert rows("SELECT * FROM reads") == reads_before
+    assert rows("SELECT * FROM read_completions") == completions_before
 
-    # Piranesi is now in reads and its previous active loan is marked returned (no duplicate active loan).
-    piranesi_read = row(
-        "SELECT read_at, acquisition_source, book_format FROM reads WHERE title='Piranesi'"
-    )
-    assert piranesi_read == {
-        "read_at": "2026-02-19",
-        "acquisition_source": "Libby (Brooklyn Public Library)",
-        "book_format": "audiobook",
-    }
     piranesi_loans = rows(
         "SELECT bl.direction, bl.returned_at "
         "FROM book_loans bl JOIN candidates c ON c.id = bl.candidate_id "
@@ -292,3 +289,79 @@ def test_libby_source_registered_across_engine_registries():
     assert "libby_timeline" in evaluation.HISTORICAL_READ_SOURCES
     assert scoring.SHELF_SOURCE_TO_PROVIDER["libby_timeline"] == "libby"
     assert shelf_evidence_index.shelf_provider_for_source("libby_timeline") == "libby"
+
+
+RAW_HEADER = "cover,title,author,publisher,isbn,timestamp,activity,details,library\n"
+
+
+def test_libby_lapsed_loans_spreadsheet_dates_and_magazines(database):
+    preview = preview_csv(
+        (
+            RAW_HEADER
+            + ",Lapsed,A,P,,2025-01-01T00:00:00Z,Borrowed,21 days,Lib\n"
+            + ",Resaved,A,P,,10/01/25 10:00,Returned,,Lib\n"
+        ).encode()
+    )
+    assert [entry["reason"] for entry in preview["skip_reasons"]] == [
+        libby_timeline.LIBBY_RETURNED_SKIP_REASON
+    ] * 2
+    assert preview["ready_to_import"] == 0
+    assert preview["active_loans"] == 0
+    assert preview["shelves"]["currently-reading"] == 0
+
+    magazine = {
+        "title": {"text": "Weekly"},
+        "activity": "Borrowed",
+        "timestamp": 1771500000000,
+        "cover": {"format": "magazine"},
+    }
+    assert preview_csv(json.dumps({"timeline": [magazine]}).encode())["shelf_items"] == 0
+
+
+def test_libby_import_leaves_manual_loans_alone(database):
+    with transaction() as con:
+        read_id = con.execute(
+            "INSERT INTO reads(title,author,source) VALUES('Mine','A','manual')"
+        ).lastrowid
+        upsert_active_loan(
+            con, read_id=read_id, direction="lent", counterparty="Bob", loaned_at="2025-01-01"
+        )
+    for events in (
+        ",Mine,A,P,,2026-02-19T00:00:00Z,Borrowed,21 days,Lib\n",
+        ",Mine,A,P,,2026-02-19T00:00:00Z,Returned,,Lib\n",
+    ):
+        import_csv((RAW_HEADER + events).encode(), include_shelves=True)
+    assert rows("SELECT direction, counterparty, returned_at FROM book_loans") == [
+        {"direction": "lent", "counterparty": "Bob", "returned_at": None}
+    ]
+
+
+def test_libby_detection_needs_a_library_column_and_deep_json_is_rejected(database):
+    assert _detect_csv_source(["title", "author", "activity", "date"]) != "libby_timeline"
+    with pytest.raises(ValueError):
+        preview_csv(b"[" * 100_000)
+
+
+def test_libby_returns_only_import_closes_loans_without_creating_reads(database):
+    borrowed = RAW_HEADER + ",Kept,A,P,,2026-02-19T00:00:00Z,Borrowed,21 days,Lib\n"
+    import_csv(borrowed.encode(), include_shelves=True)
+
+    returns = (
+        RAW_HEADER
+        + ",Kept,A,P,,2026-02-20T00:00:00Z,Returned,,Lib\n"
+        + ",Unseen,A,P,,2026-02-20T00:00:00Z,Returned,,Lib\n"
+    ).encode()
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/import/csv",
+            files={"file": ("libbytimeline.csv", returns, "text/csv")},
+            headers=authenticated_headers(),
+        )
+    assert response.status_code == 200
+    assert response.json()["imported"] == 0
+    assert response.json()["skipped"] == 2
+    assert rows("SELECT * FROM reads") == []
+    assert rows("SELECT * FROM read_completions") == []
+    assert rows("SELECT * FROM goodreads_shelf_items") == []
+    assert rows("SELECT title FROM candidates") == [{"title": "Kept"}]
+    assert rows("SELECT returned_at FROM book_loans") == [{"returned_at": "2026-02-20"}]
