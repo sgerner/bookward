@@ -23,6 +23,7 @@ NEGATIVE_SEED_WEIGHT = 0.5
 # Each (backend, model, dimension) must pass both semantic retrieval phases.
 HYBRID_TARGETS: frozenset[tuple[str, str, int]] = frozenset({
     ("fastembed", "BAAI/bge-small-en-v1.5", 384),
+    ("ollama", "qwen3-embedding:4b", 2560),
 })
 
 

@@ -1,5 +1,7 @@
 # Reader ranking and discovery
 
+For a ranking PR, [compare your branch with main](contributing-ranking.md) using the [public regression panel](../benchmarks/ranking/README.md). The guide explains which metrics to report and when more evidence is needed.
+
 Bookward estimates two different things. Would you choose a book? How highly
 might you rate it if you did? A series you keep reading can be evidence for
 the first even if your ratings for it are falling. A highly acclaimed book
