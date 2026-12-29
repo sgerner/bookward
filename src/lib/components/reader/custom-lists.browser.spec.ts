@@ -999,10 +999,13 @@ describe("Curated personal lists picker and reorderable panel in Chromium", () =
 
     // Clicking Retry loads the lists and clears the error
     await session.evaluate(`
-      document.querySelector('[data-custom-lists-retry]').click()
+      (() => { const button = document.querySelector('[data-custom-lists-retry]'); button.focus(); button.click(); })();
     `);
     await waitForExpr(
       `!document.querySelector('[data-custom-lists-load-error]') && document.querySelectorAll('[data-custom-list-tab]').length > 0 && Boolean(document.querySelector('[data-custom-list-detail]'))`,
+    );
+    await waitForExpr(
+      `document.querySelector('[data-custom-lists-panel]').contains(document.activeElement)`,
     );
 
     // 3. Failed GET /api/lists when cached lists exist keeps tabs visible with retry banner
@@ -1028,9 +1031,12 @@ describe("Curated personal lists picker and reorderable panel in Chromium", () =
 
     // Clicking Retry clears the banner
     await session.evaluate(`
-      document.querySelector('[data-custom-lists-retry]').click()
+      (() => { const button = document.querySelector('[data-custom-lists-retry]'); button.focus(); button.click(); })();
     `);
     await waitForExpr(`!document.querySelector('[data-custom-lists-load-error]')`);
+    await waitForExpr(
+      `document.querySelector('[data-custom-lists-panel]').contains(document.activeElement)`,
+    );
 
     // 4. Failed GET /api/lists/{id} shows detail error with Retry button, and clicking Retry recovers
     await session.evaluate(`(() => {
@@ -1058,10 +1064,13 @@ describe("Curated personal lists picker and reorderable panel in Chromium", () =
     expect(detailErrorState.retryLabel).toBe("Retry");
 
     await session.evaluate(`
-      document.querySelector('[data-custom-list-detail-retry]').click()
+      (() => { const button = document.querySelector('[data-custom-list-detail-retry]'); button.focus(); button.click(); })();
     `);
     await waitForExpr(
       `!document.querySelector('[data-custom-list-detail-error]') && Boolean(document.querySelector('[data-custom-list-detail]')) && document.querySelectorAll('[data-custom-list-item]').length > 0`,
+    );
+    await waitForExpr(
+      `document.querySelector('[data-custom-lists-panel]').contains(document.activeElement)`,
     );
   });
 });

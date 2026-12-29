@@ -33,6 +33,19 @@ _VISIBLE_CANDIDATE_SQL = (
 )
 
 
+_CANDIDATE_TEXT_SQL = (
+    "(casefold(c.title) LIKE ? ESCAPE '\\' "
+    "OR casefold(c.author) LIKE ? ESCAPE '\\' "
+    "OR casefold(COALESCE(c.note, '')) LIKE ? ESCAPE '\\' "
+    "OR casefold(COALESCE(c.description, '')) LIKE ? ESCAPE '\\' "
+    "OR casefold(COALESCE(c.tags, '')) LIKE ? ESCAPE '\\' "
+    "OR casefold(COALESCE(c.isbn13, '')) LIKE ? ESCAPE '\\' "
+    "OR casefold(COALESCE(c.isbn10, '')) LIKE ? ESCAPE '\\' "
+    "OR casefold(COALESCE(c.shelf_location, '')) LIKE ? ESCAPE '\\' "
+    "OR casefold(COALESCE(c.recommended_by, '')) LIKE ? ESCAPE '\\')"
+)
+
+
 def _casefold(value: Any) -> Any:
     # SQLite's LOWER() folds ASCII only, so "Émile" never matched "émile".
     return value.casefold() if isinstance(value, str) else value
@@ -170,6 +183,21 @@ def _candidate_visibility_clause(
     return "c.id IN (SELECT value FROM json_each(?))", [allowed_ids_json]
 
 
+def matching_candidate_ids(con: sqlite3.Connection, term: str) -> list[int]:
+    """Return every candidate a search for ``term`` could surface, visible or not."""
+    con.create_function("casefold", 1, _casefold, deterministic=True)
+    pattern = f"%{escape_like_pattern(term.casefold())}%"
+    rows = con.execute(
+        f"SELECT c.id FROM candidates c WHERE {_CANDIDATE_TEXT_SQL} "
+        "UNION SELECT candidate_id FROM book_copies WHERE candidate_id IS NOT NULL "
+        "AND casefold(COALESCE(note, '')) LIKE ? ESCAPE '\\' "
+        "UNION SELECT candidate_id FROM custom_list_items WHERE candidate_id IS NOT NULL "
+        "AND casefold(COALESCE(note, '')) LIKE ? ESCAPE '\\'",
+        [pattern] * 11,
+    ).fetchall()
+    return [int(row[0]) for row in rows]
+
+
 def _first_matched_field(
     term_lower: str,
     candidates: list[tuple[str, str | None]],
@@ -220,18 +248,7 @@ def _search_books(
         allowed_candidate_ids,
         allowed_ids_json,
     )
-    cand_where = (
-        f"{cand_visibility_sql} AND "
-        "(casefold(c.title) LIKE ? ESCAPE '\\' "
-        "OR casefold(c.author) LIKE ? ESCAPE '\\' "
-        "OR casefold(COALESCE(c.note, '')) LIKE ? ESCAPE '\\' "
-        "OR casefold(COALESCE(c.description, '')) LIKE ? ESCAPE '\\' "
-        "OR casefold(COALESCE(c.tags, '')) LIKE ? ESCAPE '\\' "
-        "OR casefold(COALESCE(c.isbn13, '')) LIKE ? ESCAPE '\\' "
-        "OR casefold(COALESCE(c.isbn10, '')) LIKE ? ESCAPE '\\' "
-        "OR casefold(COALESCE(c.shelf_location, '')) LIKE ? ESCAPE '\\' "
-        "OR casefold(COALESCE(c.recommended_by, '')) LIKE ? ESCAPE '\\')"
-    )
+    cand_where = f"{cand_visibility_sql} AND {_CANDIDATE_TEXT_SQL}"
     cand_params: list[Any] = [*cand_visibility_params, *([pattern] * 9)]
     if allowed_candidate_ids is not None and not allowed_candidate_ids:
         cand_total = 0

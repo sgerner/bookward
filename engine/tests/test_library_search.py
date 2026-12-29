@@ -1257,3 +1257,51 @@ def test_library_search_handles_large_allowed_candidate_id_sets() -> None:
     assert result["groups"]["books"]["items"][0]["id"] == target_id
 
 
+
+
+def test_library_search_judges_only_matching_candidates(monkeypatch) -> None:
+    initialize(seed_demo=False)
+    profiles.initialize_auth()
+    headers = authenticated_headers()
+    with connect() as con:
+        ids = {
+            title: _insert_candidate_with_quality(
+                con,
+                title=title,
+                author="K. Mercer",
+                status="saved",
+                key=f"{title.lower()}::mercer",
+                quality_status=None,
+            )
+            for title in ("Astral Observatory", "Copy Noted", "List Noted", "Unrelated")
+        }
+        con.execute(
+            "INSERT INTO book_copies (candidate_id, book_format, note) VALUES (?, 'print', 'astral spine')",
+            (ids["Copy Noted"],),
+        )
+        list_id = con.execute("INSERT INTO custom_lists (name) VALUES ('Shelf')").lastrowid
+        con.execute(
+            "INSERT INTO custom_list_items (list_id, candidate_id, position, note) VALUES (?, ?, 1, 'astral pick')",
+            (list_id, ids["List Noted"]),
+        )
+        con.commit()
+
+    judged: list[set[int]] = []
+    original = engine_main._eligible_recommendation_rows
+
+    def _spy(*args, **kwargs):
+        judged.append(set(kwargs["candidate_ids"]))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(engine_main, "_eligible_recommendation_rows", _spy)
+
+    with TestClient(app) as client:
+        res = client.get("/api/library/search", params={"q": "astral"}, headers=headers)
+        assert res.status_code == 200, res.text
+        groups = res.json()["groups"]
+
+    matching = {ids[t] for t in ("Astral Observatory", "Copy Noted", "List Noted")}
+    assert judged and all(call == matching for call in judged)
+    assert groups["books"]["total"] == 1
+    assert groups["notes"]["total"] == 1
+    assert groups["lists"]["total"] == 1
