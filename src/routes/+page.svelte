@@ -10901,7 +10901,7 @@
       }
     }
 
-    if (customListsLoaded || shortlistPanel === "lists") {
+    if (customListsLoaded || customListsLoading || shortlistPanel === "lists") {
       customListsLoaded = false;
       void loadCustomLists(true);
     }
