@@ -1091,6 +1091,7 @@ def test_scheduler_backs_off_only_the_failed_profile(monkeypatch):
     monkeypatch.setattr(backups, "_run_scheduled_auth_backup", lambda: None)
     monkeypatch.setattr(backups, "_run_scheduled_profile_backup", run_profile_backup)
     monkeypatch.setattr(profiles, "profile_ids", lambda active_only=True: ["legacy", "other"])
+    monkeypatch.setattr(profiles, "disabled_profile_ids", lambda: [])
     monkeypatch.setattr(profiles, "recover_incomplete_account_erasures", lambda: None)
     asyncio.run(run_scheduler())
 
@@ -7405,4 +7406,188 @@ def test_restore_api_logs_and_succeeds_when_post_restore_reconciliation_fails(
         "post-restore reconciliation" in record.message.lower()
         for record in caplog.records
     )
+
+
+def _run_scheduler_one_tick(monkeypatch) -> None:
+    real_wait_for = asyncio.wait_for
+
+    async def run_once():
+        stop = asyncio.Event()
+        waits = 0
+
+        async def quick_wait(coro, timeout):
+            nonlocal waits
+            waits += 1
+            if waits == 1:
+                coro.close()
+                raise TimeoutError
+            stop.set()
+            return await real_wait_for(coro, timeout=1)
+
+        monkeypatch.setattr(backups.asyncio, "wait_for", quick_wait)
+        await backups.backup_scheduler_loop(stop)
+
+    asyncio.run(run_once())
+
+
+def test_scheduler_fails_closed_on_profile_ids_error_and_preserves_aged_active_snapshots(
+    database, monkeypatch, caplog
+):
+    profiles.initialize_auth()
+    monkeypatch.setattr(settings, "backup_interval_hours", 24)
+    monkeypatch.setattr(settings, "backup_retention_count", 2)
+
+    scheduled_snap = backups.create_backup(trigger="scheduled")
+    manual_snap = backups.create_backup(trigger="manual")
+    expected_ids = {scheduled_snap["id"], manual_snap["id"]}
+    assert {item["id"] for item in backups.list_backups()} == expected_ids
+
+    future_now = datetime.now(UTC) + timedelta(days=30)
+    monkeypatch.setattr(backups, "_utc_now", lambda: future_now)
+    monkeypatch.setattr(backups, "_run_scheduled_auth_backup", lambda: None)
+    monkeypatch.setattr(profiles, "recover_incomplete_account_erasures", lambda: None)
+
+    def failing_profile_ids(active_only: bool = True) -> list[str]:
+        if active_only:
+            raise sqlite3.OperationalError("database is locked")
+        return ["legacy"]
+
+    disabled_called = False
+    orig_disabled_profile_ids = profiles.disabled_profile_ids
+
+    def spy_disabled_profile_ids() -> list[str]:
+        nonlocal disabled_called
+        disabled_called = True
+        return orig_disabled_profile_ids()
+
+    monkeypatch.setattr(profiles, "profile_ids", failing_profile_ids)
+    monkeypatch.setattr(profiles, "disabled_profile_ids", spy_disabled_profile_ids)
+
+    with caplog.at_level(logging.ERROR, logger="afterword_engine.backups"):
+        _run_scheduler_one_tick(monkeypatch)
+
+    assert disabled_called is False
+    assert {item["id"] for item in backups.list_backups()} == expected_ids
+    assert any(
+        "Could not enumerate profiles for scheduled backups" in record.getMessage()
+        for record in caplog.records
+    )
+
+
+def test_scheduler_prunes_disabled_profile_but_preserves_mid_tick_created_or_reenabled_profile(
+    database, monkeypatch
+):
+    profiles.initialize_auth()
+    profiles.create_account(
+        "owner-prune", f"owner-prune-{uuid.uuid4().hex}", role="admin"
+    )
+    disabled_reader = profiles.create_account(
+        "disabled-prune", f"disabled-prune-{uuid.uuid4().hex}"
+    )
+    reenabled_reader = profiles.create_account(
+        "reenabled-prune", f"reenabled-prune-{uuid.uuid4().hex}"
+    )
+    disabled_pid = disabled_reader["profile_id"]
+    reenabled_pid = reenabled_reader["profile_id"]
+
+    for pid in (disabled_pid, reenabled_pid):
+        with profile_scope(pid):
+            initialize(seed_demo=False)
+
+    monkeypatch.setattr(settings, "backup_interval_hours", 24)
+    monkeypatch.setattr(settings, "backup_retention_count", 1)
+
+    legacy_snap = backups.create_backup(trigger="scheduled")
+    with profile_scope(disabled_pid):
+        disabled_snap = backups.create_backup(trigger="scheduled")
+    with profile_scope(reenabled_pid):
+        reenabled_snap = backups.create_backup(trigger="scheduled")
+
+    profiles.set_account_status(disabled_reader["id"], "disabled")
+    profiles.set_account_status(reenabled_reader["id"], "disabled")
+    assert set(profiles.disabled_profile_ids()) == {disabled_pid, reenabled_pid}
+
+    created_mid_tick_pid: str | None = None
+    created_mid_tick_snap: dict | None = None
+
+    def mutate_profiles_mid_tick(profile_id: str) -> None:
+        nonlocal created_mid_tick_pid, created_mid_tick_snap
+        if profile_id != "legacy" or created_mid_tick_pid is not None:
+            return
+        # Re-enable a profile and create a brand-new active profile after profile_ids() ran.
+        profiles.set_account_status(reenabled_reader["id"], "active")
+        created_reader = profiles.create_account(
+            "created-mid-tick", f"created-mid-tick-{uuid.uuid4().hex}"
+        )
+        created_mid_tick_pid = created_reader["profile_id"]
+        with profile_scope(created_mid_tick_pid):
+            initialize(seed_demo=False)
+            created_mid_tick_snap = backups.create_backup(trigger="scheduled")
+
+    future_now = datetime.now(UTC) + timedelta(days=30)
+    monkeypatch.setattr(backups, "_utc_now", lambda: future_now)
+    monkeypatch.setattr(backups, "_run_scheduled_auth_backup", lambda: None)
+    monkeypatch.setattr(backups, "_run_scheduled_profile_backup", mutate_profiles_mid_tick)
+    monkeypatch.setattr(profiles, "recover_incomplete_account_erasures", lambda: None)
+
+    _run_scheduler_one_tick(monkeypatch)
+
+    assert created_mid_tick_pid is not None and created_mid_tick_snap is not None
+    # Genuinely disabled profile's aged snapshot is pruned on a healthy tick.
+    with profile_scope(disabled_pid):
+        assert backups.list_backups() == []
+        assert disabled_snap["id"] not in {item["id"] for item in backups.list_backups()}
+    # Active, re-enabled, and newly created profiles keep their aged snapshots.
+    assert [item["id"] for item in backups.list_backups()] == [legacy_snap["id"]]
+    with profile_scope(reenabled_pid):
+        assert [item["id"] for item in backups.list_backups()] == [reenabled_snap["id"]]
+    with profile_scope(created_mid_tick_pid):
+        assert [item["id"] for item in backups.list_backups()] == [
+            created_mid_tick_snap["id"]
+        ]
+
+
+def test_scheduler_handles_disabled_profile_ids_error_without_crashing(
+    database, monkeypatch, caplog
+):
+    profiles.initialize_auth()
+    profiles.create_account(
+        "owner-err", f"owner-err-{uuid.uuid4().hex}", role="admin"
+    )
+    disabled_reader = profiles.create_account(
+        "disabled-err", f"disabled-err-{uuid.uuid4().hex}"
+    )
+    disabled_pid = disabled_reader["profile_id"]
+    with profile_scope(disabled_pid):
+        initialize(seed_demo=False)
+
+    monkeypatch.setattr(settings, "backup_interval_hours", 24)
+    monkeypatch.setattr(settings, "backup_retention_count", 1)
+    with profile_scope(disabled_pid):
+        disabled_snap = backups.create_backup(trigger="scheduled")
+
+    profiles.set_account_status(disabled_reader["id"], "disabled")
+
+    future_now = datetime.now(UTC) + timedelta(days=30)
+    monkeypatch.setattr(backups, "_utc_now", lambda: future_now)
+    monkeypatch.setattr(backups, "_run_scheduled_auth_backup", lambda: None)
+    monkeypatch.setattr(backups, "_run_scheduled_profile_backup", lambda _pid: None)
+    monkeypatch.setattr(profiles, "recover_incomplete_account_erasures", lambda: None)
+
+    def failing_disabled_profile_ids() -> list[str]:
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(profiles, "disabled_profile_ids", failing_disabled_profile_ids)
+
+    with caplog.at_level(logging.ERROR, logger="afterword_engine.backups"):
+        _run_scheduler_one_tick(monkeypatch)
+
+    with profile_scope(disabled_pid):
+        assert [item["id"] for item in backups.list_backups()] == [disabled_snap["id"]]
+    assert any(
+        "Could not enumerate disabled profiles for backup pruning"
+        in record.getMessage()
+        for record in caplog.records
+    )
+
 
