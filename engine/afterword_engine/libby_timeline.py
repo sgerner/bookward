@@ -18,13 +18,14 @@ from .book_loans import (
 from .database import GOODREADS_SHELF_NAMES
 from .identity import book_identity, normalize_key
 from .isbn import isbn_parts, normalize_isbn_identifier
-from .shelf_acquisition import normalize_acquired_at, normalize_acquisition_source
+from .shelf_acquisition import normalize_acquisition_source
 
 LIBBY_TIMELINE_SOURCE = "libby_timeline"
 MAX_LIBBY_EVENTS = 20_000
 MAX_LIBBY_DIAGNOSTICS = 50
 # Used when a borrow does not state its period ("21 days") in the details column.
 DEFAULT_LIBBY_LOAN_DAYS = 21
+LIBBY_RETURNED_SKIP_REASON = "Returned loan: Libby doesn't record whether it was finished"
 _LOAN_DAYS_RE = re.compile(r"\b(\d{1,3})\s*days?\b", re.IGNORECASE)
 
 LIBBY_ACTIVITY_HEADERS = frozenset({"activity", "activity type", "activity_type"})
@@ -494,8 +495,6 @@ def _fold_libby_events(
             }
         )
 
-    parsed_reads: dict[tuple[str, ...], dict[str, Any]] = {}
-    raw_read_keys: list[tuple[str, str]] = []
     shelf_rows: list[tuple[Any, ...]] = []
     shelf_counts: dict[str, int] = {name: 0 for name in GOODREADS_SHELF_NAMES}
     loan_operations: list[dict[str, Any]] = []
@@ -526,78 +525,9 @@ def _fold_libby_events(
         book_format = next((ev["book_format"] for ev in reversed(events) if ev["book_format"]), None)
         latest_library = next((ev["library"] for ev in reversed(events) if ev["library"]), "")
 
-        # Fold per-library chronological streams to detect completed borrows and latest state.
-        completed_dates: list[str] = []
-        last_completed_borrow_date: str | None = None
-        last_completed_library = latest_library
-
         by_library: dict[str, list[dict[str, Any]]] = {}
         for ev in events:
-            lib_key = ev["library"].casefold()
-            by_library.setdefault(lib_key, []).append(ev)
-
-        for lib_events in by_library.values():
-            current_borrow_date: str | None = None
-            for ev in lib_events:
-                act = ev["activity"]
-                if act in {"borrowed", "renewed"}:
-                    if current_borrow_date is None or act == "borrowed":
-                        current_borrow_date = ev["iso_date"]
-                elif act == "returned":
-                    completed_dates.append(ev["iso_date"])
-                    last_completed_borrow_date = current_borrow_date or ev["iso_date"]
-                    if ev["library"]:
-                        last_completed_library = ev["library"]
-                    current_borrow_date = None
-
-        if completed_dates:
-            completed_dates.sort()
-            latest_return_date = completed_dates[-1]
-            acquisition_source = format_libby_acquisition_source(last_completed_library)
-            acquired_at = normalize_acquired_at(last_completed_borrow_date or latest_return_date)
-            completions = [
-                {
-                    "read_at": comp_date,
-                    "rating": None,
-                    "review": "",
-                    "source": LIBBY_TIMELINE_SOURCE,
-                }
-                for comp_date in dict.fromkeys(completed_dates)
-            ]
-            parsed_reads[work_key] = {
-                "title": title,
-                "author": author,
-                "additional_authors": "",
-                "rating": None,
-                "read_at": latest_return_date,
-                "isbn": isbn,
-                "source": LIBBY_TIMELINE_SOURCE,
-                "allow_isbn_update": bool(isbn),
-                "openlibrary_work_id": "",
-                "review": "",
-                "page_count": None,
-                "tags": [],
-                "owned": False,
-                "book_format": book_format,
-                "moods": [],
-                "pace": None,
-                "narrator": None,
-                "translator": None,
-                "original_language": None,
-                "country": None,
-                "shelf_location": None,
-                "acquisition_source": acquisition_source,
-                "acquired_at": acquired_at,
-                "purchase_price": None,
-                "recommended_by": None,
-                "copy_condition": None,
-                "inventory_status": None,
-                "last_verified_at": None,
-                "awards": [],
-                "copies": [],
-                "completions": completions,
-            }
-            raw_read_keys.append((title, author))
+            by_library.setdefault(ev["library"].casefold(), []).append(ev)
 
         # Determine active loan / hold status from the latest chronological event for this book.
         latest_event = events[-1]
@@ -606,18 +536,33 @@ def _fold_libby_events(
         counterparty = _format_libby_counterparty(latest_lib)
         acq_source = format_libby_acquisition_source(latest_lib)
 
-        if latest_act in {"borrowed", "renewed"} and _libby_loan_due(latest_event) < _today():
-            # Libby need not log a return when a loan simply lapses. It is not
-            # active any more, and nothing says the book was read.
+        returned_on = None
+        if latest_act in {"returned", "canceled_hold"}:
+            returned_on = latest_event["iso_date"]
+        elif latest_act in {"borrowed", "renewed"} and _libby_loan_due(latest_event) < _today():
+            # Libby need not log a return when a loan simply lapses.
+            returned_on = _libby_loan_due(latest_event).isoformat()
+
+        if returned_on is not None:
+            # A return says nothing about reading, so it only closes the loan:
+            # no read, read date, completion or shelf entry.
             loan_operations.append(
                 {
                     "action": "return",
-                    "returned_at": _libby_loan_due(latest_event).isoformat(),
+                    "returned_at": returned_on,
                     "title": title,
                     "author": author,
                     "isbn": isbn,
                 }
             )
+            if latest_act != "canceled_hold":
+                skipped += 1
+                _append_diagnostic(
+                    skip_reasons,
+                    row_number=latest_event["row_number"],
+                    title=title,
+                    reason=LIBBY_RETURNED_SKIP_REASON,
+                )
         elif latest_act in {"borrowed", "renewed"}:
             # Find the start of the active borrow cycle at this library.
             active_borrow_date = latest_event["iso_date"]
@@ -687,29 +632,20 @@ def _fold_libby_events(
                 }
             )
             active_holds += 1
-        elif latest_act in {"returned", "canceled_hold"}:
-            loan_operations.append(
-                {
-                    "action": "return",
-                    "returned_at": latest_event["iso_date"],
-                    "title": title,
-                    "author": author,
-                    "isbn": isbn,
-                }
-            )
 
     return {
         "source": LIBBY_TIMELINE_SOURCE,
         "has_shelf_column": True,
         "shelf_rows": shelf_rows,
         "shelf_counts": shelf_counts,
-        "parsed_reads": parsed_reads,
-        "raw_read_keys": raw_read_keys,
+        # Borrowing is not reading: a Libby timeline never adds to reading history.
+        "parsed_reads": {},
+        "raw_read_keys": [],
         "loan_operations": loan_operations,
         "active_loans": active_loans,
         "active_holds": active_holds,
         "total_rows": total_rows,
-        "ready_to_import": len(parsed_reads),
+        "ready_to_import": 0,
         "duplicates_merged": duplicates_merged,
         "skipped": skipped,
         "invalid_ratings": 0,
