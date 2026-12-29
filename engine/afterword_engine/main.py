@@ -1657,6 +1657,7 @@ def _poll_source_schedule_for_profile(
             _queue_due_enrichment_retries()
             _queue_librarr_delivery_check()
         queue_due_llm_scoring_retry()
+        _queue_due_embedding_retry()
 
     _run_with_profile_scheduler_fence(profile_id, _poll)
 
@@ -1845,6 +1846,159 @@ async def check_librarr_deliveries(
 
     updated = await run_fenced_write_stage(_save)
     return {"checked": len(handoffs), "updated": updated}
+
+
+EMBEDDING_RETRY_BACKOFF_INITIAL_SECONDS = 10 * 60
+EMBEDDING_RETRY_BACKOFF_MAX_SECONDS = 6 * 60 * 60
+
+EMBEDDING_STATUS_KEYS = (
+    "embedding_last_status",
+    "embedding_last_attempt_at",
+    "embedding_last_success_at",
+    "embedding_last_error",
+    "embedding_failure_count",
+    "embedding_next_retry_at",
+    "embedding_last_failed_job_kind",
+)
+
+EMBEDDING_FAILURE_KEYS = (
+    "embedding_last_error",
+    "embedding_failure_count",
+    "embedding_next_retry_at",
+    "embedding_last_failed_job_kind",
+)
+
+
+def _embedding_retry_backoff_seconds(failure_count: int) -> int:
+    exponent = min(max(failure_count - 1, 0), 20)
+    return min(
+        EMBEDDING_RETRY_BACKOFF_MAX_SECONDS,
+        EMBEDDING_RETRY_BACKOFF_INITIAL_SECONDS * (2**exponent),
+    )
+
+
+def _clear_embedding_status_on_connection(
+    con,
+    stored: Mapping[str, Any],
+    *,
+    clear_history: bool = False,
+) -> dict[str, str]:
+    updates: dict[str, str] = {}
+    if clear_history:
+        for key in EMBEDDING_STATUS_KEYS:
+            if str(stored.get(key) or ""):
+                updates[key] = ""
+    else:
+        if str(stored.get("embedding_last_status") or "") == "failed":
+            updates["embedding_last_status"] = ""
+        for key in EMBEDDING_FAILURE_KEYS:
+            if str(stored.get(key) or ""):
+                updates[key] = ""
+    if updates:
+        upsert_settings(updates, connection=con)
+    return {
+        key: updates.get(key, str(stored.get(key) or ""))
+        for key in EMBEDDING_STATUS_KEYS
+    }
+
+
+def _record_embedding_failure(
+    expected_fence: EmbeddingTargetFence,
+    *,
+    job_kind: str,
+    error: object,
+    api_key: str = "",
+    now: datetime | None = None,
+) -> None:
+    sanitized_error = sanitize_embedding_error(error, api_key=api_key)
+    attempted_at = now or datetime.now(UTC)
+    try:
+        with fenced_write_transaction(expected_fence=expected_fence) as con:
+            stored, _ = _load_private_settings(con)
+            if (
+                str(stored.get("embedding_api_key") or "").strip()
+                != str(api_key or "").strip()
+            ):
+                return
+            failure_count = (
+                _parse_non_negative_int(stored.get("embedding_failure_count")) + 1
+            )
+            next_retry_at = attempted_at + timedelta(
+                seconds=_embedding_retry_backoff_seconds(failure_count)
+            )
+            upsert_settings(
+                {
+                    "embedding_last_status": "failed",
+                    "embedding_last_attempt_at": attempted_at.isoformat(
+                        timespec="seconds"
+                    ),
+                    "embedding_last_error": sanitized_error,
+                    "embedding_failure_count": str(failure_count),
+                    "embedding_next_retry_at": next_retry_at.isoformat(
+                        timespec="seconds"
+                    ),
+                    "embedding_last_failed_job_kind": job_kind,
+                },
+                connection=con,
+            )
+    except EmbeddingTargetSupersededError:
+        return
+
+
+def _record_embedding_success(
+    expected_fence: EmbeddingTargetFence,
+    *,
+    now: datetime | None = None,
+) -> None:
+    succeeded_at = (now or datetime.now(UTC)).isoformat(timespec="seconds")
+    try:
+        with fenced_write_transaction(expected_fence=expected_fence) as con:
+            upsert_settings(
+                {
+                    "embedding_last_status": "ok",
+                    "embedding_last_attempt_at": succeeded_at,
+                    "embedding_last_success_at": succeeded_at,
+                    "embedding_last_error": "",
+                    "embedding_failure_count": "",
+                    "embedding_next_retry_at": "",
+                    "embedding_last_failed_job_kind": "",
+                },
+                connection=con,
+            )
+    except EmbeddingTargetSupersededError:
+        return
+
+
+def _queue_due_embedding_retry(*, now: datetime | None = None) -> str | None:
+    current_time = now or datetime.now(UTC)
+    with connect() as con:
+        private, _ = _load_private_settings(con)
+    if private.get("embedding_last_status") != "failed":
+        return None
+    backend, _ = resolve_embedding_target(
+        private.get("embedding_backend") or settings.embedding_backend,
+        private.get("embedding_model") or settings.embedding_model,
+    )
+    if backend == "local":
+        if str(private.get("embedding_next_retry_at") or ""):
+            with transaction() as con:
+                upsert_settings({"embedding_next_retry_at": ""}, connection=con)
+        return None
+    if source_fetch_state.scores_are_fresh():
+        if str(private.get("embedding_next_retry_at") or ""):
+            with transaction() as con:
+                upsert_settings({"embedding_next_retry_at": ""}, connection=con)
+        return None
+    if active_job("rebuild_embeddings") or active_job("score"):
+        return None
+    next_retry_at = _parse_iso_utc(private.get("embedding_next_retry_at"))
+    if next_retry_at is None or current_time < next_retry_at:
+        return None
+    raw_kind = str(private.get("embedding_last_failed_job_kind") or "").strip()
+    job_kind = "rebuild_embeddings" if raw_kind == "rebuild_embeddings" else "score"
+    with transaction() as con:
+        upsert_settings({"embedding_next_retry_at": ""}, connection=con)
+        return enqueue_job(job_kind, dedupe=True, connection=con)
 
 
 async def source_scheduler_loop(stop):
@@ -2486,6 +2640,17 @@ async def _score_all_for_current_settings() -> tuple[int, bool]:
             )
     except EmbeddingTargetSupersededError:
         return 0, True
+    except Exception as exc:
+        if not isinstance(exc, (RestoreEpochError, ProfileDeletedError)):
+            await run_fenced_write_stage(
+                _record_embedding_failure,
+                fresh_fence,
+                job_kind="score",
+                error=exc,
+                api_key=str(fresh_config.get("embedding_api_key") or ""),
+            )
+        raise
+    await run_fenced_write_stage(_record_embedding_success, fresh_fence)
     followup = await run_fenced_write_stage(_finish_current_scores, scored, revision)
     return (0, True) if followup else (scored, False)
 
@@ -2674,6 +2839,17 @@ async def handle_job(kind: str):
                 "skipped": "superseded_embedding_target",
                 "followup_job_id": followup_job_id,
             }
+        except Exception as exc:
+            if not isinstance(exc, (RestoreEpochError, ProfileDeletedError)):
+                await run_fenced_write_stage(
+                    _record_embedding_failure,
+                    embedding_fence,
+                    job_kind="rebuild_embeddings",
+                    error=exc,
+                    api_key=str(config.get("embedding_api_key") or ""),
+                )
+            raise
+        await run_fenced_write_stage(_record_embedding_success, embedding_fence)
         followup = await run_fenced_write_stage(
             _finish_current_scores, rebuild_result["scored"], revision
         )
@@ -2700,6 +2876,17 @@ async def handle_job(kind: str):
                 "skipped": "superseded_embedding_target",
                 "followup_job_id": followup_job_id,
             }
+        except Exception as exc:
+            if not isinstance(exc, (RestoreEpochError, ProfileDeletedError)):
+                await run_fenced_write_stage(
+                    _record_embedding_failure,
+                    embedding_fence,
+                    job_kind="score",
+                    error=exc,
+                    api_key=str(config.get("embedding_api_key") or ""),
+                )
+            raise
+        await run_fenced_write_stage(_record_embedding_success, embedding_fence)
         followup = await run_fenced_write_stage(_finish_current_scores, scored, revision)
         if followup:
             return {"scored": 0, "digest_job_id": None, "followup_job_id": followup}
@@ -29195,6 +29382,17 @@ def safe_settings(
         "community_ratings_enabled": settings.community_ratings_enabled,
         "embedding_url": private.get("embedding_url", settings.embedding_url),
         "embedding_api_key_set": bool(private.get("embedding_api_key")),
+        "embedding_last_status": private.get("embedding_last_status", ""),
+        "embedding_last_attempt_at": private.get("embedding_last_attempt_at", ""),
+        "embedding_last_success_at": private.get("embedding_last_success_at", ""),
+        "embedding_last_error": private.get("embedding_last_error", ""),
+        "embedding_failure_count": _parse_non_negative_int(
+            private.get("embedding_failure_count")
+        ),
+        "embedding_next_retry_at": private.get("embedding_next_retry_at", ""),
+        "embedding_last_failed_job_kind": private.get(
+            "embedding_last_failed_job_kind", ""
+        ),
         "librarr_url": private.get("librarr_url", ""),
         "librarr_api_key_set": bool(private.get("librarr_api_key")),
         "librarr_delivery_last_status": private.get("librarr_delivery_last_status", ""),
@@ -30830,6 +31028,15 @@ async def update_settings(payload: EngineSettings, request: Request):
                 final_values, unreadable_tx, untouched_engine_secrets
             )
             upsert_settings(to_write, connection=con)
+            embedding_status_after: dict[str, str] | None = None
+            if has_embedding_fields:
+                embedding_status_after = _clear_embedding_status_on_connection(
+                    con,
+                    stored_before,
+                    clear_history=should_schedule_embedding_rebuild(
+                        before_values, final_values
+                    ),
+                )
             if has_librarr_fields:
                 _clear_librarr_delivery_status_on_connection(
                     con,
@@ -30845,6 +31052,32 @@ async def update_settings(payload: EngineSettings, request: Request):
                 "librarr_api_key_set": bool(final_values["librarr_api_key"]),
                 "librarr_media_type": final_values["librarr_media_type"],
             }
+            if embedding_status_after is not None:
+                safe_final_settings.update(
+                    {
+                        "embedding_last_status": embedding_status_after.get(
+                            "embedding_last_status", ""
+                        ),
+                        "embedding_last_attempt_at": embedding_status_after.get(
+                            "embedding_last_attempt_at", ""
+                        ),
+                        "embedding_last_success_at": embedding_status_after.get(
+                            "embedding_last_success_at", ""
+                        ),
+                        "embedding_last_error": embedding_status_after.get(
+                            "embedding_last_error", ""
+                        ),
+                        "embedding_failure_count": _parse_non_negative_int(
+                            embedding_status_after.get("embedding_failure_count")
+                        ),
+                        "embedding_next_retry_at": embedding_status_after.get(
+                            "embedding_next_retry_at", ""
+                        ),
+                        "embedding_last_failed_job_kind": embedding_status_after.get(
+                            "embedding_last_failed_job_kind", ""
+                        ),
+                    }
+                )
             if has_librarr_fields:
                 refreshed_tx, _ = _load_private_settings(con)
                 safe_final_settings.update(

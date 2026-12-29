@@ -681,3 +681,248 @@ def test_local_embedder_runtime_zero_settings_clamp_to_one(monkeypatch):
     other = get_embedder("fastembed", "BAAI/bge-base-en-v1.5")
     assert other is not first
     assert get_embedder("fastembed", "BAAI/bge-small-en-v1.5") is not first
+
+
+def test_embedding_job_failure_persists_sanitized_status_backoff_and_clears_on_success(
+    tmp_path, monkeypatch
+):
+    from datetime import UTC, datetime, timedelta
+
+    from fastapi.testclient import TestClient
+
+    from afterword_engine import main as main_module
+    from afterword_engine import profiles
+    from afterword_engine.database import initialize, private_settings, transaction, upsert_settings
+    from afterword_engine.tenancy import profile_scope
+
+    monkeypatch.setattr(settings, "db", str(tmp_path / "afterword.db"))
+    monkeypatch.setattr(settings, "backup_dir", str(tmp_path / "backups"))
+    monkeypatch.setattr(settings, "service_secret", "test-service-secret")
+    monkeypatch.delenv("AFTERWORD_SECRET_KEY", raising=False)
+    profiles.initialize_auth()
+    admin = profiles.create_first_admin("embed-admin", "test-passphrase-123456")
+    session_id, _ = profiles.create_session(admin["id"])
+    headers = {
+        "x-bookward-service": "test-service-secret",
+        "x-bookward-session": session_id,
+    }
+
+    secret_key = "sk-live-secret-embed-key-987654321"
+    with profile_scope(admin["profile_id"]):
+        initialize(seed_demo=False)
+        with transaction() as con:
+            upsert_settings(
+                {
+                    "embedding_backend": "openai-compatible",
+                    "embedding_model": "text-embedding-3-small",
+                    "embedding_url": "http://vllm:8000/v1",
+                    "embedding_api_key": secret_key,
+                },
+                connection=con,
+            )
+
+        async def fail_score(*_args, **_kwargs):
+            raise RuntimeError(
+                f"Connection failed with key {secret_key} and Bearer sk-extra-token-1234567890"
+            )
+
+        monkeypatch.setattr(main_module, "score_all", fail_score)
+
+        # 1. score job failure persists sanitized error and 10m initial backoff
+        with pytest.raises(RuntimeError, match="Connection failed"):
+            asyncio.run(main_module.handle_job("score"))
+
+        stored = private_settings()
+        assert stored["embedding_last_status"] == "failed"
+        assert stored["embedding_last_failed_job_kind"] == "score"
+        assert stored["embedding_failure_count"] == "1"
+        assert secret_key not in stored["embedding_last_error"]
+        assert "sk-extra-token-1234567890" not in stored["embedding_last_error"]
+        assert "[redacted]" in stored["embedding_last_error"]
+        attempt_1 = datetime.fromisoformat(stored["embedding_last_attempt_at"])
+        retry_1 = datetime.fromisoformat(stored["embedding_next_retry_at"])
+        assert retry_1 - attempt_1 == timedelta(minutes=10)
+
+        # 2. _score_all_for_current_settings failure increments count and doubles backoff to 20m
+        with pytest.raises(RuntimeError, match="Connection failed"):
+            asyncio.run(main_module._score_all_for_current_settings())
+
+        stored = private_settings()
+        assert stored["embedding_failure_count"] == "2"
+        attempt_2 = datetime.fromisoformat(stored["embedding_last_attempt_at"])
+        retry_2 = datetime.fromisoformat(stored["embedding_next_retry_at"])
+        assert retry_2 - attempt_2 == timedelta(minutes=20)
+
+        # 3. rebuild_embeddings failure increments count to 3 (40m) and records rebuild_embeddings kind
+        async def fail_rebuild(*_args, **_kwargs):
+            raise RuntimeError("Could not connect to http://vllm:8000/v1")
+
+        monkeypatch.setattr(main_module, "rebuild_all_embeddings", fail_rebuild)
+        with pytest.raises(RuntimeError, match="Could not connect"):
+            asyncio.run(main_module.handle_job("rebuild_embeddings"))
+
+        stored = private_settings()
+        assert stored["embedding_failure_count"] == "3"
+        assert stored["embedding_last_failed_job_kind"] == "rebuild_embeddings"
+        attempt_3 = datetime.fromisoformat(stored["embedding_last_attempt_at"])
+        retry_3 = datetime.fromisoformat(stored["embedding_next_retry_at"])
+        assert retry_3 - attempt_3 == timedelta(minutes=40)
+
+        # Verify bounded exponential backoff cap at 6 hours
+        assert main_module._embedding_retry_backoff_seconds(1) == 600
+        assert main_module._embedding_retry_backoff_seconds(2) == 1200
+        assert main_module._embedding_retry_backoff_seconds(6) == 19200
+        assert main_module._embedding_retry_backoff_seconds(7) == 21600
+        assert main_module._embedding_retry_backoff_seconds(25) == 21600
+
+        # 4. GET /api/settings exposes all embedding status fields
+        with TestClient(main_module.app) as client:
+            resp = client.get("/api/settings", headers=headers)
+            assert resp.status_code == 200
+            data = resp.json()
+            assert data["embedding_last_status"] == "failed"
+            assert data["embedding_failure_count"] == 3
+            assert data["embedding_last_failed_job_kind"] == "rebuild_embeddings"
+            assert data["embedding_last_attempt_at"]
+            assert data["embedding_next_retry_at"]
+            assert "Could not connect" in data["embedding_last_error"]
+
+        # 5. Success clears failure fields and sets ok + last_success_at
+        async def ok_score(*_args, **_kwargs):
+            return 5
+
+        monkeypatch.setattr(main_module, "score_all", ok_score)
+        result = asyncio.run(main_module.handle_job("score"))
+        assert result["scored"] == 5
+
+        stored_ok = private_settings()
+        assert stored_ok["embedding_last_status"] == "ok"
+        assert stored_ok["embedding_last_success_at"]
+        assert stored_ok["embedding_last_error"] == ""
+        assert stored_ok["embedding_failure_count"] == ""
+        assert stored_ok["embedding_next_retry_at"] == ""
+        assert stored_ok["embedding_last_failed_job_kind"] == ""
+        assert datetime.fromisoformat(stored_ok["embedding_last_success_at"]).tzinfo == UTC
+
+
+@pytest.mark.parametrize("change_mode", ["target", "api_key"])
+def test_embedding_failure_is_suppressed_when_target_or_key_changes_mid_flight(
+    tmp_path, monkeypatch, change_mode
+):
+    from afterword_engine import main as main_module
+    from afterword_engine import profiles
+    from afterword_engine.database import initialize, private_settings, transaction, upsert_settings
+    from afterword_engine.tenancy import profile_scope
+
+    monkeypatch.setattr(settings, "db", str(tmp_path / "afterword.db"))
+    monkeypatch.setattr(settings, "backup_dir", str(tmp_path / "backups"))
+    monkeypatch.delenv("AFTERWORD_SECRET_KEY", raising=False)
+    profiles.initialize_auth()
+    admin = profiles.create_first_admin("embed-fence-admin", "test-passphrase-123456")
+
+    with profile_scope(admin["profile_id"]):
+        initialize(seed_demo=False)
+        with transaction() as con:
+            upsert_settings(
+                {
+                    "embedding_backend": "openai-compatible",
+                    "embedding_model": "text-embedding-3-small",
+                    "embedding_url": "http://vllm:8000/v1",
+                    "embedding_api_key": "initial-key-value",
+                },
+                connection=con,
+            )
+
+        async def fail_after_change(*_args, **_kwargs):
+            with transaction() as con:
+                if change_mode == "target":
+                    upsert_settings(
+                        {
+                            "embedding_backend": "local",
+                            "embedding_model": "hashing-768",
+                            "embedding_url": "",
+                        },
+                        connection=con,
+                    )
+                else:
+                    upsert_settings(
+                        {"embedding_api_key": "rotated-key-value"},
+                        connection=con,
+                    )
+            raise RuntimeError("stale provider error")
+
+        monkeypatch.setattr(main_module, "score_all", fail_after_change)
+        with pytest.raises(RuntimeError, match="stale provider error"):
+            asyncio.run(main_module.handle_job("score"))
+
+        stored = private_settings()
+        assert stored.get("embedding_last_status", "") == ""
+        assert stored.get("embedding_last_error", "") == ""
+        assert stored.get("embedding_failure_count", "") == ""
+
+
+def test_put_settings_clears_embedding_failure_status_and_returns_cleared_fields(
+    tmp_path, monkeypatch
+):
+    from fastapi.testclient import TestClient
+
+    from afterword_engine import main as main_module
+    from afterword_engine import profiles
+    from afterword_engine.database import initialize, transaction, upsert_settings
+    from afterword_engine.tenancy import profile_scope
+
+    monkeypatch.setattr(settings, "db", str(tmp_path / "afterword.db"))
+    monkeypatch.setattr(settings, "backup_dir", str(tmp_path / "backups"))
+    monkeypatch.setattr(settings, "service_secret", "test-service-secret")
+    monkeypatch.delenv("AFTERWORD_SECRET_KEY", raising=False)
+    profiles.initialize_auth()
+    admin = profiles.create_first_admin("embed-put-admin", "test-passphrase-123456")
+    session_id, _ = profiles.create_session(admin["id"])
+    headers = {
+        "x-bookward-service": "test-service-secret",
+        "x-bookward-session": session_id,
+    }
+
+    with profile_scope(admin["profile_id"]):
+        initialize(seed_demo=False)
+        with transaction() as con:
+            upsert_settings(
+                {
+                    "embedding_backend": "ollama",
+                    "embedding_model": "qwen3-embedding:0.6b",
+                    "embedding_url": "http://ollama:11434",
+                    "embedding_last_status": "failed",
+                    "embedding_last_attempt_at": "2026-12-29T11:42:10+00:00",
+                    "embedding_last_error": "Could not connect to http://ollama:11434",
+                    "embedding_failure_count": "2",
+                    "embedding_next_retry_at": "2026-12-29T12:02:10+00:00",
+                    "embedding_last_failed_job_kind": "score",
+                },
+                connection=con,
+            )
+
+        with TestClient(main_module.app) as client:
+            updated = client.put(
+                "/api/settings",
+                headers=headers,
+                json={
+                    "embedding_backend": "local",
+                    "embedding_model": "hashing-768",
+                    "embedding_url": "",
+                },
+            )
+            assert updated.status_code == 200
+            put_settings = updated.json()["settings"]
+            assert put_settings["embedding_last_status"] == ""
+            assert put_settings["embedding_last_error"] == ""
+            assert put_settings["embedding_failure_count"] == 0
+            assert put_settings["embedding_next_retry_at"] == ""
+            assert put_settings["embedding_last_failed_job_kind"] == ""
+
+            fetched = client.get("/api/settings", headers=headers).json()
+            assert fetched["embedding_last_status"] == ""
+            assert fetched["embedding_last_error"] == ""
+            assert fetched["embedding_failure_count"] == 0
+            assert fetched["embedding_next_retry_at"] == ""
+            assert fetched["embedding_last_failed_job_kind"] == ""
+
