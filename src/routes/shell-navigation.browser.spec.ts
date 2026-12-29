@@ -218,11 +218,32 @@ describe("shell navigation, reactive $app/state, root layout mounting, chunk ret
     });
     bundle.css += `
       .hidden { display: none; }
+      .sr-only {
+        position: absolute;
+        width: 1px;
+        height: 1px;
+        padding: 0;
+        margin: -1px;
+        overflow: hidden;
+        clip-path: inset(50%);
+        white-space: nowrap;
+        border-width: 0;
+      }
       @media (min-width: 40rem) {
         .sm\\:block { display: block; }
         .sm\\:flex { display: flex; }
         .sm\\:inline { display: inline; }
         .sm\\:hidden { display: none; }
+        .sm\\:not-sr-only {
+          position: static;
+          width: auto;
+          height: auto;
+          padding: 0;
+          margin: 0;
+          overflow: visible;
+          clip-path: none;
+          white-space: normal;
+        }
       }
     `;
     session = await CdpBrowserSession.launch({ width: 1280, height: 900 });
@@ -262,40 +283,85 @@ describe("shell navigation, reactive $app/state, root layout mounting, chunk ret
       injectedProfileId: "profile-shell-1",
     });
 
-    // 1b. Verify header library search trigger hides decorative kbd badge from AX name while keeping shortcut metadata
+    // 1b. Verify header library search trigger omits aria-label, exposes "Search library" on desktop & mobile, and keeps shortcut metadata
     const searchTriggerSelector = "button[data-library-search-trigger]";
-    const searchTriggerAx = await session.getAxSummary(searchTriggerSelector);
-    const searchTriggerMeta = await session.evaluate<{
+    const desktopSearchTriggerAx = await session.getAxSummary(searchTriggerSelector);
+    const desktopSearchTriggerMeta = await session.evaluate<{
+      ariaLabel: string | null;
       kbdAriaHidden: string | null;
       keyshortcuts: string | null;
       title: string | null;
-      visibleNonHiddenText: string;
+      labelText: string;
+      labelVisuallyHidden: boolean;
+      kbdDisplay: string;
     }>(`(() => {
       const btn = document.querySelector(${JSON.stringify(searchTriggerSelector)});
+      const span = btn?.querySelector("span");
       const kbd = btn?.querySelector("kbd");
-      const visibleParts = Array.from(btn?.children ?? [])
-        .filter((el) => {
-          if (el.getAttribute("aria-hidden") === "true") return false;
-          return getComputedStyle(el).display !== "none";
-        })
-        .map((el) => el.textContent?.trim() ?? "")
-        .filter(Boolean);
+      const spanStyle = span ? getComputedStyle(span) : null;
+      const kbdStyle = kbd ? getComputedStyle(kbd) : null;
       return {
+        ariaLabel: btn?.getAttribute("aria-label") ?? null,
         kbdAriaHidden: kbd?.getAttribute("aria-hidden") ?? null,
         keyshortcuts: btn?.getAttribute("aria-keyshortcuts") ?? null,
         title: btn?.getAttribute("title") ?? null,
-        visibleNonHiddenText: visibleParts.join(" "),
+        labelText: span?.textContent?.trim() ?? "",
+        labelVisuallyHidden: Boolean(spanStyle && spanStyle.position === "absolute" && spanStyle.width === "1px" && spanStyle.height === "1px"),
+        kbdDisplay: kbdStyle?.display ?? "",
       };
     })()`);
-    expect(searchTriggerAx.role).toBe("button");
-    expect(searchTriggerAx.name).toBe("Search library");
-    expect(searchTriggerMeta).toEqual({
+    expect(desktopSearchTriggerAx.role).toBe("button");
+    expect(desktopSearchTriggerAx.name).toBe("Search library");
+    expect(desktopSearchTriggerMeta).toEqual({
+      ariaLabel: null,
       kbdAriaHidden: "true",
       keyshortcuts: "Meta+K Control+K",
       title: "Search library (⌘K / Ctrl+K)",
-      visibleNonHiddenText: "Search library",
+      labelText: "Search library",
+      labelVisuallyHidden: false,
+      kbdDisplay: "inline",
     });
-    expect(searchTriggerAx.name).toContain(searchTriggerMeta.visibleNonHiddenText);
+
+    await session.evaluate(`(() => {
+      if (!document.querySelector('meta[name="viewport"]')) {
+        const meta = document.createElement("meta");
+        meta.name = "viewport";
+        meta.content = "width=device-width, initial-scale=1";
+        document.head.appendChild(meta);
+      }
+    })()`);
+    await session.setViewport(390, 844);
+    try {
+      const mobileSearchTriggerAx = await session.getAxSummary(searchTriggerSelector);
+      const mobileSearchTriggerMeta = await session.evaluate<{
+        ariaLabel: string | null;
+        labelText: string;
+        labelVisuallyHidden: boolean;
+        kbdDisplay: string;
+      }>(`(() => {
+        const btn = document.querySelector(${JSON.stringify(searchTriggerSelector)});
+        const span = btn?.querySelector("span");
+        const kbd = btn?.querySelector("kbd");
+        const spanStyle = span ? getComputedStyle(span) : null;
+        const kbdStyle = kbd ? getComputedStyle(kbd) : null;
+        return {
+          ariaLabel: btn?.getAttribute("aria-label") ?? null,
+          labelText: span?.textContent?.trim() ?? "",
+          labelVisuallyHidden: Boolean(spanStyle && spanStyle.position === "absolute" && spanStyle.width === "1px" && spanStyle.height === "1px"),
+          kbdDisplay: kbdStyle?.display ?? "",
+        };
+      })()`);
+      expect(mobileSearchTriggerAx.role).toBe("button");
+      expect(mobileSearchTriggerAx.name).toBe("Search library");
+      expect(mobileSearchTriggerMeta).toEqual({
+        ariaLabel: null,
+        labelText: "Search library",
+        labelVisuallyHidden: true,
+        kbdDisplay: "none",
+      });
+    } finally {
+      await session.setViewport(1280, 900);
+    }
 
     // 2. Verify the cover opens the Details dialog with its rationale, and aria-expanded follows
     const coverSelector = 'article[data-book-card="101"] button[aria-labelledby][aria-expanded]';

@@ -110,6 +110,20 @@ describe("BookRelationshipsControl across shortlist and reading history cards in
 
           let nextId = 1;
           const store: Array<Record<string, unknown>> = [];
+          let holdNextCreate = false;
+          let releasePendingCreate: (() => void) | null = null;
+          Object.assign(window, {
+            __relCreateControl: {
+              holdNextCreate: () => {
+                holdNextCreate = true;
+              },
+              releaseCreate: () => {
+                const fn = releasePendingCreate;
+                releasePendingCreate = null;
+                fn?.();
+              },
+            },
+          });
 
           window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
             const url = typeof input === "string" ? input : input.toString();
@@ -134,6 +148,12 @@ describe("BookRelationshipsControl across shortlist and reading history cards in
             }
 
             if (url === "/api/relationships" && method === "POST") {
+              if (holdNextCreate) {
+                holdNextCreate = false;
+                await new Promise<void>((resolve) => {
+                  releasePendingCreate = resolve;
+                });
+              }
               const body = JSON.parse(String(init?.body ?? "{}"));
               const srcKey = body.source_read_id
                 ? "read:" + body.source_read_id
@@ -288,5 +308,64 @@ describe("BookRelationshipsControl across shortlist and reading history cards in
       `document.querySelectorAll('[data-book-relationship-pill]').length`,
     );
     expect(remainingCount).toBe(0);
+  });
+
+  it("aligns Add link submit button accessible name with visible text in both idle and busy states", async () => {
+    await session.evaluate(`(() => {
+      const btn = document.querySelector('[data-book-relationships-toggle="read-201"]');
+      if (!btn) throw new Error("Missing toggle button for read-201");
+      if (btn.getAttribute("aria-expanded") !== "true") btn.click();
+    })()`);
+
+    await waitForExpr(
+      `document.querySelector('[data-book-relationship-submit="read-201"]') !== null`,
+    );
+
+    const idleAx = await session.getAxSummary('[data-book-relationship-submit="read-201"]');
+    const idleVisible = await session.evaluate<string>(
+      `(document.querySelector('[data-book-relationship-submit="read-201"]')?.innerText ?? '').replace(/\\s+/g, ' ').trim()`,
+    );
+    expect(idleVisible).toBe("Add link");
+    expect(idleAx.name).toBe("Add link for His Dark Materials Omnibus");
+    expect(idleAx.name.startsWith(idleVisible)).toBe(true);
+
+    // Select a target book and hold the POST request to inspect the busy ("Saving…") state
+    await session.evaluate(`(() => {
+      const search = document.querySelector('[data-book-relationship-search="read-201"]');
+      if (!(search instanceof HTMLInputElement)) throw new Error("Missing search input");
+      search.value = "Golden";
+      search.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
+
+    await waitForExpr(
+      `document.querySelector('[data-book-relationship-option="candidate:101"]') !== null`,
+    );
+
+    await session.evaluate(`(() => {
+      window.__relCreateControl.holdNextCreate();
+      const opt = document.querySelector('[data-book-relationship-option="candidate:101"]');
+      if (!opt) throw new Error("Missing candidate:101 option");
+      opt.click();
+      const submit = document.querySelector('[data-book-relationship-submit="read-201"]');
+      if (!submit) throw new Error("Missing submit button");
+      submit.click();
+    })()`);
+
+    await waitForExpr(
+      `document.querySelector('[data-book-relationship-submit="read-201"]')?.getAttribute('aria-busy') === 'true'`,
+    );
+
+    const busyAx = await session.getAxSummary('[data-book-relationship-submit="read-201"]');
+    const busyVisible = await session.evaluate<string>(
+      `(document.querySelector('[data-book-relationship-submit="read-201"]')?.innerText ?? '').replace(/\\s+/g, ' ').trim()`,
+    );
+    expect(busyVisible).toBe("Saving…");
+    expect(busyAx.name).toBe("Saving… link for His Dark Materials Omnibus");
+    expect(busyAx.name.startsWith(busyVisible)).toBe(true);
+
+    await session.evaluate(`window.__relCreateControl.releaseCreate()`);
+    await waitForExpr(
+      `document.querySelector('[data-read-card="201"] [data-relationship-display-type="contains"]') !== null`,
+    );
   });
 });

@@ -479,6 +479,10 @@ describe('+page.svelte interactive slice retention, refill, home reset, and stat
 			decisionLiveDuringRefill: string[];
 			decisionRefilledTitles: string[];
 			decisionFetchLog: string[];
+			wakeButtonVisibleText: string;
+			wakeButtonAriaLabel: string | null;
+			rescheduleButtonVisibleText: string;
+			rescheduleButtonAriaLabel: string | null;
 		}>(`(async () => {
 			const h = window.__harness;
 			h.clearLogs();
@@ -555,7 +559,12 @@ describe('+page.svelte interactive slice retention, refill, home reset, and stat
 					},
 				});
 				const resolveDecisionRefill = h.enqueueDeferredFetch();
-				const restoreButton = document.querySelector('button[aria-label="Wake Only Deferred Pick now"]');
+				const restoreButton = document.querySelector('button[aria-label="Wake now: Only Deferred Pick"]');
+				const rescheduleButton = document.querySelector('button[data-card-action="reschedule"]');
+				const wakeButtonVisibleText = (restoreButton?.innerText ?? '').replace(/\s+/g, ' ').trim();
+				const wakeButtonAriaLabel = restoreButton?.getAttribute('aria-label') ?? null;
+				const rescheduleButtonVisibleText = (rescheduleButton?.innerText ?? '').replace(/\s+/g, ' ').trim();
+				const rescheduleButtonAriaLabel = rescheduleButton?.getAttribute('aria-label') ?? null;
 				restoreButton.click();
 				await new Promise((r) => setTimeout(r, 15));
 
@@ -590,6 +599,10 @@ describe('+page.svelte interactive slice retention, refill, home reset, and stat
 					decisionLiveDuringRefill,
 					decisionRefilledTitles,
 					decisionFetchLog,
+					wakeButtonVisibleText,
+					wakeButtonAriaLabel,
+					rescheduleButtonVisibleText,
+					rescheduleButtonAriaLabel,
 				};
 			} finally {
 				window.IntersectionObserver = RealIO;
@@ -611,6 +624,12 @@ describe('+page.svelte interactive slice retention, refill, home reset, and stat
 
 		expect(refillResult.decisionOptimisticHasLoadMore).toBe(false);
 		expect(refillResult.decisionOptimisticHasNoDeferred).toBe(false);
+		expect(refillResult.wakeButtonVisibleText).toBe('Wake now');
+		expect(refillResult.wakeButtonAriaLabel).toBe('Wake now: Only Deferred Pick');
+		expect(refillResult.wakeButtonAriaLabel?.startsWith(refillResult.wakeButtonVisibleText)).toBe(true);
+		expect(refillResult.rescheduleButtonVisibleText).toBe('Change date');
+		expect(refillResult.rescheduleButtonAriaLabel).toBe('Change date for Only Deferred Pick');
+		expect(refillResult.rescheduleButtonAriaLabel?.startsWith(refillResult.rescheduleButtonVisibleText)).toBe(true);
 		expect(
 			refillResult.decisionLiveDuringRefill.some((text) =>
 				text.toLowerCase().includes('no books are waiting'),
