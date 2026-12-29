@@ -7,8 +7,10 @@ import inspect
 from fastapi.testclient import TestClient
 
 from auth_helpers import authenticated_headers
+from afterword_engine import main as engine_main
 from afterword_engine import profiles
 from afterword_engine.database import connect, initialize
+from afterword_engine.library_search import search_library
 from afterword_engine.main import app
 from afterword_engine.tenancy import profile_scope
 
@@ -387,6 +389,20 @@ def test_library_search_never_returns_another_readers_records() -> None:
             )
 
 
+def _insert_source(
+    con,
+    *,
+    name: str,
+    url: str,
+    enabled: int = 1,
+) -> int:
+    cur = con.execute(
+        "INSERT INTO sources (name, url, enabled) VALUES (?, ?, ?)",
+        (name, url, enabled),
+    )
+    return int(cur.lastrowid or 0)
+
+
 def _insert_candidate_with_quality(
     con,
     *,
@@ -394,13 +410,19 @@ def _insert_candidate_with_quality(
     status: str,
     key: str,
     quality_status: str | None,
+    author: str = "Test Author",
+    source_id: int | None = None,
+    defer_until: str | None = None,
+    score: float = 0.0,
 ) -> int:
     cur = con.execute(
         """
-        INSERT INTO candidates (title, author, status, normalized_key)
-        VALUES (?, ?, ?, ?)
+        INSERT INTO candidates (
+            title, author, status, normalized_key, source_id, defer_until, score
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?)
         """,
-        (title, "Test Author", status, key),
+        (title, author, status, key, source_id, defer_until, score),
     )
     candidate_id = int(cur.lastrowid or 0)
     con.execute(
@@ -424,6 +446,9 @@ def test_library_search_excludes_hidden_duplicate_and_unaccepted_candidates() ->
     headers = authenticated_headers()
 
     with connect() as con:
+        enabled_source_id = _insert_source(
+            con, name="Enabled Feed", url="https://example.com/enabled.xml", enabled=1
+        )
         read_cur = con.execute(
             """
             INSERT INTO reads (title, author, source)
@@ -434,7 +459,7 @@ def test_library_search_excludes_hidden_duplicate_and_unaccepted_candidates() ->
         read_id = int(read_cur.lastrowid or 0)
 
         # Visible candidates (shortlist/decisions work without candidate_quality rows;
-        # recommended/new require quality_status='accepted').
+        # recommended/new require quality_status='accepted' and an enabled source).
         saved_id = _insert_candidate_with_quality(
             con, title="Solstice Saved", status="saved", key="solstice::saved", quality_status=None
         )
@@ -447,43 +472,101 @@ def test_library_search_excludes_hidden_duplicate_and_unaccepted_candidates() ->
         rejected_id = _insert_candidate_with_quality(
             con, title="Solstice Rejected", status="rejected", key="solstice::rejected", quality_status=None
         )
+        con.execute(
+            "INSERT INTO feedback (candidate_id, action) VALUES (?, 'reject')",
+            (rejected_id,),
+        )
         dnf_id = _insert_candidate_with_quality(
             con, title="Solstice DNF", status="dnf", key="solstice::dnf", quality_status=None
         )
         rec_accepted_id = _insert_candidate_with_quality(
-            con, title="Solstice Recommended", status="recommended", key="solstice::rec_ok", quality_status="accepted"
+            con,
+            title="Solstice Recommended",
+            status="recommended",
+            key="solstice::rec_ok",
+            quality_status="accepted",
+            source_id=enabled_source_id,
         )
         new_accepted_id = _insert_candidate_with_quality(
-            con, title="Solstice New", status="new", key="solstice::new_ok", quality_status="accepted"
+            con,
+            title="Solstice New",
+            status="new",
+            key="solstice::new_ok",
+            quality_status="accepted",
+            source_id=enabled_source_id,
         )
 
         # Excluded candidates (duplicate read, hidden, checked, and non-accepted discover rows).
         _insert_candidate_with_quality(
-            con, title="Solstice Read", status="read", key="solstice::read_dup", quality_status="accepted"
+            con,
+            title="Solstice Read",
+            status="read",
+            key="solstice::read_dup",
+            quality_status="accepted",
+            source_id=enabled_source_id,
         )
         _insert_candidate_with_quality(
-            con, title="Solstice Hidden", status="hidden", key="solstice::hidden", quality_status="accepted"
+            con,
+            title="Solstice Hidden",
+            status="hidden",
+            key="solstice::hidden",
+            quality_status="accepted",
+            source_id=enabled_source_id,
         )
         _insert_candidate_with_quality(
-            con, title="Solstice Checked", status="checked", key="solstice::checked", quality_status="accepted"
+            con,
+            title="Solstice Checked",
+            status="checked",
+            key="solstice::checked",
+            quality_status="accepted",
         )
         _insert_candidate_with_quality(
-            con, title="Solstice Rec Pending", status="recommended", key="solstice::rec_pending", quality_status="pending"
+            con,
+            title="Solstice Rec Pending",
+            status="recommended",
+            key="solstice::rec_pending",
+            quality_status="pending",
+            source_id=enabled_source_id,
         )
         _insert_candidate_with_quality(
-            con, title="Solstice Rec Quarantine", status="recommended", key="solstice::rec_quarantine", quality_status="quarantine"
+            con,
+            title="Solstice Rec Quarantine",
+            status="recommended",
+            key="solstice::rec_quarantine",
+            quality_status="quarantine",
+            source_id=enabled_source_id,
         )
         _insert_candidate_with_quality(
-            con, title="Solstice Rec Rejected", status="recommended", key="solstice::rec_rejected", quality_status="rejected"
+            con,
+            title="Solstice Rec Rejected",
+            status="recommended",
+            key="solstice::rec_rejected",
+            quality_status="rejected",
+            source_id=enabled_source_id,
         )
         _insert_candidate_with_quality(
-            con, title="Solstice Rec Missing Quality", status="recommended", key="solstice::rec_none", quality_status=None
+            con,
+            title="Solstice Rec Missing Quality",
+            status="recommended",
+            key="solstice::rec_none",
+            quality_status=None,
+            source_id=enabled_source_id,
         )
         _insert_candidate_with_quality(
-            con, title="Solstice New Quarantine", status="new", key="solstice::new_quarantine", quality_status="quarantine"
+            con,
+            title="Solstice New Quarantine",
+            status="new",
+            key="solstice::new_quarantine",
+            quality_status="quarantine",
+            source_id=enabled_source_id,
         )
         _insert_candidate_with_quality(
-            con, title="Solstice New Missing Quality", status="new", key="solstice::new_none", quality_status=None
+            con,
+            title="Solstice New Missing Quality",
+            status="new",
+            key="solstice::new_none",
+            quality_status=None,
+            source_id=enabled_source_id,
         )
         con.commit()
 
@@ -525,7 +608,7 @@ def test_library_search_excludes_hidden_duplicate_and_unaccepted_candidates() ->
     }
     assert items_by_key[("candidate", maybe_later_id)]["target"] == {
         "view": "decisions",
-        "decision_filter": "waiting",
+        "decision_filter": "all",
         "candidate_id": maybe_later_id,
         "open_details": True,
     }
@@ -559,6 +642,9 @@ def test_library_search_filters_candidate_copy_notes_and_routes_waiting() -> Non
     headers = authenticated_headers()
 
     with connect() as con:
+        enabled_source_id = _insert_source(
+            con, name="Enabled Feed", url="https://example.com/notes-enabled.xml", enabled=1
+        )
         read_cur = con.execute(
             "INSERT INTO reads (title, author, source) VALUES (?, ?, ?)",
             ("Owned Read", "Test Author", "manual_history"),
@@ -586,13 +672,18 @@ def test_library_search_filters_candidate_copy_notes_and_routes_waiting() -> Non
         maybe_later_copy_id = int(
             con.execute(
                 "INSERT INTO book_copies (candidate_id, is_primary, book_format, note) VALUES (?, 1, 'print', ?)",
-                (maybe_later_id, "Waiting copy embernote reminder."),
+                (maybe_later_id, "Untimed copy embernote reminder."),
             ).lastrowid
             or 0
         )
 
         rec_ok_id = _insert_candidate_with_quality(
-            con, title="Discover Book", status="recommended", key="embernote::rec_ok", quality_status="accepted"
+            con,
+            title="Discover Book",
+            status="recommended",
+            key="embernote::rec_ok",
+            quality_status="accepted",
+            source_id=enabled_source_id,
         )
         rec_ok_copy_id = int(
             con.execute(
@@ -616,6 +707,7 @@ def test_library_search_filters_candidate_copy_notes_and_routes_waiting() -> Non
                 status=status,
                 key=f"embernote::{suffix}",
                 quality_status=quality,
+                source_id=enabled_source_id if status in ("recommended", "new") else None,
             )
             con.execute(
                 "INSERT INTO book_copies (candidate_id, is_primary, book_format, note) VALUES (?, 1, 'print', ?)",
@@ -651,7 +743,7 @@ def test_library_search_filters_candidate_copy_notes_and_routes_waiting() -> Non
     }
     assert by_id[maybe_later_copy_id]["target"] == {
         "view": "decisions",
-        "decision_filter": "waiting",
+        "decision_filter": "all",
         "candidate_id": maybe_later_id,
         "open_details": True,
     }
@@ -668,6 +760,9 @@ def test_library_search_filters_hidden_and_read_candidate_list_item_notes() -> N
     headers = authenticated_headers()
 
     with connect() as con:
+        enabled_source_id = _insert_source(
+            con, name="Enabled Feed", url="https://example.com/lists-enabled.xml", enabled=1
+        )
         read_cur = con.execute(
             "INSERT INTO reads (title, author, source) VALUES (?, ?, ?)",
             ("Owned Book", "Test Author", "manual_history"),
@@ -693,6 +788,7 @@ def test_library_search_filters_hidden_and_read_candidate_list_item_notes() -> N
             status="recommended",
             key="listsecret::recommended",
             quality_status="accepted",
+            source_id=enabled_source_id,
         )
         hidden_id = _insert_candidate_with_quality(
             con,
@@ -700,6 +796,7 @@ def test_library_search_filters_hidden_and_read_candidate_list_item_notes() -> N
             status="hidden",
             key="listsecret::hidden",
             quality_status="accepted",
+            source_id=enabled_source_id,
         )
         read_candidate_id = _insert_candidate_with_quality(
             con,
@@ -707,6 +804,7 @@ def test_library_search_filters_hidden_and_read_candidate_list_item_notes() -> N
             status="read",
             key="listsecret::read",
             quality_status="accepted",
+            source_id=enabled_source_id,
         )
 
         list_item_ids: dict[str, int] = {}
@@ -757,4 +855,405 @@ def test_library_search_filters_hidden_and_read_candidate_list_item_notes() -> N
         "open_details": False,
         "read_id": read_id,
     }
+
+
+def test_library_search_excludes_disabled_source_candidates_across_books_notes_and_lists() -> None:
+    initialize(seed_demo=False)
+    profiles.initialize_auth()
+    headers = authenticated_headers()
+
+    with connect() as con:
+        enabled_source_id = _insert_source(
+            con, name="Active Feed", url="https://example.com/active.xml", enabled=1
+        )
+        disabled_source_id = _insert_source(
+            con, name="Muted Feed", url="https://example.com/muted.xml", enabled=0
+        )
+
+        visible_id = _insert_candidate_with_quality(
+            con,
+            title="Lanterns of Glass",
+            author="Clara Vance",
+            status="recommended",
+            key="lanterns of glass::clara vance",
+            quality_status="accepted",
+            source_id=enabled_source_id,
+            score=82.0,
+        )
+        disabled_id = _insert_candidate_with_quality(
+            con,
+            title="Lanterns of Ash",
+            author="Devon Hale",
+            status="recommended",
+            key="lanterns of ash::devon hale",
+            quality_status="accepted",
+            source_id=disabled_source_id,
+            score=91.0,
+        )
+
+        visible_copy_id = int(
+            con.execute(
+                "INSERT INTO book_copies (candidate_id, is_primary, book_format, note) VALUES (?, 1, 'print', ?)",
+                (visible_id, "Lanterns active copy note."),
+            ).lastrowid
+            or 0
+        )
+        con.execute(
+            "INSERT INTO book_copies (candidate_id, is_primary, book_format, note) VALUES (?, 1, 'print', ?)",
+            (disabled_id, "Lanterns disabled copy note."),
+        )
+
+        list_id = int(
+            con.execute(
+                "INSERT INTO custom_lists (name) VALUES (?)",
+                ("Evening Shelf",),
+            ).lastrowid
+            or 0
+        )
+        visible_list_item_id = int(
+            con.execute(
+                "INSERT INTO custom_list_items (list_id, candidate_id, position, note) VALUES (?, ?, 1, ?)",
+                (list_id, visible_id, "Lanterns active list note."),
+            ).lastrowid
+            or 0
+        )
+        con.execute(
+            "INSERT INTO custom_list_items (list_id, candidate_id, position, note) VALUES (?, ?, 2, ?)",
+            (list_id, disabled_id, "Lanterns disabled list note."),
+        )
+        con.commit()
+
+    with TestClient(app) as client:
+        res = client.get(
+            "/api/library/search",
+            params={"q": "lanterns", "types": "books,notes,lists"},
+            headers=headers,
+        )
+        assert res.status_code == 200, res.text
+        body = res.json()
+
+    assert body["groups"]["books"]["total"] == 1
+    assert [(i["kind"], i["id"]) for i in body["groups"]["books"]["items"]] == [
+        ("candidate", visible_id)
+    ]
+    assert body["groups"]["notes"]["total"] == 1
+    assert [i["id"] for i in body["groups"]["notes"]["items"]] == [visible_copy_id]
+    assert body["groups"]["lists"]["total"] == 1
+    assert [i["id"] for i in body["groups"]["lists"]["items"]] == [visible_list_item_id]
+    assert body["total"] == 3
+
+
+def test_library_search_excludes_read_shortlist_and_recommended_duplicates() -> None:
+    initialize(seed_demo=False)
+    profiles.initialize_auth()
+    headers = authenticated_headers()
+
+    with connect() as con:
+        enabled_source_id = _insert_source(
+            con, name="Primary Feed", url="https://example.com/dedup.xml", enabled=1
+        )
+        # 1) Already-read book + recommended duplicate
+        read_id = int(
+            con.execute(
+                "INSERT INTO reads (title, author, source) VALUES (?, ?, ?)",
+                ("Meridian Echo", "Nadia Lin", "manual_history"),
+            ).lastrowid
+            or 0
+        )
+        read_dup_cand_id = _insert_candidate_with_quality(
+            con,
+            title="Meridian Echo",
+            author="Nadia Lin",
+            status="recommended",
+            key="meridian echo::nadia lin::dup",
+            quality_status="accepted",
+            source_id=enabled_source_id,
+            score=95.0,
+        )
+
+        # 2) Shortlisted book + recommended duplicate
+        shortlist_id = _insert_candidate_with_quality(
+            con,
+            title="Meridian Harbor",
+            author="Owen Park",
+            status="saved",
+            key="meridian harbor::owen park",
+            quality_status=None,
+        )
+        shortlist_dup_cand_id = _insert_candidate_with_quality(
+            con,
+            title="Meridian Harbor",
+            author="Owen Park",
+            status="recommended",
+            key="meridian harbor::owen park::dup",
+            quality_status="accepted",
+            source_id=enabled_source_id,
+            score=90.0,
+        )
+
+        # 3) Duplicate recommended editions (higher-ranked survives, lower-ranked hidden)
+        top_rec_id = _insert_candidate_with_quality(
+            con,
+            title="Meridian Atlas",
+            author="Sora Sato",
+            status="recommended",
+            key="meridian atlas::sora sato::ed1",
+            quality_status="accepted",
+            source_id=enabled_source_id,
+            score=88.0,
+        )
+        lower_rec_dup_id = _insert_candidate_with_quality(
+            con,
+            title="Meridian Atlas",
+            author="Sora Sato",
+            status="recommended",
+            key="meridian atlas::sora sato::ed2",
+            quality_status="accepted",
+            source_id=enabled_source_id,
+            score=71.0,
+        )
+
+        # Seed copy notes and list items for both surviving and duplicate candidates
+        list_id = int(
+            con.execute(
+                "INSERT INTO custom_lists (name) VALUES (?)",
+                ("Dedup Audit",),
+            ).lastrowid
+            or 0
+        )
+        shortlist_copy_id = int(
+            con.execute(
+                "INSERT INTO book_copies (candidate_id, is_primary, book_format, note) VALUES (?, 1, 'print', ?)",
+                (shortlist_id, "Meridian shortlist copy note."),
+            ).lastrowid
+            or 0
+        )
+        top_rec_copy_id = int(
+            con.execute(
+                "INSERT INTO book_copies (candidate_id, is_primary, book_format, note) VALUES (?, 1, 'print', ?)",
+                (top_rec_id, "Meridian top recommended copy note."),
+            ).lastrowid
+            or 0
+        )
+        shortlist_list_item_id = int(
+            con.execute(
+                "INSERT INTO custom_list_items (list_id, candidate_id, position, note) VALUES (?, ?, 1, ?)",
+                (list_id, shortlist_id, "Meridian shortlist list note."),
+            ).lastrowid
+            or 0
+        )
+        top_rec_list_item_id = int(
+            con.execute(
+                "INSERT INTO custom_list_items (list_id, candidate_id, position, note) VALUES (?, ?, 2, ?)",
+                (list_id, top_rec_id, "Meridian top recommended list note."),
+            ).lastrowid
+            or 0
+        )
+
+        for position, dup_id in enumerate(
+            (read_dup_cand_id, shortlist_dup_cand_id, lower_rec_dup_id),
+            start=3,
+        ):
+            con.execute(
+                "INSERT INTO book_copies (candidate_id, is_primary, book_format, note) VALUES (?, 1, 'print', ?)",
+                (dup_id, f"Meridian leaked duplicate copy {position}."),
+            )
+            con.execute(
+                "INSERT INTO custom_list_items (list_id, candidate_id, position, note) VALUES (?, ?, ?, ?)",
+                (list_id, dup_id, position, f"Meridian leaked duplicate list {position}."),
+            )
+        con.commit()
+
+    with TestClient(app) as client:
+        res = client.get(
+            "/api/library/search",
+            params={"q": "meridian", "types": "books,notes,lists"},
+            headers=headers,
+        )
+        assert res.status_code == 200, res.text
+        body = res.json()
+
+    assert body["groups"]["books"]["total"] == 3
+    assert {(i["kind"], i["id"]) for i in body["groups"]["books"]["items"]} == {
+        ("read", read_id),
+        ("candidate", shortlist_id),
+        ("candidate", top_rec_id),
+    }
+    assert body["groups"]["notes"]["total"] == 2
+    assert {i["id"] for i in body["groups"]["notes"]["items"]} == {
+        shortlist_copy_id,
+        top_rec_copy_id,
+    }
+    assert body["groups"]["lists"]["total"] == 2
+    assert {i["id"] for i in body["groups"]["lists"]["items"]} == {
+        shortlist_list_item_id,
+        top_rec_list_item_id,
+    }
+    assert body["total"] == 7
+
+
+def test_library_search_routes_timed_untimed_maybe_later_and_held_series() -> None:
+    initialize(seed_demo=False)
+    profiles.initialize_auth()
+    headers = authenticated_headers()
+
+    with connect() as con:
+        untimed_id = _insert_candidate_with_quality(
+            con,
+            title="Clockwork Untimed",
+            author="Author A",
+            status="maybe_later",
+            key="clockwork::untimed",
+            quality_status=None,
+            defer_until=None,
+        )
+        timed_id = _insert_candidate_with_quality(
+            con,
+            title="Clockwork Timed",
+            author="Author B",
+            status="maybe_later",
+            key="clockwork::timed",
+            quality_status=None,
+            defer_until="2027-03-15",
+        )
+        held_id = _insert_candidate_with_quality(
+            con,
+            title="Clockwork Held (Chronicle Cycle, #2)",
+            author="Author C",
+            status="saved",
+            key="clockwork::held",
+            quality_status=None,
+        )
+        con.execute(
+            "INSERT INTO held_series (series_key, display_name) VALUES (?, ?)",
+            ("chronicle cycle", "Chronicle Cycle"),
+        )
+
+        untimed_copy_id = int(
+            con.execute(
+                "INSERT INTO book_copies (candidate_id, is_primary, book_format, note) VALUES (?, 1, 'print', ?)",
+                (untimed_id, "Clockwork untimed copy note."),
+            ).lastrowid
+            or 0
+        )
+        timed_copy_id = int(
+            con.execute(
+                "INSERT INTO book_copies (candidate_id, is_primary, book_format, note) VALUES (?, 1, 'print', ?)",
+                (timed_id, "Clockwork timed copy note."),
+            ).lastrowid
+            or 0
+        )
+        held_copy_id = int(
+            con.execute(
+                "INSERT INTO book_copies (candidate_id, is_primary, book_format, note) VALUES (?, 1, 'print', ?)",
+                (held_id, "Clockwork held-series copy note."),
+            ).lastrowid
+            or 0
+        )
+        con.commit()
+
+    with TestClient(app) as client:
+        res = client.get(
+            "/api/library/search",
+            params={"q": "clockwork", "types": "books,notes"},
+            headers=headers,
+        )
+        assert res.status_code == 200, res.text
+        body = res.json()
+
+    books_by_id = {item["id"]: item for item in body["groups"]["books"]["items"]}
+    assert set(books_by_id) == {untimed_id, timed_id, held_id}
+    assert books_by_id[untimed_id]["target"] == {
+        "view": "decisions",
+        "decision_filter": "all",
+        "candidate_id": untimed_id,
+        "open_details": True,
+    }
+    assert books_by_id[timed_id]["target"] == {
+        "view": "decisions",
+        "decision_filter": "waiting",
+        "candidate_id": timed_id,
+        "open_details": True,
+    }
+    assert books_by_id[held_id]["target"] == {
+        "view": "decisions",
+        "decision_filter": "waiting",
+        "candidate_id": held_id,
+        "open_details": True,
+    }
+
+    notes_by_id = {item["id"]: item for item in body["groups"]["notes"]["items"]}
+    assert set(notes_by_id) == {untimed_copy_id, timed_copy_id, held_copy_id}
+    assert notes_by_id[untimed_copy_id]["target"] == {
+        "view": "decisions",
+        "decision_filter": "all",
+        "candidate_id": untimed_id,
+        "open_details": True,
+    }
+    assert notes_by_id[timed_copy_id]["target"] == {
+        "view": "decisions",
+        "decision_filter": "waiting",
+        "candidate_id": timed_id,
+        "open_details": True,
+    }
+    assert notes_by_id[held_copy_id]["target"] == {
+        "view": "decisions",
+        "decision_filter": "waiting",
+        "candidate_id": held_id,
+        "open_details": True,
+    }
+
+
+def test_library_search_quotes_only_skips_candidate_eligibility(monkeypatch) -> None:
+    initialize(seed_demo=False)
+    profiles.initialize_auth()
+    headers = authenticated_headers()
+    ids = _seed_library_records("solitude")
+
+    def _fail_if_called(*args, **kwargs):
+        raise AssertionError("Candidate eligibility should not run for quotes-only search")
+
+    monkeypatch.setattr(engine_main, "_recommendation_identity_context", _fail_if_called)
+    monkeypatch.setattr(engine_main, "_eligible_recommendation_rows", _fail_if_called)
+
+    with TestClient(app) as client:
+        res = client.get(
+            "/api/library/search",
+            params={"q": "solitude", "types": "quotes"},
+            headers=headers,
+        )
+        assert res.status_code == 200, res.text
+        body = res.json()
+
+    assert body["groups"]["quotes"]["total"] == 1
+    assert body["groups"]["quotes"]["items"][0]["id"] == ids["quote_id"]
+    assert body["total"] == 1
+
+
+def test_library_search_handles_large_allowed_candidate_id_sets() -> None:
+    initialize(seed_demo=False)
+    with connect() as con:
+        target_id = _insert_candidate_with_quality(
+            con,
+            title="Astral Observatory",
+            author="K. Mercer",
+            status="saved",
+            key="astral::mercer",
+            quality_status=None,
+        )
+        con.commit()
+
+        # Exceed SQLite's classic 999 bind parameter limit.
+        large_allowed_ids = set(range(100_000, 102_500)) | {target_id}
+        result = search_library(
+            con,
+            query="astral",
+            types=("books",),
+            allowed_candidate_ids=large_allowed_ids,
+            waiting_candidate_ids=frozenset(),
+        )
+
+    assert result["groups"]["books"]["total"] == 1
+    assert result["groups"]["books"]["items"][0]["id"] == target_id
+
 

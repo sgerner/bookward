@@ -389,6 +389,7 @@ from .book_quotes import (
 from .library_search import (
     DEFAULT_LIMIT as LIBRARY_SEARCH_DEFAULT_LIMIT,
     MAX_LIMIT as LIBRARY_SEARCH_MAX_LIMIT,
+    MIN_QUERY_LENGTH as LIBRARY_SEARCH_MIN_QUERY_LENGTH,
     parse_search_types,
     search_library,
     validate_search_limit,
@@ -14426,6 +14427,51 @@ def search_book_quotes(
     }
 
 
+def _library_search_candidate_sets(
+    connection: sqlite3.Connection,
+) -> tuple[frozenset[int], frozenset[int]]:
+    """Compute canonical visible and waiting candidate IDs for library search."""
+    identity_context = _recommendation_identity_context(connection)
+    discover_rows = _eligible_recommendation_rows(
+        connection=connection,
+        statuses=("recommended", "new"),
+        identity_context=identity_context,
+        include_enrichments=False,
+    )
+    shortlist_rows = _eligible_recommendation_rows(
+        connection=connection,
+        statuses=("saved", "imported"),
+        identity_context=identity_context,
+        include_imported=True,
+        include_content_warnings=False,
+        include_enrichments=False,
+    )
+    waiting_rows = _eligible_recommendation_rows(
+        connection=connection,
+        statuses=("waiting",),
+        identity_context=identity_context,
+        include_content_warnings=False,
+        include_enrichments=False,
+    )
+    decision_rows = _eligible_recommendation_rows(
+        connection=connection,
+        statuses=("rejected", "maybe_later", "dnf"),
+        identity_context=identity_context,
+        include_content_warnings=False,
+        include_enrichments=False,
+    )
+    waiting_ids = frozenset(
+        int(item["id"]) for item in waiting_rows if item.get("id") is not None
+    )
+    allowed_ids = frozenset(
+        int(item["id"])
+        for rows_group in (discover_rows, shortlist_rows, waiting_rows, decision_rows)
+        for item in rows_group
+        if item.get("id") is not None
+    )
+    return allowed_ids, waiting_ids
+
+
 @app.get("/api/library/search")
 def unified_library_search(
     q: str = "",
@@ -14448,12 +14494,23 @@ def unified_library_search(
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
 
+    needs_candidates = len(term) >= LIBRARY_SEARCH_MIN_QUERY_LENGTH and any(
+        group_key in ("books", "notes", "lists") for group_key in selected_types
+    )
     with connect() as con:
+        allowed_candidate_ids: frozenset[int] | None = None
+        waiting_candidate_ids: frozenset[int] | None = None
+        if needs_candidates:
+            allowed_candidate_ids, waiting_candidate_ids = (
+                _library_search_candidate_sets(con)
+            )
         return search_library(
             con,
             query=term,
             types=selected_types,
             limit=parsed_limit,
+            allowed_candidate_ids=allowed_candidate_ids,
+            waiting_candidate_ids=waiting_candidate_ids,
         )
 
 
