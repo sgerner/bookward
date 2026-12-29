@@ -185,3 +185,372 @@ def test_bulk_edit_rejects_over_100_ids_and_empty_edits(tmp_path: Path, monkeypa
             ).status_code
             == 400
         )
+
+
+def _insert_candidate(
+    con,
+    *,
+    title: str,
+    author: str,
+    status: str = "saved",
+    tags: str = "[]",
+    owned: int = 0,
+    book_format: str | None = None,
+    shortlist_position: int | None = None,
+) -> int:
+    normalized_key = f"{title.lower()}::{author.lower()}"
+    cursor = con.execute(
+        "INSERT INTO candidates(normalized_key, title, author, status, tags, owned, book_format, shortlist_position, score) "
+        "VALUES(?, ?, ?, ?, ?, ?, ?, ?, 80.0)",
+        (normalized_key, title, author, status, tags, owned, book_format, shortlist_position),
+    )
+    assert cursor.lastrowid is not None
+    return int(cursor.lastrowid)
+
+
+def test_recommendations_bulk_edit_tags_metadata_list_and_atomic_undo(
+    tmp_path: Path, monkeypatch
+):
+    monkeypatch.setattr(settings, "db", str(tmp_path / "bulk_shortlist.db"))
+    monkeypatch.setattr(settings, "backup_dir", "")
+
+    cache_clear_calls: list[str] = []
+    score_jobs: list[str] = []
+    monkeypatch.setattr(
+        main_module,
+        "clear_llm_rerank_cache",
+        lambda profile_id: cache_clear_calls.append(profile_id),
+    )
+    monkeypatch.setattr(
+        main_module,
+        "enqueue_followup_job",
+        lambda job_type, connection=None: (score_jobs.append(job_type), f"score-job-{len(score_jobs)}")[1],
+    )
+
+    with TestClient(app) as client:
+        headers = authenticated_headers()
+        with connect() as con:
+            c1 = _insert_candidate(
+                con,
+                title="Piranesi",
+                author="Susanna Clarke",
+                tags='["fantasy"]',
+                owned=0,
+                book_format=None,
+                shortlist_position=1,
+            )
+            c2 = _insert_candidate(
+                con,
+                title="The Left Hand of Darkness",
+                author="Ursula K. Le Guin",
+                tags='["sci-fi", "old"]',
+                owned=1,
+                book_format="print",
+                shortlist_position=2,
+            )
+            c3 = _insert_candidate(
+                con,
+                title="A Wizard of Earthsea",
+                author="Ursula K. Le Guin",
+                tags="[]",
+                owned=0,
+                book_format="ebook",
+                shortlist_position=3,
+            )
+            con.commit()
+
+        # Create a manual list and pre-add c2 so we verify duplicate-skipping without error
+        list_res = client.post(
+            "/api/lists",
+            json={"name": "Weekend Queue", "description": "Shortlist picks"},
+            headers=headers,
+        )
+        assert list_res.status_code == 201, list_res.text
+        list_id = int(list_res.json()["id"])
+
+        pre_add = client.post(
+            f"/api/lists/{list_id}/items",
+            json={"candidate_id": c2},
+            headers=headers,
+        )
+        assert pre_add.status_code == 201, pre_add.text
+
+        # 1. Combined bulk edit: add/remove tags, owned, book_format, add_to_list_id
+        edit_res = client.post(
+            "/api/recommendations/bulk-edit",
+            json={
+                "ids": [c1, c2, c3],
+                "add_tags": ["  priority  ", "PRIORITY"],
+                "remove_tags": ["OLD"],
+                "owned": True,
+                "book_format": "audiobook",
+                "add_to_list_id": list_id,
+            },
+            headers=headers,
+        )
+        assert edit_res.status_code == 200, edit_res.text
+        edit_data = edit_res.json()
+        assert edit_data["updated"] == 3
+        assert edit_data["skipped"] == 0
+        assert edit_data["list_added_count"] == 2
+        assert edit_data["list_skipped_existing_count"] == 1
+        assert edit_data["job_id"] is None
+        assert cache_clear_calls == []
+        assert score_jobs == []
+
+        by_id = {item["id"]: item for item in edit_data["items"]}
+        assert by_id[c1]["tags"] == ["fantasy", "priority"]
+        assert by_id[c1]["owned"] is True
+        assert by_id[c1]["previous_owned"] is False
+        assert by_id[c1]["book_format"] == "audiobook"
+        assert by_id[c1]["previous_book_format"] is None
+        assert by_id[c1]["added_to_list_id"] == list_id
+
+        assert by_id[c2]["tags"] == ["sci-fi", "priority"]
+        assert by_id[c2]["previous_tags"] == ["sci-fi", "old"]
+        assert by_id[c2]["previous_owned"] is True
+        assert by_id[c2]["previous_book_format"] == "print"
+        assert by_id[c2]["added_to_list_id"] is None
+
+        assert by_id[c3]["tags"] == ["priority"]
+        assert by_id[c3]["added_to_list_id"] == list_id
+
+        detail_after_add = client.get(f"/api/lists/{list_id}", headers=headers)
+        assert detail_after_add.status_code == 200
+        assert [item["candidate_id"] for item in detail_after_add.json()["items"]] == [c2, c1, c3]
+
+        # 2. Undo via restore_items restores exact prior tags, owned, book_format, and removes only newly added list items
+        undo_res = client.post(
+            "/api/recommendations/bulk-edit",
+            json={
+                "restore_items": [
+                    {
+                        "id": item["id"],
+                        "tags": item["previous_tags"],
+                        "owned": item["previous_owned"],
+                        "book_format": item["previous_book_format"],
+                        **(
+                            {"remove_from_list_id": item["added_to_list_id"]}
+                            if item["added_to_list_id"] is not None
+                            else {}
+                        ),
+                    }
+                    for item in edit_data["items"]
+                ]
+            },
+            headers=headers,
+        )
+        assert undo_res.status_code == 200, undo_res.text
+        undo_data = undo_res.json()
+        assert undo_data["list_removed_count"] == 2
+        assert undo_data["job_id"] is None
+        assert cache_clear_calls == []
+        assert score_jobs == []
+
+        with connect() as con:
+            rows = {
+                int(r["id"]): (r["tags"], bool(r["owned"]), r["book_format"])
+                for r in con.execute(
+                    "SELECT id, tags, owned, book_format FROM candidates WHERE id IN (?,?,?)",
+                    (c1, c2, c3),
+                ).fetchall()
+            }
+        assert rows[c1] == ('["fantasy"]', False, None)
+        assert rows[c2] == ('["sci-fi", "old"]', True, "print")
+        assert rows[c3] == ("[]", False, "ebook")
+
+        # c2 remains in the list; c1 and c3 were removed cleanly
+        detail_after_undo = client.get(f"/api/lists/{list_id}", headers=headers)
+        assert detail_after_undo.status_code == 200
+        assert [item["candidate_id"] for item in detail_after_undo.json()["items"]] == [c2]
+        assert [item["position"] for item in detail_after_undo.json()["items"]] == [1]
+
+        # 3. Clearing book_format to null works cleanly
+        clear_fmt = client.post(
+            "/api/recommendations/bulk-edit",
+            json={"ids": [c2], "book_format": None},
+            headers=headers,
+        )
+        assert clear_fmt.status_code == 200, clear_fmt.text
+        assert clear_fmt.json()["items"][0]["book_format"] is None
+        assert clear_fmt.json()["items"][0]["previous_book_format"] == "print"
+
+
+def test_recommendations_bulk_edit_validation_returns_400(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(settings, "db", str(tmp_path / "bulk_shortlist_val.db"))
+    monkeypatch.setattr(settings, "backup_dir", "")
+
+    with TestClient(app) as client:
+        headers = authenticated_headers()
+        over_cap = list(range(1, MAX_BULK_CURATION_IDS + 2))
+        assert (
+            client.post(
+                "/api/recommendations/bulk-edit",
+                json={"ids": over_cap, "add_tags": ["priority"]},
+                headers=headers,
+            ).status_code
+            == 400
+        )
+        assert (
+            client.post(
+                "/api/recommendations/bulk-edit",
+                json={"ids": [0, -1], "add_tags": ["priority"]},
+                headers=headers,
+            ).status_code
+            == 400
+        )
+        assert (
+            client.post(
+                "/api/recommendations/bulk-edit",
+                json={"ids": [], "add_tags": ["priority"]},
+                headers=headers,
+            ).status_code
+            == 400
+        )
+        assert (
+            client.post(
+                "/api/recommendations/bulk-edit",
+                json={"ids": [1]},
+                headers=headers,
+            ).status_code
+            == 400
+        )
+        assert (
+            client.post(
+                "/api/recommendations/bulk-edit",
+                json={"ids": [1], "owned": "yes"},
+                headers=headers,
+            ).status_code
+            == 400
+        )
+        assert (
+            client.post(
+                "/api/recommendations/bulk-edit",
+                json={"ids": [1], "book_format": "vinyl"},
+                headers=headers,
+            ).status_code
+            == 400
+        )
+
+
+def test_recommendations_bulk_feedback_snooze_remove_and_undo(
+    tmp_path: Path, monkeypatch
+):
+    monkeypatch.setattr(settings, "db", str(tmp_path / "bulk_feedback_shortlist.db"))
+    monkeypatch.setattr(settings, "backup_dir", "")
+
+    with TestClient(app) as client:
+        headers = authenticated_headers()
+        with connect() as con:
+            c1 = _insert_candidate(
+                con,
+                title="Book One",
+                author="Author One",
+                status="saved",
+                shortlist_position=1,
+            )
+            c2 = _insert_candidate(
+                con,
+                title="Book Two",
+                author="Author Two",
+                status="saved",
+                shortlist_position=2,
+            )
+            c3 = _insert_candidate(
+                con,
+                title="Book Three",
+                author="Author Three",
+                status="saved",
+                shortlist_position=3,
+            )
+            con.commit()
+
+        # Snooze without defer_until is rejected
+        bad_snooze = client.post(
+            "/api/recommendations/bulk-feedback",
+            json={"ids": [c1, c2], "action": "maybe_later"},
+            headers=headers,
+        )
+        assert bad_snooze.status_code == 422
+
+        # 1. Bulk snooze c1 and c2 from shortlist
+        snooze_res = client.post(
+            "/api/recommendations/bulk-feedback",
+            json={
+                "ids": [c1, c2],
+                "action": "maybe_later",
+                "defer_until": "2027-03-01",
+                "defer_reason": "date",
+                "timezone": "UTC",
+            },
+            headers=headers,
+        )
+        assert snooze_res.status_code == 200, snooze_res.text
+        snooze_data = snooze_res.json()
+        assert snooze_data["updated"] == 2
+        assert snooze_data["status"] == "maybe_later"
+        assert snooze_data["defer_until"] == "2027-03-01"
+        assert snooze_data["defer_reason"] == "date"
+        assert len(snooze_data["decisions"]) == 2
+
+        with connect() as con:
+            rows = {
+                int(r["id"]): (r["status"], r["defer_until"], r["defer_return_status"], r["shortlist_position"])
+                for r in con.execute(
+                    "SELECT id, status, defer_until, defer_return_status, shortlist_position "
+                    "FROM candidates WHERE id IN (?,?,?)",
+                    (c1, c2, c3),
+                ).fetchall()
+            }
+        assert rows[c1] == ("maybe_later", "2027-03-01", "saved", 1)
+        assert rows[c2] == ("maybe_later", "2027-03-01", "saved", 2)
+        assert rows[c3] == ("saved", None, None, 3)
+
+        # Undo bulk snooze restores both to saved with defer fields cleared and original positions intact
+        undo_snooze = client.post(
+            "/api/recommendations/bulk-undo",
+            json={"decisions": snooze_data["decisions"]},
+            headers=headers,
+        )
+        assert undo_snooze.status_code == 200, undo_snooze.text
+        assert undo_snooze.json()["undone"] == 2
+
+        with connect() as con:
+            rows = {
+                int(r["id"]): (r["status"], r["defer_until"], r["defer_return_status"], r["shortlist_position"])
+                for r in con.execute(
+                    "SELECT id, status, defer_until, defer_return_status, shortlist_position "
+                    "FROM candidates WHERE id IN (?,?,?)",
+                    (c1, c2, c3),
+                ).fetchall()
+            }
+        assert rows[c1] == ("saved", None, None, 1)
+        assert rows[c2] == ("saved", None, None, 2)
+        assert rows[c3] == ("saved", None, None, 3)
+
+        # 2. Bulk remove (restore) c1 and c2 from shortlist -> c3 compacts to position 1
+        remove_res = client.post(
+            "/api/recommendations/bulk-feedback",
+            json={"ids": [c1, c2], "action": "restore"},
+            headers=headers,
+        )
+        assert remove_res.status_code == 200, remove_res.text
+        remove_data = remove_res.json()
+        assert remove_data["updated"] == 2
+        assert len(remove_data["decisions"]) == 2
+        assert remove_data["positions"] == [{"id": c3, "shortlist_position": 1}]
+
+        # Undo bulk remove restores c1, c2 to saved at positions 1, 2 and c3 back to 3
+        undo_remove = client.post(
+            "/api/recommendations/bulk-undo",
+            json={"decisions": remove_data["decisions"]},
+            headers=headers,
+        )
+        assert undo_remove.status_code == 200, undo_remove.text
+        assert undo_remove.json()["undone"] == 2
+        assert undo_remove.json()["positions"] == [
+            {"id": c1, "shortlist_position": 1},
+            {"id": c2, "shortlist_position": 2},
+            {"id": c3, "shortlist_position": 3},
+        ]
+

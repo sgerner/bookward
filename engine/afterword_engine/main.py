@@ -103,6 +103,7 @@ from .custom_lists import (
     CustomListNoteMergeConflictError,
     LIST_ITEM_BOOK_TARGET_ERROR,
     LIST_ITEM_POSITION_ERROR,
+    _assert_manual_list_in_connection,
     _compact_list_positions_in_connection,
     add_custom_list_item_in_connection,
     create_custom_list_in_connection,
@@ -6757,14 +6758,32 @@ class TelemetryBatchIn(BaseModel):
 
 class BulkFeedbackIn(BaseModel):
     ids: list[int] = Field(min_length=1, max_length=100)
-    action: Literal["save", "reject", "restore"]
+    action: Literal["save", "reject", "restore", "maybe_later"]
     run_id: str | None = Field(default=None, min_length=8, max_length=128)
     run_ids: dict[int, str] | None = None
+    defer_until: str | None = None
+    defer_reason: Literal["date", "release_date", "series_complete"] | None = None
+    timezone: str | None = None
 
     @field_validator("run_id", mode="before")
     @classmethod
     def normalize_run_id(cls, value: Any) -> Any:
         return _normalize_optional_run_id(value)
+
+    @field_validator("timezone", mode="before")
+    @classmethod
+    def validate_timezone_field(cls, value: Any) -> str | None:
+        return validated_iana_timezone(value)
+
+    @field_validator("defer_until", mode="before")
+    @classmethod
+    def validate_defer_until_field(cls, value: Any) -> str | None:
+        return validate_defer_until(value)
+
+    @field_validator("defer_reason", mode="before")
+    @classmethod
+    def validate_defer_reason_field(cls, value: Any) -> str | None:
+        return validate_defer_reason(value)
 
     @field_validator("run_ids")
     @classmethod
@@ -6786,6 +6805,19 @@ class BulkFeedbackIn(BaseModel):
                 raise ValueError("Recommendation run ID must be between 8 and 128 characters")
             normalized[int(raw_id)] = cleaned
         return normalized
+
+    @model_validator(mode="after")
+    def validate_deferral_fields(self) -> "BulkFeedbackIn":
+        if self.defer_until is not None or self.defer_reason is not None:
+            if self.action != "maybe_later":
+                raise ValueError(
+                    "defer_until and defer_reason are only supported for maybe_later actions."
+                )
+        if self.action == "maybe_later":
+            if self.defer_until is None:
+                raise ValueError("Choose a return date to snooze a book.")
+            self.defer_reason = self.defer_reason or "date"
+        return self
 
 
 class BulkUndoItemIn(BaseModel):
@@ -6895,6 +6927,144 @@ class BulkReadingHistoryEditIn(BaseModel):
             raise HTTPException(
                 400,
                 "Provide add_tags, remove_tags, exclude_from_recommendations, original_language, or country to update.",
+            )
+        return self
+
+
+def _validate_positive_id_list_http(value: Any, label: str) -> list[int]:
+    try:
+        return _validate_positive_id_list(value, label)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+class BulkCandidateRestoreItemIn(BaseModel):
+    id: int
+    tags: list[str] | None = None
+    owned: bool | None = None
+    book_format: str | None = None
+    remove_from_list_id: int | None = None
+
+    @field_validator("id", mode="before")
+    @classmethod
+    def validate_id(cls, value: Any) -> int:
+        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            raise HTTPException(400, "Candidate IDs must contain positive integers.")
+        return value
+
+    @field_validator("tags", mode="before")
+    @classmethod
+    def validate_tags(cls, value: Any) -> list[str] | None:
+        if value is None:
+            return None
+        return _validate_personal_tags(value)
+
+    @field_validator("owned", mode="before")
+    @classmethod
+    def validate_owned(cls, value: Any) -> bool | None:
+        if value is None:
+            return None
+        if isinstance(value, bool):
+            return value
+        raise HTTPException(400, "owned must be a boolean.")
+
+    @field_validator("book_format", mode="before")
+    @classmethod
+    def validate_book_format(cls, value: Any) -> str | None:
+        return _validate_book_format_input(value)
+
+    @field_validator("remove_from_list_id", mode="before")
+    @classmethod
+    def validate_remove_from_list_id(cls, value: Any) -> int | None:
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            raise HTTPException(400, "remove_from_list_id must be a positive integer.")
+        return value
+
+
+class BulkCandidateEditIn(BaseModel):
+    ids: list[int] = Field(default_factory=list)
+    add_tags: list[str] = Field(default_factory=list)
+    remove_tags: list[str] = Field(default_factory=list)
+    owned: bool | None = None
+    book_format: str | None = None
+    add_to_list_id: int | None = None
+    restore_items: list[BulkCandidateRestoreItemIn] | None = None
+
+    @field_validator("ids", mode="before")
+    @classmethod
+    def validate_ids(cls, value: Any) -> list[int]:
+        if value is None:
+            return []
+        return _validate_positive_id_list_http(value, "Candidate IDs")
+
+    @field_validator("add_tags", "remove_tags", mode="before")
+    @classmethod
+    def validate_tag_deltas(cls, value: Any) -> list[str]:
+        if value is None:
+            return []
+        return _validate_personal_tags(value)
+
+    @field_validator("owned", mode="before")
+    @classmethod
+    def validate_owned(cls, value: Any) -> bool | None:
+        if value is None:
+            return None
+        if isinstance(value, bool):
+            return value
+        raise HTTPException(400, "owned must be a boolean.")
+
+    @field_validator("book_format", mode="before")
+    @classmethod
+    def validate_book_format(cls, value: Any) -> str | None:
+        return _validate_book_format_input(value)
+
+    @field_validator("add_to_list_id", mode="before")
+    @classmethod
+    def validate_add_to_list_id(cls, value: Any) -> int | None:
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            raise HTTPException(400, "add_to_list_id must be a positive integer.")
+        return value
+
+    @field_validator("restore_items", mode="before")
+    @classmethod
+    def validate_restore_items_container(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        if not isinstance(value, list) or len(value) == 0 or len(value) > MAX_BULK_CURATION_IDS:
+            raise HTTPException(
+                400,
+                f"Select between 1 and {MAX_BULK_CURATION_IDS} books at a time.",
+            )
+        return value
+
+    @model_validator(mode="after")
+    def validate_operation(self) -> "BulkCandidateEditIn":
+        if self.restore_items is not None:
+            if len({item.id for item in self.restore_items}) > MAX_BULK_CURATION_IDS:
+                raise HTTPException(
+                    400,
+                    f"Select at most {MAX_BULK_CURATION_IDS} books at a time.",
+                )
+            return self
+        if not self.ids:
+            raise HTTPException(
+                400,
+                f"Select between 1 and {MAX_BULK_CURATION_IDS} books at a time.",
+            )
+        if (
+            not self.add_tags
+            and not self.remove_tags
+            and self.owned is None
+            and "book_format" not in self.model_fields_set
+            and self.add_to_list_id is None
+        ):
+            raise HTTPException(
+                400,
+                "Provide add_tags, remove_tags, owned, book_format, or add_to_list_id to update.",
             )
         return self
 
@@ -23860,12 +24030,205 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
     }
 
 
+@app.post("/api/recommendations/bulk-edit")
+def bulk_edit_recommendations(payload: BulkCandidateEditIn):
+    """Atomically edit tags, owned status, book format, and/or personal list membership across up to 100 candidates without rescoring."""
+    restore_map: dict[int, BulkCandidateRestoreItemIn] = {}
+    if payload.restore_items is not None:
+        for item in payload.restore_items:
+            if item.id not in restore_map:
+                restore_map[item.id] = item
+        ids = list(restore_map.keys())
+    else:
+        ids = list(dict.fromkeys(payload.ids))
+
+    items_out: list[dict[str, Any]] = []
+    updated_count = 0
+    capped_count = 0
+    list_added_count = 0
+    list_skipped_existing_count = 0
+    list_removed_count = 0
+
+    try:
+        with transaction() as con:
+            target_list_id = payload.add_to_list_id if not restore_map else None
+            existing_list_candidate_ids: set[int] = set()
+            next_list_position = 1
+            if target_list_id is not None:
+                _assert_manual_list_in_connection(con, target_list_id)
+                existing_list_candidate_ids = {
+                    int(row["candidate_id"])
+                    for row in con.execute(
+                        "SELECT candidate_id FROM custom_list_items "
+                        "WHERE list_id=? AND candidate_id IS NOT NULL",
+                        (target_list_id,),
+                    ).fetchall()
+                }
+                max_row = con.execute(
+                    "SELECT COALESCE(MAX(position), 0) AS max_pos "
+                    "FROM custom_list_items WHERE list_id=?",
+                    (target_list_id,),
+                ).fetchone()
+                next_list_position = int(max_row["max_pos"]) + 1 if max_row else 1
+
+            placeholders = ",".join("?" for _ in ids)
+            rows = con.execute(
+                f"SELECT id, status, tags, owned, book_format FROM candidates WHERE id IN ({placeholders})",
+                ids,
+            ).fetchall()
+            rows_by_id = {int(item["id"]): item for item in rows}
+            found_ids = [candidate_id for candidate_id in ids if candidate_id in rows_by_id]
+            bulk_book_format_set = "book_format" in payload.model_fields_set
+            lists_to_compact: set[int] = set()
+
+            for candidate_id in found_ids:
+                item = rows_by_id[candidate_id]
+                previous_tags = parse_stored_personal_tags(item["tags"])
+                previous_owned = bool(item["owned"])
+                previous_book_format = normalize_book_format(item["book_format"])
+
+                capped_tags: list[str] = []
+                added_to_list_id: int | None = None
+                removed_from_list_id: int | None = None
+                list_changed = False
+
+                if restore_map:
+                    restore_item = restore_map[candidate_id]
+                    next_tags = (
+                        normalize_personal_tags(restore_item.tags)
+                        if restore_item.tags is not None
+                        else list(previous_tags)
+                    )
+                    next_owned = (
+                        bool(restore_item.owned)
+                        if restore_item.owned is not None
+                        else previous_owned
+                    )
+                    next_book_format = (
+                        normalize_book_format(restore_item.book_format)
+                        if "book_format" in restore_item.model_fields_set
+                        else previous_book_format
+                    )
+                    if restore_item.remove_from_list_id is not None:
+                        del_cursor = con.execute(
+                            "DELETE FROM custom_list_items WHERE list_id=? AND candidate_id=?",
+                            (restore_item.remove_from_list_id, candidate_id),
+                        )
+                        if del_cursor.rowcount and del_cursor.rowcount > 0:
+                            removed_from_list_id = restore_item.remove_from_list_id
+                            lists_to_compact.add(restore_item.remove_from_list_id)
+                            list_removed_count += 1
+                            list_changed = True
+                else:
+                    next_tags, capped_tags = _apply_bulk_personal_tag_delta(
+                        previous_tags,
+                        add_tags=payload.add_tags,
+                        remove_tags=payload.remove_tags,
+                    )
+                    next_owned = (
+                        bool(payload.owned)
+                        if payload.owned is not None
+                        else previous_owned
+                    )
+                    next_book_format = (
+                        normalize_book_format(payload.book_format)
+                        if bulk_book_format_set
+                        else previous_book_format
+                    )
+                    if target_list_id is not None:
+                        if candidate_id in existing_list_candidate_ids:
+                            list_skipped_existing_count += 1
+                        else:
+                            con.execute(
+                                "INSERT INTO custom_list_items "
+                                "(list_id, candidate_id, read_id, position, note) "
+                                "VALUES (?, ?, NULL, ?, '')",
+                                (target_list_id, candidate_id, next_list_position),
+                            )
+                            next_list_position += 1
+                            existing_list_candidate_ids.add(candidate_id)
+                            added_to_list_id = target_list_id
+                            list_added_count += 1
+                            list_changed = True
+
+                tags_changed = next_tags != previous_tags
+                owned_changed = next_owned != previous_owned
+                book_format_changed = next_book_format != previous_book_format
+                metadata_changed = tags_changed or owned_changed or book_format_changed
+                any_changed = metadata_changed or list_changed
+
+                if metadata_changed:
+                    con.execute(
+                        "UPDATE candidates SET tags=?, owned=?, book_format=?, "
+                        "updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                        (
+                            json.dumps(next_tags, ensure_ascii=False),
+                            int(next_owned),
+                            next_book_format,
+                            candidate_id,
+                        ),
+                    )
+                if any_changed:
+                    updated_count += 1
+                if capped_tags:
+                    capped_count += 1
+
+                items_out.append(
+                    {
+                        "id": candidate_id,
+                        "status": str(item["status"] or ""),
+                        "tags": next_tags,
+                        "previous_tags": previous_tags,
+                        "owned": next_owned,
+                        "previous_owned": previous_owned,
+                        "book_format": next_book_format,
+                        "previous_book_format": previous_book_format,
+                        "added_to_list_id": added_to_list_id,
+                        "removed_from_list_id": removed_from_list_id,
+                        "changed": any_changed,
+                        "capped_tags": capped_tags,
+                    }
+                )
+
+            if target_list_id is not None and list_added_count > 0:
+                con.execute(
+                    "UPDATE custom_lists SET updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                    (target_list_id,),
+                )
+            for list_id_to_compact in sorted(lists_to_compact):
+                _compact_list_positions_in_connection(con, list_id_to_compact)
+                con.execute(
+                    "UPDATE custom_lists SET updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                    (list_id_to_compact,),
+                )
+    except CustomListNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+    return {
+        "updated": updated_count,
+        "skipped": len(ids) - len(found_ids),
+        "capped_count": capped_count,
+        "list_added_count": list_added_count,
+        "list_skipped_existing_count": list_skipped_existing_count,
+        "list_removed_count": list_removed_count,
+        "items": items_out,
+        "job_id": None,
+    }
+
+
 def _apply_bulk_feedback(
     payload: BulkFeedbackIn,
     *,
     source: str = "ui",
 ) -> dict[str, Any]:
-    status = {"save": "saved", "reject": "rejected", "restore": "recommended"}[payload.action]
+    status = {
+        "save": "saved",
+        "reject": "rejected",
+        "restore": "recommended",
+        "maybe_later": "maybe_later",
+    }[payload.action]
     ids = list(dict.fromkeys(payload.ids))
     decisions = []
     per_item_run_ids = dict(payload.run_ids or {})
@@ -23902,6 +24265,8 @@ def _apply_bulk_feedback(
             for candidate_id, item in rows_found_by_id.items()
         }
         found = [candidate_id for candidate_id in ids if candidate_id in candidate_rows]
+        if payload.action == "maybe_later" and found and payload.timezone:
+            upsert_setting("defer_timezone", payload.timezone, connection=con)
         target_statuses: dict[int, str] = {}
         if payload.action == "restore":
             for candidate_id in found:
@@ -23964,19 +24329,37 @@ def _apply_bulk_feedback(
             was_on_shortlist = is_on_shortlist(
                 previous_status, previous_defer_return_status
             )
+            next_defer_until: str | None = None
+            next_defer_reason: str | None = None
+            next_defer_return_status: str | None = None
+            if payload.action == "maybe_later":
+                next_defer_until = payload.defer_until
+                next_defer_reason = payload.defer_reason
+                if previous_status in {"saved", "imported"}:
+                    next_defer_return_status = previous_status
+                elif was_on_shortlist:
+                    next_defer_return_status = previous_defer_return_status
+                else:
+                    next_defer_return_status = "recommended"
             stays_on_shortlist = was_on_shortlist and is_on_shortlist(
-                target_status, None
+                target_status, next_defer_return_status
             )
             leaving_shortlist = was_on_shortlist and not stays_on_shortlist
-            is_pause = stays_on_shortlist and payload.action == "restore"
+            is_pause = stays_on_shortlist and payload.action in {"restore", "maybe_later"}
             if leaving_shortlist:
                 any_left_shortlist = True
                 if previous_shortlist_position is not None:
                     any_ranked_left_shortlist = True
                 con.execute(
                     "UPDATE candidates SET status=?,shortlist_position=NULL,dnf_reason=NULL,affects_taste=NULL,"
-                    "defer_until=NULL,defer_reason=NULL,defer_return_status=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=?",
-                    (target_status, candidate_id),
+                    "defer_until=?,defer_reason=?,defer_return_status=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                    (
+                        target_status,
+                        next_defer_until,
+                        next_defer_reason,
+                        next_defer_return_status,
+                        candidate_id,
+                    ),
                 )
                 cleared_prompt_ids = clear_unshortlisted_candidate_prompts_returning_ids(
                     con, candidate_id
@@ -23988,20 +24371,30 @@ def _apply_bulk_feedback(
             else:
                 con.execute(
                     "UPDATE candidates SET status=?,dnf_reason=NULL,affects_taste=NULL,"
-                    "defer_until=NULL,defer_reason=NULL,defer_return_status=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=?",
-                    (target_status, candidate_id),
+                    "defer_until=?,defer_reason=?,defer_return_status=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                    (
+                        target_status,
+                        next_defer_until,
+                        next_defer_reason,
+                        next_defer_return_status,
+                        candidate_id,
+                    ),
                 )
                 recorded_previous_shortlist_position = None
                 recorded_cleared_prompt_ids = None
             feedback_id = con.execute(
                 "INSERT INTO feedback(candidate_id,action,previous_status,previous_shortlist_position,cleared_challenge_prompt_ids,"
-                "previous_defer_until,previous_defer_reason,previous_defer_return_status) VALUES(?,?,?,?,?,?,?,?)",
+                "defer_until,defer_reason,defer_return_status,"
+                "previous_defer_until,previous_defer_reason,previous_defer_return_status) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     candidate_id,
                     "pause" if is_pause else payload.action,
                     previous_status,
                     recorded_previous_shortlist_position,
                     recorded_cleared_prompt_ids,
+                    next_defer_until,
+                    next_defer_reason,
+                    next_defer_return_status,
                     previous_defer_until,
                     previous_defer_reason,
                     previous_defer_return_status,
@@ -24010,7 +24403,7 @@ def _apply_bulk_feedback(
             if is_pause:
                 decisions.append({"id": candidate_id, "decision_id": int(feedback_id)})
                 continue
-            if payload.action == "restore":
+            if payload.action in {"restore", "maybe_later"}:
                 _clear_explicit_feedback_outcomes(
                     con,
                     candidate_id,
@@ -24072,7 +24465,7 @@ def _apply_bulk_feedback(
             except ValueError as exc:
                 raise HTTPException(400, str(exc)) from exc
             if (
-                payload.action in {"save", "reject", "restore"}
+                payload.action in {"save", "reject", "restore", "maybe_later"}
                 and previous_status
                 and previous_status != "read"
             ):
@@ -24113,6 +24506,9 @@ def _apply_bulk_feedback(
         "ids": sorted(found),
         "decisions": decisions,
     }
+    if payload.action == "maybe_later":
+        bulk_result["defer_until"] = payload.defer_until
+        bulk_result["defer_reason"] = payload.defer_reason
     if any_ranked_left_shortlist:
         bulk_result["positions"] = compacted_positions or []
     return bulk_result
