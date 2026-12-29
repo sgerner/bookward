@@ -6,7 +6,7 @@ import json
 import re
 import sqlite3
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 from .book_format import normalize_book_format
@@ -23,6 +23,9 @@ from .shelf_acquisition import normalize_acquired_at, normalize_acquisition_sour
 LIBBY_TIMELINE_SOURCE = "libby_timeline"
 MAX_LIBBY_EVENTS = 20_000
 MAX_LIBBY_DIAGNOSTICS = 50
+# Used when a borrow does not state its period ("21 days") in the details column.
+DEFAULT_LIBBY_LOAN_DAYS = 21
+_LOAN_DAYS_RE = re.compile(r"\b(\d{1,3})\s*days?\b", re.IGNORECASE)
 
 LIBBY_ACTIVITY_HEADERS = frozenset({"activity", "activity type", "activity_type"})
 LIBBY_LIBRARY_HEADERS = frozenset({"library", "library name", "library_name"})
@@ -88,6 +91,9 @@ _HUMAN_DATETIME_FORMATS: tuple[str, ...] = (
     "%m/%d/%Y %I:%M:%S %p",
     "%m/%d/%Y %I:%M %p",
     "%m/%d/%Y",
+    # A raw export re-saved by a spreadsheet.
+    "%m/%d/%y %H:%M",
+    "%m/%d/%y",
 )
 
 _AUDIOBOOK_HINT_RE = re.compile(r"\b(audiobook|audio\s*book|overdrive\s+mp3)\b", re.IGNORECASE)
@@ -95,12 +101,23 @@ _EBOOK_HINT_RE = re.compile(r"\b(e-?book|epub|kindle|overdrive\s+read)\b", re.IG
 _WS_RE = re.compile(r"\s+")
 
 
+def _today() -> date:
+    return datetime.now(UTC).date()
+
+
+def _libby_loan_due(event: Mapping[str, Any]) -> date:
+    stated = _LOAN_DAYS_RE.search(event["details"])
+    days = int(stated.group(1)) if stated else DEFAULT_LIBBY_LOAN_DAYS
+    return date.fromisoformat(event["iso_date"]) + timedelta(days=days)
+
+
 def is_libby_timeline_csv_headers(headers: set[str]) -> bool:
     """Return True when normalized CSV headers match a Libby Timeline export."""
     return (
         "title" in headers
         and bool(headers & LIBBY_ACTIVITY_HEADERS)
-        and bool(headers & (LIBBY_LIBRARY_HEADERS | LIBBY_TIMESTAMP_HEADERS))
+        and bool(headers & LIBBY_LIBRARY_HEADERS)
+        and bool(headers & LIBBY_TIMESTAMP_HEADERS)
     )
 
 
@@ -181,7 +198,7 @@ def _parse_libby_timestamp(value: object) -> tuple[datetime, str] | None:
         pass
 
     # Strip trailing timezone abbreviations like "UTC", "EST", "PDT"
-    cleaned = re.sub(r"\s+[A-Z]{2,4}$", "", raw)
+    cleaned = re.sub(r"\s+(?![AP]M$)[A-Z]{2,4}$", "", raw)
     for fmt in _HUMAN_DATETIME_FORMATS:
         try:
             parsed = datetime.strptime(cleaned, fmt).replace(tzinfo=UTC)
@@ -294,7 +311,7 @@ def try_parse_libby_timeline_json(
         raise ValueError("Libby JSON must be valid UTF-8") from exc
     try:
         payload = json.loads(text)
-    except json.JSONDecodeError as exc:
+    except (json.JSONDecodeError, RecursionError) as exc:
         raise ValueError("Libby JSON is malformed") from exc
 
     events_raw: list[Any] | None = None
@@ -401,6 +418,17 @@ def _fold_libby_events(
         raw_format = _lookup_event_field(event, "format", "media type", "media_type", "type")
         raw_cover = _lookup_event_field(event, "cover")
 
+        cover_format = raw_cover.get("format") if isinstance(raw_cover, Mapping) else None
+        if "magazine" in f"{raw_format} {cover_format}".casefold():
+            skipped += 1
+            _append_diagnostic(
+                skip_reasons,
+                row_number=row_number,
+                title=title,
+                reason="Magazines are not imported",
+            )
+            continue
+
         if not title:
             skipped += 1
             _append_diagnostic(
@@ -461,6 +489,7 @@ def _fold_libby_events(
                 "dt_utc": dt_utc,
                 "iso_date": iso_date,
                 "library": library,
+                "details": details,
                 "book_format": book_format,
             }
         )
@@ -577,7 +606,19 @@ def _fold_libby_events(
         counterparty = _format_libby_counterparty(latest_lib)
         acq_source = format_libby_acquisition_source(latest_lib)
 
-        if latest_act in {"borrowed", "renewed"}:
+        if latest_act in {"borrowed", "renewed"} and _libby_loan_due(latest_event) < _today():
+            # Libby need not log a return when a loan simply lapses. It is not
+            # active any more, and nothing says the book was read.
+            loan_operations.append(
+                {
+                    "action": "return",
+                    "returned_at": _libby_loan_due(latest_event).isoformat(),
+                    "title": title,
+                    "author": author,
+                    "isbn": isbn,
+                }
+            )
+        elif latest_act in {"borrowed", "renewed"}:
             # Find the start of the active borrow cycle at this library.
             active_borrow_date = latest_event["iso_date"]
             for ev in reversed(by_library.get(latest_event["library"].casefold(), events)):
@@ -839,9 +880,30 @@ def persist_imported_book_loans(
         isbn = str(op.get("isbn") or "").strip()
         if not title:
             continue
+        # Nothing to close, so skip the whole-library match below.
+        if action == "return" and not con.execute(
+            "SELECT 1 FROM book_loans WHERE returned_at IS NULL "
+            "AND counterparty LIKE '%libby%' LIMIT 1"
+        ).fetchone():
+            continue
 
         read_id = _find_matching_read_id(con, title=title, author=author, isbn=isbn)
         candidate_id = _find_matching_candidate_id(con, title=title, author=author, isbn=isbn)
+
+        # Never overwrite or close a loan the user recorded themselves, or one
+        # newer than this (possibly stale) export.
+        active = con.execute(
+            "SELECT counterparty, loaned_at FROM book_loans "
+            "WHERE returned_at IS NULL AND (read_id=? OR candidate_id=?)",
+            (read_id, candidate_id),
+        ).fetchall()
+        event_date = str(op.get("returned_at") or op.get("loaned_at") or "")
+        if any(
+            "libby" not in str(loan["counterparty"]).casefold()
+            or str(loan["loaned_at"] or "") > event_date
+            for loan in active
+        ):
+            continue
 
         if action == "return":
             returned_at = str(op.get("returned_at") or "").strip() or None

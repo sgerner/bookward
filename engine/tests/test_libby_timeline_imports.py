@@ -3,17 +3,32 @@
 from __future__ import annotations
 
 import json
+from datetime import date
 from pathlib import Path
 
 import pytest
 from auth_helpers import authenticated_headers
 from fastapi.testclient import TestClient
 
-from afterword_engine import evaluation, learning, profiles, scoring, shelf_evidence_index
+from afterword_engine import (
+    evaluation,
+    learning,
+    libby_timeline,
+    profiles,
+    scoring,
+    shelf_evidence_index,
+)
+from afterword_engine.book_loans import upsert_active_loan
 from afterword_engine.config import settings
 from afterword_engine.database import GOODREADS_SHELF_SOURCES, initialize, row, rows, transaction
 from afterword_engine.ingestion import _detect_csv_source, import_csv, preview_csv
 from afterword_engine.main import _SHELF_SOURCE_LABELS, app
+
+
+@pytest.fixture(autouse=True)
+def pinned_today(monkeypatch):
+    # Loans lapse after their period, so the fixtures need a fixed "today".
+    monkeypatch.setattr(libby_timeline, "_today", lambda: date(2026, 2, 20))
 
 
 @pytest.fixture()
@@ -292,3 +307,52 @@ def test_libby_source_registered_across_engine_registries():
     assert "libby_timeline" in evaluation.HISTORICAL_READ_SOURCES
     assert scoring.SHELF_SOURCE_TO_PROVIDER["libby_timeline"] == "libby"
     assert shelf_evidence_index.shelf_provider_for_source("libby_timeline") == "libby"
+
+
+RAW_HEADER = "cover,title,author,publisher,isbn,timestamp,activity,details,library\n"
+
+
+def test_libby_lapsed_loans_spreadsheet_dates_and_magazines(database):
+    preview = preview_csv(
+        (
+            RAW_HEADER
+            + ",Lapsed,A,P,,2025-01-01T00:00:00Z,Borrowed,21 days,Lib\n"
+            + ",Resaved,A,P,,10/01/25 10:00,Returned,,Lib\n"
+        ).encode()
+    )
+    assert preview["skipped"] == 0
+    assert preview["ready_to_import"] == 1
+    assert preview["active_loans"] == 0
+    assert preview["shelves"]["currently-reading"] == 0
+
+    magazine = {
+        "title": {"text": "Weekly"},
+        "activity": "Borrowed",
+        "timestamp": 1771500000000,
+        "cover": {"format": "magazine"},
+    }
+    assert preview_csv(json.dumps({"timeline": [magazine]}).encode())["shelf_items"] == 0
+
+
+def test_libby_import_leaves_manual_loans_alone(database):
+    with transaction() as con:
+        read_id = con.execute(
+            "INSERT INTO reads(title,author,source) VALUES('Mine','A','manual')"
+        ).lastrowid
+        upsert_active_loan(
+            con, read_id=read_id, direction="lent", counterparty="Bob", loaned_at="2025-01-01"
+        )
+    for events in (
+        ",Mine,A,P,,2026-02-19T00:00:00Z,Borrowed,21 days,Lib\n",
+        ",Mine,A,P,,2026-02-19T00:00:00Z,Returned,,Lib\n",
+    ):
+        import_csv((RAW_HEADER + events).encode(), include_shelves=True)
+    assert rows("SELECT direction, counterparty, returned_at FROM book_loans") == [
+        {"direction": "lent", "counterparty": "Bob", "returned_at": None}
+    ]
+
+
+def test_libby_detection_needs_a_library_column_and_deep_json_is_rejected(database):
+    assert _detect_csv_source(["title", "author", "activity", "date"]) != "libby_timeline"
+    with pytest.raises(ValueError):
+        preview_csv(b"[" * 100_000)
