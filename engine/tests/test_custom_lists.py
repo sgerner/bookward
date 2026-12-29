@@ -11,14 +11,17 @@ import pytest
 
 from auth_helpers import authenticated_headers
 
-from afterword_engine import profiles
+from afterword_engine import custom_lists as custom_lists_module
+from afterword_engine import embeddings, profiles, scoring
 from afterword_engine.config import settings
 from afterword_engine.custom_lists import (
     CUSTOM_LIST_NOTE_MERGE_SEPARATOR,
     MAX_CUSTOM_LIST_DESCRIPTION_LENGTH,
     MAX_CUSTOM_LIST_ITEM_NOTE_LENGTH,
     MAX_CUSTOM_LIST_NAME_LENGTH,
+    add_custom_list_item_in_connection,
     create_custom_list_in_connection,
+    get_custom_list_detail_in_connection,
     list_custom_lists_in_connection,
     validate_smart_list_rules,
 )
@@ -31,6 +34,7 @@ from afterword_engine.database import (
     reset_profile_history,
     transaction,
 )
+from afterword_engine.identity import read_metadata_identity_hash
 from afterword_engine.library_export import build_library_export_payload
 from afterword_engine.main import app
 from afterword_engine.tenancy import profile_scope
@@ -1498,7 +1502,7 @@ def test_smart_custom_list_cross_table_evaluation_and_live_updates(database) -> 
 
 
 def test_library_export_includes_evaluated_smart_lists(database) -> None:
-    ids = _seed_books()
+    _seed_books()
     with transaction() as con:
         create_custom_list_in_connection(
             con,
@@ -1513,9 +1517,20 @@ def test_library_export_includes_evaluated_smart_lists(database) -> None:
     assert exported["list_kind"] == "smart"
     assert exported["rules"]["sort"] == "title"
     titles = [item["title"] for item in exported["items"]]
-    assert titles == sorted(titles) and len(titles) == len(ids)
-    for book in [*payload["reads"], *payload["shortlist"]]:
+    assert titles == [
+        "A Memory Called Empire",
+        "Piranesi",
+        "The Dispossessed",
+        "The Left Hand of Darkness",
+    ]
+    assert [
+        item["book_type"] for item in exported["items"] if item["title"] == "Piranesi"
+    ] == ["read"]
+    for book in payload["reads"]:
         assert [entry["list"] for entry in book["lists"]] == ["Le Guin picks"], book["title"]
+    for book in payload["shortlist"]:
+        expected = [] if book["title"] == "Piranesi" else ["Le Guin picks"]
+        assert [entry["list"] for entry in book["lists"]] == expected, book["title"]
 
 
 def test_smart_list_rejects_minimum_rating_on_shortlist_scope() -> None:
@@ -1545,3 +1560,484 @@ def test_smart_list_summary_counts_match_the_evaluated_items(database) -> None:
         counts = {row["id"]: row["item_count"] for row in list_custom_lists_in_connection(con)}
 
     assert counts == {detail["id"]: len(detail["items"]) for detail in details}
+
+
+def test_smart_list_excludes_read_candidates_and_deduplicates_editions(database) -> None:
+    headers = authenticated_headers()
+    with transaction() as con:
+        # Read 1: matched by ISBN and by title+author
+        r_isbn = int(
+            con.execute(
+                "INSERT INTO reads (title, author, rating, read_at, isbn, source) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    "The Ocean at the End of the Lane",
+                    "Neil Gaiman",
+                    5.0,
+                    "2026-01-10",
+                    "9780062255655",
+                    "manual",
+                ),
+            ).lastrowid
+        )
+        # Read 2: matched via read_metadata.verified_work_id + candidate_quality.openlibrary_work_id
+        r_work = int(
+            con.execute(
+                "INSERT INTO reads (title, author, rating, read_at, source) "
+                "VALUES (?, ?, ?, ?, ?)",
+                ("Dune", "Frank Herbert", 4.5, "2026-01-12", "manual"),
+            ).lastrowid
+        )
+        r_work_row = dict(con.execute("SELECT * FROM reads WHERE id=?", (r_work,)).fetchone())
+        con.execute(
+            "INSERT INTO read_metadata "
+            "(read_id, verified_work_id, identity_provider, identity_provider_id, identity_hash) "
+            "VALUES (?, ?, 'openlibrary', ?, ?)",
+            (
+                r_work,
+                "/works/OL893415W",
+                "/works/OL893415W",
+                read_metadata_identity_hash(r_work_row),
+            ),
+        )
+        # Read 3: matched via with_read_candidate_isbns (verified ISBN borrowed from status='read' candidate)
+        r_borrowed = int(
+            con.execute(
+                "INSERT INTO reads (title, author, rating, read_at, source) "
+                "VALUES (?, ?, ?, ?, ?)",
+                ("The Goblin Emperor", "Katherine Addison", 5.0, "2026-01-15", "manual"),
+            ).lastrowid
+        )
+        c_read_bridge = int(
+            con.execute(
+                "INSERT INTO candidates (title, author, status, normalized_key) "
+                "VALUES (?, ?, 'read', ?)",
+                (
+                    "The Goblin Emperor",
+                    "Katherine Addison",
+                    "the goblin emperor::katherine addison::read-bridge",
+                ),
+            ).lastrowid
+        )
+        con.execute(
+            "UPDATE candidate_quality "
+            "SET quality_status='accepted', isbn_verified=1, isbn13='9780765326997', flags_json='[]' "
+            "WHERE candidate_id=?",
+            (c_read_bridge,),
+        )
+
+        # Already-read candidates that must be excluded from both shortlist and all scopes
+        con.execute(
+            "INSERT INTO candidates (title, author, status, normalized_key, isbn13) "
+            "VALUES (?, ?, 'saved', ?, ?)",
+            (
+                "Ocean Lane Collector Edition",
+                "N. Gaiman",
+                "ocean-isbn-dup",
+                "9780062255655",
+            ),
+        )
+        con.execute(
+            "INSERT INTO candidates (title, author, status, normalized_key) "
+            "VALUES (?, ?, 'imported', ?)",
+            (
+                "The Ocean at the End of the Lane",
+                "Neil Gaiman",
+                "ocean-title-author-dup",
+            ),
+        )
+        c_work_dup = int(
+            con.execute(
+                "INSERT INTO candidates (title, author, status, normalized_key) "
+                "VALUES (?, ?, 'saved', ?)",
+                ("Arrakis Chronicles", "F. H.", "dune-work-id-dup"),
+            ).lastrowid
+        )
+        con.execute(
+            "UPDATE candidate_quality "
+            "SET quality_status='accepted', openlibrary_work_id='/works/OL893415W', flags_json='[]' "
+            "WHERE candidate_id=?",
+            (c_work_dup,),
+        )
+        con.execute(
+            "INSERT INTO candidates (title, author, status, normalized_key, isbn13) "
+            "VALUES (?, ?, 'saved', ?, ?)",
+            (
+                "Goblin Court Special",
+                "K. Addison",
+                "goblin-borrowed-isbn-dup",
+                "9780765326997",
+            ),
+        )
+
+        # Unread duplicate editions: saved must beat imported even when imported is newer
+        con.execute(
+            "INSERT INTO candidates (title, author, status, normalized_key, created_at, updated_at) "
+            "VALUES (?, ?, 'imported', ?, ?, ?)",
+            (
+                "The Dispossessed",
+                "Ursula K. Le Guin",
+                "dispossessed-imported",
+                "2026-03-01 00:00:00",
+                "2026-03-01 00:00:00",
+            ),
+        )
+        c_saved_winner = int(
+            con.execute(
+                "INSERT INTO candidates (title, author, status, normalized_key, created_at, updated_at) "
+                "VALUES (?, ?, 'saved', ?, ?, ?)",
+                (
+                    "The Dispossessed",
+                    "Ursula K. Le Guin",
+                    "dispossessed-saved",
+                    "2026-01-01 00:00:00",
+                    "2026-01-01 00:00:00",
+                ),
+            ).lastrowid
+        )
+
+        # Unread duplicate editions with same status: newer timestamp wins, then lower id
+        con.execute(
+            "INSERT INTO candidates (title, author, status, normalized_key, created_at, updated_at) "
+            "VALUES (?, ?, 'saved', ?, ?, ?)",
+            (
+                "A Memory Called Empire",
+                "Arkady Martine",
+                "memory-older",
+                "2026-01-01 00:00:00",
+                "2026-01-01 00:00:00",
+            ),
+        )
+        c_tie_winner = int(
+            con.execute(
+                "INSERT INTO candidates (title, author, status, normalized_key, created_at, updated_at) "
+                "VALUES (?, ?, 'saved', ?, ?, ?)",
+                (
+                    "A Memory Called Empire",
+                    "Arkady Martine",
+                    "memory-newer-low-id",
+                    "2026-02-01 00:00:00",
+                    "2026-02-01 00:00:00",
+                ),
+            ).lastrowid
+        )
+        con.execute(
+            "INSERT INTO candidates (title, author, status, normalized_key, created_at, updated_at) "
+            "VALUES (?, ?, 'saved', ?, ?, ?)",
+            (
+                "A Memory Called Empire",
+                "Arkady Martine",
+                "memory-newer-high-id",
+                "2026-02-01 00:00:00",
+                "2026-02-01 00:00:00",
+            ),
+        )
+
+        # Unread candidate with quarantined quality work ID matching Read 2 must NOT be dropped
+        c_quarantined_ok = int(
+            con.execute(
+                "INSERT INTO candidates (title, author, status, normalized_key) "
+                "VALUES (?, ?, 'saved', ?)",
+                ("Starless Sea", "Erin Morgenstern", "starless-sea-quarantined"),
+            ).lastrowid
+        )
+        con.execute(
+            "UPDATE candidate_quality "
+            "SET quality_status='quarantine', openlibrary_work_id='/works/OL893415W' "
+            "WHERE candidate_id=?",
+            (c_quarantined_ok,),
+        )
+
+        initial_candidate_count = con.execute("SELECT COUNT(*) FROM candidates").fetchone()[0]
+        initial_read_count = con.execute("SELECT COUNT(*) FROM reads").fetchone()[0]
+
+        shortlist_list = create_custom_list_in_connection(
+            con,
+            "Clean Shortlist",
+            list_kind="smart",
+            rules={"scope": "shortlist", "sort": "title"},
+        )
+        all_list = create_custom_list_in_connection(
+            con,
+            "Clean All",
+            list_kind="smart",
+            rules={"scope": "all", "sort": "title"},
+        )
+        summaries = {
+            row["id"]: row for row in list_custom_lists_in_connection(con)
+        }
+
+        assert [item["candidate_id"] for item in shortlist_list["items"]] == [
+            c_tie_winner,
+            c_quarantined_ok,
+            c_saved_winner,
+        ]
+        assert shortlist_list["item_count"] == 3
+        assert summaries[shortlist_list["id"]]["item_count"] == 3
+
+        assert all_list["item_count"] == 6
+        assert summaries[all_list["id"]]["item_count"] == 6
+        assert sorted(
+            item["read_id"] for item in all_list["items"] if item["book_type"] == "read"
+        ) == sorted([r_isbn, r_work, r_borrowed])
+        assert sorted(
+            item["candidate_id"] for item in all_list["items"] if item["book_type"] == "candidate"
+        ) == sorted([c_tie_winner, c_quarantined_ok, c_saved_winner])
+
+        # Non-destructive: database rows must be untouched
+        assert con.execute("SELECT COUNT(*) FROM candidates").fetchone()[0] == initial_candidate_count
+        assert con.execute("SELECT COUNT(*) FROM reads").fetchone()[0] == initial_read_count
+
+    # Verify OPDS index and feed inherit deduplicated counts and items
+    with TestClient(app) as client:
+        token_res = client.post(
+            "/api/settings/feed-tokens",
+            headers=headers,
+            json={"name": "Dedup OPDS"},
+        )
+        assert token_res.status_code == 200, token_res.text
+        token = token_res.json()["token"]
+
+        opds_index = client.get(f"/feeds/{token}/opds/lists")
+        assert opds_index.status_code == 200
+        assert "3 books" in opds_index.text
+        assert "6 books" in opds_index.text
+
+        opds_shortlist = client.get(f"/feeds/{token}/opds/lists/{shortlist_list['id']}")
+        assert opds_shortlist.status_code == 200
+        assert "The Dispossessed" in opds_shortlist.text
+        assert "Ocean Lane Collector Edition" not in opds_shortlist.text
+        assert "Arrakis Chronicles" not in opds_shortlist.text
+        assert "Goblin Court Special" not in opds_shortlist.text
+        assert opds_shortlist.text.count("A Memory Called Empire") == 1
+
+
+def test_smart_list_read_index_shared_and_skipped_for_history_and_min_rating(
+    database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _seed_books()
+    build_calls = 0
+    original_builder = custom_lists_module._build_smart_list_read_identity_index
+
+    def _counting_builder(con: sqlite3.Connection):
+        nonlocal build_calls
+        build_calls += 1
+        return original_builder(con)
+
+    monkeypatch.setattr(
+        custom_lists_module,
+        "_build_smart_list_read_identity_index",
+        _counting_builder,
+    )
+
+    with transaction() as con:
+        create_custom_list_in_connection(
+            con, "History Only", list_kind="smart", rules={"scope": "history"}
+        )
+        create_custom_list_in_connection(
+            con,
+            "Rated Only",
+            list_kind="smart",
+            rules={"scope": "all", "min_rating": 4.0},
+        )
+        build_calls = 0
+        history_summaries = list_custom_lists_in_connection(con)
+        assert len(history_summaries) == 2
+        assert build_calls == 0
+
+        create_custom_list_in_connection(
+            con, "Shortlist A", list_kind="smart", rules={"scope": "shortlist"}
+        )
+        create_custom_list_in_connection(
+            con, "All B", list_kind="smart", rules={"scope": "all"}
+        )
+        build_calls = 0
+        all_summaries = list_custom_lists_in_connection(con)
+        assert len(all_summaries) == 4
+        assert build_calls == 1
+
+
+def test_smart_list_handles_reduced_sqlite_schema_without_metadata_or_quality_tables(
+    database,
+) -> None:
+    _seed_books()
+    with transaction() as con:
+        con.execute("DROP TABLE read_metadata")
+        con.execute("DROP TABLE candidate_quality")
+        shortlist_list = create_custom_list_in_connection(
+            con,
+            "Reduced Shortlist",
+            list_kind="smart",
+            rules={"scope": "shortlist", "sort": "title"},
+        )
+        all_list = create_custom_list_in_connection(
+            con,
+            "Reduced All",
+            list_kind="smart",
+            rules={"scope": "all", "sort": "title"},
+        )
+        summaries = {
+            row["id"]: row["item_count"] for row in list_custom_lists_in_connection(con)
+        }
+        detail_shortlist = get_custom_list_detail_in_connection(con, shortlist_list["id"])
+        detail_all = get_custom_list_detail_in_connection(con, all_list["id"])
+
+    assert [item["title"] for item in detail_shortlist["items"]] == [
+        "A Memory Called Empire",
+        "The Dispossessed",
+    ]
+    assert [item["title"] for item in detail_all["items"]] == [
+        "A Memory Called Empire",
+        "Piranesi",
+        "The Dispossessed",
+        "The Left Hand of Darkness",
+    ]
+    assert summaries[shortlist_list["id"]] == len(detail_shortlist["items"]) == 2
+    assert summaries[all_list["id"]] == len(detail_all["items"]) == 4
+
+
+def test_similar_to_list_weights_overlapped_smart_and_manual_lists_equally_to_clean_list(
+    database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import numpy as np
+
+    monkeypatch.setattr(
+        embeddings,
+        "get_embedder",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("embedder must not be called")
+        ),
+    )
+
+    def _store_vec(con: sqlite3.Connection, entity_type: str, entity_id: int, vec: list[float]) -> None:
+        table = "reads" if entity_type == "read" else "candidates"
+        item = dict(con.execute(f"SELECT * FROM {table} WHERE id=?", (entity_id,)).fetchone())
+        digest = embeddings.content_hash(scoring.document(item))
+        arr = np.asarray(vec, dtype=np.float32)
+        con.execute(
+            "INSERT OR REPLACE INTO embeddings "
+            "(entity_type, entity_id, backend, model, vector, dimensions, content_hash) "
+            "VALUES (?, ?, 'fastembed', 'BAAI/bge-small-en-v1.5', ?, ?, ?)",
+            (entity_type, entity_id, arr.tobytes(), int(arr.size), digest),
+        )
+
+    with transaction() as con:
+        con.execute(
+            "INSERT OR REPLACE INTO settings(key, value) VALUES ('embedding_backend', 'fastembed')"
+        )
+        con.execute(
+            "INSERT OR REPLACE INTO settings(key, value) "
+            "VALUES ('embedding_model', 'BAAI/bge-small-en-v1.5')"
+        )
+        source_id = int(
+            con.execute(
+                "INSERT INTO sources(name, url, enabled, kind, is_default) "
+                "VALUES ('Feed', 'https://example.com/feed.xml', 1, 'rss', 0)"
+            ).lastrowid
+        )
+
+        # Work A ("Orchard Seed"): present as a read AND two overlapped shortlist candidates
+        r_orchard = int(
+            con.execute(
+                "INSERT INTO reads (title, author, rating, read_at, source, isbn) "
+                "VALUES (?, ?, 5.0, '2026-01-10', 'manual', '9780000000001')",
+                ("Orchard Seed", "Clara Vance"),
+            ).lastrowid
+        )
+        c_orchard_saved = int(
+            con.execute(
+                "INSERT INTO candidates (title, author, status, normalized_key, source_id, isbn13) "
+                "VALUES (?, ?, 'saved', 'orchard-saved', ?, '9780000000001')",
+                ("Orchard Seed", "Clara Vance", source_id),
+            ).lastrowid
+        )
+        c_orchard_imported = int(
+            con.execute(
+                "INSERT INTO candidates (title, author, status, normalized_key, source_id, isbn13) "
+                "VALUES (?, ?, 'imported', 'orchard-imported', ?, '9780000000001')",
+                ("Orchard Seed: Special Edition", "Clara Vance", source_id),
+            ).lastrowid
+        )
+
+        # Work B ("Harbor Seed"): present once as an unread shortlist candidate
+        c_harbor = int(
+            con.execute(
+                "INSERT INTO candidates (title, author, status, normalized_key, source_id) "
+                "VALUES (?, ?, 'saved', 'harbor-saved', ?)",
+                ("Harbor Seed", "Jonas Pike", source_id),
+            ).lastrowid
+        )
+
+        # Recommended candidates: clean centroid (0.707, 0.707) prefers Harbor Echo over Orchard Echo;
+        # a 3x-overweighted Work A centroid (0.949, 0.316) would flip Orchard Echo above Harbor Echo.
+        c_harbor_echo = int(
+            con.execute(
+                "INSERT INTO candidates (title, author, status, normalized_key, source_id, score) "
+                "VALUES (?, ?, 'recommended', 'harbor-echo', ?, 80.0)",
+                ("Harbor Echo", "M. Shore", source_id),
+            ).lastrowid
+        )
+        c_orchard_echo = int(
+            con.execute(
+                "INSERT INTO candidates (title, author, status, normalized_key, source_id, score) "
+                "VALUES (?, ?, 'recommended', 'orchard-echo', ?, 80.0)",
+                ("Orchard Echo", "M. Grove", source_id),
+            ).lastrowid
+        )
+        for cid in (
+            c_orchard_saved,
+            c_orchard_imported,
+            c_harbor,
+            c_harbor_echo,
+            c_orchard_echo,
+        ):
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='accepted' WHERE candidate_id=?",
+                (cid,),
+            )
+
+        _store_vec(con, "read", r_orchard, [1.0, 0.0, 0.0, 0.0])
+        _store_vec(con, "candidate", c_orchard_saved, [1.0, 0.0, 0.0, 0.0])
+        _store_vec(con, "candidate", c_orchard_imported, [1.0, 0.0, 0.0, 0.0])
+        _store_vec(con, "candidate", c_harbor, [0.0, 1.0, 0.0, 0.0])
+        _store_vec(con, "candidate", c_harbor_echo, [0.6, 0.8, 0.0, 0.0])
+        _store_vec(con, "candidate", c_orchard_echo, [0.95, 0.31, 0.0, 0.0])
+
+        clean_manual = create_custom_list_in_connection(con, "Clean Manual")
+        add_custom_list_item_in_connection(con, clean_manual["id"], read_id=r_orchard)
+        add_custom_list_item_in_connection(con, clean_manual["id"], candidate_id=c_harbor)
+
+        overlapped_smart = create_custom_list_in_connection(
+            con, "Overlapped Smart", list_kind="smart", rules={"scope": "all"}
+        )
+
+        overlapped_manual = create_custom_list_in_connection(con, "Overlapped Manual")
+        add_custom_list_item_in_connection(con, overlapped_manual["id"], read_id=r_orchard)
+        add_custom_list_item_in_connection(
+            con, overlapped_manual["id"], candidate_id=c_orchard_saved
+        )
+        add_custom_list_item_in_connection(
+            con, overlapped_manual["id"], candidate_id=c_orchard_imported
+        )
+        add_custom_list_item_in_connection(con, overlapped_manual["id"], candidate_id=c_harbor)
+
+    headers = authenticated_headers()
+    with TestClient(app) as client:
+        results = {}
+        for label, lid in (
+            ("clean_manual", clean_manual["id"]),
+            ("overlapped_smart", overlapped_smart["id"]),
+            ("overlapped_manual", overlapped_manual["id"]),
+        ):
+            res = client.get(
+                f"/api/recommendations?status=recommended&similar_to_list={lid}",
+                headers=headers,
+            )
+            assert res.status_code == 200, (label, res.text)
+            meta = json.loads(res.headers["X-Bookward-Similar-Anchor"])
+            titles = [row["title"] for row in res.json()]
+            results[label] = (meta["seed_count"], titles)
+
+    assert results["clean_manual"] == (2, ["Harbor Echo", "Orchard Echo"])
+    assert results["overlapped_smart"] == results["clean_manual"]
+    assert results["overlapped_manual"] == results["clean_manual"]
