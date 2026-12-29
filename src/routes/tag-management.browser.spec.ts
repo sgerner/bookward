@@ -50,7 +50,7 @@ describe("Settings Personal tags manager, merge/delete flows, and cross-view syn
             recommendation_run_id: null,
           });
 
-          const makePageData = () => ({
+          const makePageData = (initialView: "settings" | "saved" = "settings") => ({
             user: {
               id: 1,
               username: "reader",
@@ -63,7 +63,7 @@ describe("Settings Personal tags manager, merge/delete flows, and cross-view syn
             restoreFenced: false,
             restoreFenceDetail: "",
             recommendation_run_id: "run-tags-1001",
-            initialView: "settings",
+            initialView,
             initialSettingsView: SettingsView,
             hydrated: {
               discover: true,
@@ -196,112 +196,218 @@ describe("Settings Personal tags manager, merge/delete flows, and cross-view syn
           const originalFetch = window.fetch.bind(window);
           const calls: Array<{ url: string; method: string; body: unknown }> = [];
 
-          let tagState = [
+          const makeInitialTagState = () => [
             { tag: "sci-fi", read_count: 18, shortlist_count: 4, total_count: 22, preset_count: 1, smart_list_count: 3 },
             { tag: "sci-fi-favorites", read_count: 6, shortlist_count: 1, total_count: 7, preset_count: 1, smart_list_count: 2 },
             { tag: "book-club", read_count: 11, shortlist_count: 3, total_count: 14, preset_count: 1, smart_list_count: 1 },
             { tag: "goodreads-2024", read_count: 7, shortlist_count: 0, total_count: 7, preset_count: 0, smart_list_count: 1 },
           ];
 
+          const makeInitialListsState = () => [
+            {
+              id: 11,
+              name: "Sci-Fi Smart",
+              description: "Tagged sci-fi books",
+              list_kind: "smart",
+              rules: {
+                scope: "all",
+                tags: ["sci-fi"],
+                exclude_tags: [],
+                genres: [],
+                exclude_genres: [],
+                min_rating: null,
+                max_rating: null,
+                min_score: null,
+                series_mode: "all",
+                release_status: "all",
+                sort: "score",
+              },
+              item_count: 2,
+              members: [],
+              created_at: "2026-03-01T00:00:00Z",
+              updated_at: "2026-03-01T00:00:00Z",
+            },
+            {
+              id: 12,
+              name: "Goodreads 2024 Smart",
+              description: "Tagged goodreads-2024 books",
+              list_kind: "smart",
+              rules: {
+                scope: "all",
+                tags: ["goodreads-2024"],
+                exclude_tags: [],
+                genres: [],
+                exclude_genres: [],
+                min_rating: null,
+                max_rating: null,
+                min_score: null,
+                series_mode: "all",
+                release_status: "all",
+                sort: "score",
+              },
+              item_count: 7,
+              members: [],
+              created_at: "2026-03-01T00:00:00Z",
+              updated_at: "2026-03-01T00:00:00Z",
+            },
+          ];
+
+          let tagState = makeInitialTagState();
+          let listsState = makeInitialListsState();
+          let renameUpdatedSmartLists = 2;
+
+          const mountReader = async (
+            initialView: "settings" | "saved",
+            options?: { renameUpdatedSmartLists?: number },
+          ) => {
+            if (mounted) {
+              unmount(mounted);
+              mounted = null;
+            }
+            calls.length = 0;
+            tagState = makeInitialTagState();
+            listsState = makeInitialListsState();
+            renameUpdatedSmartLists = options?.renameUpdatedSmartLists ?? 2;
+
+            window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+              const url = typeof input === "string" ? input : input.toString();
+              const method = (init?.method ?? "GET").toUpperCase();
+              let parsedBody: unknown = null;
+              if (typeof init?.body === "string") {
+                try { parsedBody = JSON.parse(init.body); } catch { parsedBody = init.body; }
+              }
+              if (url.startsWith("/api/tags") || url === "/api/lists") {
+                calls.push({ url, method, body: parsedBody });
+              }
+              if (url === "/api/lists" && method === "GET") {
+                return new Response(JSON.stringify({ lists: listsState }), {
+                  status: 200,
+                  headers: { "content-type": "application/json" },
+                });
+              }
+              const listDetailMatch = url.match(/^\\/api\\/lists\\/(\\d+)$/);
+              if (listDetailMatch && method === "GET") {
+                const listId = Number(listDetailMatch[1]);
+                const summary = listsState.find((entry) => entry.id === listId) ?? listsState[0];
+                return new Response(
+                  JSON.stringify({
+                    list: summary ? { ...summary, items: [] } : null,
+                  }),
+                  {
+                    status: summary ? 200 : 404,
+                    headers: { "content-type": "application/json" },
+                  },
+                );
+              }
+              if (url === "/api/relationships" && method === "GET") {
+                return new Response(JSON.stringify({ relationships: [] }), {
+                  status: 200,
+                  headers: { "content-type": "application/json" },
+                });
+              }
+              if (url === "/api/tags" && method === "GET") {
+                return new Response(JSON.stringify({ tags: tagState }), {
+                  status: 200,
+                  headers: { "content-type": "application/json" },
+                });
+              }
+              if (url === "/api/tags/rename" && method === "POST") {
+                tagState = [
+                  { tag: "sci-fi", read_count: 24, shortlist_count: 5, total_count: 29, preset_count: 2, smart_list_count: 4 },
+                  { tag: "book-club", read_count: 11, shortlist_count: 3, total_count: 14, preset_count: 1, smart_list_count: 1 },
+                  { tag: "goodreads-2024", read_count: 7, shortlist_count: 0, total_count: 7, preset_count: 0, smart_list_count: 1 },
+                ];
+                listsState = listsState.map((entry) =>
+                  entry.id === 11
+                    ? { ...entry, item_count: 5, updated_at: "2026-03-02T00:00:00Z" }
+                    : entry,
+                );
+                return new Response(
+                  JSON.stringify({
+                    from_tag: "sci-fi-favorites",
+                    to_tag: "sci-fi",
+                    merged: true,
+                    updated_reads: 6,
+                    updated_candidates: 1,
+                    updated_shortlist: 1,
+                    updated_presets: 1,
+                    updated_smart_lists: renameUpdatedSmartLists,
+                    saved_filter_presets: [
+                      {
+                        id: "preset-sf-favs",
+                        name: "Sci-Fi Favorites",
+                        view: "saved",
+                        filters: {
+                          q: "",
+                          genre: "",
+                          exclude_genres: [],
+                          published_after: "",
+                          published_before: "",
+                          length: "",
+                          series_mode: "all",
+                          author_familiarity: "all",
+                          release_status: "all",
+                          source_id: null,
+                          sort: "score",
+                          tag: "sci-fi",
+                        },
+                      },
+                    ],
+                    tags: tagState,
+                  }),
+                  { status: 200, headers: { "content-type": "application/json" } },
+                );
+              }
+              if (url === "/api/tags/delete" && method === "POST") {
+                tagState = tagState.filter((entry) => entry.tag !== "goodreads-2024");
+                listsState = listsState.map((entry) =>
+                  entry.id === 12
+                    ? {
+                        ...entry,
+                        item_count: 0,
+                        rules: { ...entry.rules, tags: [] },
+                        updated_at: "2026-03-03T00:00:00Z",
+                      }
+                    : entry,
+                );
+                return new Response(
+                  JSON.stringify({
+                    tag: "goodreads-2024",
+                    updated_reads: 7,
+                    updated_candidates: 0,
+                    updated_shortlist: 0,
+                    updated_presets: 0,
+                    updated_smart_lists: 1,
+                    saved_filter_presets: [],
+                    tags: tagState,
+                  }),
+                  { status: 200, headers: { "content-type": "application/json" } },
+                );
+              }
+              if (url.startsWith("/api/backups") || url.startsWith("/api/catalog-quality") || url.startsWith("/api/digest")) {
+                return new Response(JSON.stringify({}), {
+                  status: 200,
+                  headers: { "content-type": "application/json" },
+                });
+              }
+              return originalFetch(input, init);
+            };
+
+            const target = document.getElementById("app")!;
+            target.innerHTML = "";
+            await goto(initialView === "saved" ? "/?view=saved" : "/?view=settings");
+            mounted = mount(ReaderPage, {
+              target,
+              props: { data: makePageData(initialView) as never, form: null },
+            });
+            flushSync();
+          };
+
           (window as unknown as Record<string, unknown>).__tagTest = {
             calls,
-            async mountSettings() {
-              if (mounted) {
-                unmount(mounted);
-                mounted = null;
-              }
-              window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
-                const url = typeof input === "string" ? input : input.toString();
-                const method = (init?.method ?? "GET").toUpperCase();
-                let parsedBody: unknown = null;
-                if (typeof init?.body === "string") {
-                  try { parsedBody = JSON.parse(init.body); } catch { parsedBody = init.body; }
-                }
-                if (url.startsWith("/api/tags")) {
-                  calls.push({ url, method, body: parsedBody });
-                }
-                if (url === "/api/tags" && method === "GET") {
-                  return new Response(JSON.stringify({ tags: tagState }), {
-                    status: 200,
-                    headers: { "content-type": "application/json" },
-                  });
-                }
-                if (url === "/api/tags/rename" && method === "POST") {
-                  tagState = [
-                    { tag: "sci-fi", read_count: 24, shortlist_count: 5, total_count: 29, preset_count: 2, smart_list_count: 4 },
-                    { tag: "book-club", read_count: 11, shortlist_count: 3, total_count: 14, preset_count: 1, smart_list_count: 1 },
-                    { tag: "goodreads-2024", read_count: 7, shortlist_count: 0, total_count: 7, preset_count: 0, smart_list_count: 1 },
-                  ];
-                  return new Response(
-                    JSON.stringify({
-                      from_tag: "sci-fi-favorites",
-                      to_tag: "sci-fi",
-                      merged: true,
-                      updated_reads: 6,
-                      updated_candidates: 1,
-                      updated_shortlist: 1,
-                      updated_presets: 1,
-                      updated_smart_lists: 2,
-                      saved_filter_presets: [
-                        {
-                          id: "preset-sf-favs",
-                          name: "Sci-Fi Favorites",
-                          view: "saved",
-                          filters: {
-                            q: "",
-                            genre: "",
-                            exclude_genres: [],
-                            published_after: "",
-                            published_before: "",
-                            length: "",
-                            series_mode: "all",
-                            author_familiarity: "all",
-                            release_status: "all",
-                            source_id: null,
-                            sort: "score",
-                            tag: "sci-fi",
-                          },
-                        },
-                      ],
-                      tags: tagState,
-                    }),
-                    { status: 200, headers: { "content-type": "application/json" } },
-                  );
-                }
-                if (url === "/api/tags/delete" && method === "POST") {
-                  tagState = tagState.filter((entry) => entry.tag !== "goodreads-2024");
-                  return new Response(
-                    JSON.stringify({
-                      tag: "goodreads-2024",
-                      updated_reads: 7,
-                      updated_candidates: 0,
-                      updated_shortlist: 0,
-                      updated_presets: 0,
-                      updated_smart_lists: 1,
-                      saved_filter_presets: [],
-                      tags: tagState,
-                    }),
-                    { status: 200, headers: { "content-type": "application/json" } },
-                  );
-                }
-                if (url.startsWith("/api/backups") || url.startsWith("/api/catalog-quality") || url.startsWith("/api/digest")) {
-                  return new Response(JSON.stringify({}), {
-                    status: 200,
-                    headers: { "content-type": "application/json" },
-                  });
-                }
-                return originalFetch(input, init);
-              };
-
-              const target = document.getElementById("app")!;
-              target.innerHTML = "";
-              await goto("/?view=settings");
-              mounted = mount(ReaderPage, {
-                target,
-                props: { data: makePageData() as never, form: null },
-              });
-              flushSync();
-            },
+            mountSettings: () => mountReader("settings"),
+            mountShortlist: (options?: { renameUpdatedSmartLists?: number }) =>
+              mountReader("saved", options),
           };
         `,
       },
@@ -416,5 +522,165 @@ describe("Settings Personal tags manager, merge/delete flows, and cross-view syn
           c.url === "/api/tags/delete" && c.method === "POST",
       ),
     ).toBe(true);
+    expect(
+      parsed.calls.some(
+        (c: { url: string; method: string }) =>
+          c.url === "/api/lists" && c.method === "GET",
+      ),
+    ).toBe(false);
+  }, 30_000);
+
+  it("reloads custom lists and updates Shortlist list tab counts after tag rename and delete", async () => {
+    const result = await session.evaluate<string>(`(async () => {
+      const api = window.__tagTest;
+      // Use updated_smart_lists: 0 on rename to confirm unconditional invalidation
+      // when merging tags into an existing tag without rewriting list rules.
+      await api.mountShortlist({ renameUpdatedSmartLists: 0 });
+
+      const waitFor = async (fn, ms = 3000) => {
+        const deadline = Date.now() + ms;
+        while (Date.now() < deadline) {
+          const val = fn();
+          if (val) return val;
+          await new Promise((r) => setTimeout(r, 25));
+        }
+        return null;
+      };
+
+      const countListFetches = () =>
+        api.calls.filter((c) => c.url === "/api/lists" && c.method === "GET").length;
+
+      const clickNav = (label) => {
+        const buttons = Array.from(
+          document.querySelectorAll('nav[aria-label="Primary navigation"] button'),
+        );
+        const match = buttons.find((btn) =>
+          (btn.textContent ?? "").includes(label),
+        );
+        if (!match) throw new Error("Missing nav button: " + label);
+        match.click();
+      };
+
+      // Preload lists on Shortlist and open Lists panel to verify initial Smart Rule List counts.
+      await waitFor(() => countListFetches() >= 1);
+      const listsToggle = await waitFor(() =>
+        document.querySelector('[data-shortlist-panel-toggle="lists"]'),
+      );
+      listsToggle.click();
+      await waitFor(
+        () =>
+          document.querySelector('[data-custom-list-tab="11"]') &&
+          document.querySelector('[data-custom-list-tab="12"]'),
+      );
+      const initialSciFiTabText =
+        document
+          .querySelector('[data-custom-list-tab="11"]')
+          ?.textContent?.replace(/\\s+/g, " ")
+          .trim() ?? "";
+      const initialGoodreadsTabText =
+        document
+          .querySelector('[data-custom-list-tab="12"]')
+          ?.textContent?.replace(/\\s+/g, " ")
+          .trim() ?? "";
+
+      // Navigate to Settings and rename/merge sci-fi-favorites -> sci-fi.
+      clickNav("Settings");
+      await waitFor(() => document.querySelectorAll('[data-personal-tag-row]').length === 4);
+      const listFetchesBeforeRename = countListFetches();
+
+      document.querySelector('[data-rename-tag="sci-fi-favorites"]').click();
+      const renameInput = await waitFor(() => document.getElementById('personal-tag-rename-input'));
+      renameInput.value = 'sci-fi';
+      renameInput.dispatchEvent(new Event('input', { bubbles: true }));
+      document.querySelector('[data-submit-rename-tag="sci-fi-favorites"]').click();
+      await waitFor(() => document.querySelectorAll('[data-personal-tag-row]').length === 3);
+      await waitFor(() => countListFetches() > listFetchesBeforeRename);
+      await new Promise((r) => setTimeout(r, 50));
+      const listFetchesAfterRename = countListFetches();
+
+      // Return to Shortlist (Lists panel remains open) and verify updated count
+      // without triggering another /api/lists fetch.
+      clickNav("Shortlist");
+      await waitFor(() =>
+        (
+          document
+            .querySelector('[data-custom-list-tab="11"]')
+            ?.textContent?.replace(/\\s+/g, " ")
+            .trim() ?? ""
+        ).includes("5"),
+      );
+      const postRenameSciFiTabText =
+        document
+          .querySelector('[data-custom-list-tab="11"]')
+          ?.textContent?.replace(/\\s+/g, " ")
+          .trim() ?? "";
+      const listFetchesAfterReturnFromRename = countListFetches();
+
+      // Navigate back to Settings and delete goodreads-2024.
+      clickNav("Settings");
+      await waitFor(() => document.querySelectorAll('[data-personal-tag-row]').length === 3);
+      const listFetchesBeforeDelete = countListFetches();
+
+      document.querySelector('[data-delete-tag="goodreads-2024"]').click();
+      await waitFor(() => document.querySelector('[data-confirm-delete-tag="goodreads-2024"]'));
+      document.querySelector('[data-confirm-delete-tag="goodreads-2024"]').click();
+      await waitFor(() => document.querySelectorAll('[data-personal-tag-row]').length === 2);
+      await waitFor(() => countListFetches() > listFetchesBeforeDelete);
+      await new Promise((r) => setTimeout(r, 50));
+      const listFetchesAfterDelete = countListFetches();
+
+      // Return to Shortlist and verify deleted tag's Smart Rule List tab count updated
+      // without triggering another /api/lists fetch.
+      clickNav("Shortlist");
+      await waitFor(() =>
+        (
+          document
+            .querySelector('[data-custom-list-tab="12"]')
+            ?.textContent?.replace(/\\s+/g, " ")
+            .trim() ?? ""
+        ).includes("0"),
+      );
+      const postDeleteGoodreadsTabText =
+        document
+          .querySelector('[data-custom-list-tab="12"]')
+          ?.textContent?.replace(/\\s+/g, " ")
+          .trim() ?? "";
+      const listFetchesAfterReturnFromDelete = countListFetches();
+
+      return JSON.stringify({
+        initialSciFiTabText,
+        initialGoodreadsTabText,
+        listFetchesBeforeRename,
+        listFetchesAfterRename,
+        listFetchesAfterReturnFromRename,
+        postRenameSciFiTabText,
+        listFetchesBeforeDelete,
+        listFetchesAfterDelete,
+        listFetchesAfterReturnFromDelete,
+        postDeleteGoodreadsTabText,
+      });
+    })()`);
+
+    const parsed = JSON.parse(result);
+    expect(parsed.initialSciFiTabText).toContain("Sci-Fi Smart");
+    expect(parsed.initialSciFiTabText).toContain("2");
+    expect(parsed.initialGoodreadsTabText).toContain("Goodreads 2024 Smart");
+    expect(parsed.initialGoodreadsTabText).toContain("7");
+    expect(parsed.listFetchesAfterRename).toBeGreaterThan(
+      parsed.listFetchesBeforeRename,
+    );
+    expect(parsed.listFetchesAfterReturnFromRename).toBe(
+      parsed.listFetchesAfterRename,
+    );
+    expect(parsed.postRenameSciFiTabText).toContain("Sci-Fi Smart");
+    expect(parsed.postRenameSciFiTabText).toContain("5");
+    expect(parsed.listFetchesAfterDelete).toBeGreaterThan(
+      parsed.listFetchesBeforeDelete,
+    );
+    expect(parsed.listFetchesAfterReturnFromDelete).toBe(
+      parsed.listFetchesAfterDelete,
+    );
+    expect(parsed.postDeleteGoodreadsTabText).toContain("Goodreads 2024 Smart");
+    expect(parsed.postDeleteGoodreadsTabText).toContain("0");
   }, 30_000);
 });
