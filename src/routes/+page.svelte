@@ -7730,6 +7730,25 @@
     customLists.filter((list) => list.list_kind !== "smart"),
   );
 
+  // Buttons disable while their request runs, and some stay disabled or vanish
+  // afterwards; either way the browser drops focus to the body.
+  async function keepShortlistBulkFocus(origin: Element | null) {
+    await tick();
+    const lost = () =>
+      document.activeElement === document.body ||
+      Boolean(document.activeElement?.matches(":disabled"));
+    if (activeView !== "saved" || !lost()) return;
+    if (
+      origin instanceof HTMLElement &&
+      origin.isConnected &&
+      !origin.matches(":disabled")
+    ) {
+      origin.focus({ preventScroll: true });
+    } else {
+      focusShortlistBulkToolbarFallback();
+    }
+  }
+
   function focusShortlistBulkToolbarFallback() {
     const selectAllFocusable =
       shortlistBooks.length > 0 &&
@@ -7929,6 +7948,7 @@
     }
 
     const seq = ++shortlistBulkRequestSeq;
+    const origin = document.activeElement;
     shortlistBulkPending = true;
     shortlistBulkError = "";
     try {
@@ -8057,6 +8077,7 @@
     } finally {
       if (seq === shortlistBulkRequestSeq) {
         shortlistBulkPending = false;
+        void keepShortlistBulkFocus(origin);
       }
     }
   }
@@ -8118,6 +8139,7 @@
     }
 
     const seq = ++shortlistBulkRequestSeq;
+    const origin = document.activeElement;
     shortlistBulkPending = true;
     shortlistBulkError = "";
     const deferUntil =
@@ -8241,6 +8263,7 @@
     } finally {
       if (seq === shortlistBulkRequestSeq) {
         shortlistBulkPending = false;
+        void keepShortlistBulkFocus(origin);
       }
     }
   }
@@ -8249,6 +8272,7 @@
     const banner = shortlistBulkUndoBanner;
     if (!banner || shortlistBulkUndoPending) return;
     const seq = ++shortlistBulkRequestSeq;
+    const origin = document.activeElement;
     shortlistBulkUndoPending = true;
     shortlistBulkError = "";
     try {
@@ -8366,6 +8390,7 @@
     } finally {
       if (seq === shortlistBulkRequestSeq) {
         shortlistBulkUndoPending = false;
+        void keepShortlistBulkFocus(origin);
       }
     }
   }
@@ -21183,7 +21208,11 @@
                         type="checkbox"
                         data-shortlist-select-checkbox={book.id}
                         checked={selectedShortlistIds.has(book.id)}
-                        onchange={() => toggleShortlistBookSelection(book.id)}
+                        onchange={(event) => {
+                          toggleShortlistBookSelection(book.id);
+                          // The cap can refuse the tick the browser already drew.
+                          event.currentTarget.checked = selectedShortlistIds.has(book.id);
+                        }}
                         aria-label={`Select ${book.title}`}
                       />
                     </label>

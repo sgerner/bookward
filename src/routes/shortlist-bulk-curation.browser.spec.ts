@@ -441,7 +441,7 @@ describe("Shortlist multi-select bar with atomic bulk edits and undo (Chromium)"
           const liveData = $state({ value: buildReaderData() });
           let activeMount: Record<string, unknown> | null = null;
 
-          function mountShortlist() {
+          function mountShortlist(extraBooks = 0) {
             if (activeMount) {
               unmount(activeMount);
               activeMount = null;
@@ -456,6 +456,10 @@ describe("Shortlist multi-select bar with atomic bulk edits and undo (Chromium)"
             const target = document.getElementById("app")!;
             target.innerHTML = "";
             serverBooks = makeInitialBooks();
+            const first = serverBooks[0];
+            for (let index = 0; index < extraBooks; index += 1) {
+              serverBooks.push({ ...first, id: 1000 + index, title: "Extra " + index, shortlist_position: 4 + index });
+            }
             listMembers = [302];
             requests.length = 0;
             liveData.value = buildReaderData();
@@ -650,4 +654,44 @@ describe("Shortlist multi-select bar with atomic bulk edits and undo (Chromium)"
     await waitForExpr(`!document.querySelector('[data-shortlist-bulk-bar]')`);
     await waitForExpr(`document.activeElement === document.querySelector('[data-shortlist-select-toggle]')`);
   }, 60_000);
+
+  it("keeps keyboard focus in the toolbar when an action disables its own button", async () => {
+    await session.evaluate(`window.__shortlistBulkHarness.mountShortlist()`);
+    await waitForExpr(`document.querySelector('[data-shortlist-select-toggle]')`);
+    await session.evaluate(`document.querySelector('[data-shortlist-select-toggle]').click()`);
+    await waitForExpr(`document.querySelector('[data-shortlist-select-checkbox="301"]')`);
+    await session.evaluate(`document.querySelector('[data-shortlist-select-checkbox="301"]').click()`);
+    await waitForExpr(`!document.querySelector('[data-shortlist-bulk-snooze-btn]').disabled`);
+    await session.evaluate(`
+      const snooze = document.querySelector('[data-shortlist-bulk-snooze-btn]');
+      snooze.focus();
+      snooze.click();
+    `);
+    await waitForExpr(`document.querySelector('[data-shortlist-bulk-undo-btn]')`);
+    await waitForExpr(`document.querySelector('[data-shortlist-bulk-bar]').contains(document.activeElement) && !document.activeElement.disabled`);
+    await session.evaluate(`
+      const undo = document.querySelector('[data-shortlist-bulk-undo-btn]');
+      undo.focus();
+      undo.click();
+    `);
+    await waitForExpr(`!document.querySelector('[data-shortlist-bulk-undo-banner]')`);
+    await waitForExpr(`document.querySelector('[data-shortlist-bulk-bar]').contains(document.activeElement) && !document.activeElement.disabled`);
+    expect(
+      await session.evaluate<boolean>(`document.activeElement !== document.body`),
+    ).toBe(true);
+  }, 30_000);
+
+  it("leaves a checkbox unchecked when the 100-book cap rejects it", async () => {
+    await session.evaluate(`window.__shortlistBulkHarness.mountShortlist(98)`);
+    await waitForExpr(`document.querySelector('[data-shortlist-select-toggle]')`);
+    await session.evaluate(`document.querySelector('[data-shortlist-select-toggle]').click()`);
+    await waitForExpr(`document.querySelector('[data-shortlist-select-all]')`);
+    await session.evaluate(`document.querySelector('[data-shortlist-select-all]').click()`);
+    await waitForExpr(`document.querySelector('[data-shortlist-selected-count]').textContent.trim() === '100 selected'`);
+    await session.evaluate(`[...document.querySelectorAll('[data-shortlist-select-checkbox]')].find((box) => !box.checked).click()`);
+    await waitForExpr(`document.querySelector('[data-shortlist-bulk-error]')`);
+    expect(
+      await session.evaluate<number>(`document.querySelectorAll('[data-shortlist-select-checkbox]:checked').length`),
+    ).toBe(100);
+  }, 30_000);
 });
