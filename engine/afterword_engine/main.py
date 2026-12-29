@@ -496,6 +496,14 @@ from .covers import (
     validate_user_cover_url,
 )
 from .openlibrary_availability import lookup_openlibrary_availability
+from .openlibrary_author_backlist import (
+    DEFAULT_PAGE_LIMIT as AUTHOR_BACKLIST_DEFAULT_LIMIT,
+    MAX_PAGE_LIMIT as AUTHOR_BACKLIST_MAX_LIMIT,
+    OpenLibraryBacklistConflictError,
+    OpenLibraryBacklistError,
+    lookup_author_backlist,
+    shortlist_author_backlist_work,
+)
 from . import ingestion
 from .ingestion import (
     ExistingReadReconciler,
@@ -12933,6 +12941,95 @@ def author_summary(
             "discover": serialized_buckets["discover"],
             "past_decisions": serialized_buckets["past_decisions"],
         }
+
+
+class AuthorBacklistShortlistIn(BaseModel):
+    title: str = Field(min_length=1, max_length=500)
+    author: str = Field(min_length=1, max_length=300)
+    work_id: str | None = Field(default=None, max_length=64)
+    first_publication_year: int | None = None
+
+
+@app.get("/api/authors/backlist")
+async def author_backlist(
+    author: str | None = None,
+    key: str | None = None,
+    role: str = "author",
+    offset: Annotated[int, Query(ge=0)] = 0,
+    limit: Annotated[
+        int, Query(ge=1, le=AUTHOR_BACKLIST_MAX_LIMIT)
+    ] = AUTHOR_BACKLIST_DEFAULT_LIMIT,
+):
+    """Look up paginated Open Library works for an author and match against local buckets."""
+    normalized_role = role.strip().lower()
+    if normalized_role != "author":
+        raise HTTPException(
+            400, "External backlist lookup is only available for authors."
+        )
+    raw_author = (author or "").strip()
+    raw_key = (key or "").strip()
+    if not raw_author and not raw_key:
+        raise HTTPException(400, "Author name or key is required.")
+    if len(raw_author) > 256 or len(raw_key) > 256:
+        raise HTTPException(400, "Author query is too long.")
+    try:
+        return await lookup_author_backlist(
+            author=raw_author,
+            key=raw_key,
+            offset=offset,
+            limit=limit,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except OpenLibraryBacklistError as exc:
+        raise HTTPException(502, str(exc)) from exc
+
+
+@app.post("/api/authors/backlist/shortlist")
+def shortlist_author_backlist(payload: AuthorBacklistShortlistIn):
+    """Add an unread Open Library backlist work to Shortlist without duplicating local records."""
+    try:
+        candidate_id, already_shortlisted = shortlist_author_backlist_work(
+            title=payload.title,
+            author=payload.author,
+            work_id=payload.work_id,
+            first_publication_year=payload.first_publication_year,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except OpenLibraryBacklistConflictError as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+    with connect() as connection:
+        matched_rows = _recommendation_rows(
+            connection,
+            statuses=("saved", "imported"),
+            candidate_ids=(candidate_id,),
+            include_imported=True,
+            limit=1,
+        )
+        if not matched_rows:
+            raise HTTPException(500, "Shortlisted book could not be loaded.")
+        candidate = matched_rows[0]
+        _hydrate_recommendation_series_labels([candidate], connection=connection)
+        release_status = _classify_release_status(
+            candidate.get("release_date"),
+            candidate.get("date_kind"),
+            first_publication_year=candidate.get("first_publication_year"),
+        )
+        serialized = _author_summary_candidate_payload(
+            candidate, release_status=release_status
+        )
+        if (
+            serialized["first_publication_year"] is None
+            and isinstance(payload.first_publication_year, int)
+        ):
+            serialized["first_publication_year"] = payload.first_publication_year
+    return {
+        "candidate": serialized,
+        "already_shortlisted": already_shortlisted,
+        "work_id": payload.work_id or "",
+    }
 
 
 @app.put("/api/reading-history/{read_id}/loan")
