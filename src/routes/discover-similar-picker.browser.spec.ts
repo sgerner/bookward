@@ -212,6 +212,20 @@ describe("Discover similarity book picker", () => {
       },
     });
 
+    bundle.css += `
+      .flex { display: flex; }
+      .sr-only {
+        position: absolute;
+        width: 1px;
+        height: 1px;
+        padding: 0;
+        margin: -1px;
+        overflow: hidden;
+        clip: rect(0, 0, 0, 0);
+        white-space: nowrap;
+        border-width: 0;
+      }
+    `;
     session = await CdpBrowserSession.launch(
       { width: 1280, height: 900 },
       {
@@ -221,7 +235,10 @@ describe("Discover similarity book picker", () => {
             return {
               status: 200,
               body: JSON.stringify({
-                items: [{ id: 11, title: "Dune", author: "Frank Herbert" }],
+                items: [
+                  { id: 11, title: "Dune", author: "Frank Herbert" },
+                  { id: 12, title: "Dune Anthology", author: "" },
+                ],
               }),
             };
           }
@@ -269,9 +286,53 @@ describe("Discover similarity book picker", () => {
 
     releaseHistory();
     await waitForCondition(
-      `Boolean(document.querySelector('[data-similar-add-option="read:11"]'))`,
-      "read book suggestion",
+      `Boolean(document.querySelector('[data-similar-add-option="read:11"]')) && Boolean(document.querySelector('[data-similar-add-option="read:12"]'))`,
+      "read book suggestions",
     );
+
+    const optionAriaCheck = await session.evaluate<{
+      withAuthorAriaLabel: string | null;
+      withAuthorSeparatorHidden: boolean;
+      withoutAuthorAriaLabel: string | null;
+      withoutAuthorHasSeparator: boolean;
+    }>(`(() => {
+      const withAuthor = document.querySelector('[data-similar-add-option="read:11"]');
+      const withoutAuthor = document.querySelector('[data-similar-add-option="read:12"]');
+      const sep = withAuthor?.querySelector('span[aria-hidden="true"]');
+      return {
+        withAuthorAriaLabel: withAuthor?.getAttribute("aria-label") ?? null,
+        withAuthorSeparatorHidden: Boolean(sep && sep.textContent?.includes("·")),
+        withoutAuthorAriaLabel: withoutAuthor?.getAttribute("aria-label") ?? null,
+        withoutAuthorHasSeparator: Boolean(withoutAuthor?.querySelector('span[aria-hidden="true"]')),
+      };
+    })()`);
+    expect(optionAriaCheck).toEqual({
+      withAuthorAriaLabel: null,
+      withAuthorSeparatorHidden: true,
+      withoutAuthorAriaLabel: null,
+      withoutAuthorHasSeparator: false,
+    });
+
+    const positiveWithAuthorAx = await session.getAxSummary('[data-similar-add-option="read:11"]');
+    expect(positiveWithAuthorAx.role).toBe("button");
+    expect(positiveWithAuthorAx.name).toBe("Dune Frank Herbert Read (Add as Like seed)");
+
+    const positiveWithoutAuthorAx = await session.getAxSummary('[data-similar-add-option="read:12"]');
+    expect(positiveWithoutAuthorAx.role).toBe("button");
+    expect(positiveWithoutAuthorAx.name).toBe("Dune Anthology Read (Add as Like seed)");
+
+    await click('[data-similar-add-mode="negative"]');
+    await session.evaluate(`window.__flush()`);
+    expect((await session.getAxSummary('[data-similar-add-option="read:11"]')).name).toBe(
+      "Dune Frank Herbert Read (Add as Less like seed)",
+    );
+    expect((await session.getAxSummary('[data-similar-add-option="read:12"]')).name).toBe(
+      "Dune Anthology Read (Add as Less like seed)",
+    );
+
+    await click('[data-similar-add-mode="positive"]');
+    await session.evaluate(`window.__flush()`);
+
     await click('[data-similar-add-option="read:11"]');
     await waitForCondition(
       `Boolean(document.querySelector('[data-similar-entity="read:11"]'))`,

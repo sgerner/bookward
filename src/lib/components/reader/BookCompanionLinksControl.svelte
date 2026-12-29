@@ -360,9 +360,11 @@
       aria-disabled={effectivePending}
       aria-busy={effectivePending}
       aria-expanded={editorOpen}
-      aria-label={hasLinks
-        ? `Manage companion links for ${bookTitle}`
-        : `Add companion link for ${bookTitle}`}
+      aria-label={editorOpen
+        ? `Close companion links for ${bookTitle}`
+        : hasLinks
+          ? `Edit companion links for ${bookTitle}`
+          : `Companion links for ${bookTitle}`}
       class={`btn btn-xs btn-reflow min-h-9 ${
         editorOpen ? "preset-tonal-primary" : "preset-tonal-surface"
       }`}
