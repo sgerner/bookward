@@ -6921,6 +6921,63 @@ describe("page actions", () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
+  it("propagates cleared embedding status fields in configureEmbeddings delta", async () => {
+    const fetchMock = vi.fn().mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          saved: true,
+          embedding: { ok: true, checked: true },
+          rebuild_job_id: "job-rebuild-789",
+          settings: {
+            embedding_backend: "local",
+            embedding_model: "hashing-768",
+            embedding_url: "",
+            embedding_api_key_set: false,
+            embedding_last_status: "",
+            embedding_last_attempt_at: "",
+            embedding_last_success_at: "",
+            embedding_last_error: "",
+            embedding_failure_count: 0,
+            embedding_next_retry_at: "",
+            embedding_last_failed_job_kind: "",
+          },
+        }),
+        {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        },
+      ),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const body = new FormData();
+    body.set("backend", "local");
+    body.set("model", "hashing-768");
+    body.set("url", "");
+    body.set("apiKey", "");
+    const result = await actions.configureEmbeddings!({
+      request: new Request("http://afterword.test", { method: "POST", body }),
+    } as never);
+    expect(result).toEqual({
+      message: "Book matching settings saved and checked. Embedding rebuild queued.",
+      job_id: "job-rebuild-789",
+      delta: {
+        profile: {
+          embedding_backend: "local",
+          embedding_model: "hashing-768",
+          embedding_url: "",
+          embedding_api_key_set: false,
+          embedding_last_status: "",
+          embedding_last_attempt_at: "",
+          embedding_last_success_at: "",
+          embedding_last_error: "",
+          embedding_failure_count: 0,
+          embedding_next_retry_at: "",
+          embedding_last_failed_job_kind: "",
+        },
+      },
+    });
+  });
+
   it("also reports a queued embedding rebuild when configureEmbeddings receives job_id", async () => {
     const fetchMock = vi.fn().mockResolvedValueOnce(
       new Response(

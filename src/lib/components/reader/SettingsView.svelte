@@ -4193,6 +4193,42 @@
         </h2>
       </div>
     </div>
+    {#if profile.embedding_last_status === "failed"}
+      <div
+        class="mb-4 flex flex-col justify-between gap-3 border-l-2 border-error-500 preset-tonal-error p-3 text-sm leading-6 sm:flex-row sm:items-center"
+        role="alert"
+      >
+        <p class="min-w-0 flex-1 break-words">
+          {profile.embedding_last_failed_job_kind === "rebuild_embeddings"
+            ? "Embedding rebuild failed"
+            : "Embedding scoring failed"}{#if profile.embedding_last_attempt_at}{" "}on <time datetime={profile.embedding_last_attempt_at}>{profile.embedding_last_attempt_at}</time> UTC{/if}.
+          {profile.embedding_last_error || "Check your embedding provider settings."}
+          {#if profile.embedding_next_retry_at}
+            Next automatic retry at <time datetime={profile.embedding_next_retry_at}>{profile.embedding_next_retry_at}</time> UTC.
+          {/if}
+        </p>
+        <form
+          method="POST"
+          action="?/rebuildEmbeddings"
+          {@attach enhance(setPending("rebuild-embeddings"))}
+          class="shrink-0 self-end sm:self-center"
+        >
+          <ProfileField profileId={data.user?.profile_id} view={activeView} />
+          <button
+            class="btn btn-sm btn-reflow min-h-9 preset-tonal-surface"
+            type="submit"
+            aria-disabled={isPending("rebuild-embeddings")}
+            aria-busy={isPending("rebuild-embeddings")}
+          >
+            {#if isPending("rebuild-embeddings")}<RefreshCw
+                size={14}
+                class="animate-spin"
+              />{/if}
+            Retry now
+          </button>
+        </form>
+      </div>
+    {/if}
     <form
       id="embedding-settings"
       aria-labelledby="settings-embeddings-heading"

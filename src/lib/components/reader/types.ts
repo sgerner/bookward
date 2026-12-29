@@ -77,6 +77,13 @@ export type PageProfile = Omit<
   saved_filter_presets?: SavedFilterPreset[];
   reading_goals?: ReadingGoalsMap;
   feed_tokens?: FeedTokenEntry[];
+  embedding_last_status?: string;
+  embedding_last_attempt_at?: string;
+  embedding_last_success_at?: string;
+  embedding_last_error?: string;
+  embedding_failure_count?: number;
+  embedding_next_retry_at?: string;
+  embedding_last_failed_job_kind?: string;
   librarr_delivery_last_status?: string;
   librarr_delivery_last_attempt_at?: string;
   librarr_delivery_last_success_at?: string;

@@ -258,6 +258,13 @@ type Overview = {
     embedding_model: string;
     embedding_url: string;
     embedding_api_key_set: boolean;
+    embedding_last_status?: string;
+    embedding_last_attempt_at?: string;
+    embedding_last_success_at?: string;
+    embedding_last_error?: string;
+    embedding_failure_count?: number;
+    embedding_next_retry_at?: string;
+    embedding_last_failed_job_kind?: string;
     librarr_url: string;
     librarr_api_key_set: boolean;
     librarr_delivery_last_status?: string;
@@ -6429,6 +6436,13 @@ export const actions: Actions = {
           embedding_model?: string;
           embedding_url?: string;
           embedding_api_key_set?: boolean;
+          embedding_last_status?: string;
+          embedding_last_attempt_at?: string;
+          embedding_last_success_at?: string;
+          embedding_last_error?: string;
+          embedding_failure_count?: number;
+          embedding_next_retry_at?: string;
+          embedding_last_failed_job_kind?: string;
         };
       }>(
         "/api/settings",
@@ -6457,6 +6471,23 @@ export const actions: Actions = {
             : submittedKey.trim()
               ? true
               : undefined;
+      const embeddingStatusDelta =
+        typeof saved?.settings?.embedding_last_status === "string"
+          ? {
+              embedding_last_status: saved.settings.embedding_last_status,
+              embedding_last_attempt_at:
+                saved.settings.embedding_last_attempt_at ?? "",
+              embedding_last_success_at:
+                saved.settings.embedding_last_success_at ?? "",
+              embedding_last_error: saved.settings.embedding_last_error ?? "",
+              embedding_failure_count:
+                saved.settings.embedding_failure_count ?? 0,
+              embedding_next_retry_at:
+                saved.settings.embedding_next_retry_at ?? "",
+              embedding_last_failed_job_kind:
+                saved.settings.embedding_last_failed_job_kind ?? "",
+            }
+          : {};
       const rebuildJobId = normalizeQueuedJobId(
         saved?.rebuild_job_id ?? saved?.job_id,
       );
@@ -6477,6 +6508,7 @@ export const actions: Actions = {
               ...(apiKeySet !== undefined
                 ? { embedding_api_key_set: apiKeySet }
                 : {}),
+              ...embeddingStatusDelta,
             },
           },
         },
