@@ -2186,7 +2186,7 @@ describe('ThemePicker and +page.svelte ARIA wiring', () => {
 		expect(pageSource).toContain('<ChipToggle');
 		expect(pageSource).toContain('id="mark-read-rating-label"');
 		expect(pageSource).toContain('labelledBy="mark-read-rating-label"');
-		expect(pageSource.match(/<SwitchControl\b/g)).toHaveLength(9);
+		expect(pageSource.match(/<SwitchControl\b/g)).toHaveLength(10);
 		expect(pageSource).not.toContain('SwitchField');
 		expect(pageSource).not.toMatch(/<input[^>]*role="switch"/);
 
