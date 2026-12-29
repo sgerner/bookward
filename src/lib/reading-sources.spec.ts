@@ -36,6 +36,9 @@ describe("formatReadingSourceLabel", () => {
     expect(formatReadingSourceLabel("epub_metadata")).toBe(
       "EPUB / OPF metadata",
     );
+    expect(formatReadingSourceLabel("libby_timeline")).toBe(
+      "Libby Timeline export",
+    );
     expect(formatReadingSourceLabel("goodreads_rss")).toBe(
       "Goodreads read shelf RSS",
     );
@@ -72,6 +75,7 @@ describe("formatReadingSourceLabel", () => {
     expect(formatReadingSourceProvider("fable_csv")).toBe("Fable");
     expect(formatReadingSourceProvider("custom_csv")).toBe("Custom CSV");
     expect(formatReadingSourceProvider("epub_metadata")).toBe("EPUB / OPF");
+    expect(formatReadingSourceProvider("libby_timeline")).toBe("Libby");
     expect(formatReadingSourceProvider(undefined)).toBe("Goodreads");
   });
 });

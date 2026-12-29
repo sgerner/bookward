@@ -11487,6 +11487,7 @@ _SHELF_SOURCE_LABELS: dict[str, str] = {
     "fable_csv": "Fable",
     "custom_csv": "Custom CSV",
     "epub_metadata": "EPUB / OPF",
+    "libby_timeline": "Libby",
     "legacy": "Goodreads",
 }
 
@@ -24872,6 +24873,8 @@ def _import_csv_and_enqueue_jobs(
     }
     for diag_key in (
         "total_rows",
+        "active_loans",
+        "active_holds",
         "duplicates_merged",
         "skipped",
         "invalid_ratings",

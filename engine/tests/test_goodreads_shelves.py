@@ -6682,6 +6682,18 @@ def test_zero_shelf_reimport_with_completed_reads_clears_stale_shelves_across_al
                 }
             ).encode("utf-8"),
         ),
+        (
+            "libby_timeline",
+            (
+                "cover,title,author,publisher,isbn,timestamp,activity,details,library\n"
+                ",Libby Hold Book,Libby Author,Pub,9780441478125,2026-02-01 10:00:00,Placed on hold,ebook,Seattle Public Library\n"
+            ).encode("utf-8"),
+            (
+                "cover,title,author,publisher,isbn,timestamp,activity,details,library\n"
+                ",Libby Finished Book,Libby Finisher,Pub,9780143127741,2026-02-10 10:00:00,Borrowed,ebook,Seattle Public Library\n"
+                ",Libby Finished Book,Libby Finisher,Pub,9780143127741,2026-02-14 10:00:00,Returned,ebook,Seattle Public Library\n"
+            ).encode("utf-8"),
+        ),
     ]
 
     assert {source for source, _, _ in tracker_cases} == set(SHELF_CAPABLE_HEADERS_BY_SOURCE)

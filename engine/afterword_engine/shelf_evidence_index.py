@@ -37,6 +37,7 @@ HARDCOVER_SHELF_PROVIDER = "hardcover"
 FABLE_SHELF_PROVIDER = "fable"
 CUSTOM_CSV_SHELF_PROVIDER = "custom_csv"
 EPUB_METADATA_SHELF_PROVIDER = "epub_metadata"
+LIBBY_SHELF_PROVIDER = "libby"
 ANY_SHELF_PROVIDER = "any"
 
 _SHELF_PROVIDER_DISPLAY_ORDER: tuple[tuple[str, str], ...] = (
@@ -51,6 +52,7 @@ _SHELF_PROVIDER_DISPLAY_ORDER: tuple[tuple[str, str], ...] = (
     (FABLE_SHELF_PROVIDER, "Fable"),
     (CUSTOM_CSV_SHELF_PROVIDER, "Custom CSV"),
     (EPUB_METADATA_SHELF_PROVIDER, "EPUB / OPF"),
+    (LIBBY_SHELF_PROVIDER, "Libby"),
 )
 
 
@@ -183,6 +185,8 @@ def shelf_provider_for_source(source: Any) -> str | None:
         return CUSTOM_CSV_SHELF_PROVIDER
     if raw in {"epub_metadata", "epub", "opf", "epub / opf", EPUB_METADATA_SHELF_PROVIDER}:
         return EPUB_METADATA_SHELF_PROVIDER
+    if raw in {"libby_timeline", "libby", LIBBY_SHELF_PROVIDER}:
+        return LIBBY_SHELF_PROVIDER
     return raw
 
 

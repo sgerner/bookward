@@ -5370,6 +5370,7 @@ GOODREADS_SHELF_SOURCES = (
     "custom_csv",
     "calibre_db",
     "epub_metadata",
+    "libby_timeline",
     "legacy",
 )
 

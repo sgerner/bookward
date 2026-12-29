@@ -1,0 +1,294 @@
+"""Unit and integration tests for Libby Timeline CSV and JSON importer."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+from auth_helpers import authenticated_headers
+from fastapi.testclient import TestClient
+
+from afterword_engine import evaluation, learning, profiles, scoring, shelf_evidence_index
+from afterword_engine.config import settings
+from afterword_engine.database import GOODREADS_SHELF_SOURCES, initialize, row, rows, transaction
+from afterword_engine.ingestion import _detect_csv_source, import_csv, preview_csv
+from afterword_engine.main import _SHELF_SOURCE_LABELS, app
+
+
+@pytest.fixture()
+def database(tmp_path: Path, monkeypatch):
+    db_path = tmp_path / "libby_test.db"
+    monkeypatch.setattr(settings, "db", str(db_path))
+    initialize(seed_demo=False)
+    profiles.initialize_auth()
+    return str(db_path)
+
+
+def test_libby_csv_detection_and_preview_counts(database):
+    csv_payload = (
+        "cover,title,author,publisher,isbn,timestamp,activity,details,library,format\n"
+        ",The Left Hand of Darkness,Ursula K. Le Guin,Ace,9780441478125,2026-01-10 10:00:00,Borrowed,,Seattle Public Library,ebook\n"
+        ",The Left Hand of Darkness,Ursula K. Le Guin,Ace,9780441478125,2026-01-20 12:00:00,Renewed,,Seattle Public Library,ebook\n"
+        ",The Left Hand of Darkness,Ursula K. Le Guin,Ace,9780441478125,2026-01-28 09:15:00,Returned,,Seattle Public Library,ebook\n"
+        ",Piranesi,Susanna Clarke,Bloomsbury,9781635575637,2026-02-05 14:30:00,Borrowed,,Brooklyn Public Library,audiobook\n"
+        ",The Dispossessed,Ursula K. Le Guin,Harper,9780061054884,2026-02-08 08:00:00,Placed on hold,,Seattle Public Library,ebook\n"
+        ",,Missing Title Author,Pub,,2026-02-09 08:00:00,Borrowed,,Seattle Public Library,ebook\n"
+        ",Sampled Book,Some Author,Pub,,2026-02-10 08:00:00,Sampled,,Seattle Public Library,ebook\n"
+        ",Bad Date Book,Some Author,Pub,,not-a-date,Borrowed,,Seattle Public Library,ebook\n"
+    ).encode("utf-8")
+
+    assert _detect_csv_source(
+        ["cover", "title", "author", "publisher", "isbn", "timestamp", "activity", "details", "library", "format"]
+    ) == "libby_timeline"
+
+    preview = preview_csv(csv_payload)
+    assert preview["source"] == "libby_timeline"
+    assert preview["total_rows"] == 8
+    assert preview["ready_to_import"] == 1
+    assert preview["shelves"] == {
+        "to-read": 1,
+        "currently-reading": 1,
+        "did-not-finish": 0,
+    }
+    assert preview["shelf_items"] == 2
+    assert preview["active_loans"] == 1
+    assert preview["active_holds"] == 1
+    assert preview["duplicates_merged"] == 2
+    assert preview["skipped"] == 3
+    reasons = [entry["reason"] for entry in preview["skip_reasons"]]
+    assert "Missing title" in reasons
+    assert any("Unsupported activity type" in reason for reason in reasons)
+    assert "Malformed timestamp" in reasons
+    assert preview["items"][0]["title"] == "The Left Hand of Darkness"
+    assert preview["items"][0]["acquisition_source"] == "Libby (Seattle Public Library)"
+    assert preview["items"][0]["book_format"] == "ebook"
+
+
+def test_libby_json_detection_and_preview_endpoint(database):
+    json_payload = json.dumps(
+        {
+            "version": 1,
+            "timeline": [
+                {
+                    "title": {"text": "Station Eleven", "url": "https://libbyapp.com/open/loan/1"},
+                    "author": "Emily St. John Mandel",
+                    "publisher": "Knopf",
+                    "isbn": "9780385353304",
+                    "timestamp": 1767571200000,  # 2026-01-05T00:00:00Z
+                    "activity": "Borrowed",
+                    "library": {"text": "King County Library System", "key": "kcls"},
+                    "cover": {"format": "audiobook"},
+                },
+                {
+                    "title": {"text": "Station Eleven"},
+                    "author": "Emily St. John Mandel",
+                    "timestamp": 1768867200000,  # 2026-01-20T00:00:00Z
+                    "activity": "Returned",
+                    "library": {"text": "King County Library System"},
+                },
+                {
+                    "title": {"text": "A Memory Called Empire"},
+                    "author": "Arkady Martine",
+                    "isbn": "9781250186430",
+                    "timestamp": "February 12, 2026 2:15 PM",
+                    "activity": "Placed on hold",
+                    "library": {"text": "Seattle Public Library"},
+                    "format": "ebook",
+                },
+            ],
+        }
+    ).encode("utf-8")
+
+    with TestClient(app) as client:
+        headers = authenticated_headers()
+        res = client.post(
+            "/api/import/csv/preview",
+            files={"file": ("libbytimeline-activities.json", json_payload, "application/json")},
+            headers=headers,
+        )
+        assert res.status_code == 200
+        body = res.json()
+        assert body["source"] == "libby_timeline"
+        assert body["ready_to_import"] == 1
+        assert body["shelf_items"] == 1
+        assert body["active_loans"] == 0
+        assert body["active_holds"] == 1
+        assert body["duplicates_merged"] == 1
+        assert body["skipped"] == 0
+        assert body["items"][0]["acquisition_source"] == "Libby (King County Library System)"
+        assert body["items"][0]["book_format"] == "audiobook"
+
+
+def test_libby_commit_persists_reads_shelves_loans_and_holds_atomically(database):
+    # Out-of-order chronological events to verify chronological folding.
+    csv_payload = (
+        "title,author,publisher,isbn,timestamp,activity,library,format\n"
+        "The Left Hand of Darkness,Ursula K. Le Guin,Ace,9780441478125,2026-01-28,Returned,Seattle Public Library,ebook\n"
+        "The Left Hand of Darkness,Ursula K. Le Guin,Ace,9780441478125,2026-01-10,Borrowed,Seattle Public Library,ebook\n"
+        "The Left Hand of Darkness,Ursula K. Le Guin,Ace,9780441478125,2026-01-20,Renewed,Seattle Public Library,ebook\n"
+        "Piranesi,Susanna Clarke,Bloomsbury,9781635575637,2026-02-05,Borrowed,Brooklyn Public Library,audiobook\n"
+        "The Dispossessed,Ursula K. Le Guin,Harper,9780061054884,2026-02-08,Placed on hold,Seattle Public Library,ebook\n"
+    ).encode("utf-8")
+
+    result = import_csv(csv_payload, include_shelves=True, include_diagnostics=True)
+    assert result["source"] == "libby_timeline"
+    assert result["imported"] == 1
+    assert result["shelves"] == {
+        "to-read": 1,
+        "currently-reading": 1,
+        "did-not-finish": 0,
+    }
+    assert result["active_loans"] == 1
+    assert result["active_holds"] == 1
+    assert result["duplicates_merged"] == 2
+
+    read_row = row(
+        "SELECT title, author, read_at, source, acquisition_source, acquired_at, book_format "
+        "FROM reads WHERE title='The Left Hand of Darkness'"
+    )
+    assert read_row == {
+        "title": "The Left Hand of Darkness",
+        "author": "Ursula K. Le Guin",
+        "read_at": "2026-01-28",
+        "source": "libby_timeline",
+        "acquisition_source": "Libby (Seattle Public Library)",
+        "acquired_at": "2026-01-10",
+        "book_format": "ebook",
+    }
+
+    shelf_items = rows(
+        "SELECT shelf, source, title FROM goodreads_shelf_items ORDER BY shelf, title"
+    )
+    assert shelf_items == [
+        {"shelf": "currently-reading", "source": "libby_timeline", "title": "Piranesi"},
+        {"shelf": "to-read", "source": "libby_timeline", "title": "The Dispossessed"},
+    ]
+
+    active_loans = rows(
+        "SELECT c.title, bl.direction, bl.counterparty, bl.loaned_at, bl.returned_at, bl.hold_status "
+        "FROM book_loans bl JOIN candidates c ON c.id = bl.candidate_id "
+        "WHERE bl.returned_at IS NULL ORDER BY c.title"
+    )
+    assert active_loans == [
+        {
+            "title": "Piranesi",
+            "direction": "borrowed",
+            "counterparty": "Libby (Brooklyn Public Library)",
+            "loaned_at": "2026-02-05",
+            "returned_at": None,
+            "hold_status": None,
+        },
+        {
+            "title": "The Dispossessed",
+            "direction": "hold",
+            "counterparty": "Libby (Seattle Public Library)",
+            "loaned_at": "2026-02-08",
+            "returned_at": None,
+            "hold_status": "waiting",
+        },
+    ]
+
+
+def test_libby_reimport_returns_prior_loan_and_preserves_user_ratings_reviews_and_notes(database):
+    initial_csv = (
+        "title,author,isbn,timestamp,activity,library,format\n"
+        "The Left Hand of Darkness,Ursula K. Le Guin,9780441478125,2026-01-10,Borrowed,Seattle Public Library,ebook\n"
+        "The Left Hand of Darkness,Ursula K. Le Guin,9780441478125,2026-01-28,Returned,Seattle Public Library,ebook\n"
+        "Piranesi,Susanna Clarke,9781635575637,2026-02-05,Borrowed,Brooklyn Public Library,audiobook\n"
+        "The Dispossessed,Ursula K. Le Guin,9780061054884,2026-02-08,Placed on hold,Seattle Public Library,ebook\n"
+    ).encode("utf-8")
+    import_csv(initial_csv, include_shelves=True)
+
+    # Simulate user adding a rating & review to the read book and a manual note to the active hold.
+    with transaction() as con:
+        con.execute(
+            "UPDATE reads SET rating=5.0, review='Unforgettable winter world' "
+            "WHERE title='The Left Hand of Darkness'"
+        )
+        con.execute(
+            "UPDATE book_loans SET note='Deliver after vacation' "
+            "WHERE direction='hold' AND returned_at IS NULL"
+        )
+
+    # Updated export: Piranesi is now returned; The Dispossessed is still on hold.
+    updated_csv = (
+        "title,author,isbn,timestamp,activity,library,format\n"
+        "The Left Hand of Darkness,Ursula K. Le Guin,9780441478125,2026-01-10,Borrowed,Seattle Public Library,ebook\n"
+        "The Left Hand of Darkness,Ursula K. Le Guin,9780441478125,2026-01-28,Returned,Seattle Public Library,ebook\n"
+        "Piranesi,Susanna Clarke,9781635575637,2026-02-05,Borrowed,Brooklyn Public Library,audiobook\n"
+        "Piranesi,Susanna Clarke,9781635575637,2026-02-19,Returned,Brooklyn Public Library,audiobook\n"
+        "The Dispossessed,Ursula K. Le Guin,9780061054884,2026-02-08,Placed on hold,Seattle Public Library,ebook\n"
+    ).encode("utf-8")
+
+    reimport = import_csv(updated_csv, include_shelves=True, include_diagnostics=True)
+    assert reimport["imported"] == 2
+    assert reimport["active_loans"] == 0
+    assert reimport["active_holds"] == 1
+
+    # User rating & review on The Left Hand of Darkness must be preserved.
+    preserved_read = row(
+        "SELECT rating, review FROM reads WHERE title='The Left Hand of Darkness'"
+    )
+    assert preserved_read == {
+        "rating": 5.0,
+        "review": "Unforgettable winter world",
+    }
+
+    # Piranesi is now in reads and its previous active loan is marked returned (no duplicate active loan).
+    piranesi_read = row(
+        "SELECT read_at, acquisition_source, book_format FROM reads WHERE title='Piranesi'"
+    )
+    assert piranesi_read == {
+        "read_at": "2026-02-19",
+        "acquisition_source": "Libby (Brooklyn Public Library)",
+        "book_format": "audiobook",
+    }
+    piranesi_loans = rows(
+        "SELECT bl.direction, bl.returned_at "
+        "FROM book_loans bl JOIN candidates c ON c.id = bl.candidate_id "
+        "WHERE c.title='Piranesi'"
+    )
+    assert piranesi_loans == [{"direction": "borrowed", "returned_at": "2026-02-19"}]
+
+    # The Dispossessed hold remains active and keeps the user's manual loan note.
+    hold_loans = rows(
+        "SELECT c.title, bl.direction, bl.hold_status, bl.note, bl.returned_at "
+        "FROM book_loans bl JOIN candidates c ON c.id = bl.candidate_id "
+        "WHERE c.title='The Dispossessed'"
+    )
+    assert hold_loans == [
+        {
+            "title": "The Dispossessed",
+            "direction": "hold",
+            "hold_status": "waiting",
+            "note": "Deliver after vacation",
+            "returned_at": None,
+        }
+    ]
+
+
+def test_generic_csv_library_column_populates_acquisition_source(database):
+    generic_csv = (
+        "Title,Author,Rating,Status,Date Read,Library\n"
+        "A Wizard of Earthsea,Ursula K. Le Guin,5,read,2026-03-01,Seattle Public Library\n"
+    ).encode("utf-8")
+
+    result = import_csv(generic_csv)
+    assert result["source"] == "custom_csv"
+    assert result["imported"] == 1
+    assert row(
+        "SELECT title, acquisition_source FROM reads WHERE title='A Wizard of Earthsea'"
+    ) == {
+        "title": "A Wizard of Earthsea",
+        "acquisition_source": "Seattle Public Library",
+    }
+
+
+def test_libby_source_registered_across_engine_registries():
+    assert _SHELF_SOURCE_LABELS["libby_timeline"] == "Libby"
+    assert "libby_timeline" in GOODREADS_SHELF_SOURCES
+    assert "libby_timeline" in learning.HISTORICAL_READ_SOURCES
+    assert "libby_timeline" in evaluation.HISTORICAL_READ_SOURCES
+    assert scoring.SHELF_SOURCE_TO_PROVIDER["libby_timeline"] == "libby"
+    assert shelf_evidence_index.shelf_provider_for_source("libby_timeline") == "libby"

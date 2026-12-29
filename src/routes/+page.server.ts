@@ -1863,6 +1863,8 @@ type CsvEngineResponse = {
   source?: string;
   shelves?: SyncedShelves;
   shelf_items?: number;
+  active_loans?: number;
+  active_holds?: number;
   job_id?: string | number | null;
   total_rows?: number;
   duplicates_merged?: number;
@@ -1884,6 +1886,8 @@ type CsvPreviewEngineResponse = {
   ready_to_import?: number;
   shelves?: SyncedShelves;
   shelf_items?: number;
+  active_loans?: number;
+  active_holds?: number;
   duplicates_merged?: number;
   skipped?: number;
   invalid_ratings?: number;
@@ -1975,6 +1979,14 @@ async function handleCsvPreview(request: Request) {
         : shelves["to-read"] + shelves["currently-reading"] + shelves["did-not-finish"];
     const readyToImport = Math.max(0, Math.trunc(Number(result.ready_to_import ?? 0) || 0));
     const totalRows = Math.max(0, Math.trunc(Number(result.total_rows ?? readyToImport) || 0));
+    const activeLoans = Math.max(
+      0,
+      Math.trunc(Number(result.active_loans ?? 0) || 0),
+    );
+    const activeHolds = Math.max(
+      0,
+      Math.trunc(Number(result.active_holds ?? 0) || 0),
+    );
     const duplicatesMerged = Math.max(
       0,
       Math.trunc(Number(result.duplicates_merged ?? 0) || 0),
@@ -2040,6 +2052,16 @@ async function handleCsvPreview(request: Request) {
     if (shelfItems > 0) {
       summaryParts.push(`${shelfItems} shelf item${shelfItems === 1 ? "" : "s"}`);
     }
+    if (activeLoans > 0) {
+      summaryParts.push(
+        `${activeLoans} active loan${activeLoans === 1 ? "" : "s"}`,
+      );
+    }
+    if (activeHolds > 0) {
+      summaryParts.push(
+        `${activeHolds} active hold${activeHolds === 1 ? "" : "s"}`,
+      );
+    }
     if (uniqueTags > 0 && taggedBooks > 0) {
       summaryParts.push(
         `${uniqueTags} custom tag${uniqueTags === 1 ? "" : "s"} across ${taggedBooks} book${taggedBooks === 1 ? "" : "s"}`,
@@ -2059,6 +2081,8 @@ async function handleCsvPreview(request: Request) {
         readyToImport,
         shelves,
         shelfItems,
+        ...(activeLoans > 0 ? { activeLoans } : {}),
+        ...(activeHolds > 0 ? { activeHolds } : {}),
         duplicatesMerged,
         skipped,
         invalidRatings,
@@ -2140,6 +2164,8 @@ async function handleCsvImport(request: Request) {
       : `Imported ${result.imported} ${noun} from ${provider}`;
     const hasDiagnostics =
       typeof result.total_rows === "number" ||
+      typeof result.active_loans === "number" ||
+      typeof result.active_holds === "number" ||
       typeof result.duplicates_merged === "number" ||
       typeof result.skipped === "number" ||
       typeof result.invalid_ratings === "number" ||
@@ -2155,6 +2181,14 @@ async function handleCsvImport(request: Request) {
               : shelves["to-read"] +
                 shelves["currently-reading"] +
                 shelves["did-not-finish"];
+          const activeLoans = Math.max(
+            0,
+            Math.trunc(Number(result.active_loans ?? 0) || 0),
+          );
+          const activeHolds = Math.max(
+            0,
+            Math.trunc(Number(result.active_holds ?? 0) || 0),
+          );
           const duplicatesMerged = Math.max(
             0,
             Math.trunc(Number(result.duplicates_merged ?? 0) || 0),
@@ -2192,6 +2226,8 @@ async function handleCsvImport(request: Request) {
             ),
             shelves,
             shelfItems,
+            ...(activeLoans > 0 ? { activeLoans } : {}),
+            ...(activeHolds > 0 ? { activeHolds } : {}),
             duplicatesMerged,
             skipped,
             invalidRatings,
