@@ -19362,10 +19362,12 @@
                       <button
                         type="button"
                         data-clear-dnf-stopped-at={book.id}
+                        data-pending-trigger
                         class="focus-ring ml-0.5 inline-flex size-5 shrink-0 items-center justify-center rounded-full hover:bg-surface-500/20"
                         aria-label={`Clear stopping note for ${book.title}`}
                         title="Clear stopping note"
-                        disabled={pendingClearDnfStoppedAtIds.has(book.id)}
+                        aria-disabled={pendingClearDnfStoppedAtIds.has(book.id) || undefined}
+                        aria-busy={pendingClearDnfStoppedAtIds.has(book.id)}
                         onclick={() => void clearBookDnfStoppedAt(book)}
                       ><X size={12} aria-hidden="true" /></button>
                     </span>
