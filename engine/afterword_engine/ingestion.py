@@ -16481,6 +16481,10 @@ def parse_pasted_book_list_detailed(
             record_skip(line_no, raw_line, "Book cover caption")
             index += 1
             continue
+        if re.match(r'^for fans of [“"].+[”"],? by ', line, re.IGNORECASE):
+            record_skip(line_no, raw_line, "Book comparison")
+            index += 1
+            continue
         if len(line) > 180 and line.lower().endswith("read our review."):
             record_skip(line_no, raw_line, "Book review paragraph")
             index += 1

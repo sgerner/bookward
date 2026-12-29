@@ -41,6 +41,24 @@ def test_pasted_review_list_uses_headings_instead_of_cover_captions():
     assert result["skipped"] == 4
 
 
+def test_pasted_list_skips_quoted_comparisons_without_losing_real_titles():
+    sample = """
+    First Light
+    by Ana Lane
+    For fans of “North,” by Sam Lake, and “South,” by Jo West
+    FOR FANS OF "East", by Lee Hill
+    For Fans of Fiction by Pat Page
+    Nightfall: A Novel for Fans of Ozark by Chris Reed
+    """
+    result = parse_pasted_book_list_detailed(sample)
+    assert [(item["title"], item["author"]) for item in result["items"]] == [
+        ("First Light", "Ana Lane"),
+        ("For Fans of Fiction", "Pat Page"),
+        ("Nightfall: A Novel for Fans of Ozark", "Chris Reed"),
+    ]
+    assert result["skipped"] == 2
+
+
 def test_parse_pasted_book_list_formats():
     sample = """
     1. THE MINISTRY OF TIME, by Kaliane Bradley. (Avid Reader, $29.) A time-travel romance.
