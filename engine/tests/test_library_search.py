@@ -661,3 +661,100 @@ def test_library_search_filters_candidate_copy_notes_and_routes_waiting() -> Non
         "open_details": True,
     }
 
+
+def test_library_search_filters_hidden_and_read_candidate_list_item_notes() -> None:
+    initialize(seed_demo=False)
+    profiles.initialize_auth()
+    headers = authenticated_headers()
+
+    with connect() as con:
+        read_cur = con.execute(
+            "INSERT INTO reads (title, author, source) VALUES (?, ?, ?)",
+            ("Owned Book", "Test Author", "manual_history"),
+        )
+        read_id = int(read_cur.lastrowid or 0)
+
+        list_cur = con.execute(
+            "INSERT INTO custom_lists (name) VALUES (?)",
+            ("Private Notes Test",),
+        )
+        list_id = int(list_cur.lastrowid or 0)
+
+        saved_id = _insert_candidate_with_quality(
+            con,
+            title="Visible Saved Book",
+            status="saved",
+            key="listsecret::saved",
+            quality_status=None,
+        )
+        recommended_id = _insert_candidate_with_quality(
+            con,
+            title="Visible Discover Book",
+            status="recommended",
+            key="listsecret::recommended",
+            quality_status="accepted",
+        )
+        hidden_id = _insert_candidate_with_quality(
+            con,
+            title="Hidden Candidate",
+            status="hidden",
+            key="listsecret::hidden",
+            quality_status="accepted",
+        )
+        read_candidate_id = _insert_candidate_with_quality(
+            con,
+            title="Read Candidate",
+            status="read",
+            key="listsecret::read",
+            quality_status="accepted",
+        )
+
+        list_item_ids: dict[str, int] = {}
+        for position, key, candidate_id, item_read_id in (
+            (1, "saved", saved_id, None),
+            (2, "recommended", recommended_id, None),
+            (3, "hidden", hidden_id, None),
+            (4, "read_candidate", read_candidate_id, None),
+            (5, "read_item", None, read_id),
+        ):
+            item_cur = con.execute(
+                "INSERT INTO custom_list_items (list_id, candidate_id, read_id, position, note) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (
+                    list_id,
+                    candidate_id,
+                    item_read_id,
+                    position,
+                    f"listsecret {key} item note",
+                ),
+            )
+            list_item_ids[key] = int(item_cur.lastrowid or 0)
+        con.commit()
+
+    with TestClient(app) as client:
+        res = client.get(
+            "/api/library/search",
+            params={"q": "listsecret", "types": "lists"},
+            headers=headers,
+        )
+        assert res.status_code == 200, res.text
+        body = res.json()
+
+    lists = body["groups"]["lists"]
+    assert lists["total"] == 3
+    assert body["total"] == 3
+    items_by_id = {item["id"]: item for item in lists["items"]}
+    assert set(items_by_id) == {
+        list_item_ids["saved"],
+        list_item_ids["recommended"],
+        list_item_ids["read_item"],
+    }
+    assert items_by_id[list_item_ids["saved"]]["kind"] == "custom_list_item"
+    assert items_by_id[list_item_ids["recommended"]]["kind"] == "custom_list_item"
+    assert items_by_id[list_item_ids["read_item"]]["target"] == {
+        "view": "saved",
+        "list_id": list_id,
+        "open_details": False,
+        "read_id": read_id,
+    }
+

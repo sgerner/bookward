@@ -574,10 +574,17 @@ def _search_lists(
     ).fetchone()
     list_total = int(list_total_row["total"]) if list_total_row else 0
 
-    item_where = "casefold(COALESCE(cli.note, '')) LIKE ? ESCAPE '\\'"
+    item_where = (
+        "casefold(COALESCE(cli.note, '')) LIKE ? ESCAPE '\\' "
+        "AND (cli.candidate_id IS NULL OR "
+        f"{_VISIBLE_CANDIDATE_SQL})"
+    )
     item_params = [pattern]
     item_total_row = con.execute(
-        f"SELECT COUNT(*) AS total FROM custom_list_items cli WHERE {item_where}",
+        "SELECT COUNT(*) AS total FROM custom_list_items cli "
+        "LEFT JOIN candidates c ON c.id = cli.candidate_id "
+        "LEFT JOIN candidate_quality q ON q.candidate_id = c.id "
+        f"WHERE {item_where}",
         item_params,
     ).fetchone()
     item_total = int(item_total_row["total"]) if item_total_row else 0
@@ -602,6 +609,7 @@ def _search_lists(
         "JOIN custom_lists cl ON cl.id = cli.list_id "
         "LEFT JOIN reads r ON r.id = cli.read_id "
         "LEFT JOIN candidates c ON c.id = cli.candidate_id "
+        "LEFT JOIN candidate_quality q ON q.candidate_id = c.id "
         f"WHERE {item_where} "
         "ORDER BY cli.updated_at DESC, cli.id DESC "
         "LIMIT ?",
