@@ -4023,7 +4023,16 @@ def test_scheduler_preserves_disabled_profile_snapshots_on_missing_data_volume_a
     )
     caplog.set_level("WARNING", logger="afterword_engine.backups")
 
-    _run_scheduler_one_tick(monkeypatch)
+    async def run_once():
+        stop = asyncio.Event()
+
+        async def stop_soon():
+            await asyncio.sleep(0.03)
+            stop.set()
+
+        await asyncio.gather(stop_soon(), backups.backup_scheduler_loop(stop))
+
+    asyncio.run(run_once())
 
     # Surviving snapshot and sidecar for disabled profile must NOT be pruned while DB is missing.
     assert (bdir / f"{surviving_id}.sqlite3").is_file()

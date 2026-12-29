@@ -4972,7 +4972,7 @@ async def backup_scheduler_loop(stop: asyncio.Event) -> None:
                 except Exception:
                     profile_retry_at[profile_id] = monotonic() + PROFILE_BACKUP_FAILURE_RETRY_SECONDS
                     LOGGER.exception("Scheduled Bookward backup failed for profile %s", profile_id)
-            if active_profiles_ok and not stop.is_set():
+            if active_profiles_ok:
                 try:
                     disabled_profiles = await asyncio.to_thread(disabled_profile_ids)
                 except Exception:
@@ -4987,8 +4987,6 @@ async def backup_scheduler_loop(stop: asyncio.Event) -> None:
                         else None
                     )
                     for profile_id in disabled_profiles:
-                        if stop.is_set():
-                            break
                         try:
                             await asyncio.to_thread(
                                 _prune_disabled_profile_backups, profile_id, expire_before
