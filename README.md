@@ -440,7 +440,7 @@ uv sync --project engine --extra dev --locked
 uv run --project engine --locked python engine/scripts/benchmark_ranking.py --base origin/main --markdown
 ```
 
-Include the table in your PR. Report how many more highly rated books reach the first eight, how many low-rated books appear alongside them and whether unfamiliar authors benefit. The [ranking contribution guide](docs/contributing-ranking.md) covers controls, uncertainty, independent confirmation and a copyable PR checklist. A gain on this reused sample alone cannot establish a better production default.
+For [ranking-related PRs](docs/contributing-ranking.md#automatic-pr-comparison), GitHub Actions posts the results and updates the same comment when you push. If your change falls outside the automatic checks, include the table yourself. Report how many more highly rated books reach the first eight, how many low-rated books appear alongside them and whether unfamiliar authors benefit. The [ranking contribution guide](docs/contributing-ranking.md) covers controls, uncertainty, independent confirmation and a copyable PR checklist. A gain on this reused sample alone cannot establish a better production default.
 
 ### General workflow
 
