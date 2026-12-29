@@ -1060,3 +1060,73 @@ def test_read_completions_format_audio_rubric_crud_validation_and_parent_sync(
             "characters": 4.5,
         }
 
+
+
+def _seed_read(con, title, book_format, completions):
+    read_id = con.execute(
+        "INSERT INTO reads(title,author,source,book_format,read_at) VALUES(?,'A','manual',?,?)",
+        (title, book_format, completions[-1][0]),
+    ).lastrowid
+    ids = [
+        con.execute(
+            "INSERT INTO read_completions(read_id,read_at,source,book_format,narrator) "
+            "VALUES(?,?,'manual',?,?)",
+            (read_id, *completion),
+        ).lastrowid
+        for completion in completions
+    ]
+    return read_id, ids
+
+
+def test_completion_metadata_survives_reread_delete_merge_and_export(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "db", str(tmp_path / "completions_keep.db"))
+    with TestClient(app) as client:
+        client.headers.update(authenticated_headers())
+        with connect() as con:
+            legacy, _ = _seed_read(
+                con, "Legacy", "print", [("2021-01-01", None, None), ("2022-01-01", None, None)]
+            )
+            deleted, deleted_ids = _seed_read(
+                con, "Delete", "print", [("2020-01-01", "audiobook", "N"), ("2022-01-01", None, None)]
+            )
+            keeper, _ = _seed_read(con, "Dup", None, [("2022-01-01", None, None)])
+            absorbed, _ = _seed_read(con, "Dup.", "audiobook", [("2022-01-01", "audiobook", "Nar")])
+            chosen, _ = _seed_read(con, "Override", "audiobook", [("2023-01-01", "audiobook", None)])
+            other, _ = _seed_read(con, "Override.", "print", [("2021-01-01", "print", None)])
+            con.commit()
+
+        # A new audiobook reread must not turn earlier print reads into audiobooks.
+        item = client.post(
+            f"/api/reading-history/{legacy}/completions",
+            json={"read_at": "2026-01-01", "book_format": "audiobook", "timezone": "UTC"},
+        ).json()["item"]
+        assert [c["book_format"] for c in item["completions"]] == ["audiobook", "print", "print"]
+
+        # Deleting an older readthrough leaves the parent's values alone.
+        item = client.delete(
+            f"/api/reading-history/{deleted}/completions/{deleted_ids[0]}"
+        ).json()["item"]
+        assert item["book_format"] == "print"
+
+        response = client.post(
+            "/api/reading-history/merge", json={"keeper_id": keeper, "absorbed_ids": [absorbed]}
+        )
+        assert response.status_code == 200
+        response = client.post(
+            "/api/reading-history/merge",
+            json={"keeper_id": chosen, "absorbed_ids": [other], "book_format": "print"},
+        )
+        assert response.status_code == 200
+        with connect() as con:
+            merged = con.execute(
+                "SELECT book_format, narrator FROM read_completions WHERE read_id=?", (keeper,)
+            ).fetchall()
+            assert [tuple(row) for row in merged] == [("audiobook", "Nar")]
+            assert (
+                con.execute("SELECT book_format FROM reads WHERE id=?", (chosen,)).fetchone()[0]
+                == "print"
+            )
+
+        exported = client.get("/api/export/library?format=json").json()
+        completions = [c for entry in exported["reads"] for c in entry["completions"]]
+        assert any(c["book_format"] == "audiobook" for c in completions)

@@ -43,6 +43,7 @@ from .database import (
     fetch_read_completions_map,
     private_setting,
     sync_latest_completion_from_read,
+    stamp_completion_metadata_from_parent,
     sync_read_from_completions,
     upsert_setting,
 )
@@ -1444,6 +1445,8 @@ def merge_reading_history_entries(
 
     # 2a. Re-parent read_completions (skipping exact duplicates).
     if _table_exists(con, "read_completions"):
+        for merged_id in (keeper_id, *clean_absorbed):
+            stamp_completion_metadata_from_parent(con, merged_id)
         keeper_completions = [
             dict(row)
             for row in con.execute(
@@ -1451,7 +1454,7 @@ def merge_reading_history_entries(
                 (keeper_id,),
             ).fetchall()
         ]
-        seen_completions = {_completion_dedupe_key(row) for row in keeper_completions}
+        seen_completions = {_completion_dedupe_key(row): int(row["id"]) for row in keeper_completions}
         absorbed_completions = [
             dict(row)
             for row in con.execute(
@@ -1463,6 +1466,16 @@ def merge_reading_history_entries(
         for comp in absorbed_completions:
             key = _completion_dedupe_key(comp)
             if key in seen_completions:
+                # The surviving row inherits anything only the duplicate recorded.
+                con.execute(
+                    "UPDATE read_completions SET "
+                    + ",".join(
+                        f"{name}=COALESCE({name},(SELECT {name} FROM read_completions WHERE id=?))"
+                        for name in ("book_format", "narrator", "audio_minutes", "review_dimensions")
+                    )
+                    + " WHERE id=?",
+                    (*[int(comp["id"])] * 4, seen_completions[key]),
+                )
                 con.execute("DELETE FROM read_completions WHERE id=?", (int(comp["id"]),))
                 summary["completions_deduplicated"] += 1
             else:
@@ -1470,7 +1483,7 @@ def merge_reading_history_entries(
                     "UPDATE read_completions SET read_id=? WHERE id=?",
                     (keeper_id, int(comp["id"])),
                 )
-                seen_completions.add(key)
+                seen_completions[key] = int(comp["id"])
                 summary["completions_moved"] += 1
 
     # 2b. Re-parent book_quotes (skipping exact duplicates).
@@ -2097,6 +2110,45 @@ def merge_reading_history_entries(
             review_updated=review_override,
         )
         sync_read_from_completions(con, keeper_id)
+
+    metadata_overrides = [
+        name
+        for name in ("book_format", "narrator", "audio_minutes", "review_dimensions")
+        if name in overrides
+    ]
+    if metadata_overrides:
+        sync_latest_completion_from_read(
+            con,
+            keeper_id,
+            read_at=None,
+            rating=None,
+            review="",
+            source=next_source,
+            book_format=next_book_format,
+            narrator=metadata.get("narrator"),
+            audio_minutes=next_audio_minutes,
+            review_dimensions=next_review_dimensions,
+            book_format_updated="book_format" in overrides,
+            narrator_updated="narrator" in overrides,
+            audio_minutes_updated="audio_minutes" in overrides,
+            review_dimensions_updated="review_dimensions" in overrides,
+        )
+        # The completion sync above replaced the merged parent values; restore them.
+        con.execute(
+            f"UPDATE reads SET {', '.join(f'{name}=?' for name in metadata_overrides)} WHERE id=?",
+            (
+                *[
+                    {
+                        "book_format": next_book_format,
+                        "narrator": metadata.get("narrator"),
+                        "audio_minutes": next_audio_minutes,
+                        "review_dimensions": next_review_dimensions_json,
+                    }[name]
+                    for name in metadata_overrides
+                ],
+                keeper_id,
+            ),
+        )
 
     # 6. Prune dismissed pairs referencing absorbed reads.
     _prune_dismissed_pairs_for_deleted_reads(con, clean_absorbed)

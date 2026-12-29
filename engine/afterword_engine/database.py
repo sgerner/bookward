@@ -12015,6 +12015,40 @@ def resolve_earliest_read_at(
     return read_row.get("read_at")
 
 
+def stamp_completion_metadata_from_parent(con: sqlite3.Connection, read_id: int) -> None:
+    """Freeze parent fallbacks onto completions before the parent values change.
+
+    A completion with no format of its own is shown and counted with the
+    parent's, so copy it down first or a later reread would rewrite history.
+    Rubric scores have no fallback and describe only the newest completion.
+    """
+    rows = [
+        dict(row)
+        for row in con.execute(
+            "SELECT id, read_at, created_at FROM read_completions WHERE read_id=?",
+            (read_id,),
+        ).fetchall()
+    ]
+    if not rows:
+        return
+    con.execute(
+        "UPDATE read_completions SET "
+        "book_format=COALESCE(read_completions.book_format, r.book_format), "
+        "narrator=CASE WHEN COALESCE(read_completions.book_format, r.book_format, 'audiobook')='audiobook' "
+        "THEN COALESCE(read_completions.narrator, r.narrator) ELSE read_completions.narrator END, "
+        "audio_minutes=CASE WHEN COALESCE(read_completions.book_format, r.book_format, 'audiobook')='audiobook' "
+        "THEN COALESCE(read_completions.audio_minutes, r.audio_minutes) ELSE read_completions.audio_minutes END "
+        "FROM reads r WHERE r.id=read_completions.read_id AND read_completions.read_id=?",
+        (read_id,),
+    )
+    con.execute(
+        "UPDATE read_completions SET review_dimensions=COALESCE(review_dimensions, "
+        "(SELECT NULLIF(NULLIF(TRIM(review_dimensions), ''), '{}') FROM reads WHERE id=?)) "
+        "WHERE id=?",
+        (read_id, int(max(rows, key=completion_recency_key)["id"])),
+    )
+
+
 def sync_read_from_completions(
     con: sqlite3.Connection,
     read_id: int,

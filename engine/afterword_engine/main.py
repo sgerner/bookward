@@ -359,6 +359,7 @@ from .database import (
     set_quote_review_state,
     validate_reading_goal_year,
     summarize_personal_tags,
+    stamp_completion_metadata_from_parent,
     READ_COMPLETION_SELECT_COLUMNS,
     completion_recency_key,
     serialize_book_quote,
@@ -13912,6 +13913,13 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
             new_source = "manual_history"
         elif read_at_updated and new_read_at is None and new_source == "manual":
             new_source = "manual_history"
+        if (
+            book_format_updated
+            or narrator_updated
+            or audio_minutes_updated
+            or review_dimensions_updated
+        ):
+            stamp_completion_metadata_from_parent(con, read_id)
         con.execute(
             "UPDATE reads SET rating=?, read_at=?, source=?, review=?, review_dimensions=?, "
             "exclude_from_recommendations=?, tags=?, owned=?, book_format=?, "
@@ -14477,6 +14485,7 @@ def create_reading_history_completion(read_id: int, payload: ReadCompletionCreat
         old_earliest_read_at = resolve_earliest_read_at(
             dict(existing), fetch_earliest_read_at_map(con, [read_id])
         )
+        stamp_completion_metadata_from_parent(con, read_id)
         cursor = con.execute(
             "INSERT INTO read_completions ("
             "read_id, read_at, rating, review, source, book_format, narrator, audio_minutes, review_dimensions"
@@ -14589,6 +14598,7 @@ def update_reading_history_completion(
         ).fetchone()
         if not existing_read:
             raise HTTPException(404, "Read entry not found")
+        stamp_completion_metadata_from_parent(con, read_id)
         all_rows_before = [
             dict(row)
             for row in con.execute(
@@ -14762,10 +14772,19 @@ def delete_reading_history_completion(read_id: int, completion_id: int):
         old_earliest_read_at = resolve_earliest_read_at(
             dict(existing_read), fetch_earliest_read_at_map(con, [read_id])
         )
+        newest_id = max(
+            con.execute(
+                "SELECT id, read_at, created_at FROM read_completions WHERE read_id=?",
+                (read_id,),
+            ).fetchall(),
+            key=lambda row: completion_recency_key(dict(row)),
+        )["id"]
+        # Only the newest completion's values live on the parent; deleting an
+        # older one must not clear them.
         deleted_metadata_fields = [
             field
             for field in ("book_format", "narrator", "audio_minutes", "review_dimensions")
-            if existing_completion[field] is not None
+            if completion_id == newest_id and existing_completion[field] is not None
         ]
         con.execute(
             "DELETE FROM read_completions WHERE id=? AND read_id=?",
@@ -21349,6 +21368,7 @@ def _mark_candidate_read_in_connection(
             user_safe_cover_url(existing.get("custom_cover_url")) or None
         )
         target_custom_cover_url = existing_custom_cover_url or candidate_custom_cover_url
+        stamp_completion_metadata_from_parent(con, read_row_id)
         con.execute(
             "UPDATE reads SET rating=?, read_at=?, isbn=?, source=?, review=?, review_dimensions=?, tags=?, owned=?, book_format=?, narrator=?, translator=?, original_language=?, country=?, audio_minutes=?, page_count=?, content_warnings=?, "
             "shelf_location=?, acquisition_source=?, acquired_at=?, purchase_price=?, recommended_by=?, copy_condition=?, inventory_status=?, last_verified_at=?, moods=?, pace=?, custom_cover_url=? WHERE id=?",
