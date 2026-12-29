@@ -7,6 +7,7 @@
     LoaderCircle,
     NotebookPen,
     Quote,
+    RefreshCw,
     Search,
     X,
   } from "@lucide/svelte";
@@ -54,6 +55,7 @@
   let closingForSelection = $state(false);
   let inputEl = $state<HTMLInputElement | null>(null);
   let optionElements = new Map<string, HTMLButtonElement>();
+  let retrySeq = $state(0);
   let fetchSeq = 0;
 
   const listboxId = "library-search-results-listbox";
@@ -142,6 +144,12 @@
     onSelect(item);
   }
 
+  function retrySearch() {
+    if (!errorMessage || !isQueryLongEnough) return;
+    inputEl?.focus();
+    retrySeq += 1;
+  }
+
   function handleClearOrClose() {
     if (query) {
       query = "";
@@ -172,9 +180,13 @@
       return;
     }
     if (event.key === "Enter") {
-      if (!activeEntry) return;
-      event.preventDefault();
-      selectItem(activeEntry.item);
+      if (activeEntry) {
+        event.preventDefault();
+        selectItem(activeEntry.item);
+      } else if (errorMessage && isQueryLongEnough) {
+        event.preventDefault();
+        retrySearch();
+      }
     }
   }
 
@@ -198,6 +210,8 @@
     if (!open) return;
     const term = trimmedQuery;
     const headers = profileHeaders;
+    const currentRetry = retrySeq;
+    void currentRetry;
     const seq = ++fetchSeq;
 
     if (term.length < LIBRARY_SEARCH_MIN_QUERY_LENGTH) {
@@ -330,9 +344,21 @@
           Type at least {LIBRARY_SEARCH_MIN_QUERY_LENGTH} characters to search across books, quotes, notes, and lists.
         </p>
       {:else if errorMessage}
-        <p role="alert" class="px-3 py-6 text-center text-sm text-error-600-400">
-          {errorMessage}
-        </p>
+        <div
+          class="flex flex-col items-center justify-center gap-3 px-3 py-6 text-center"
+        >
+          <p role="alert" class="text-sm text-error-600-400">
+            {errorMessage}
+          </p>
+          <button
+            type="button"
+            class="btn btn-sm focus-ring min-h-9 preset-tonal-surface"
+            onclick={retrySearch}
+          >
+            <RefreshCw size={14} aria-hidden="true" />
+            <span>Retry</span>
+          </button>
+        </div>
       {:else if loading && flatItems.length === 0}
         <p class="px-3 py-6 text-center text-sm text-surface-600-400">
           Searching your library…
@@ -466,7 +492,7 @@
             class="rounded border border-surface-300-700/70 bg-surface-200-800 px-1.5 py-0.5 font-sans text-[11px] font-medium text-surface-800-200"
             >Enter</kbd
           >
-          <span>Open</span>
+          <span>{errorMessage ? "Retry" : "Open"}</span>
         </span>
       </div>
       <span class="flex items-center gap-1.5">
