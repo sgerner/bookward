@@ -39,6 +39,34 @@ If main moved, merge it into your branch and rerun against the new base.
 For a historical comparison, replace `BASE` with the recorded base SHA and
 check out the recorded head. A shallow clone needs both commits locally.
 
+## Automatic PR comparison
+
+For a PR into `main`, [Ranking benchmark](../.github/workflows/ranking-benchmark.yml)
+runs the three full comparisons above when the diff touches a listed
+ranking input, public fixture, evaluator or benchmark workflow. Web-only,
+documentation-only and unrelated engine changes skip the job. The filter
+uses the whole PR diff, so a follow-up documentation commit on a ranking
+PR still refreshes the comparison. When adding an input in a new module,
+check the path list and its [coverage test](../engine/tests/test_ranking_benchmark_workflow.py).
+Run locally if the change falls outside this list. Keep this path-filtered
+check optional in branch protection.
+
+After a successful run, GitHub Actions posts or updates one **Discover
+ranking** comment. Check the base and PR commits at the top before using
+it. Expand the tables for all three history lengths and the opt-out and
+rotation controls. Aggregate JSON is available for seven days in the
+`ranking-panel` artifact linked from the run. If a run fails or is
+cancelled, a previous comment can still describe an older commit.
+Inspect the Actions logs and rerun on the current code.
+
+The comparison runs with read-only repository access. A separate
+[comment workflow](../.github/workflows/ranking-comment.yml) runs trusted
+code from the default branch and formats numeric fields from the report.
+The report is produced by the PR and can change with the evaluator.
+Review those changes and reproduce surprising results before adopting a
+new default. A green check means the benchmark completed, regardless of
+the direction of the numbers.
+
 ## 2. Know what you are changing
 
 | Change | Where to start | Additional evidence |
