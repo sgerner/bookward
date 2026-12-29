@@ -9,7 +9,7 @@ import pytest
 import yaml
 
 GITHUB = Path(__file__).resolve().parents[2] / ".github"
-spec = spec_from_file_location("ranking_comment", GITHUB / "scripts/ranking_comment.py")
+spec = spec_from_file_location("ranking_comment", GITHUB.parent / "scripts/ranking_comment.py")
 publisher = module_from_spec(spec)
 spec.loader.exec_module(publisher)
 RUN = {"head_sha": "b" * 40, "head_branch": "topic", "head_repository": {"id": 23},
@@ -86,4 +86,4 @@ def test_publisher_uses_default_branch_and_originating_run_only():
     assert checkout["with"]["ref"] == "${{ github.sha }}"
     assert checkout["with"]["persist-credentials"] == "false"
     assert download["with"]["run-id"] == "${{ github.event.workflow_run.id }}"
-    assert publish["run"] == "python3 -I .github/scripts/ranking_comment.py"
+    assert publish["run"] == "python3 -I scripts/ranking_comment.py"
