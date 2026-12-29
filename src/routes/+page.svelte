@@ -2313,6 +2313,8 @@
   let shortlistPositionAnnouncementSeq = $state(0);
   let customLists = $state<CustomListSummary[]>([]);
   let customListsLoaded = $state(false);
+  let customListsLoading = $state(false);
+  let customListsError = $state("");
   let selectedCustomListId = $state<number | null>(null);
   let customListsPanelRef = $state<{
     reloadDetail: (id?: number | null) => Promise<void>;
@@ -2394,18 +2396,28 @@
   async function loadCustomLists(force = false) {
     if (!force && customListsLoaded) return;
     const seq = ++customListsFetchSeq;
+    customListsLoading = true;
+    customListsError = "";
     try {
       const response = await fetch("/api/lists", {
         headers: { ...profileHeaders },
       });
-      if (!response.ok) return;
-      const payload = (await response.json().catch(() => ({}))) as {
-        lists?: unknown;
-      };
+      const payload = (await response.json().catch(() => ({}))) as Record<
+        string,
+        unknown
+      >;
       if (seq !== customListsFetchSeq) return;
+      if (!response.ok) {
+        customListsError = payloadErrorMessage(
+          payload,
+          "Custom lists could not be loaded.",
+        );
+        return;
+      }
       const nextLists = normalizeCustomLists(payload.lists);
       customLists = nextLists;
       customListsLoaded = true;
+      customListsError = "";
       if (
         selectedCustomListId !== null &&
         !nextLists.some((entry) => entry.id === selectedCustomListId)
@@ -2415,8 +2427,16 @@
       if (shortlistPanel === "lists" && customListsPanelRef) {
         await customListsPanelRef.reloadDetail();
       }
-    } catch {
-      // Non-fatal: custom list actions surface their own inline errors.
+    } catch (error) {
+      if (seq !== customListsFetchSeq) return;
+      customListsError = clientFetchErrorMessage(
+        error,
+        "Custom lists could not be loaded.",
+      );
+    } finally {
+      if (seq === customListsFetchSeq) {
+        customListsLoading = false;
+      }
     }
   }
 
@@ -2599,6 +2619,9 @@
     void profileKey;
     customLists = [];
     customListsLoaded = false;
+    customListsLoading = false;
+    customListsError = "";
+    customListsFetchSeq += 1;
     shortlistPanel = null;
     selectedCustomListId = null;
     shortlistChecklistAnnouncement = "";
@@ -17614,10 +17637,13 @@
               <CustomListsPanel
                 bind:this={customListsPanelRef}
                 lists={customLists}
+                listsLoading={customListsLoading}
+                listsError={customListsError}
                 selectedListId={selectedCustomListId}
                 {profileHeaders}
                 onSelectList={(id) => (selectedCustomListId = id)}
                 onListsChanged={() => loadCustomLists(true)}
+                onRetryLists={() => loadCustomLists(true)}
                 onFindSimilarList={(list) =>
                   selectDiscoverSimilar({
                     entityType: "list",
@@ -21400,6 +21426,8 @@
             beginScoreMutation={beginReaderScoreMutation}
             onScoreJobQueued={handleReaderScoreJobQueued}
             {customLists}
+            {customListsLoading}
+            {customListsError}
             onRefreshCustomLists={() => loadCustomLists(true)}
             {bookRelationships}
             onRefreshBookRelationships={() => loadBookRelationships()}

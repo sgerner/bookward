@@ -11,6 +11,7 @@
     Plus,
     Printer,
     Quote,
+    RefreshCw,
     Sparkles,
     Trash2,
     X,
@@ -59,10 +60,13 @@
 
   type Props = {
     lists: readonly CustomListSummary[];
+    listsLoading?: boolean;
+    listsError?: string;
     selectedListId: number | null;
     profileHeaders: Record<string, string>;
     onSelectList: (listId: number | null) => void;
     onListsChanged: () => Promise<void> | void;
+    onRetryLists?: () => Promise<void> | void;
     onFindSimilarList?: (list: {
       id: number;
       name: string;
@@ -73,10 +77,13 @@
 
   let {
     lists,
+    listsLoading = false,
+    listsError = "",
     selectedListId,
     profileHeaders,
     onSelectList,
     onListsChanged,
+    onRetryLists,
     onFindSimilarList,
     onClose,
   }: Props = $props();
@@ -1123,10 +1130,60 @@
   {/if}
 
   {#if lists.length === 0}
-    <p class="rounded-xl border border-dashed border-surface-300-700/70 p-4 text-sm text-surface-700-300">
-      Create your first curated list to combine shortlisted books and finished reads in a custom order with personal notes.
-    </p>
+    {#if listsLoading}
+      <p
+        data-custom-lists-loading
+        class="rounded-xl border border-dashed border-surface-300-700/70 p-4 text-sm text-surface-700-300"
+      >
+        Loading personal lists…
+      </p>
+    {:else if listsError}
+      <div
+        role="alert"
+        data-custom-lists-load-error
+        class="flex flex-wrap items-center justify-between gap-3 rounded-container bg-error-500/10 px-3 py-2.5 text-xs font-medium text-error-700-300"
+      >
+        <p class="min-w-0 flex-1">{listsError}</p>
+        {#if onRetryLists}
+          <button
+            type="button"
+            data-custom-lists-retry
+            class="btn btn-xs min-h-9 shrink-0 gap-1.5 preset-tonal-surface"
+            onclick={() => void onRetryLists()}
+          >
+            <RefreshCw size={14} aria-hidden="true" />
+            <span>Retry</span>
+          </button>
+        {/if}
+      </div>
+    {:else}
+      <p class="rounded-xl border border-dashed border-surface-300-700/70 p-4 text-sm text-surface-700-300">
+        Create your first curated list to combine shortlisted books and finished reads in a custom order with personal notes.
+      </p>
+    {/if}
   {:else}
+    {#if listsError}
+      <div
+        role="alert"
+        data-custom-lists-load-error
+        class="mb-3 flex flex-wrap items-center justify-between gap-3 rounded-container bg-error-500/10 px-3 py-2 text-xs font-medium text-error-700-300"
+      >
+        <p class="min-w-0 flex-1">{listsError}</p>
+        {#if onRetryLists}
+          <button
+            type="button"
+            data-custom-lists-retry
+            disabled={listsLoading}
+            aria-busy={listsLoading}
+            class="btn btn-xs min-h-9 shrink-0 gap-1.5 preset-tonal-surface"
+            onclick={() => void onRetryLists()}
+          >
+            <RefreshCw size={14} aria-hidden="true" />
+            <span>Retry</span>
+          </button>
+        {/if}
+      </div>
+    {/if}
     <div
       role="group"
       aria-label="Select a personal list"
@@ -1170,9 +1227,24 @@
     {#if detailLoading && !detail}
       <p class="py-4 text-sm text-surface-700-300">Loading list…</p>
     {:else if detailError}
-      <p role="alert" class="rounded-container bg-error-500/10 px-3 py-2 text-xs font-medium text-error-700-300">
-        {detailError}
-      </p>
+      <div
+        role="alert"
+        data-custom-list-detail-error
+        class="flex flex-wrap items-center justify-between gap-3 rounded-container bg-error-500/10 px-3 py-2.5 text-xs font-medium text-error-700-300"
+      >
+        <p class="min-w-0 flex-1">{detailError}</p>
+        <button
+          type="button"
+          data-custom-list-detail-retry
+          disabled={detailLoading}
+          aria-busy={detailLoading}
+          class="btn btn-xs min-h-9 shrink-0 gap-1.5 preset-tonal-surface"
+          onclick={() => void reloadDetail()}
+        >
+          <RefreshCw size={14} aria-hidden="true" />
+          <span>Retry</span>
+        </button>
+      </div>
     {:else if detail}
       <div
         data-custom-list-detail={detail.id}

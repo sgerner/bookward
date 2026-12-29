@@ -483,6 +483,8 @@
     beginScoreMutation,
     onScoreJobQueued,
     customLists = undefined,
+    customListsLoading = false,
+    customListsError = "",
     onRefreshCustomLists = undefined,
     bookRelationships = undefined,
     onRefreshBookRelationships = undefined,
@@ -579,6 +581,8 @@
       trackedSeq?: number,
     ) => void;
     customLists?: readonly CustomListSummary[];
+    customListsLoading?: boolean;
+    customListsError?: string;
     onRefreshCustomLists?: () => Promise<void> | void;
     bookRelationships?: readonly BookRelationshipRecord[];
     onRefreshBookRelationships?: () => Promise<void> | void;
@@ -659,6 +663,9 @@
 
   let localCustomLists = $state<CustomListSummary[]>([]);
   let localCustomListsLoaded = $state(false);
+  let localCustomListsLoading = $state(false);
+  let localCustomListsError = $state("");
+  let localCustomListsFetchSeq = 0;
   let historyListsPanelOpen = $state(false);
   let selectedHistoryListId = $state<number | null>(null);
   let historyListsPanelRef = $state<{
@@ -667,6 +674,12 @@
 
   let effectiveCustomLists = $derived<readonly CustomListSummary[]>(
     customLists !== undefined ? customLists : localCustomLists,
+  );
+  let effectiveCustomListsLoading = $derived(
+    customLists !== undefined ? customListsLoading : localCustomListsLoading,
+  );
+  let effectiveCustomListsError = $derived(
+    customLists !== undefined ? customListsError : localCustomListsError,
   );
 
   function syncSelectedHistoryListId(lists: readonly CustomListSummary[]) {
@@ -684,19 +697,39 @@
     if (onRefreshCustomLists) {
       await onRefreshCustomLists();
     } else {
+      const seq = ++localCustomListsFetchSeq;
+      localCustomListsLoading = true;
+      localCustomListsError = "";
       try {
         const response = await fetch("/api/lists", {
           headers: { ...profileHeaders },
         });
-        if (response.ok) {
-          const payload = (await response.json().catch(() => ({}))) as {
-            lists?: unknown;
-          };
-          localCustomLists = normalizeCustomLists(payload.lists);
-          localCustomListsLoaded = true;
+        const payload = (await response.json().catch(() => ({}))) as Record<
+          string,
+          unknown
+        >;
+        if (seq !== localCustomListsFetchSeq) return;
+        if (!response.ok) {
+          localCustomListsError = payloadErrorMessage(
+            payload,
+            "Custom lists could not be loaded.",
+          );
+          return;
         }
-      } catch {
-        // Non-fatal: inline errors are shown on list actions.
+        localCustomLists = normalizeCustomLists(payload.lists);
+        localCustomListsLoaded = true;
+        localCustomListsError = "";
+      } catch (error) {
+        if (seq !== localCustomListsFetchSeq) return;
+        localCustomListsError = clientFetchErrorMessage(
+          error,
+          "Custom lists could not be loaded.",
+        );
+        return;
+      } finally {
+        if (seq === localCustomListsFetchSeq) {
+          localCustomListsLoading = false;
+        }
       }
     }
     syncSelectedHistoryListId(effectiveCustomLists);
@@ -9639,10 +9672,13 @@
       <CustomListsPanel
         bind:this={historyListsPanelRef}
         lists={effectiveCustomLists}
+        listsLoading={effectiveCustomListsLoading}
+        listsError={effectiveCustomListsError}
         selectedListId={selectedHistoryListId}
         {profileHeaders}
         onSelectList={(id) => (selectedHistoryListId = id)}
         onListsChanged={refreshHistoryCustomLists}
+        onRetryLists={refreshHistoryCustomLists}
         {onFindSimilarList}
         onClose={() => (historyListsPanelOpen = false)}
       />
