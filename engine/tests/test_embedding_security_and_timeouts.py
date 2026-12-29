@@ -52,10 +52,10 @@ def test_embedding_allowed_hosts_defaults_and_config_docs_contract(monkeypatch) 
 
     compose_text = (REPO_ROOT / "compose.yaml").read_text(encoding="utf-8")
     env_example = (REPO_ROOT / ".env.example").read_text(encoding="utf-8")
-    readme_text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    config_text = (REPO_ROOT / "docs" / "configuration.md").read_text(encoding="utf-8")
     assert "AFTERWORD_EMBEDDING_ALLOWED_HOSTS: ${EMBEDDING_ALLOWED_HOSTS:-ollama}" in compose_text
     assert "EMBEDDING_ALLOWED_HOSTS=ollama" in env_example
-    assert "`EMBEDDING_ALLOWED_HOSTS`" in readme_text
+    assert "`EMBEDDING_ALLOWED_HOSTS`" in config_text
 
     # Allowlisted default http://ollama:11434 passes validate_values without DNS resolution.
     def forbid_dns(*_args, **_kwargs):

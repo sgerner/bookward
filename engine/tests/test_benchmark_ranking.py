@@ -47,3 +47,18 @@ def test_local_panel_runs(references, monkeypatch):
         assert len(row) == len(METRICS)
         high, low, new, judged, *_ = row
         assert 0 <= new <= high <= high + low <= judged <= 8
+
+
+def test_paired_gate_direction_noise_and_diagnostics():
+    base = [[3, 1, 2, 5, .8, .7]] * 128
+    worse = [[2, 2, 1, 4, .6, .5]] * 128
+    for name, metric in paired(base, worse, test_quality=True).items():
+        if name == "judged":
+            assert "adjusted_p" not in metric
+        else:
+            assert metric["adjusted_p"] < .05
+    # Seven unanimous losses have unadjusted p ~ 0.008, above the family cut-off.
+    for other in [base, worse[:1] + base[1:], worse[:7] + base[7:]]:
+        assert all(row.get("adjusted_p", 1) > .05 for row in paired(base, other, test_quality=True).values())
+    assert all(row.get("adjusted_p", 1) == 1 for row in paired(worse, base, test_quality=True).values())
+    assert all("adjusted_p" not in row for row in paired(base, worse).values())
