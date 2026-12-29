@@ -27,7 +27,7 @@ on:
       - 'engine/scripts/goodbooks_data.py'
       - 'benchmarks/ranking/*.json.gz'
       - '.github/workflows/ranking-*.yml'
-      - '.github/scripts/ranking_comment.py'
+      - 'scripts/ranking_comment.py'
 
 permissions:
   contents: read
