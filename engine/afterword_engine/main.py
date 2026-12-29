@@ -1866,7 +1866,7 @@ def _clear_embedding_status_on_connection(
     stored: Mapping[str, Any],
     *,
     clear_history: bool = False,
-) -> bool:
+) -> dict[str, str]:
     updates: dict[str, str] = {}
     if clear_history:
         for key in EMBEDDING_STATUS_KEYS:
@@ -1878,10 +1878,12 @@ def _clear_embedding_status_on_connection(
         for key in EMBEDDING_FAILURE_KEYS:
             if str(stored.get(key) or ""):
                 updates[key] = ""
-    if not updates:
-        return False
-    upsert_settings(updates, connection=con)
-    return True
+    if updates:
+        upsert_settings(updates, connection=con)
+    return {
+        key: updates.get(key, str(stored.get(key) or ""))
+        for key in EMBEDDING_STATUS_KEYS
+    }
 
 
 def _record_embedding_failure(
@@ -30328,8 +30330,9 @@ async def update_settings(payload: EngineSettings, request: Request):
                 final_values, unreadable_tx, untouched_engine_secrets
             )
             upsert_settings(to_write, connection=con)
+            embedding_status_after: dict[str, str] | None = None
             if has_embedding_fields:
-                _clear_embedding_status_on_connection(
+                embedding_status_after = _clear_embedding_status_on_connection(
                     con,
                     stored_before,
                     clear_history=should_schedule_embedding_rebuild(
@@ -30351,57 +30354,56 @@ async def update_settings(payload: EngineSettings, request: Request):
                 "librarr_api_key_set": bool(final_values["librarr_api_key"]),
                 "librarr_media_type": final_values["librarr_media_type"],
             }
-            if has_embedding_fields or has_librarr_fields:
+            if embedding_status_after is not None:
+                safe_final_settings.update(
+                    {
+                        "embedding_last_status": embedding_status_after.get(
+                            "embedding_last_status", ""
+                        ),
+                        "embedding_last_attempt_at": embedding_status_after.get(
+                            "embedding_last_attempt_at", ""
+                        ),
+                        "embedding_last_success_at": embedding_status_after.get(
+                            "embedding_last_success_at", ""
+                        ),
+                        "embedding_last_error": embedding_status_after.get(
+                            "embedding_last_error", ""
+                        ),
+                        "embedding_failure_count": _parse_non_negative_int(
+                            embedding_status_after.get("embedding_failure_count")
+                        ),
+                        "embedding_next_retry_at": embedding_status_after.get(
+                            "embedding_next_retry_at", ""
+                        ),
+                        "embedding_last_failed_job_kind": embedding_status_after.get(
+                            "embedding_last_failed_job_kind", ""
+                        ),
+                    }
+                )
+            if has_librarr_fields:
                 refreshed_tx, _ = _load_private_settings(con)
-                if has_embedding_fields:
-                    safe_final_settings.update(
-                        {
-                            "embedding_last_status": refreshed_tx.get(
-                                "embedding_last_status", ""
-                            ),
-                            "embedding_last_attempt_at": refreshed_tx.get(
-                                "embedding_last_attempt_at", ""
-                            ),
-                            "embedding_last_success_at": refreshed_tx.get(
-                                "embedding_last_success_at", ""
-                            ),
-                            "embedding_last_error": refreshed_tx.get(
-                                "embedding_last_error", ""
-                            ),
-                            "embedding_failure_count": _parse_non_negative_int(
-                                refreshed_tx.get("embedding_failure_count")
-                            ),
-                            "embedding_next_retry_at": refreshed_tx.get(
-                                "embedding_next_retry_at", ""
-                            ),
-                            "embedding_last_failed_job_kind": refreshed_tx.get(
-                                "embedding_last_failed_job_kind", ""
-                            ),
-                        }
-                    )
-                if has_librarr_fields:
-                    safe_final_settings.update(
-                        {
-                            "librarr_delivery_last_status": refreshed_tx.get(
-                                "librarr_delivery_last_status", ""
-                            ),
-                            "librarr_delivery_last_attempt_at": refreshed_tx.get(
-                                "librarr_delivery_last_attempt_at", ""
-                            ),
-                            "librarr_delivery_last_success_at": refreshed_tx.get(
-                                "librarr_delivery_last_success_at", ""
-                            ),
-                            "librarr_delivery_last_error": refreshed_tx.get(
-                                "librarr_delivery_last_error", ""
-                            ),
-                            "librarr_delivery_failure_count": _parse_non_negative_int(
-                                refreshed_tx.get("librarr_delivery_failure_count")
-                            ),
-                            "librarr_delivery_next_retry_at": refreshed_tx.get(
-                                "librarr_delivery_next_retry_at", ""
-                            ),
-                        }
-                    )
+                safe_final_settings.update(
+                    {
+                        "librarr_delivery_last_status": refreshed_tx.get(
+                            "librarr_delivery_last_status", ""
+                        ),
+                        "librarr_delivery_last_attempt_at": refreshed_tx.get(
+                            "librarr_delivery_last_attempt_at", ""
+                        ),
+                        "librarr_delivery_last_success_at": refreshed_tx.get(
+                            "librarr_delivery_last_success_at", ""
+                        ),
+                        "librarr_delivery_last_error": refreshed_tx.get(
+                            "librarr_delivery_last_error", ""
+                        ),
+                        "librarr_delivery_failure_count": _parse_non_negative_int(
+                            refreshed_tx.get("librarr_delivery_failure_count")
+                        ),
+                        "librarr_delivery_next_retry_at": refreshed_tx.get(
+                            "librarr_delivery_next_retry_at", ""
+                        ),
+                    }
+                )
             rebuild_job_id = (
                 schedule_embedding_rebuild_for_target_change(
                     con,
