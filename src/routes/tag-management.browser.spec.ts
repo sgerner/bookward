@@ -197,10 +197,10 @@ describe("Settings Personal tags manager, merge/delete flows, and cross-view syn
           const calls: Array<{ url: string; method: string; body: unknown }> = [];
 
           let tagState = [
-            { tag: "sci-fi", read_count: 18, shortlist_count: 4, total_count: 22, preset_count: 1 },
-            { tag: "sci-fi-favorites", read_count: 6, shortlist_count: 1, total_count: 7, preset_count: 1 },
-            { tag: "book-club", read_count: 11, shortlist_count: 3, total_count: 14, preset_count: 1 },
-            { tag: "goodreads-2024", read_count: 7, shortlist_count: 0, total_count: 7, preset_count: 0 },
+            { tag: "sci-fi", read_count: 18, shortlist_count: 4, total_count: 22, preset_count: 1, smart_list_count: 3 },
+            { tag: "sci-fi-favorites", read_count: 6, shortlist_count: 1, total_count: 7, preset_count: 1, smart_list_count: 2 },
+            { tag: "book-club", read_count: 11, shortlist_count: 3, total_count: 14, preset_count: 1, smart_list_count: 1 },
+            { tag: "goodreads-2024", read_count: 7, shortlist_count: 0, total_count: 7, preset_count: 0, smart_list_count: 1 },
           ];
 
           (window as unknown as Record<string, unknown>).__tagTest = {
@@ -228,9 +228,9 @@ describe("Settings Personal tags manager, merge/delete flows, and cross-view syn
                 }
                 if (url === "/api/tags/rename" && method === "POST") {
                   tagState = [
-                    { tag: "sci-fi", read_count: 24, shortlist_count: 5, total_count: 29, preset_count: 2 },
-                    { tag: "book-club", read_count: 11, shortlist_count: 3, total_count: 14, preset_count: 1 },
-                    { tag: "goodreads-2024", read_count: 7, shortlist_count: 0, total_count: 7, preset_count: 0 },
+                    { tag: "sci-fi", read_count: 24, shortlist_count: 5, total_count: 29, preset_count: 2, smart_list_count: 4 },
+                    { tag: "book-club", read_count: 11, shortlist_count: 3, total_count: 14, preset_count: 1, smart_list_count: 1 },
+                    { tag: "goodreads-2024", read_count: 7, shortlist_count: 0, total_count: 7, preset_count: 0, smart_list_count: 1 },
                   ];
                   return new Response(
                     JSON.stringify({
@@ -241,6 +241,7 @@ describe("Settings Personal tags manager, merge/delete flows, and cross-view syn
                       updated_candidates: 1,
                       updated_shortlist: 1,
                       updated_presets: 1,
+                      updated_smart_lists: 2,
                       saved_filter_presets: [
                         {
                           id: "preset-sf-favs",
@@ -276,6 +277,7 @@ describe("Settings Personal tags manager, merge/delete flows, and cross-view syn
                       updated_candidates: 0,
                       updated_shortlist: 0,
                       updated_presets: 0,
+                      updated_smart_lists: 1,
                       saved_filter_presets: [],
                       tags: tagState,
                     }),
@@ -329,6 +331,7 @@ describe("Settings Personal tags manager, merge/delete flows, and cross-view syn
 
       await waitFor(() => document.querySelectorAll('[data-personal-tag-row]').length === 4);
       const initialCountText = document.querySelector('[data-personal-tags-count]')?.textContent?.trim() ?? "";
+      const sourceUsageText = document.querySelector('[data-personal-tag-row="sci-fi-favorites"]')?.textContent?.replace(/\\s+/g, ' ').trim() ?? "";
 
       // Filter tags
       const filterInput = document.getElementById('settings-personal-tags-filter');
@@ -369,6 +372,7 @@ describe("Settings Personal tags manager, merge/delete flows, and cross-view syn
       const finalRows = Array.from(document.querySelectorAll('[data-personal-tag-row]')).map((el) => el.getAttribute('data-personal-tag-row'));
       return JSON.stringify({
         initialCountText,
+        sourceUsageText,
         filteredCount,
         alphaOrder,
         mergeNoticeText,
@@ -381,6 +385,7 @@ describe("Settings Personal tags manager, merge/delete flows, and cross-view syn
 
     const parsed = JSON.parse(result);
     expect(parsed.initialCountText).toBe("4 tags");
+    expect(parsed.sourceUsageText).toContain("6 reads · 1 shortlist · 1 saved view · 2 smart lists");
     expect(parsed.filteredCount).toBe(2);
     expect(parsed.alphaOrder).toEqual([
       "book-club",
@@ -392,8 +397,12 @@ describe("Settings Personal tags manager, merge/delete flows, and cross-view syn
     expect(parsed.mergeNoticeText).toContain("Matches existing tag sci-fi.");
     expect(parsed.mergeNoticeText).toContain("6 reads");
     expect(parsed.mergeNoticeText).toContain("1 shortlist book");
+    expect(parsed.mergeNoticeText).toContain("1 saved view");
+    expect(parsed.mergeNoticeText).toContain("2 smart lists");
     expect(parsed.deleteImpactText).toContain("goodreads-2024");
     expect(parsed.deleteImpactText).toContain("7 reads");
+    expect(parsed.deleteImpactText).toContain("1 smart list");
+    expect(parsed.deleteImpactText).toContain("affected smart lists will stay saved with this tag filter cleared");
     expect(parsed.finalRows).toEqual(["book-club", "sci-fi"]);
     expect(
       parsed.calls.some(

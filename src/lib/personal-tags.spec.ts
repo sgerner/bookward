@@ -15,6 +15,7 @@ import {
   matchesPersonalTagFilters,
   normalizePersonalTag,
   normalizePersonalTagFilterLists,
+  normalizePersonalTagSummaries,
   normalizePersonalTags,
   parsePersonalTagsPayload,
   parseSinglePersonalTagPayload,
@@ -147,6 +148,46 @@ describe("personal-tags helpers", () => {
         "sci-fi",
       ),
     ).toEqual(["sci-fi", "book-club"]);
+  });
+
+  it("normalizes smart list usage counts with the other tag summary counts", () => {
+    expect(
+      normalizePersonalTagSummaries([
+        {
+          tag: "  sci-fi  ",
+          read_count: 6.8,
+          shortlist_count: 1,
+          total_count: 7,
+          preset_count: 2,
+          smart_list_count: 3,
+        },
+        {
+          tag: "legacy",
+          read_count: 1,
+          shortlist_count: 0,
+          total_count: 1,
+          preset_count: -4,
+          smart_list_count: 1.5,
+        },
+      ]),
+    ).toEqual([
+      {
+        tag: "sci-fi",
+        read_count: 6,
+        shortlist_count: 1,
+        total_count: 7,
+        preset_count: 2,
+        smart_list_count: 3,
+      },
+      {
+        tag: "legacy",
+        read_count: 1,
+        shortlist_count: 0,
+        total_count: 1,
+        preset_count: 0,
+        smart_list_count: 1,
+      },
+    ]);
   });
 
   it("matches multi-tag AND intersections and -tag exclusions case-insensitively", () => {

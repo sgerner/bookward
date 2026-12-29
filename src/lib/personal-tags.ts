@@ -247,6 +247,7 @@ export type PersonalTagSummary = {
   shortlist_count: number;
   total_count: number;
   preset_count: number;
+  smart_list_count: number;
 };
 
 export type TagRenameResult = {
@@ -257,6 +258,7 @@ export type TagRenameResult = {
   updated_candidates: number;
   updated_shortlist: number;
   updated_presets: number;
+  updated_smart_lists: number;
   saved_filter_presets: unknown[];
   tags: PersonalTagSummary[];
 };
@@ -267,6 +269,7 @@ export type TagDeleteResult = {
   updated_candidates: number;
   updated_shortlist: number;
   updated_presets: number;
+  updated_smart_lists: number;
   saved_filter_presets: unknown[];
   tags: PersonalTagSummary[];
 };
@@ -319,12 +322,18 @@ export function normalizePersonalTagSummaries(
       Number.isFinite(record.preset_count)
         ? Math.max(0, Math.trunc(record.preset_count))
         : 0;
+    const smartListCount =
+      typeof record.smart_list_count === "number" &&
+      Number.isFinite(record.smart_list_count)
+        ? Math.max(0, Math.trunc(record.smart_list_count))
+        : 0;
     results.push({
       tag,
       read_count: readCount,
       shortlist_count: shortlistCount,
       total_count: totalCount,
       preset_count: presetCount,
+      smart_list_count: smartListCount,
     });
   }
   return results;
