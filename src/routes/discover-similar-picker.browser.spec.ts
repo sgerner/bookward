@@ -1,15 +1,13 @@
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import {
   CdpBrowserSession,
   compileSvelteClientBundle,
+  type FetchRequestHandler,
 } from "../lib/components/svelte-dom-test-harness";
 
 describe("Discover similarity book picker", () => {
   let session: CdpBrowserSession;
-  let releaseHistory = () => {};
-  const historyRequested = new Promise<void>((resolve) => {
-    releaseHistory = resolve;
-  });
+  let activeRequestHandler: FetchRequestHandler = async () => null;
 
   async function waitForCondition(expression: string, label: string) {
     const ok = await session.evaluate<boolean>(`(async () => {
@@ -229,29 +227,29 @@ describe("Discover similarity book picker", () => {
     session = await CdpBrowserSession.launch(
       { width: 1280, height: 900 },
       {
-        onRequest: async (req) => {
-          if (req.url.pathname === "/api/reading-history") {
-            await historyRequested;
-            return {
-              status: 200,
-              body: JSON.stringify({
-                items: [
-                  { id: 11, title: "Dune", author: "Frank Herbert" },
-                  { id: 12, title: "Dune Anthology", author: "" },
-                ],
-              }),
-            };
-          }
-          if (req.url.pathname !== "/api/recommendations") return null;
-          return {
-            status: 200,
-            body: JSON.stringify({ items: [], has_more: false }),
-          };
-        },
+        onRequest: async (req) => activeRequestHandler(req),
       },
     );
     await session.loadBundle(bundle);
   }, 45_000);
+
+  beforeEach(() => {
+    activeRequestHandler = async (req) => {
+      if (req.url.pathname === "/api/reading-history") {
+        return {
+          status: 200,
+          body: JSON.stringify({ items: [] }),
+        };
+      }
+      if (req.url.pathname === "/api/recommendations") {
+        return {
+          status: 200,
+          body: JSON.stringify({ items: [], has_more: false }),
+        };
+      }
+      return null;
+    };
+  });
 
   afterAll(async () => {
     await session?.close();
@@ -259,10 +257,40 @@ describe("Discover similarity book picker", () => {
 
   const click = (selector: string) =>
     session.evaluate(`document.querySelector('${selector}').click()`);
+  const setSearchInput = (value: string) =>
+    session.evaluate(`(() => {
+      const input = document.querySelector("[data-similar-add-input]");
+      input.value = ${JSON.stringify(value)};
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
   const pickerText = () =>
     `document.querySelector("[data-similar-add-picker]")?.textContent`;
 
   it("loads read books when opened and keeps focus on the strip", async () => {
+    let releaseHistory = () => {};
+    const historyRequested = new Promise<void>((resolve) => {
+      releaseHistory = resolve;
+    });
+    activeRequestHandler = async (req) => {
+      if (req.url.pathname === "/api/reading-history") {
+        await historyRequested;
+        return {
+          status: 200,
+          body: JSON.stringify({
+            items: [
+              { id: 11, title: "Dune", author: "Frank Herbert" },
+              { id: 12, title: "Dune Anthology", author: "" },
+            ],
+          }),
+        };
+      }
+      if (req.url.pathname !== "/api/recommendations") return null;
+      return {
+        status: 200,
+        body: JSON.stringify({ items: [], has_more: false }),
+      };
+    };
+
     await session.evaluate(
       `window.__mountReader({}, "http://bookward.test/?view=discover&similar_to_candidate=101")`,
     );
@@ -271,11 +299,7 @@ describe("Discover similarity book picker", () => {
       "add book button",
     );
     await click("[data-similar-add-toggle]");
-    await session.evaluate(`(() => {
-      const input = document.querySelector("[data-similar-add-input]");
-      input.value = "Dune";
-      input.dispatchEvent(new Event("input", { bubbles: true }));
-    })()`);
+    await setSearchInput("Dune");
     await waitForCondition(
       `${pickerText()}?.includes("Loading your reading history")`,
       "history loading state",
@@ -352,5 +376,374 @@ describe("Discover similarity book picker", () => {
       `document.activeElement?.matches("[data-similar-add-toggle]")`,
       "focus after removing",
     );
+  }, 30_000);
+
+  it("surfaces remote catalog HTTP failures without empty-match copy and retries inline", async () => {
+    let searchAttempts = 0;
+    let releaseRetry = () => {};
+    const retryGate = new Promise<void>((resolve) => {
+      releaseRetry = resolve;
+    });
+
+    activeRequestHandler = async (req) => {
+      if (req.url.pathname === "/api/reading-history") {
+        return { status: 200, body: JSON.stringify({ items: [] }) };
+      }
+      if (
+        req.url.pathname === "/api/recommendations" &&
+        req.url.searchParams.get("search") === "Hyperion"
+      ) {
+        searchAttempts += 1;
+        if (searchAttempts === 1) {
+          return {
+            status: 500,
+            body: JSON.stringify({ detail: "Catalog unavailable" }),
+          };
+        }
+        await retryGate;
+        return {
+          status: 200,
+          body: JSON.stringify({
+            items: [{ id: 201, title: "Hyperion", author: "Dan Simmons" }],
+            has_more: false,
+          }),
+        };
+      }
+      if (req.url.pathname === "/api/recommendations") {
+        return {
+          status: 200,
+          body: JSON.stringify({ items: [], has_more: false }),
+        };
+      }
+      return null;
+    };
+
+    await session.evaluate(
+      `window.__mountReader({}, "http://bookward.test/?view=discover&similar_to_candidate=101")`,
+    );
+    await waitForCondition(
+      `Boolean(document.querySelector("[data-similar-add-toggle]"))`,
+      "add book button",
+    );
+    await click("[data-similar-add-toggle]");
+    await setSearchInput("Hyperion");
+
+    await waitForCondition(
+      `Boolean(document.querySelector("[data-similar-add-remote-error] [role='alert']"))`,
+      "remote search error alert",
+    );
+    expect(await session.evaluate(pickerText())).not.toContain(
+      "No matching books found.",
+    );
+
+    const retryAx = await session.getAxSummary("[data-similar-add-remote-retry]");
+    expect(retryAx.role).toBe("button");
+    expect(retryAx.name).toBe("Retry search");
+
+    await session.evaluate(`(() => {
+      const btn = document.querySelector("[data-similar-add-remote-retry]");
+      btn.focus();
+      btn.click();
+    })()`);
+
+    await waitForCondition(
+      `document.querySelector("[data-similar-add-remote-retry]")?.getAttribute("aria-busy") === "true" && document.querySelector("[data-similar-add-remote-retry]")?.getAttribute("aria-disabled") === "true"`,
+      "remote retry busy state",
+    );
+
+    releaseRetry();
+
+    await waitForCondition(
+      `Boolean(document.querySelector('[data-similar-add-option="candidate:201"]')) && !document.querySelector("[data-similar-add-remote-error]")`,
+      "remote retry recovered suggestion",
+    );
+    await waitForCondition(
+      `document.activeElement?.matches("[data-similar-add-input]")`,
+      "focus returned to picker input after remote retry",
+    );
+  }, 30_000);
+
+  it("surfaces remote catalog network failures alongside local matches and clears stale remote results", async () => {
+    let starterAttempts = 0;
+
+    activeRequestHandler = async (req) => {
+      if (req.url.pathname === "/api/reading-history") {
+        return { status: 200, body: JSON.stringify({ items: [] }) };
+      }
+      if (req.url.pathname === "/api/recommendations") {
+        const search = req.url.searchParams.get("search");
+        if (search === "Star") {
+          return {
+            status: 200,
+            body: JSON.stringify({
+              items: [{ id: 301, title: "Starter Remote Stale", author: "Stale Author" }],
+              has_more: false,
+            }),
+          };
+        }
+        if (search === "Starter") {
+          starterAttempts += 1;
+          if (starterAttempts === 1) {
+            return { errorReason: "Failed" };
+          }
+          return {
+            status: 200,
+            body: JSON.stringify({
+              items: [{ id: 302, title: "Starter Remote Fresh", author: "Fresh Author" }],
+              has_more: false,
+            }),
+          };
+        }
+        return {
+          status: 200,
+          body: JSON.stringify({ items: [], has_more: false }),
+        };
+      }
+      return null;
+    };
+
+    await session.evaluate(
+      `window.__mountReader({}, "http://bookward.test/?view=discover&similar_to_candidate=101")`,
+    );
+    await waitForCondition(
+      `Boolean(document.querySelector("[data-similar-add-toggle]"))`,
+      "add book button",
+    );
+    await click("[data-similar-add-toggle]");
+    await setSearchInput("Star");
+    await waitForCondition(
+      `Boolean(document.querySelector('[data-similar-add-option="candidate:301"]'))`,
+      "initial remote catalog result",
+    );
+
+    await setSearchInput("Starter");
+    await waitForCondition(
+      `Boolean(document.querySelector("[data-similar-add-remote-error] [role='alert']"))`,
+      "remote network failure alert with local match",
+    );
+    const stateOnFailure = await session.evaluate<{
+      hasLocalMatch: boolean;
+      hasStaleRemote: boolean;
+      hasRetryButton: boolean;
+    }>(`({
+      hasLocalMatch: Boolean(document.querySelector('[data-similar-add-option="candidate:102"]')),
+      hasStaleRemote: Boolean(document.querySelector('[data-similar-add-option="candidate:301"]')),
+      hasRetryButton: Boolean(document.querySelector("[data-similar-add-remote-retry]")),
+    })`);
+    expect(stateOnFailure).toEqual({
+      hasLocalMatch: true,
+      hasStaleRemote: false,
+      hasRetryButton: true,
+    });
+
+    await session.evaluate(`(() => {
+      const btn = document.querySelector("[data-similar-add-remote-retry]");
+      btn.focus();
+      btn.click();
+    })()`);
+
+    await waitForCondition(
+      `Boolean(document.querySelector('[data-similar-add-option="candidate:302"]')) && !document.querySelector("[data-similar-add-remote-error]")`,
+      "recovered remote catalog result alongside local match",
+    );
+    await waitForCondition(
+      `document.activeElement?.matches("[data-similar-add-input]")`,
+      "focus restored to picker input",
+    );
+  }, 30_000);
+
+  it("shows distinct retry controls for history and remote errors and retries history inline", async () => {
+    let historyAttempts = 0;
+    let releaseHistoryRetry = () => {};
+    const historyRetryGate = new Promise<void>((resolve) => {
+      releaseHistoryRetry = resolve;
+    });
+
+    activeRequestHandler = async (req) => {
+      if (req.url.pathname === "/api/reading-history") {
+        historyAttempts += 1;
+        if (historyAttempts === 1) {
+          return {
+            status: 500,
+            body: JSON.stringify({ detail: "History unavailable" }),
+          };
+        }
+        await historyRetryGate;
+        return {
+          status: 200,
+          body: JSON.stringify({
+            items: [{ id: 41, title: "Neuromancer", author: "William Gibson" }],
+          }),
+        };
+      }
+      if (
+        req.url.pathname === "/api/recommendations" &&
+        req.url.searchParams.get("search") === "Neuromancer"
+      ) {
+        return {
+          status: 503,
+          body: JSON.stringify({ detail: "Catalog unavailable" }),
+        };
+      }
+      if (req.url.pathname === "/api/recommendations") {
+        return {
+          status: 200,
+          body: JSON.stringify({ items: [], has_more: false }),
+        };
+      }
+      return null;
+    };
+
+    await session.evaluate(
+      `window.__mountReader({}, "http://bookward.test/?view=discover&similar_to_candidate=101")`,
+    );
+    await waitForCondition(
+      `Boolean(document.querySelector("[data-similar-add-toggle]"))`,
+      "add book button",
+    );
+    await click("[data-similar-add-toggle]");
+    await waitForCondition(
+      `Boolean(document.querySelector("[data-similar-add-history-error] [role='alert']"))`,
+      "history error alert",
+    );
+
+    await setSearchInput("Neuromancer");
+    await waitForCondition(
+      `Boolean(document.querySelector("[data-similar-add-remote-error] [role='alert']"))`,
+      "remote error alert alongside history error",
+    );
+
+    const remoteRetryAx = await session.getAxSummary("[data-similar-add-remote-retry]");
+    const historyRetryAx = await session.getAxSummary("[data-similar-add-history-retry]");
+    expect(remoteRetryAx.name).toBe("Retry search");
+    expect(historyRetryAx.name).toBe("Retry history");
+
+    await session.evaluate(`(() => {
+      const btn = document.querySelector("[data-similar-add-history-retry]");
+      btn.focus();
+      btn.click();
+    })()`);
+
+    await waitForCondition(
+      `document.querySelector("[data-similar-add-history-retry]")?.getAttribute("aria-busy") === "true" && Boolean(document.querySelector("[data-similar-add-picker]"))`,
+      "history retry busy while picker stays open",
+    );
+
+    releaseHistoryRetry();
+
+    await waitForCondition(
+      `Boolean(document.querySelector('[data-similar-add-option="read:41"]')) && !document.querySelector("[data-similar-add-history-error]")`,
+      "history retry recovered read suggestion",
+    );
+    await waitForCondition(
+      `document.activeElement?.matches("[data-similar-add-input]")`,
+      "focus returned to picker input after history retry",
+    );
+  }, 30_000);
+
+  it("ignores aborted remote search failures on query clear and picker close", async () => {
+    let releaseFirstSearch = () => {};
+    const firstSearchGate = new Promise<void>((resolve) => {
+      releaseFirstSearch = resolve;
+    });
+    let sawFirstSearch = false;
+
+    activeRequestHandler = async (req) => {
+      if (req.url.pathname === "/api/reading-history") {
+        return { status: 200, body: JSON.stringify({ items: [] }) };
+      }
+      if (
+        req.url.pathname === "/api/recommendations" &&
+        req.url.searchParams.get("search") === "Solaris"
+      ) {
+        sawFirstSearch = true;
+        await firstSearchGate;
+        return {
+          status: 500,
+          body: JSON.stringify({ detail: "Late failure" }),
+        };
+      }
+      if (req.url.pathname === "/api/recommendations") {
+        return {
+          status: 200,
+          body: JSON.stringify({ items: [], has_more: false }),
+        };
+      }
+      return null;
+    };
+
+    await session.evaluate(
+      `window.__mountReader({}, "http://bookward.test/?view=discover&similar_to_candidate=101")`,
+    );
+    await waitForCondition(
+      `Boolean(document.querySelector("[data-similar-add-toggle]"))`,
+      "add book button",
+    );
+    await click("[data-similar-add-toggle]");
+    await setSearchInput("Solaris");
+
+    // Wait until the debounced remote search request is actually in flight.
+    const deadline = Date.now() + 3000;
+    while (!sawFirstSearch && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    expect(sawFirstSearch).toBe(true);
+
+    // Clearing the query below 2 characters aborts the in-flight request.
+    await setSearchInput("S");
+    releaseFirstSearch();
+    await new Promise((resolve) => setTimeout(resolve, 250));
+
+    expect(
+      await session.evaluate(
+        `Boolean(document.querySelector("[data-similar-add-remote-error]"))`,
+      ),
+    ).toBe(false);
+
+    // Trigger a failure, then close and reopen the picker to verify error state resets.
+    let failSecond = true;
+    activeRequestHandler = async (req) => {
+      if (req.url.pathname === "/api/reading-history") {
+        return { status: 200, body: JSON.stringify({ items: [] }) };
+      }
+      if (
+        req.url.pathname === "/api/recommendations" &&
+        req.url.searchParams.get("search") === "Foundation"
+      ) {
+        if (failSecond) {
+          return { status: 500, body: JSON.stringify({ detail: "Boom" }) };
+        }
+      }
+      if (req.url.pathname === "/api/recommendations") {
+        return {
+          status: 200,
+          body: JSON.stringify({ items: [], has_more: false }),
+        };
+      }
+      return null;
+    };
+
+    await setSearchInput("Foundation");
+    await waitForCondition(
+      `Boolean(document.querySelector("[data-similar-add-remote-error]"))`,
+      "remote error before close",
+    );
+
+    failSecond = false;
+    await click('button[aria-label="Close add similarity book picker"]');
+    await waitForCondition(
+      `!document.querySelector("[data-similar-add-picker]")`,
+      "picker closed",
+    );
+    await click("[data-similar-add-toggle]");
+    await waitForCondition(
+      `Boolean(document.querySelector("[data-similar-add-picker]"))`,
+      "picker reopened",
+    );
+    expect(
+      await session.evaluate(
+        `Boolean(document.querySelector("[data-similar-add-remote-error]"))`,
+      ),
+    ).toBe(false);
   }, 30_000);
 });

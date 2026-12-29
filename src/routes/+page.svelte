@@ -1238,6 +1238,7 @@
     }>
   >([]);
   let similarAddRemoteLoading = $state(false);
+  let similarAddRemoteError = $state("");
   let similarAddHistory = $state.raw<
     Array<{ id: number; title: string; author: string }>
   >([]);
@@ -9405,6 +9406,7 @@
     similarAddQuery = "";
     similarAddRemoteResults = [];
     similarAddRemoteLoading = false;
+    similarAddRemoteError = "";
     if (similarAddDebounceTimer) {
       clearTimeout(similarAddDebounceTimer);
       similarAddDebounceTimer = null;
@@ -9417,12 +9419,33 @@
     similarAddHistoryLoading = false;
     similarAddHistoryError = "";
   }
-  async function loadSimilarAddHistory() {
+  async function focusSimilarAddInput() {
+    await tick();
+    if (!similarAddPickerOpen || typeof document === "undefined") return;
+    document
+      .querySelector<HTMLInputElement>(
+        "[data-similar-add-picker] [data-similar-add-input]",
+      )
+      ?.focus({ preventScroll: true });
+  }
+  function shouldRestoreSimilarAddFocus(retrySelector: string): boolean {
+    if (typeof document === "undefined") return false;
+    const active = document.activeElement;
+    if (!active || active === document.body) return true;
+    const retryEl = document.querySelector(retrySelector);
+    return Boolean(retryEl && (active === retryEl || retryEl.contains(active)));
+  }
+  async function loadSimilarAddHistory(options?: {
+    preserveErrorWhileLoading?: boolean;
+    restoreFocusToInput?: boolean;
+  }) {
     similarAddHistoryAbortController?.abort();
     const controller = new AbortController();
     similarAddHistoryAbortController = controller;
     similarAddHistoryLoading = true;
-    similarAddHistoryError = "";
+    if (!options?.preserveErrorWhileLoading) {
+      similarAddHistoryError = "";
+    }
     try {
       const response = await fetch("/api/reading-history", {
         headers: profileHeaders,
@@ -9432,13 +9455,141 @@
       const payload = (await response.json()) as {
         items?: typeof similarAddHistory;
       };
-      if (controller.signal.aborted) return;
+      if (
+        controller.signal.aborted ||
+        similarAddHistoryAbortController !== controller
+      ) {
+        return;
+      }
+      const restoreFocus =
+        Boolean(options?.restoreFocusToInput) &&
+        shouldRestoreSimilarAddFocus("[data-similar-add-history-retry]");
       similarAddHistory = payload.items ?? [];
+      similarAddHistoryError = "";
+      if (restoreFocus) {
+        await focusSimilarAddInput();
+      }
     } catch {
-      if (controller.signal.aborted) return;
+      if (
+        controller.signal.aborted ||
+        similarAddHistoryAbortController !== controller
+      ) {
+        return;
+      }
       similarAddHistoryError = "Reading history could not be loaded.";
+    } finally {
+      if (similarAddHistoryAbortController === controller) {
+        similarAddHistoryAbortController = null;
+        similarAddHistoryLoading = false;
+      }
     }
-    similarAddHistoryLoading = false;
+  }
+  async function fetchSimilarAddRemoteResults(
+    trimmed: string,
+    options?: {
+      preserveErrorWhileLoading?: boolean;
+      restoreFocusToInput?: boolean;
+    },
+  ) {
+    if (similarAddDebounceTimer) {
+      clearTimeout(similarAddDebounceTimer);
+      similarAddDebounceTimer = null;
+    }
+    similarAddAbortController?.abort();
+    similarAddAbortController = null;
+    if (!similarAddPickerOpen || trimmed.length < 2) {
+      similarAddRemoteResults = [];
+      similarAddRemoteLoading = false;
+      similarAddRemoteError = "";
+      return;
+    }
+    const controller = new AbortController();
+    similarAddAbortController = controller;
+    similarAddRemoteLoading = true;
+    if (!options?.preserveErrorWhileLoading) {
+      similarAddRemoteError = "";
+    }
+    const params = new URLSearchParams({
+      status: "all",
+      search: trimmed,
+      limit: "6",
+    });
+    try {
+      const response = await fetch(`/api/recommendations?${params.toString()}`, {
+        headers: profileHeaders,
+        signal: controller.signal,
+      });
+      if (!response.ok) throw new Error("request failed");
+      const payload = (await response.json()) as {
+        items?: Array<{ id?: unknown; title?: unknown; author?: unknown }>;
+      };
+      if (
+        controller.signal.aborted ||
+        similarAddAbortController !== controller
+      ) {
+        return;
+      }
+      const nextResults: Array<{
+        entityType: SimilarBookEntityType;
+        entityId: number;
+        title: string;
+        author: string;
+      }> = [];
+      for (const item of payload.items ?? []) {
+        if (
+          typeof item.id === "number" &&
+          Number.isSafeInteger(item.id) &&
+          item.id > 0 &&
+          typeof item.title === "string" &&
+          item.title.trim()
+        ) {
+          nextResults.push({
+            entityType: "candidate",
+            entityId: item.id,
+            title: item.title.trim(),
+            author: typeof item.author === "string" ? item.author.trim() : "",
+          });
+        }
+      }
+      const restoreFocus =
+        Boolean(options?.restoreFocusToInput) &&
+        shouldRestoreSimilarAddFocus("[data-similar-add-remote-retry]");
+      similarAddRemoteResults = nextResults;
+      similarAddRemoteError = "";
+      if (restoreFocus) {
+        await focusSimilarAddInput();
+      }
+    } catch {
+      if (
+        controller.signal.aborted ||
+        similarAddAbortController !== controller
+      ) {
+        return;
+      }
+      similarAddRemoteResults = [];
+      similarAddRemoteError = "Catalog search could not be completed.";
+    } finally {
+      if (similarAddAbortController === controller) {
+        similarAddAbortController = null;
+        similarAddRemoteLoading = false;
+      }
+    }
+  }
+  function retrySimilarAddRemoteSearch() {
+    if (similarAddRemoteLoading) return;
+    const trimmed = similarAddQuery.trim();
+    if (trimmed.length < 2) return;
+    void fetchSimilarAddRemoteResults(trimmed, {
+      preserveErrorWhileLoading: true,
+      restoreFocusToInput: true,
+    });
+  }
+  function retrySimilarAddHistory() {
+    if (similarAddHistoryLoading) return;
+    void loadSimilarAddHistory({
+      preserveErrorWhileLoading: true,
+      restoreFocusToInput: true,
+    });
   }
   async function focusSimilarControls() {
     await tick();
@@ -9466,10 +9617,18 @@
           : canAddPositiveSimilarSeed
             ? "positive"
             : "negative";
+    if (similarAddDebounceTimer) {
+      clearTimeout(similarAddDebounceTimer);
+      similarAddDebounceTimer = null;
+    }
+    similarAddAbortController?.abort();
+    similarAddAbortController = null;
     similarAddMode = nextMode;
     similarAddPickerOpen = true;
     similarAddQuery = "";
     similarAddRemoteResults = [];
+    similarAddRemoteLoading = false;
+    similarAddRemoteError = "";
     void loadSimilarAddHistory();
   }
   function updateSimilarAddQuery(value: string) {
@@ -9480,6 +9639,7 @@
     }
     similarAddAbortController?.abort();
     similarAddAbortController = null;
+    similarAddRemoteError = "";
     const trimmed = value.trim();
     if (trimmed.length < 2) {
       similarAddRemoteResults = [];
@@ -9489,56 +9649,7 @@
     similarAddRemoteLoading = true;
     similarAddDebounceTimer = setTimeout(() => {
       similarAddDebounceTimer = null;
-      const controller = new AbortController();
-      similarAddAbortController = controller;
-      const params = new URLSearchParams({
-        status: "all",
-        search: trimmed,
-        limit: "6",
-      });
-      void fetch(`/api/recommendations?${params.toString()}`, {
-        headers: profileHeaders,
-        signal: controller.signal,
-      })
-        .then(async (response) => {
-          if (!response.ok) return;
-          const payload = (await response.json()) as {
-            items?: Array<{ id?: unknown; title?: unknown; author?: unknown }>;
-          };
-          if (controller.signal.aborted) return;
-          const nextResults: Array<{
-            entityType: SimilarBookEntityType;
-            entityId: number;
-            title: string;
-            author: string;
-          }> = [];
-          for (const item of payload.items ?? []) {
-            if (
-              typeof item.id === "number" &&
-              Number.isSafeInteger(item.id) &&
-              item.id > 0 &&
-              typeof item.title === "string" &&
-              item.title.trim()
-            ) {
-              nextResults.push({
-                entityType: "candidate",
-                entityId: item.id,
-                title: item.title.trim(),
-                author: typeof item.author === "string" ? item.author.trim() : "",
-              });
-            }
-          }
-          similarAddRemoteResults = nextResults;
-        })
-        .catch(() => {
-          // Ignore aborts and transient search failures; local suggestions remain available.
-        })
-        .finally(() => {
-          if (similarAddAbortController === controller) {
-            similarAddAbortController = null;
-            similarAddRemoteLoading = false;
-          }
-        });
+      void fetchSimilarAddRemoteResults(trimmed);
     }, 180);
   }
   function applyDiscoverSimilarSeeds(nextSeeds: NormalizedSimilarSeeds) {
@@ -18819,7 +18930,7 @@
                         </li>
                       {/each}
                     </ul>
-                  {:else}
+                  {:else if similarAddHistoryLoading || similarAddRemoteLoading || !similarAddRemoteError}
                     <p class="px-1 text-xs text-surface-600-400">
                       {#if similarAddHistoryLoading}
                         Loading your reading history...
@@ -18832,10 +18943,69 @@
                       {/if}
                     </p>
                   {/if}
+                  {#if similarAddRemoteError}
+                    <div
+                      data-similar-add-remote-error
+                      class="flex flex-wrap items-center justify-between gap-2"
+                    >
+                      <InlineAlert
+                        size="sm"
+                        message={similarAddRemoteError}
+                        class="min-w-0 flex-1"
+                      />
+                      <button
+                        type="button"
+                        data-similar-add-remote-retry
+                        class="btn btn-sm btn-reflow focus-ring min-h-8 shrink-0 preset-tonal-secondary"
+                        onclick={(event) => {
+                          if (similarAddRemoteLoading) {
+                            event.preventDefault();
+                            return;
+                          }
+                          retrySimilarAddRemoteSearch();
+                        }}
+                        aria-disabled={similarAddRemoteLoading}
+                        aria-busy={similarAddRemoteLoading}
+                      >
+                        <RefreshCw
+                          size={14}
+                          class={similarAddRemoteLoading ? "animate-spin" : ""}
+                          aria-hidden="true"
+                        /><span>Retry search</span>
+                      </button>
+                    </div>
+                  {/if}
                   {#if similarAddHistoryError}
-                    <p role="alert" class="px-1 text-xs text-error-600-400">
-                      {similarAddHistoryError}
-                    </p>
+                    <div
+                      data-similar-add-history-error
+                      class="flex flex-wrap items-center justify-between gap-2"
+                    >
+                      <InlineAlert
+                        size="sm"
+                        message={similarAddHistoryError}
+                        class="min-w-0 flex-1"
+                      />
+                      <button
+                        type="button"
+                        data-similar-add-history-retry
+                        class="btn btn-sm btn-reflow focus-ring min-h-8 shrink-0 preset-tonal-secondary"
+                        onclick={(event) => {
+                          if (similarAddHistoryLoading) {
+                            event.preventDefault();
+                            return;
+                          }
+                          retrySimilarAddHistory();
+                        }}
+                        aria-disabled={similarAddHistoryLoading}
+                        aria-busy={similarAddHistoryLoading}
+                      >
+                        <RefreshCw
+                          size={14}
+                          class={similarAddHistoryLoading ? "animate-spin" : ""}
+                          aria-hidden="true"
+                        /><span>Retry history</span>
+                      </button>
+                    </div>
                   {/if}
                 </div>
               {/if}
