@@ -509,4 +509,130 @@ describe("Unified library search quick-jump modal in Chromium", () => {
 
     await session.evaluate(`window.__searchHost.setOpenDetailsOnSelect(false)`);
   });
+
+  it("scopes role=listbox and aria-controls to loaded results and keeps focus off document.body on non-modal selection", async () => {
+    await session.evaluate(`(() => {
+      window.__searchHost.setOpenDetailsOnSelect(false);
+      window.__searchControl.clearFetchCalls();
+      const btn = document.getElementById("header-search-btn");
+      btn.focus();
+      btn.click();
+    })()`);
+    await waitForExpr(
+      `document.activeElement?.getAttribute("aria-label") === "Search library"`,
+    );
+
+    // Clear any prior query to inspect the empty state
+    await session.evaluate(`(() => {
+      const input = document.querySelector('dialog[open] input[aria-label="Search library"]');
+      input.value = "";
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
+    await waitForExpr(
+      `document.querySelectorAll('dialog[open] [role="option"]').length === 0`,
+    );
+
+    const emptyState = await session.evaluate<{
+      hasListbox: boolean;
+      ariaControls: string | null;
+      ariaExpanded: string | null;
+    }>(`(() => {
+      const input = document.querySelector('dialog[open] input[aria-label="Search library"]');
+      return {
+        hasListbox: Boolean(document.querySelector('dialog[open] [role="listbox"]')),
+        ariaControls: input?.getAttribute("aria-controls") ?? null,
+        ariaExpanded: input?.getAttribute("aria-expanded") ?? null,
+      };
+    })()`);
+    expect(emptyState).toEqual({
+      hasListbox: false,
+      ariaControls: null,
+      ariaExpanded: "false",
+    });
+
+    // Error state: no listbox, no aria-controls, and Retry button is outside any listbox
+    await session.evaluate(`(() => {
+      window.__searchControl.failNextSearch("Search backend unavailable.");
+      const input = document.querySelector('dialog[open] input[aria-label="Search library"]');
+      input.value = "winter";
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
+    await waitForExpr(
+      `Boolean(document.querySelector('dialog[open] [role="alert"]')?.textContent?.includes("Search backend unavailable."))`,
+    );
+
+    const errorState = await session.evaluate<{
+      hasListbox: boolean;
+      ariaControls: string | null;
+      ariaExpanded: string | null;
+      retryInsideListbox: boolean;
+      hasRetryButton: boolean;
+    }>(`(() => {
+      const input = document.querySelector('dialog[open] input[aria-label="Search library"]');
+      const retryBtn = Array.from(document.querySelectorAll('dialog[open] button')).find(
+        (b) => b.textContent?.trim() === "Retry",
+      );
+      return {
+        hasListbox: Boolean(document.querySelector('dialog[open] [role="listbox"]')),
+        ariaControls: input?.getAttribute("aria-controls") ?? null,
+        ariaExpanded: input?.getAttribute("aria-expanded") ?? null,
+        retryInsideListbox: Boolean(retryBtn?.closest('[role="listbox"]')),
+        hasRetryButton: Boolean(retryBtn),
+      };
+    })()`);
+    expect(errorState).toEqual({
+      hasListbox: false,
+      ariaControls: null,
+      ariaExpanded: "false",
+      retryInsideListbox: false,
+      hasRetryButton: true,
+    });
+
+    // Recover via Retry -> results render inside role="listbox" with matching aria-controls
+    await session.evaluate(`(() => {
+      const retryBtn = Array.from(document.querySelectorAll('dialog[open] button')).find(
+        (b) => b.textContent?.trim() === "Retry",
+      );
+      retryBtn.click();
+    })()`);
+    await waitForExpr(
+      `document.querySelectorAll('dialog[open] [role="option"]').length === 5`,
+    );
+
+    const resultsState = await session.evaluate<{
+      listboxId: string | null;
+      ariaControls: string | null;
+      ariaExpanded: string | null;
+      groupHeadingsHidden: boolean;
+    }>(`(() => {
+      const input = document.querySelector('dialog[open] input[aria-label="Search library"]');
+      const listbox = document.querySelector('dialog[open] [role="listbox"]');
+      const headings = Array.from(
+        document.querySelectorAll('dialog[open] [role="listbox"] [role="group"] > div:first-child'),
+      );
+      return {
+        listboxId: listbox?.id ?? null,
+        ariaControls: input?.getAttribute("aria-controls") ?? null,
+        ariaExpanded: input?.getAttribute("aria-expanded") ?? null,
+        groupHeadingsHidden:
+          headings.length === 4 &&
+          headings.every((el) => el.getAttribute("aria-hidden") === "true"),
+      };
+    })()`);
+    expect(resultsState).toEqual({
+      listboxId: "library-search-results-listbox",
+      ariaControls: "library-search-results-listbox",
+      ariaExpanded: "true",
+      groupHeadingsHidden: true,
+    });
+
+    // Non-modal selection (custom list) must keep focus off document.body and restore #header-search-btn
+    await session.evaluate(`(() => {
+      const listOpt = document.getElementById("library-search-opt-custom_list-55");
+      listOpt.click();
+    })()`);
+    await waitForExpr(
+      `!window.__searchHost.isOpen() && document.activeElement !== document.body && document.activeElement?.id === "header-search-btn"`,
+    );
+  });
 });

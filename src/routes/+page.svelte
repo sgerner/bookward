@@ -2488,6 +2488,17 @@
     librarySearchOpen = false;
   }
 
+  function focusLibrarySearchDestination(
+    targets: readonly FocusTarget[],
+    opener: Element | null | undefined,
+  ) {
+    void tick().then(() => {
+      if (typeof document === "undefined") return;
+      if (!isFocusLost() && document.activeElement !== opener) return;
+      resolveFocusTarget([...targets, opener])?.focus({ preventScroll: true });
+    });
+  }
+
   function handleLibrarySearchSelect(item: LibrarySearchItem) {
     const opener = librarySearchOpener;
     flushSync(() => {
@@ -2501,6 +2512,15 @@
     ) {
       go("saved");
       openCustomListDetail(target.list_id);
+      focusLibrarySearchDestination(
+        [
+          `[data-custom-list-tab="${target.list_id}"]`,
+          "[data-custom-lists-panel] [data-custom-lists-close]",
+          "[data-view-heading]",
+          "#main-content",
+        ],
+        opener,
+      );
       return;
     }
 
@@ -2525,6 +2545,14 @@
         setSearchForView("decisions", entityName);
       }
       go("decisions", "read");
+      focusLibrarySearchDestination(
+        [
+          "#main-content input[type='search']",
+          "[data-view-heading]",
+          "#main-content",
+        ],
+        opener,
+      );
       return;
     }
 
@@ -2557,6 +2585,10 @@
     if (typeof target.read_id === "number") {
       focusReadId = target.read_id;
       go("decisions", "read");
+      focusLibrarySearchDestination(
+        ["[data-view-heading]", "#main-content"],
+        opener,
+      );
       return;
     }
 
@@ -2565,6 +2597,14 @@
     } else {
       go(target.view);
     }
+    focusLibrarySearchDestination(
+      [
+        "#main-content input[type='search']",
+        "[data-view-heading]",
+        "#main-content",
+      ],
+      opener,
+    );
   }
 
   $effect(() => {
@@ -2587,8 +2627,18 @@
         if (activeView !== pending.targetView) return;
         if (detailsBooks.some((book) => book.id === pending.candidateId)) {
           void openBookDetails(pending.candidateId, pending.opener);
-        } else if (pending.fallbackTitle) {
-          setSearchForView(pending.targetView, pending.fallbackTitle);
+        } else {
+          if (pending.fallbackTitle) {
+            setSearchForView(pending.targetView, pending.fallbackTitle);
+          }
+          focusLibrarySearchDestination(
+            [
+              "#main-content input[type='search']",
+              "[data-view-heading]",
+              "#main-content",
+            ],
+            pending.opener,
+          );
         }
       });
     });
