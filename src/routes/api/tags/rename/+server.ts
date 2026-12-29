@@ -66,6 +66,7 @@ export const POST: RequestHandler = async ({ request }) => {
       updated_candidates: Number(result.updated_candidates ?? 0),
       updated_shortlist: Number(result.updated_shortlist ?? 0),
       updated_presets: Number(result.updated_presets ?? 0),
+      updated_smart_lists: Number(result.updated_smart_lists ?? 0),
       saved_filter_presets: Array.isArray(result.saved_filter_presets)
         ? result.saved_filter_presets
         : [],
