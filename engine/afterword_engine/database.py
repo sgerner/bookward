@@ -11447,8 +11447,8 @@ def fetch_reading_anniversaries(
     - ``window="day"`` matches only ``reference_date``.
     - ``window="week"`` matches the 7-day rolling window centered on ``reference_date``
       (``reference_date - 3 days`` through ``reference_date + 3 days``).
-    - Completions from ``reference_date.year`` (or later) and undated / partial dates
-      (year-only or year-month) are excluded.
+    - Completions whose matching anniversary is not at least one year later, and
+      undated / partial dates (year-only or year-month), are excluded.
     - February 29 completions match on February 28 in non-leap years and February 29
       in leap years.
     """
@@ -11515,8 +11515,6 @@ def fetch_reading_anniversaries(
     for entry in rows:
         completed_on = exact_read_day(entry["read_at"])
         if completed_on is None:
-            continue
-        if completed_on.year >= reference_date.year:
             continue
 
         matched_anniversary: date | None = None
