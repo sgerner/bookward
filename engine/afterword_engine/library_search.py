@@ -25,6 +25,11 @@ _ENTITY_TYPE_LABELS: dict[str, str] = {
     "translator": "Translator note",
 }
 
+_VISIBLE_CANDIDATE_SQL = (
+    "(c.status IN ('saved', 'imported', 'maybe_later', 'rejected', 'dnf') "
+    "OR (c.status IN ('recommended', 'new') AND q.quality_status = 'accepted'))"
+)
+
 
 def _casefold(value: Any) -> Any:
     # SQLite's LOWER() folds ASCII only, so "Émile" never matched "émile".
@@ -107,7 +112,14 @@ def _candidate_target(candidate_id: int, status: str) -> dict[str, Any]:
             "candidate_id": candidate_id,
             "open_details": True,
         }
-    if normalized in ("waiting", "rejected", "dnf"):
+    if normalized in ("maybe_later", "waiting"):
+        return {
+            "view": "decisions",
+            "decision_filter": "waiting",
+            "candidate_id": candidate_id,
+            "open_details": True,
+        }
+    if normalized in ("rejected", "dnf"):
         return {
             "view": "decisions",
             "decision_filter": normalized,
@@ -165,19 +177,22 @@ def _search_books(
     read_total = int(read_total_row["total"]) if read_total_row else 0
 
     cand_where = (
-        "(casefold(title) LIKE ? ESCAPE '\\' "
-        "OR casefold(author) LIKE ? ESCAPE '\\' "
-        "OR casefold(COALESCE(note, '')) LIKE ? ESCAPE '\\' "
-        "OR casefold(COALESCE(description, '')) LIKE ? ESCAPE '\\' "
-        "OR casefold(COALESCE(tags, '')) LIKE ? ESCAPE '\\' "
-        "OR casefold(COALESCE(isbn13, '')) LIKE ? ESCAPE '\\' "
-        "OR casefold(COALESCE(isbn10, '')) LIKE ? ESCAPE '\\' "
-        "OR casefold(COALESCE(shelf_location, '')) LIKE ? ESCAPE '\\' "
-        "OR casefold(COALESCE(recommended_by, '')) LIKE ? ESCAPE '\\')"
+        f"{_VISIBLE_CANDIDATE_SQL} AND "
+        "(casefold(c.title) LIKE ? ESCAPE '\\' "
+        "OR casefold(c.author) LIKE ? ESCAPE '\\' "
+        "OR casefold(COALESCE(c.note, '')) LIKE ? ESCAPE '\\' "
+        "OR casefold(COALESCE(c.description, '')) LIKE ? ESCAPE '\\' "
+        "OR casefold(COALESCE(c.tags, '')) LIKE ? ESCAPE '\\' "
+        "OR casefold(COALESCE(c.isbn13, '')) LIKE ? ESCAPE '\\' "
+        "OR casefold(COALESCE(c.isbn10, '')) LIKE ? ESCAPE '\\' "
+        "OR casefold(COALESCE(c.shelf_location, '')) LIKE ? ESCAPE '\\' "
+        "OR casefold(COALESCE(c.recommended_by, '')) LIKE ? ESCAPE '\\')"
     )
     cand_params = [pattern] * 9
     cand_total_row = con.execute(
-        f"SELECT COUNT(*) AS total FROM candidates WHERE {cand_where}",
+        "SELECT COUNT(*) AS total FROM candidates c "
+        "LEFT JOIN candidate_quality q ON q.candidate_id = c.id "
+        f"WHERE {cand_where}",
         cand_params,
     ).fetchone()
     cand_total = int(cand_total_row["total"]) if cand_total_row else 0
@@ -202,14 +217,16 @@ def _search_books(
     ).fetchall()
 
     cand_rows = con.execute(
-        "SELECT id, title, author, note, description, tags, isbn13, isbn10, "
-        "shelf_location, recommended_by, status, updated_at "
-        f"FROM candidates WHERE {cand_where} "
-        "ORDER BY CASE WHEN status IN ('saved', 'imported') THEN 0 "
-        "WHEN status = 'recommended' THEN 1 ELSE 2 END, "
-        "CASE WHEN casefold(title) LIKE ? ESCAPE '\\' THEN 0 "
-        "WHEN casefold(COALESCE(note, '')) LIKE ? ESCAPE '\\' THEN 1 ELSE 2 END, "
-        "updated_at DESC, id DESC "
+        "SELECT c.id, c.title, c.author, c.note, c.description, c.tags, c.isbn13, c.isbn10, "
+        "c.shelf_location, c.recommended_by, c.status, c.updated_at "
+        "FROM candidates c "
+        "LEFT JOIN candidate_quality q ON q.candidate_id = c.id "
+        f"WHERE {cand_where} "
+        "ORDER BY CASE WHEN c.status IN ('saved', 'imported') THEN 0 "
+        "WHEN c.status = 'recommended' THEN 1 ELSE 2 END, "
+        "CASE WHEN casefold(c.title) LIKE ? ESCAPE '\\' THEN 0 "
+        "WHEN casefold(COALESCE(c.note, '')) LIKE ? ESCAPE '\\' THEN 1 ELSE 2 END, "
+        "c.updated_at DESC, c.id DESC "
         "LIMIT ?",
         [*cand_params, pattern, pattern, cand_fetch_limit],
     ).fetchall()
@@ -403,10 +420,17 @@ def _search_notes(
     ).fetchone()
     entity_total = int(entity_total_row["total"]) if entity_total_row else 0
 
-    copy_where = "casefold(COALESCE(bc.note, '')) LIKE ? ESCAPE '\\'"
+    copy_where = (
+        "casefold(COALESCE(bc.note, '')) LIKE ? ESCAPE '\\' "
+        "AND (bc.read_id IS NOT NULL OR bc.candidate_id IS NULL "
+        f"OR {_VISIBLE_CANDIDATE_SQL})"
+    )
     copy_params = [pattern]
     copy_total_row = con.execute(
-        f"SELECT COUNT(*) AS total FROM book_copies bc WHERE {copy_where}",
+        "SELECT COUNT(*) AS total FROM book_copies bc "
+        "LEFT JOIN candidates c ON c.id = bc.candidate_id "
+        "LEFT JOIN candidate_quality q ON q.candidate_id = c.id "
+        f"WHERE {copy_where}",
         copy_params,
     ).fetchone()
     copy_total = int(copy_total_row["total"]) if copy_total_row else 0
@@ -430,6 +454,7 @@ def _search_notes(
         "FROM book_copies bc "
         "LEFT JOIN reads r ON r.id = bc.read_id "
         "LEFT JOIN candidates c ON c.id = bc.candidate_id "
+        "LEFT JOIN candidate_quality q ON q.candidate_id = c.id "
         f"WHERE {copy_where} "
         "ORDER BY bc.updated_at DESC, bc.id DESC "
         "LIMIT ?",
@@ -485,17 +510,17 @@ def _search_notes(
             str(row["read_author"] or "").strip()
             or str(row["candidate_author"] or "").strip()
         )
-        if candidate_id is not None:
-            target = _candidate_target(
-                int(candidate_id), str(row["candidate_status"] or "")
-            )
-        elif read_id is not None:
+        if read_id is not None:
             target = {
                 "view": "decisions",
                 "decision_filter": "read",
                 "read_id": int(read_id),
                 "open_details": False,
             }
+        elif candidate_id is not None:
+            target = _candidate_target(
+                int(candidate_id), str(row["candidate_status"] or "")
+            )
         else:
             target = {
                 "view": "decisions",
@@ -549,10 +574,17 @@ def _search_lists(
     ).fetchone()
     list_total = int(list_total_row["total"]) if list_total_row else 0
 
-    item_where = "casefold(COALESCE(cli.note, '')) LIKE ? ESCAPE '\\'"
+    item_where = (
+        "casefold(COALESCE(cli.note, '')) LIKE ? ESCAPE '\\' "
+        "AND (cli.candidate_id IS NULL OR "
+        f"{_VISIBLE_CANDIDATE_SQL})"
+    )
     item_params = [pattern]
     item_total_row = con.execute(
-        f"SELECT COUNT(*) AS total FROM custom_list_items cli WHERE {item_where}",
+        "SELECT COUNT(*) AS total FROM custom_list_items cli "
+        "LEFT JOIN candidates c ON c.id = cli.candidate_id "
+        "LEFT JOIN candidate_quality q ON q.candidate_id = c.id "
+        f"WHERE {item_where}",
         item_params,
     ).fetchone()
     item_total = int(item_total_row["total"]) if item_total_row else 0
@@ -577,6 +609,7 @@ def _search_lists(
         "JOIN custom_lists cl ON cl.id = cli.list_id "
         "LEFT JOIN reads r ON r.id = cli.read_id "
         "LEFT JOIN candidates c ON c.id = cli.candidate_id "
+        "LEFT JOIN candidate_quality q ON q.candidate_id = c.id "
         f"WHERE {item_where} "
         "ORDER BY cli.updated_at DESC, cli.id DESC "
         "LIMIT ?",
