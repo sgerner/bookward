@@ -42,6 +42,7 @@ describe("GET /api/tags proxy", () => {
           shortlist_count: 4,
           total_count: 22,
           preset_count: 1,
+          smart_list_count: 2,
         },
       ],
     });
@@ -57,6 +58,7 @@ describe("GET /api/tags proxy", () => {
           shortlist_count: 4,
           total_count: 22,
           preset_count: 1,
+          smart_list_count: 2,
         },
       ],
     });
@@ -84,6 +86,7 @@ describe("POST /api/tags/rename proxy", () => {
       updated_candidates: 1,
       updated_shortlist: 1,
       updated_presets: 1,
+      updated_smart_lists: 2,
       saved_filter_presets: [],
       tags: [
         {
@@ -92,6 +95,7 @@ describe("POST /api/tags/rename proxy", () => {
           shortlist_count: 5,
           total_count: 29,
           preset_count: 2,
+          smart_list_count: 3,
         },
       ],
     });
@@ -113,7 +117,9 @@ describe("POST /api/tags/rename proxy", () => {
     const payload = await response.json();
     expect(payload.merged).toBe(true);
     expect(payload.updated_reads).toBe(6);
+    expect(payload.updated_smart_lists).toBe(2);
     expect(payload.tags).toHaveLength(1);
+    expect(payload.tags[0].smart_list_count).toBe(3);
   });
 
   it("rejects malformed JSON, empty tags, overlong tags, and identical tags with HTTP 400", async () => {
@@ -168,6 +174,7 @@ describe("POST /api/tags/delete proxy", () => {
       updated_candidates: 0,
       updated_shortlist: 0,
       updated_presets: 0,
+      updated_smart_lists: 1,
       saved_filter_presets: [],
       tags: [],
     });
@@ -182,6 +189,7 @@ describe("POST /api/tags/delete proxy", () => {
     });
     const payload = await response.json();
     expect(payload.updated_reads).toBe(7);
+    expect(payload.updated_smart_lists).toBe(1);
     expect(payload.tags).toEqual([]);
   });
 

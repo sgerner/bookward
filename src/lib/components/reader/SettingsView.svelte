@@ -349,6 +349,9 @@
       if (left.preset_count !== right.preset_count) {
         return right.preset_count - left.preset_count;
       }
+      if (left.smart_list_count !== right.smart_list_count) {
+        return right.smart_list_count - left.smart_list_count;
+      }
       return left.tag.localeCompare(right.tag, undefined, {
         sensitivity: "base",
       });
@@ -381,6 +384,11 @@
         `${entry.preset_count} ${entry.preset_count === 1 ? "saved view" : "saved views"}`,
       );
     }
+    if (entry.smart_list_count > 0) {
+      parts.push(
+        `${entry.smart_list_count} ${entry.smart_list_count === 1 ? "smart list" : "smart lists"}`,
+      );
+    }
     return parts.join(" · ");
   }
 
@@ -401,10 +409,15 @@
         `${entry.preset_count} ${entry.preset_count === 1 ? "saved view" : "saved views"}`,
       );
     }
+    if (entry.smart_list_count > 0) {
+      parts.push(
+        `${entry.smart_list_count} ${entry.smart_list_count === 1 ? "smart list" : "smart lists"}`,
+      );
+    }
     if (parts.length === 0) return "0 books";
     if (parts.length === 1) return parts[0];
     if (parts.length === 2) return `${parts[0]} and ${parts[1]}`;
-    return `${parts[0]}, ${parts[1]}, and ${parts[2]}`;
+    return `${parts.slice(0, -1).join(", ")}, and ${parts.at(-1)}`;
   }
 
   let libraryExportFormat = $state<
@@ -693,6 +706,7 @@
         updated_candidates: Number(payload.updated_candidates ?? 0),
         updated_shortlist: Number(payload.updated_shortlist ?? 0),
         updated_presets: Number(payload.updated_presets ?? 0),
+        updated_smart_lists: Number(payload.updated_smart_lists ?? 0),
         saved_filter_presets: Array.isArray(payload.saved_filter_presets)
           ? payload.saved_filter_presets
           : [],
@@ -767,6 +781,7 @@
         updated_candidates: Number(payload.updated_candidates ?? 0),
         updated_shortlist: Number(payload.updated_shortlist ?? 0),
         updated_presets: Number(payload.updated_presets ?? 0),
+        updated_smart_lists: Number(payload.updated_smart_lists ?? 0),
         saved_filter_presets: Array.isArray(payload.saved_filter_presets)
           ? payload.saved_filter_presets
           : [],
@@ -6552,8 +6567,8 @@
                     </p>
                     <p class="text-reflow text-xs leading-5 text-surface-700-300" data-tag-delete-impact>
                       This will remove <span class="font-mono font-medium">{entry.tag}</span> from
-                      {formatTagImpactList(entry)}{#if entry.preset_count > 0}
-                        {" "}(affected saved views will stay saved with their tag filter cleared){/if}.
+                      {formatTagImpactList(entry)}{#if entry.preset_count > 0 || entry.smart_list_count > 0}
+                        {" "}(affected {#if entry.preset_count > 0}saved views{/if}{#if entry.preset_count > 0 && entry.smart_list_count > 0} and {/if}{#if entry.smart_list_count > 0}smart lists{/if} will stay saved with this tag filter cleared){/if}.
                     </p>
                   </div>
                   <div class="flex shrink-0 items-center gap-2">
