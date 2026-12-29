@@ -119,6 +119,7 @@
     type ShortlistAgeBucketFilter,
   } from "#lib/shortlist-age.js";
   import {
+    SNOOZE_MONTHS_CHOICES,
     addMonthsIso,
     deferReasonSummary,
     deferralPresets,
@@ -126,6 +127,7 @@
     isOnActiveShortlist,
     localDayIso,
     type DeferReason,
+    type SnoozeMonths,
     normalizeSnoozeMonths,
     snoozeLengthLabel,
   } from "#lib/deferrals.js";
@@ -159,11 +161,19 @@
   } from "#lib/audio-duration.js";
   import {
     BOOK_FORMAT_OPTIONS,
+    formatBookFormatLabel,
     normalizeBookFormat,
     normalizeBookFormatFilter,
     type BookFormat,
     type BookFormatFilter,
   } from "#lib/book-format.js";
+  import {
+    MAX_BULK_CURATION_IDS,
+    parseBulkTagInput,
+    pruneBulkSelectionToVisible,
+    type BulkCandidateEditResponse,
+    type BulkCandidateRestoreItem,
+  } from "#lib/bulk-curation.js";
   import {
     MAX_CONTRIBUTOR_CREDIT_LENGTH,
     normalizeContributorCredit,
@@ -2211,6 +2221,38 @@
   let librarrNeedsInvalidate = false;
   let digestMode = $state(initialUrlState.digestMode);
   let selectedDigestIds = $state<Set<number>>(new Set());
+  let shortlistSelectMode = $state(false);
+  let selectedShortlistIds = $state<Set<number>>(new Set());
+  let shortlistBulkTagInput = $state("");
+  let shortlistBulkRemoveTag = $state("");
+  let shortlistBulkFormatValue = $state<"" | BookFormat | "__clear__">("");
+  let shortlistBulkListId = $state("");
+  let shortlistBulkSnoozeMonths = $state<SnoozeMonths>(
+    untrack(() => normalizeSnoozeMonths(data.profile?.snooze_months)),
+  );
+  let shortlistBulkSnoozeTouched = $state(false);
+  let shortlistBulkPending = $state(false);
+  let shortlistBulkError = $state("");
+  let shortlistBulkUndoPending = $state(false);
+  type ShortlistBulkUndoBanner =
+    | {
+        kind: "edit";
+        message: string;
+        restoreItems: BulkCandidateRestoreItem[];
+      }
+    | {
+        kind: "feedback";
+        message: string;
+        decisions: Array<{ id: number; decision_id: number }>;
+        fallbackSnapshots: Map<number, PageBook>;
+      };
+  let shortlistBulkUndoBanner = $state<ShortlistBulkUndoBanner | null>(null);
+  let shortlistSelectToggleButtonEl = $state<HTMLButtonElement | null>(null);
+  let shortlistBulkBarEl = $state<HTMLElement | null>(null);
+  let shortlistBulkSelectAllButtonEl = $state<HTMLButtonElement | null>(null);
+  let shortlistBulkClearButtonEl = $state<HTMLButtonElement | null>(null);
+  let shortlistBulkDoneButtonEl = $state<HTMLButtonElement | null>(null);
+  let shortlistBulkRequestSeq = 0;
   let apiTokenCopyStatus = $state<ApiTokenCopyStatus | null>(null);
   let revealedApiToken = $state<string | null>(null);
   let feedTokenCopyStatus = $state<ApiTokenCopyStatus | null>(null);
@@ -7539,6 +7581,657 @@
     return allBooks.find((book) => book.id === candidateId);
   }
   const selectedDigestCount = $derived(selectedDigestIds.size);
+  const selectedShortlistCount = $derived(selectedShortlistIds.size);
+  const selectedShortlistTags = $derived.by(() => {
+    if (!selectedShortlistIds.size) return [] as string[];
+    const selectedItems = shortlistBooks.filter((book) =>
+      selectedShortlistIds.has(book.id),
+    );
+    return collectUniqueTags(selectedItems);
+  });
+  const manualCustomLists = $derived(
+    customLists.filter((list) => list.list_kind !== "smart"),
+  );
+
+  function focusShortlistBulkToolbarFallback() {
+    const selectAllFocusable =
+      shortlistBooks.length > 0 &&
+      shortlistBulkSelectAllButtonEl !== null &&
+      !shortlistBulkSelectAllButtonEl.disabled
+        ? shortlistBulkSelectAllButtonEl
+        : null;
+    (
+      selectAllFocusable ??
+      shortlistBulkDoneButtonEl ??
+      shortlistSelectToggleButtonEl
+    )?.focus({ preventScroll: true });
+  }
+
+  function reconcileShortlistSelection(): Set<number> {
+    const pruned = pruneBulkSelectionToVisible(
+      selectedShortlistIds,
+      shortlistBooks,
+    );
+    if (pruned === null) return selectedShortlistIds;
+    const shouldRestoreFocus =
+      pruned.size === 0 &&
+      typeof document !== "undefined" &&
+      shortlistBulkClearButtonEl !== null &&
+      document.activeElement === shortlistBulkClearButtonEl;
+    selectedShortlistIds = pruned;
+    if (shouldRestoreFocus) {
+      focusShortlistBulkToolbarFallback();
+    }
+    return pruned;
+  }
+
+  $effect(() => {
+    if (!shortlistBulkSnoozeTouched) {
+      shortlistBulkSnoozeMonths = snoozeMonths;
+    }
+  });
+
+  $effect(() => {
+    if (!shortlistSelectMode || selectedShortlistIds.size === 0) return;
+    reconcileShortlistSelection();
+  });
+
+  $effect(() => {
+    if (
+      shortlistBulkRemoveTag &&
+      !selectedShortlistTags.some(
+        (tag) => tag.toLowerCase() === shortlistBulkRemoveTag.toLowerCase(),
+      )
+    ) {
+      shortlistBulkRemoveTag = "";
+    }
+  });
+
+  $effect(() => {
+    if (
+      activeView !== "saved" &&
+      (shortlistSelectMode ||
+        selectedShortlistIds.size > 0 ||
+        shortlistBulkUndoBanner)
+    ) {
+      shortlistSelectMode = false;
+      selectedShortlistIds = new Set();
+      shortlistBulkTagInput = "";
+      shortlistBulkRemoveTag = "";
+      shortlistBulkFormatValue = "";
+      shortlistBulkListId = "";
+      shortlistBulkError = "";
+      shortlistBulkUndoBanner = null;
+    }
+  });
+
+  function toggleShortlistSelectMode() {
+    if (shortlistSelectMode) {
+      exitShortlistSelectMode({ restoreFocus: false });
+      return;
+    }
+    shortlistSelectMode = true;
+    selectedShortlistIds = new Set();
+    shortlistBulkTagInput = "";
+    shortlistBulkRemoveTag = "";
+    shortlistBulkFormatValue = "";
+    shortlistBulkListId = "";
+    shortlistBulkError = "";
+    if (!customListsLoaded) {
+      void loadCustomLists();
+    }
+  }
+
+  function exitShortlistSelectMode(
+    options: { restoreFocus?: boolean } = { restoreFocus: true },
+  ) {
+    const hadFocusInside =
+      options.restoreFocus !== false &&
+      typeof document !== "undefined" &&
+      document.activeElement instanceof Node &&
+      ((shortlistBulkBarEl !== null &&
+        shortlistBulkBarEl.contains(document.activeElement)) ||
+        (document.activeElement instanceof HTMLElement &&
+          document.activeElement.hasAttribute("data-shortlist-select-checkbox")));
+    shortlistSelectMode = false;
+    selectedShortlistIds = new Set();
+    shortlistBulkTagInput = "";
+    shortlistBulkRemoveTag = "";
+    shortlistBulkFormatValue = "";
+    shortlistBulkListId = "";
+    shortlistBulkError = "";
+    if (hadFocusInside) {
+      void tick().then(() => {
+        shortlistSelectToggleButtonEl?.focus({ preventScroll: true });
+      });
+    }
+  }
+
+  function toggleShortlistBookSelection(id: number) {
+    shortlistBulkError = "";
+    const next = new Set(selectedShortlistIds);
+    if (next.has(id)) {
+      next.delete(id);
+    } else {
+      if (next.size >= MAX_BULK_CURATION_IDS) {
+        shortlistBulkError = `You can select up to ${MAX_BULK_CURATION_IDS} books at a time.`;
+        return;
+      }
+      next.add(id);
+    }
+    selectedShortlistIds = next;
+  }
+
+  function selectVisibleShortlistBooks(items: readonly PageBook[]) {
+    const limited = items
+      .slice(0, MAX_BULK_CURATION_IDS)
+      .map((item) => item.id);
+    selectedShortlistIds = new Set(limited);
+    shortlistBulkError =
+      items.length > MAX_BULK_CURATION_IDS
+        ? `Selected the first ${MAX_BULK_CURATION_IDS} visible books (maximum per batch).`
+        : "";
+    announceActionSuccess(
+      `${limited.length} shortlist ${limited.length === 1 ? "book" : "books"} selected.`,
+    );
+  }
+
+  function clearShortlistSelection(
+    options: { restoreFocus?: boolean } = { restoreFocus: true },
+  ) {
+    const shouldRestoreFocus =
+      options.restoreFocus !== false &&
+      typeof document !== "undefined" &&
+      shortlistBulkClearButtonEl !== null &&
+      document.activeElement === shortlistBulkClearButtonEl;
+    selectedShortlistIds = new Set();
+    shortlistBulkRemoveTag = "";
+    shortlistBulkError = "";
+    if (shouldRestoreFocus) {
+      focusShortlistBulkToolbarFallback();
+    }
+  }
+
+  function dismissShortlistBulkUndoBanner() {
+    shortlistBulkUndoBanner = null;
+  }
+
+  async function applyShortlistBulkEdit(action: {
+    addTags?: string[];
+    removeTags?: string[];
+    owned?: boolean;
+    bookFormat?: BookFormat | null;
+    addToListId?: number;
+    addToListName?: string;
+  }) {
+    if (shortlistBulkPending) return;
+    const ids = [...reconcileShortlistSelection()];
+    if (!ids.length) {
+      shortlistBulkError = "Select at least one shortlist book first.";
+      return;
+    }
+    const addTags = action.addTags ?? [];
+    const removeTags = action.removeTags ?? [];
+    const hasOwned = action.owned !== undefined;
+    const hasBookFormat = Object.prototype.hasOwnProperty.call(
+      action,
+      "bookFormat",
+    );
+    const hasAddToList =
+      typeof action.addToListId === "number" &&
+      Number.isInteger(action.addToListId) &&
+      action.addToListId > 0;
+    if (
+      !addTags.length &&
+      !removeTags.length &&
+      !hasOwned &&
+      !hasBookFormat &&
+      !hasAddToList
+    ) {
+      return;
+    }
+
+    const seq = ++shortlistBulkRequestSeq;
+    shortlistBulkPending = true;
+    shortlistBulkError = "";
+    try {
+      const response = await fetch("/api/recommendations/bulk-edit", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          ...profileHeaders,
+        },
+        body: JSON.stringify({
+          ids,
+          add_tags: addTags,
+          remove_tags: removeTags,
+          ...(hasOwned ? { owned: action.owned } : {}),
+          ...(hasBookFormat ? { book_format: action.bookFormat ?? null } : {}),
+          ...(hasAddToList ? { add_to_list_id: action.addToListId } : {}),
+        }),
+      });
+      const payload = (await response.json().catch(() => ({}))) as Partial<
+        BulkCandidateEditResponse
+      > & { message?: string; detail?: string };
+      if (seq !== shortlistBulkRequestSeq) return;
+      if (!response.ok) {
+        throw new Error(
+          payloadErrorMessage(
+            payload,
+            "Bulk shortlist edit could not be saved.",
+          ),
+        );
+      }
+
+      const items = Array.isArray(payload.items) ? payload.items : [];
+      const changedItems = items.filter((item) => item.changed);
+      const updatedCount = Number(payload.updated ?? 0);
+      const cappedCount = Number(payload.capped_count ?? 0);
+      const listAddedCount = Number(payload.list_added_count ?? 0);
+      const listSkippedCount = Number(payload.list_skipped_existing_count ?? 0);
+
+      if (changedItems.length > 0) {
+        const nextTags = { ...bookTagsOverrides };
+        const nextOwned = { ...bookOwnedOverrides };
+        const nextFormats = { ...bookFormatOverrides };
+        for (const item of changedItems) {
+          nextTags[item.id] = item.tags;
+          nextOwned[item.id] = Boolean(item.owned);
+          nextFormats[item.id] = normalizeBookFormat(item.book_format);
+        }
+        bookTagsOverrides = nextTags;
+        bookOwnedOverrides = nextOwned;
+        bookFormatOverrides = nextFormats;
+      }
+
+      if (listAddedCount > 0) {
+        void loadCustomLists(true);
+      }
+
+      if (addTags.length > 0) shortlistBulkTagInput = "";
+      if (removeTags.length > 0) shortlistBulkRemoveTag = "";
+      if (hasBookFormat) shortlistBulkFormatValue = "";
+      if (hasAddToList) shortlistBulkListId = "";
+
+      const restoreItems: BulkCandidateRestoreItem[] = changedItems.map(
+        (item) => ({
+          id: item.id,
+          tags: item.previous_tags,
+          owned: item.previous_owned,
+          book_format: normalizeBookFormat(item.previous_book_format),
+          ...(item.added_to_list_id !== null
+            ? { remove_from_list_id: item.added_to_list_id }
+            : {}),
+        }),
+      );
+
+      let summaryMessage: string;
+      if (hasAddToList) {
+        const listLabel = action.addToListName?.trim()
+          ? `“${action.addToListName.trim()}”`
+          : "the selected list";
+        if (listAddedCount > 0) {
+          const skipSuffix =
+            listSkippedCount > 0
+              ? ` (${listSkippedCount} already in list)`
+              : "";
+          summaryMessage = `Added ${listAddedCount} ${listAddedCount === 1 ? "book" : "books"} to ${listLabel}${skipSuffix}.`;
+        } else {
+          summaryMessage = `All selected books are already in ${listLabel}.`;
+        }
+      } else if (updatedCount === 0) {
+        summaryMessage = "No shortlist books needed changes.";
+      } else if (addTags.length > 0) {
+        summaryMessage = `Added ${addTags.length === 1 ? `tag “${addTags[0]}”` : `${addTags.length} tags`} to ${updatedCount} ${updatedCount === 1 ? "book" : "books"}.`;
+      } else if (removeTags.length > 0) {
+        summaryMessage = `Removed tag “${removeTags[0]}” from ${updatedCount} ${updatedCount === 1 ? "book" : "books"}.`;
+      } else if (hasOwned) {
+        summaryMessage = action.owned
+          ? `Marked ${updatedCount} ${updatedCount === 1 ? "book" : "books"} as owned.`
+          : `Marked ${updatedCount} ${updatedCount === 1 ? "book" : "books"} as not owned.`;
+      } else if (hasBookFormat) {
+        const fmtLabel = formatBookFormatLabel(action.bookFormat ?? null);
+        summaryMessage = fmtLabel
+          ? `Set format to ${fmtLabel} on ${updatedCount} ${updatedCount === 1 ? "book" : "books"}.`
+          : `Cleared book format on ${updatedCount} ${updatedCount === 1 ? "book" : "books"}.`;
+      } else {
+        summaryMessage = `Updated ${updatedCount} shortlist ${updatedCount === 1 ? "book" : "books"}.`;
+      }
+      if (cappedCount > 0) {
+        summaryMessage += ` ${cappedCount} ${cappedCount === 1 ? "book reached" : "books reached"} the personal tag limit.`;
+      }
+
+      if (restoreItems.length > 0) {
+        shortlistBulkUndoBanner = {
+          kind: "edit",
+          message: summaryMessage,
+          restoreItems,
+        };
+      }
+      announceActionSuccess(summaryMessage);
+    } catch (error) {
+      if (seq !== shortlistBulkRequestSeq) return;
+      const errMsg =
+        error instanceof Error
+          ? error.message
+          : "Bulk shortlist edit could not be saved.";
+      shortlistBulkError = errMsg;
+      announceActionError(errMsg);
+    } finally {
+      if (seq === shortlistBulkRequestSeq) {
+        shortlistBulkPending = false;
+      }
+    }
+  }
+
+  function submitShortlistBulkAddTags() {
+    const parsed = parseBulkTagInput(shortlistBulkTagInput);
+    if (!parsed.ok) {
+      shortlistBulkError = parsed.message;
+      return;
+    }
+    void applyShortlistBulkEdit({ addTags: parsed.tags });
+  }
+
+  function submitShortlistBulkRemoveTag() {
+    if (!shortlistBulkRemoveTag.trim()) {
+      shortlistBulkError = "Choose a tag to remove.";
+      return;
+    }
+    void applyShortlistBulkEdit({ removeTags: [shortlistBulkRemoveTag] });
+  }
+
+  function submitShortlistBulkFormat() {
+    if (!shortlistBulkFormatValue) {
+      shortlistBulkError = "Choose a book format to apply.";
+      return;
+    }
+    const nextFormat =
+      shortlistBulkFormatValue === "__clear__"
+        ? null
+        : shortlistBulkFormatValue;
+    void applyShortlistBulkEdit({ bookFormat: nextFormat });
+  }
+
+  function submitShortlistBulkAddToList() {
+    const listId = Number(shortlistBulkListId);
+    if (!Number.isInteger(listId) || listId <= 0) {
+      shortlistBulkError = "Choose a personal list first.";
+      return;
+    }
+    const targetList = manualCustomLists.find((list) => list.id === listId);
+    void applyShortlistBulkEdit({
+      addToListId: listId,
+      addToListName: targetList?.name,
+    });
+  }
+
+  async function applyShortlistBulkFeedback(action: "maybe_later" | "restore") {
+    if (shortlistBulkPending) return;
+    const ids = [...reconcileShortlistSelection()];
+    if (!ids.length) {
+      shortlistBulkError = "Select at least one shortlist book first.";
+      return;
+    }
+    const fallbackSnapshots = new Map<number, PageBook>();
+    for (const book of shortlistBooks) {
+      if (ids.includes(book.id)) {
+        fallbackSnapshots.set(book.id, book);
+      }
+    }
+
+    const seq = ++shortlistBulkRequestSeq;
+    shortlistBulkPending = true;
+    shortlistBulkError = "";
+    const deferUntil =
+      action === "maybe_later"
+        ? addMonthsIso(shortlistBulkSnoozeMonths)
+        : undefined;
+    const browserTz =
+      typeof Intl !== "undefined"
+        ? Intl.DateTimeFormat().resolvedOptions().timeZone
+        : undefined;
+    try {
+      const response = await fetch("/api/recommendations/bulk-feedback", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          ...profileHeaders,
+        },
+        body: JSON.stringify({
+          ids,
+          action,
+          ...(action === "maybe_later"
+            ? {
+                defer_until: deferUntil,
+                defer_reason: "date",
+                ...(browserTz ? { timezone: browserTz } : {}),
+              }
+            : {}),
+        }),
+      });
+      const payload = (await response.json().catch(() => ({}))) as {
+        updated?: number;
+        status?: string;
+        ids?: number[];
+        decisions?: Array<{ id: number; decision_id: number }>;
+        defer_until?: string | null;
+        defer_reason?: DeferReason | null;
+        positions?: Array<{ id: number; shortlist_position: number | null }>;
+        message?: string;
+        detail?: string;
+      };
+      if (seq !== shortlistBulkRequestSeq) return;
+      if (!response.ok) {
+        throw new Error(
+          payloadErrorMessage(
+            payload,
+            action === "maybe_later"
+              ? "Selected books could not be snoozed."
+              : "Selected books could not be removed from shortlist.",
+          ),
+        );
+      }
+
+      const affectedIds = Array.isArray(payload.ids) ? payload.ids : ids;
+      const decisions = Array.isArray(payload.decisions)
+        ? payload.decisions.filter(
+            (item) =>
+              Number.isInteger(item?.id) &&
+              item.id > 0 &&
+              Number.isInteger(item?.decision_id) &&
+              item.decision_id > 0,
+          )
+        : [];
+      const positions = Array.isArray(payload.positions)
+        ? payload.positions
+        : undefined;
+
+      applyActionDelta(
+        {
+          books: affectedIds.map((id) => {
+            const prev = fallbackSnapshots.get(id);
+            if (action === "maybe_later") {
+              return {
+                id,
+                status: "maybe_later",
+                defer_until: payload.defer_until ?? deferUntil ?? null,
+                defer_reason: payload.defer_reason ?? "date",
+                defer_return_status:
+                  prev?.status === "imported" ? "imported" : "saved",
+              };
+            }
+            return {
+              id,
+              status: "recommended",
+              shortlist_position: null,
+              defer_until: null,
+              defer_reason: null,
+              defer_return_status: null,
+            };
+          }),
+          ...(positions ? { shortlistPositions: positions } : {}),
+        },
+        fallbackSnapshots,
+      );
+
+      selectedShortlistIds = new Set();
+      shortlistBulkRemoveTag = "";
+
+      const count = Number(payload.updated ?? affectedIds.length);
+      const summaryMessage =
+        action === "maybe_later"
+          ? `Snoozed ${count} ${count === 1 ? "book" : "books"} for ${snoozeLengthLabel(shortlistBulkSnoozeMonths)}.`
+          : `Removed ${count} ${count === 1 ? "book" : "books"} from your shortlist.`;
+
+      if (decisions.length > 0) {
+        shortlistBulkUndoBanner = {
+          kind: "feedback",
+          message: summaryMessage,
+          decisions,
+          fallbackSnapshots,
+        };
+      }
+      announceActionSuccess(summaryMessage);
+    } catch (error) {
+      if (seq !== shortlistBulkRequestSeq) return;
+      const errMsg =
+        error instanceof Error
+          ? error.message
+          : "Bulk shortlist action could not be saved.";
+      shortlistBulkError = errMsg;
+      announceActionError(errMsg);
+    } finally {
+      if (seq === shortlistBulkRequestSeq) {
+        shortlistBulkPending = false;
+      }
+    }
+  }
+
+  async function undoShortlistBulkAction() {
+    const banner = shortlistBulkUndoBanner;
+    if (!banner || shortlistBulkUndoPending) return;
+    const seq = ++shortlistBulkRequestSeq;
+    shortlistBulkUndoPending = true;
+    shortlistBulkError = "";
+    try {
+      if (banner.kind === "edit") {
+        const response = await fetch("/api/recommendations/bulk-edit", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            ...profileHeaders,
+          },
+          body: JSON.stringify({
+            restore_items: banner.restoreItems,
+          }),
+        });
+        const payload = (await response.json().catch(() => ({}))) as Partial<
+          BulkCandidateEditResponse
+        > & { message?: string; detail?: string };
+        if (seq !== shortlistBulkRequestSeq) return;
+        if (!response.ok) {
+          throw new Error(
+            payloadErrorMessage(
+              payload,
+              "Bulk shortlist edit could not be undone.",
+            ),
+          );
+        }
+        const items = Array.isArray(payload.items) ? payload.items : [];
+        if (items.length > 0) {
+          const nextTags = { ...bookTagsOverrides };
+          const nextOwned = { ...bookOwnedOverrides };
+          const nextFormats = { ...bookFormatOverrides };
+          for (const item of items) {
+            nextTags[item.id] = item.tags;
+            nextOwned[item.id] = Boolean(item.owned);
+            nextFormats[item.id] = normalizeBookFormat(item.book_format);
+          }
+          bookTagsOverrides = nextTags;
+          bookOwnedOverrides = nextOwned;
+          bookFormatOverrides = nextFormats;
+        }
+        if (Number(payload.list_removed_count ?? 0) > 0) {
+          void loadCustomLists(true);
+        }
+        shortlistBulkUndoBanner = null;
+        announceActionSuccess("Restored previous shortlist book values.");
+      } else {
+        const response = await fetch("/api/recommendations/bulk-undo", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            ...profileHeaders,
+          },
+          body: JSON.stringify({
+            decisions: banner.decisions,
+          }),
+        });
+        const payload = (await response.json().catch(() => ({}))) as {
+          items?: Array<{
+            id: number;
+            status: string;
+            shortlist_position?: number | null;
+            defer_until?: string | null;
+            defer_reason?: DeferReason | null;
+            defer_return_status?: string | null;
+          }>;
+          positions?: Array<{ id: number; shortlist_position: number | null }>;
+          message?: string;
+          detail?: string;
+        };
+        if (seq !== shortlistBulkRequestSeq) return;
+        if (!response.ok) {
+          throw new Error(
+            payloadErrorMessage(
+              payload,
+              "Bulk shortlist action could not be undone.",
+            ),
+          );
+        }
+        const restoredItems = Array.isArray(payload.items) ? payload.items : [];
+        const positions = Array.isArray(payload.positions)
+          ? payload.positions
+          : undefined;
+        applyActionDelta(
+          {
+            books: restoredItems.map((item) => ({
+              id: item.id,
+              status: item.status,
+              ...(item.shortlist_position !== undefined
+                ? { shortlist_position: item.shortlist_position }
+                : {}),
+              defer_until: item.defer_until ?? null,
+              defer_reason: item.defer_reason ?? null,
+              defer_return_status:
+                item.defer_return_status === "saved" ||
+                item.defer_return_status === "imported" ||
+                item.defer_return_status === "recommended"
+                  ? item.defer_return_status
+                  : null,
+            })),
+            ...(positions ? { shortlistPositions: positions } : {}),
+          },
+          banner.fallbackSnapshots,
+        );
+        shortlistBulkUndoBanner = null;
+        announceActionSuccess("Restored previous shortlist books and positions.");
+      }
+    } catch (error) {
+      if (seq !== shortlistBulkRequestSeq) return;
+      const errMsg =
+        error instanceof Error
+          ? error.message
+          : "Bulk shortlist action could not be undone.";
+      shortlistBulkError = errMsg;
+      announceActionError(errMsg);
+    } finally {
+      if (seq === shortlistBulkRequestSeq) {
+        shortlistBulkUndoPending = false;
+      }
+    }
+  }
   const selectedDigestEntries = $derived.by(() => {
     if (!selectedDigestIds.size) return [] as Array<{ id: number; runId: string }>;
     const activeList = digestRequested ? activeDigestReviewBooks : discoverViewBooks;
@@ -17605,6 +18298,17 @@
                 {@render panelToggle("lists", ListOrdered, customLists.length > 0 ? `Lists (${customLists.length})` : "Lists")}
                 {@render panelToggle("views", Bookmark, "Saved views")}
                 {@render panelToggle("export", Printer, "Print & export")}
+                <button
+                  bind:this={shortlistSelectToggleButtonEl}
+                  type="button"
+                  data-shortlist-select-toggle
+                  class={`btn btn-sm btn-reflow min-h-11 shrink-0 ${shortlistSelectMode ? "preset-filled-secondary-500" : "preset-tonal-surface"}`}
+                  aria-pressed={shortlistSelectMode}
+                  disabled={!shortlistSelectMode && shortlistBooks.length === 0}
+                  onclick={toggleShortlistSelectMode}
+                >
+                  <Check size={15} aria-hidden="true" /> {shortlistSelectMode ? "Done selecting" : "Select"}
+                </button>
             </div>
           </div>
         {/snippet}
@@ -18354,6 +19058,269 @@
               <option value={suggestion}></option>
             {/each}
           </datalist>
+          {#if shortlistBulkUndoBanner}
+            <div
+              data-shortlist-bulk-undo-banner
+              role="group"
+              aria-label="Shortlist bulk edit undo notification"
+              class="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-container preset-tonal-success px-4 py-3 text-sm"
+            >
+              <p class="min-w-0 flex-1 text-surface-950-50">{shortlistBulkUndoBanner.message}</p>
+              <div class="flex shrink-0 items-center gap-2">
+                <button
+                  type="button"
+                  data-shortlist-bulk-undo-btn
+                  class="btn btn-sm min-h-9 preset-tonal-primary"
+                  disabled={shortlistBulkUndoPending}
+                  aria-busy={shortlistBulkUndoPending}
+                  onclick={() => void undoShortlistBulkAction()}
+                >
+                  {#if shortlistBulkUndoPending}<RefreshCw size={14} class="animate-spin" />{:else}<RotateCcwClock size={14} aria-hidden="true" />{/if}
+                  Undo
+                </button>
+                <button
+                  type="button"
+                  data-shortlist-bulk-undo-dismiss
+                  class="btn btn-icon btn-sm min-h-8 min-w-8 preset-tonal-surface"
+                  aria-label="Dismiss shortlist undo notification"
+                  onclick={dismissShortlistBulkUndoBanner}
+                >
+                  <X size={15} aria-hidden="true" />
+                </button>
+              </div>
+            </div>
+          {/if}
+          {#if shortlistSelectMode}
+            <section
+              bind:this={shortlistBulkBarEl}
+              data-shortlist-bulk-bar
+              aria-label="Shortlist bulk actions"
+              class="mb-5 flex flex-col gap-3 rounded-container preset-tonal-secondary p-4"
+            >
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div class="flex flex-wrap items-center gap-2">
+                  <span
+                    class="badge preset-filled-secondary-500 tabular-nums"
+                    data-shortlist-selected-count
+                  >
+                    {selectedShortlistCount} selected
+                  </span>
+                  <button
+                    bind:this={shortlistBulkSelectAllButtonEl}
+                    type="button"
+                    data-shortlist-select-all
+                    class="btn btn-sm btn-reflow min-h-9 preset-tonal-surface"
+                    disabled={shortlistBulkPending || shortlistBooks.length === 0}
+                    onclick={() => selectVisibleShortlistBooks(shortlistBooks)}
+                  >
+                    Select all visible
+                  </button>
+                  {#if selectedShortlistCount > 0}
+                    <button
+                      bind:this={shortlistBulkClearButtonEl}
+                      type="button"
+                      data-shortlist-clear-selection
+                      class="btn btn-sm btn-reflow min-h-9 preset-tonal-surface"
+                      disabled={shortlistBulkPending}
+                      onclick={() => clearShortlistSelection()}
+                    >
+                      Clear selection
+                    </button>
+                  {/if}
+                </div>
+                <button
+                  bind:this={shortlistBulkDoneButtonEl}
+                  type="button"
+                  data-shortlist-select-done
+                  class="btn btn-sm btn-reflow min-h-9 preset-tonal-surface"
+                  disabled={shortlistBulkPending}
+                  onclick={() => exitShortlistSelectMode({ restoreFocus: true })}
+                >
+                  Done
+                </button>
+              </div>
+              <div class="flex flex-wrap items-end gap-2.5">
+                <form
+                  class="flex min-w-[16rem] flex-1 flex-wrap items-end gap-2 sm:flex-nowrap"
+                  onsubmit={(event) => {
+                    event.preventDefault();
+                    submitShortlistBulkAddTags();
+                  }}
+                >
+                  <label class="block min-w-0 flex-1 text-xs font-medium text-surface-800-200">
+                    <span>Add tags (comma-separated)</span>
+                    <input
+                      type="text"
+                      data-shortlist-bulk-add-input
+                      list="shortlist-tag-suggestions"
+                      class="input mt-1 min-h-10 w-full preset-tonal-surface"
+                      placeholder="e.g. priority, book club"
+                      bind:value={shortlistBulkTagInput}
+                      disabled={shortlistBulkPending}
+                    />
+                  </label>
+                  <button
+                    type="submit"
+                    data-shortlist-bulk-add-btn
+                    class="btn btn-sm btn-reflow min-h-10 shrink-0 preset-filled-primary-500"
+                    disabled={shortlistBulkPending || selectedShortlistCount === 0}
+                    aria-busy={shortlistBulkPending}
+                  >
+                    {#if shortlistBulkPending}<RefreshCw size={14} class="animate-spin" />{:else}<Tag size={14} aria-hidden="true" />{/if}
+                    Add tags
+                  </button>
+                </form>
+                {#if selectedShortlistTags.length > 0}
+                  <div class="flex flex-wrap items-end gap-2">
+                    <label class="block min-w-[10rem] text-xs font-medium text-surface-800-200">
+                      <span>Remove tag</span>
+                      <select
+                        data-shortlist-bulk-remove-select
+                        class="select mt-1 min-h-10 w-full preset-tonal-surface"
+                        bind:value={shortlistBulkRemoveTag}
+                        disabled={shortlistBulkPending}
+                      >
+                        <option value="">Choose tag…</option>
+                        {#each selectedShortlistTags as tag (tag)}
+                          <option value={tag}>{tag}</option>
+                        {/each}
+                      </select>
+                    </label>
+                    <button
+                      type="button"
+                      data-shortlist-bulk-remove-tag-btn
+                      class="btn btn-sm btn-reflow min-h-10 shrink-0 preset-tonal-surface"
+                      disabled={shortlistBulkPending || !shortlistBulkRemoveTag}
+                      onclick={submitShortlistBulkRemoveTag}
+                    >
+                      Remove tag
+                    </button>
+                  </div>
+                {/if}
+                <div class="flex flex-wrap items-end gap-2">
+                  <label class="block min-w-[9.5rem] text-xs font-medium text-surface-800-200">
+                    <span>Book format</span>
+                    <select
+                      data-shortlist-bulk-format-select
+                      class="select mt-1 min-h-10 w-full preset-tonal-surface"
+                      bind:value={shortlistBulkFormatValue}
+                      disabled={shortlistBulkPending}
+                    >
+                      <option value="">Choose format…</option>
+                      {#each BOOK_FORMAT_OPTIONS as opt (opt.value)}
+                        <option value={opt.value}>{opt.label}</option>
+                      {/each}
+                      <option value="__clear__">Clear format</option>
+                    </select>
+                  </label>
+                  <button
+                    type="button"
+                    data-shortlist-bulk-format-btn
+                    class="btn btn-sm btn-reflow min-h-10 shrink-0 preset-tonal-surface"
+                    disabled={shortlistBulkPending || selectedShortlistCount === 0 || !shortlistBulkFormatValue}
+                    onclick={submitShortlistBulkFormat}
+                  >
+                    Set format
+                  </button>
+                </div>
+                {#if manualCustomLists.length > 0}
+                  <div class="flex flex-wrap items-end gap-2">
+                    <label class="block min-w-[11rem] text-xs font-medium text-surface-800-200">
+                      <span>Add to personal list</span>
+                      <select
+                        data-shortlist-bulk-list-select
+                        class="select mt-1 min-h-10 w-full preset-tonal-surface"
+                        bind:value={shortlistBulkListId}
+                        disabled={shortlistBulkPending}
+                      >
+                        <option value="">Choose list…</option>
+                        {#each manualCustomLists as list (list.id)}
+                          <option value={String(list.id)}>{list.name}</option>
+                        {/each}
+                      </select>
+                    </label>
+                    <button
+                      type="button"
+                      data-shortlist-bulk-list-btn
+                      class="btn btn-sm btn-reflow min-h-10 shrink-0 preset-tonal-surface"
+                      disabled={shortlistBulkPending || selectedShortlistCount === 0 || !shortlistBulkListId}
+                      onclick={submitShortlistBulkAddToList}
+                    >
+                      <ListOrdered size={14} aria-hidden="true" /> Add to list
+                    </button>
+                  </div>
+                {/if}
+                <div class="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    data-shortlist-bulk-owned-btn
+                    class="btn btn-sm btn-reflow min-h-10 shrink-0 preset-tonal-surface"
+                    disabled={shortlistBulkPending || selectedShortlistCount === 0}
+                    aria-busy={shortlistBulkPending}
+                    onclick={() => void applyShortlistBulkEdit({ owned: true })}
+                  >
+                    Mark owned
+                  </button>
+                  <button
+                    type="button"
+                    data-shortlist-bulk-unowned-btn
+                    class="btn btn-sm btn-reflow min-h-10 shrink-0 preset-tonal-surface"
+                    disabled={shortlistBulkPending || selectedShortlistCount === 0}
+                    aria-busy={shortlistBulkPending}
+                    onclick={() => void applyShortlistBulkEdit({ owned: false })}
+                  >
+                    Not owned
+                  </button>
+                </div>
+                <div class="flex flex-wrap items-end gap-2">
+                  <label class="block min-w-[8.5rem] text-xs font-medium text-surface-800-200">
+                    <span>Snooze for</span>
+                    <select
+                      data-shortlist-bulk-snooze-select
+                      class="select mt-1 min-h-10 w-full preset-tonal-surface"
+                      value={String(shortlistBulkSnoozeMonths)}
+                      disabled={shortlistBulkPending}
+                      onchange={(event) => {
+                        shortlistBulkSnoozeTouched = true;
+                        shortlistBulkSnoozeMonths = normalizeSnoozeMonths(
+                          Number(event.currentTarget.value),
+                        );
+                      }}
+                    >
+                      {#each SNOOZE_MONTHS_CHOICES as months (months)}
+                        <option value={String(months)}>{snoozeLengthLabel(months)}</option>
+                      {/each}
+                    </select>
+                  </label>
+                  <button
+                    type="button"
+                    data-shortlist-bulk-snooze-btn
+                    class="btn btn-sm btn-reflow min-h-10 shrink-0 preset-tonal-warning"
+                    disabled={shortlistBulkPending || selectedShortlistCount === 0}
+                    aria-busy={shortlistBulkPending}
+                    onclick={() => void applyShortlistBulkFeedback("maybe_later")}
+                  >
+                    <AlarmClock size={14} aria-hidden="true" /> Snooze
+                  </button>
+                  <button
+                    type="button"
+                    data-shortlist-bulk-remove-btn
+                    class="btn btn-sm btn-reflow min-h-10 shrink-0 preset-tonal-error"
+                    disabled={shortlistBulkPending || selectedShortlistCount === 0}
+                    aria-busy={shortlistBulkPending}
+                    onclick={() => void applyShortlistBulkFeedback("restore")}
+                  >
+                    Remove
+                  </button>
+                </div>
+              </div>
+              {#if shortlistBulkError}
+                <p class="text-xs font-medium text-error-700-300" role="alert" data-shortlist-bulk-error>
+                  {shortlistBulkError}
+                </p>
+              {/if}
+            </section>
+          {/if}
           {#if shortlistChecklistItems.length > 0}
             <PrintableChecklistSheet
               active={shortlistChecklistPrintActive}
@@ -19686,6 +20653,17 @@
                         checked={selectedDigestIds.has(book.id)}
                         onchange={() => toggleDigestBook(book.id)}
                         aria-label={`Select ${book.title} for shortlist`}
+                      />
+                    </label>
+                  {:else if view === "saved" && shortlistSelectMode}
+                    <label class="grid size-8 shrink-0 cursor-pointer place-items-center rounded-base preset-filled-surface-50-950 opacity-95 shadow-lg sm:absolute sm:left-3 sm:top-3 sm:z-30" title={`Select ${book.title}`}>
+                      <input
+                        class="checkbox size-6 accent-secondary-500"
+                        type="checkbox"
+                        data-shortlist-select-checkbox={book.id}
+                        checked={selectedShortlistIds.has(book.id)}
+                        onchange={() => toggleShortlistBookSelection(book.id)}
+                        aria-label={`Select ${book.title}`}
                       />
                     </label>
                   {/if}

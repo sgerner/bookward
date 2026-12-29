@@ -8,6 +8,12 @@ import {
 } from "./personal-tags.js";
 
 import {
+  type BookFormat,
+  normalizeBookFormat,
+  parseBookFormatPayload,
+} from "./book-format.js";
+
+import {
   normalizeCountry,
   normalizeOriginalLanguage,
   parseCountryPayload,
@@ -220,6 +226,144 @@ export function normalizeBulkReadingHistoryResponse(
       ...(item.previous_country !== undefined
         ? { previous_country: normalizeCountry(item.previous_country) }
         : {}),
+      capped_tags: normalizePersonalTags(item.capped_tags),
+    })),
+    job_id: raw.job_id ?? null,
+  };
+}
+
+export type BulkCandidateItemResult = {
+  id: number;
+  status: string;
+  tags: string[];
+  previous_tags: string[];
+  owned: boolean;
+  previous_owned: boolean;
+  book_format: BookFormat | null;
+  previous_book_format: BookFormat | null;
+  added_to_list_id: number | null;
+  removed_from_list_id: number | null;
+  changed: boolean;
+  capped_tags: string[];
+};
+
+export type BulkCandidateEditResponse = {
+  updated: number;
+  skipped: number;
+  capped_count: number;
+  list_added_count: number;
+  list_skipped_existing_count: number;
+  list_removed_count: number;
+  items: BulkCandidateItemResult[];
+  job_id: string | null;
+};
+
+export type BulkCandidateRestoreItem = {
+  id: number;
+  tags?: string[];
+  owned?: boolean;
+  book_format?: BookFormat | null;
+  remove_from_list_id?: number | null;
+};
+
+export function parseBulkCandidateRestoreItems(
+  value: unknown,
+):
+  | { ok: true; value: BulkCandidateRestoreItem[] }
+  | { ok: false; message: string } {
+  if (
+    !Array.isArray(value) ||
+    value.length === 0 ||
+    value.length > MAX_BULK_CURATION_IDS
+  ) {
+    return { ok: false, message: BULK_CURATION_IDS_VALIDATION_MESSAGE };
+  }
+  const result: BulkCandidateRestoreItem[] = [];
+  const seen = new Set<number>();
+  for (const raw of value) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      return { ok: false, message: "Invalid restore_items entry." };
+    }
+    const record = raw as Record<string, unknown>;
+    if (
+      typeof record.id !== "number" ||
+      !Number.isInteger(record.id) ||
+      record.id <= 0
+    ) {
+      return { ok: false, message: "Candidate IDs must be positive integers." };
+    }
+    const entry: BulkCandidateRestoreItem = { id: record.id };
+    if (record.tags !== undefined && record.tags !== null) {
+      const parsedTags = parsePersonalTagsPayload(record.tags);
+      if (!parsedTags.ok) return parsedTags;
+      entry.tags = parsedTags.value;
+    }
+    if (record.owned !== undefined && record.owned !== null) {
+      if (typeof record.owned !== "boolean") {
+        return { ok: false, message: "owned must be a boolean." };
+      }
+      entry.owned = record.owned;
+    }
+    if (Object.prototype.hasOwnProperty.call(record, "book_format")) {
+      const parsedFormat = parseBookFormatPayload(record.book_format);
+      if (!parsedFormat.ok) return parsedFormat;
+      entry.book_format = parsedFormat.value;
+    }
+    if (
+      record.remove_from_list_id !== undefined &&
+      record.remove_from_list_id !== null
+    ) {
+      if (
+        typeof record.remove_from_list_id !== "number" ||
+        !Number.isInteger(record.remove_from_list_id) ||
+        record.remove_from_list_id <= 0
+      ) {
+        return {
+          ok: false,
+          message: "remove_from_list_id must be a positive integer.",
+        };
+      }
+      entry.remove_from_list_id = record.remove_from_list_id;
+    }
+    if (seen.has(record.id)) continue;
+    seen.add(record.id);
+    result.push(entry);
+  }
+  return { ok: true, value: result };
+}
+
+export function normalizeBulkCandidateEditResponse(
+  raw: BulkCandidateEditResponse,
+): BulkCandidateEditResponse {
+  return {
+    updated: Number(raw.updated ?? 0),
+    skipped: Number(raw.skipped ?? 0),
+    capped_count: Number(raw.capped_count ?? 0),
+    list_added_count: Number(raw.list_added_count ?? 0),
+    list_skipped_existing_count: Number(raw.list_skipped_existing_count ?? 0),
+    list_removed_count: Number(raw.list_removed_count ?? 0),
+    items: (raw.items ?? []).map((item) => ({
+      ...item,
+      status: typeof item.status === "string" ? item.status : "",
+      tags: normalizePersonalTags(item.tags),
+      previous_tags: normalizePersonalTags(item.previous_tags),
+      owned: Boolean(item.owned),
+      previous_owned: Boolean(item.previous_owned),
+      book_format: normalizeBookFormat(item.book_format),
+      previous_book_format: normalizeBookFormat(item.previous_book_format),
+      added_to_list_id:
+        typeof item.added_to_list_id === "number" &&
+        Number.isInteger(item.added_to_list_id) &&
+        item.added_to_list_id > 0
+          ? item.added_to_list_id
+          : null,
+      removed_from_list_id:
+        typeof item.removed_from_list_id === "number" &&
+        Number.isInteger(item.removed_from_list_id) &&
+        item.removed_from_list_id > 0
+          ? item.removed_from_list_id
+          : null,
+      changed: Boolean(item.changed),
       capped_tags: normalizePersonalTags(item.capped_tags),
     })),
     job_id: raw.job_id ?? null,
