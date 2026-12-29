@@ -22513,13 +22513,13 @@ def update_candidate_shortlist_position(
 
 @app.get("/api/tags")
 def list_personal_tags():
-    """Return every unique personal tag in the active profile with read, shortlist, total, and preset counts."""
+    """Return every unique personal tag in the active profile with read, shortlist, total, preset, and smart list counts."""
     return {"tags": summarize_personal_tags()}
 
 
 @app.post("/api/tags/rename")
 def rename_personal_tag_endpoint(payload: TagRenameIn):
-    """Atomically rename or merge a personal tag across reads, candidates, and saved filter presets."""
+    """Atomically rename or merge a personal tag across reads, candidates, saved filter presets, and smart lists."""
     try:
         return rename_personal_tag(payload.from_tag, payload.to_tag)
     except ValueError as exc:
@@ -22528,7 +22528,7 @@ def rename_personal_tag_endpoint(payload: TagRenameIn):
 
 @app.post("/api/tags/delete")
 def delete_personal_tag_endpoint(payload: TagDeleteIn):
-    """Atomically remove a personal tag from reads, candidates, and saved filter presets."""
+    """Atomically remove a personal tag from reads, candidates, saved filter presets, and smart lists."""
     try:
         return delete_personal_tag(payload.tag)
     except ValueError as exc:

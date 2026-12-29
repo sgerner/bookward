@@ -39,6 +39,11 @@ from .book_quotes import (
     validate_quote_review_action,
     validate_quote_review_state,
 )
+from .custom_lists import (
+    collect_smart_list_tags_in_connection,
+    delete_personal_tag_in_smart_lists_in_connection,
+    rename_personal_tag_in_smart_lists_in_connection,
+)
 from .identity import (
     ReadIdentityIndex,
     _folded_author_match_key,
@@ -10216,7 +10221,7 @@ def _extract_preset_tag_lists(
 
 
 def summarize_personal_tags(connection=None) -> list[dict[str, object]]:
-    """Aggregate all personal tags across reads, candidates, and saved filter presets."""
+    """Aggregate all personal tags across reads, candidates, saved filter presets, and smart lists."""
 
     def _collect(con) -> list[dict[str, object]]:
         stats: dict[str, dict[str, Any]] = {}
@@ -10229,6 +10234,7 @@ def summarize_personal_tags(connection=None) -> list[dict[str, object]]:
                     "read_count": 0,
                     "shortlist_count": 0,
                     "preset_count": 0,
+                    "smart_list_count": 0,
                     "variants": {},
                 }
                 stats[key] = entry
@@ -10273,6 +10279,16 @@ def summarize_personal_tags(connection=None) -> list[dict[str, object]]:
                 entry = _ensure_entry(tag_value)
                 entry["preset_count"] += 1
 
+        for smart_list_tags in collect_smart_list_tags_in_connection(con):
+            seen_in_smart_list: set[str] = set()
+            for tag_value in smart_list_tags:
+                tag_key = tag_value.casefold()
+                if tag_key in seen_in_smart_list:
+                    continue
+                seen_in_smart_list.add(tag_key)
+                entry = _ensure_entry(tag_value)
+                entry["smart_list_count"] += 1
+
         results: list[dict[str, object]] = []
         for entry in stats.values():
             variants = entry["variants"]
@@ -10283,6 +10299,7 @@ def summarize_personal_tags(connection=None) -> list[dict[str, object]]:
             read_count = int(entry["read_count"])
             shortlist_count = int(entry["shortlist_count"])
             preset_count = int(entry["preset_count"])
+            smart_list_count = int(entry["smart_list_count"])
             results.append(
                 {
                     "tag": canonical,
@@ -10290,6 +10307,7 @@ def summarize_personal_tags(connection=None) -> list[dict[str, object]]:
                     "shortlist_count": shortlist_count,
                     "total_count": read_count + shortlist_count,
                     "preset_count": preset_count,
+                    "smart_list_count": smart_list_count,
                 }
             )
 
@@ -10297,6 +10315,7 @@ def summarize_personal_tags(connection=None) -> list[dict[str, object]]:
             key=lambda item: (
                 -int(str(item["total_count"])),
                 -int(str(item["preset_count"])),
+                -int(str(item["smart_list_count"])),
                 str(item["tag"]).casefold(),
             )
         )
@@ -10314,7 +10333,7 @@ def rename_personal_tag(
     *,
     connection=None,
 ) -> dict[str, object]:
-    """Atomically rename or merge a personal tag across reads, candidates, and presets."""
+    """Atomically rename or merge a personal tag across reads, candidates, presets, and smart lists."""
 
     cleaned_from = normalize_single_personal_tag(from_tag)
     cleaned_to = normalize_single_personal_tag(to_tag)
@@ -10404,6 +10423,10 @@ def rename_personal_tag(
         if updated_presets > 0:
             presets = save_saved_filter_presets(presets, connection=con)
 
+        updated_smart_lists = rename_personal_tag_in_smart_lists_in_connection(
+            con, cleaned_from, cleaned_to
+        )
+
         tags_summary = summarize_personal_tags(connection=con)
         return {
             "from_tag": cleaned_from,
@@ -10413,6 +10436,7 @@ def rename_personal_tag(
             "updated_candidates": updated_candidates,
             "updated_shortlist": updated_shortlist,
             "updated_presets": updated_presets,
+            "updated_smart_lists": updated_smart_lists,
             "saved_filter_presets": presets,
             "tags": tags_summary,
         }
@@ -10428,7 +10452,7 @@ def delete_personal_tag(
     *,
     connection=None,
 ) -> dict[str, object]:
-    """Atomically delete a personal tag from reads, candidates, and preset tag filters."""
+    """Atomically delete a personal tag from reads, candidates, preset tag filters, and smart lists."""
 
     cleaned_tag = normalize_single_personal_tag(tag)
     if not cleaned_tag:
@@ -10494,6 +10518,10 @@ def delete_personal_tag(
         if updated_presets > 0:
             presets = save_saved_filter_presets(presets, connection=con)
 
+        updated_smart_lists = delete_personal_tag_in_smart_lists_in_connection(
+            con, cleaned_tag
+        )
+
         tags_summary = summarize_personal_tags(connection=con)
         return {
             "tag": cleaned_tag,
@@ -10501,6 +10529,7 @@ def delete_personal_tag(
             "updated_candidates": updated_candidates,
             "updated_shortlist": updated_shortlist,
             "updated_presets": updated_presets,
+            "updated_smart_lists": updated_smart_lists,
             "saved_filter_presets": presets,
             "tags": tags_summary,
         }

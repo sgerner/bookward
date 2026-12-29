@@ -6,6 +6,7 @@ import json
 import math
 import re
 import sqlite3
+from collections.abc import Mapping
 from typing import Any
 
 from .isbn import isbn_parts, normalize_isbn_identifier
@@ -14,6 +15,8 @@ from .personal_tags import (
     MAX_PERSONAL_TAGS,
     normalize_personal_tags,
     parse_stored_personal_tags,
+    remove_personal_tag,
+    replace_personal_tag,
 )
 from .publication_year_metadata import attach_publication_years
 
@@ -1267,3 +1270,130 @@ def migrate_candidate_custom_lists_to_read_in_connection(
         )
 
     return migrated_count
+
+
+def collect_smart_list_tags_in_connection(
+    con: sqlite3.Connection,
+) -> list[list[str]]:
+    """Return deduplicated personal tag lists referenced by each smart list."""
+    if not _table_exists(con, "custom_lists"):
+        return []
+    rows = con.execute(
+        "SELECT rules_json FROM custom_lists WHERE list_kind = 'smart'"
+    ).fetchall()
+    per_list_tags: list[list[str]] = []
+    for row in rows:
+        raw_rules = (
+            row["rules_json"]
+            if isinstance(row, (sqlite3.Row, Mapping))
+            else row[0]
+        )
+        rules = parse_stored_smart_list_rules(raw_rules)
+        include_tags = list(rules.get("include_tags") or [])
+        exclude_tags = list(rules.get("exclude_tags") or [])
+        if not include_tags and not exclude_tags:
+            continue
+        seen_keys: set[str] = set()
+        unique_tags: list[str] = []
+        for tag_value in (*include_tags, *exclude_tags):
+            tag_key = tag_value.casefold()
+            if tag_key in seen_keys:
+                continue
+            seen_keys.add(tag_key)
+            unique_tags.append(tag_value)
+        if unique_tags:
+            per_list_tags.append(unique_tags)
+    return per_list_tags
+
+
+def rename_personal_tag_in_smart_lists_in_connection(
+    con: sqlite3.Connection,
+    from_tag: str,
+    to_tag: str,
+) -> int:
+    """Rename or merge a personal tag inside smart list include_tags and exclude_tags."""
+    if not _table_exists(con, "custom_lists"):
+        return 0
+    rows = con.execute(
+        "SELECT id, rules_json FROM custom_lists WHERE list_kind = 'smart'"
+    ).fetchall()
+    updated_count = 0
+    for row in rows:
+        is_mapped = isinstance(row, (sqlite3.Row, Mapping))
+        list_id = int(row["id"] if is_mapped else row[0])
+        raw_rules = row["rules_json"] if is_mapped else row[1]
+        rules = parse_stored_smart_list_rules(raw_rules)
+        current_include = list(rules.get("include_tags") or [])
+        current_exclude = list(rules.get("exclude_tags") or [])
+        if not current_include and not current_exclude:
+            continue
+        next_include, include_changed = replace_personal_tag(
+            current_include, from_tag, to_tag
+        )
+        next_exclude_raw, exclude_changed = replace_personal_tag(
+            current_exclude, from_tag, to_tag
+        )
+        if not include_changed and not exclude_changed:
+            continue
+        included_keys = {item.casefold() for item in next_include}
+        next_exclude = [
+            item for item in next_exclude_raw if item.casefold() not in included_keys
+        ]
+        updated_rules = validate_smart_list_rules(
+            {
+                **rules,
+                "include_tags": next_include,
+                "exclude_tags": next_exclude,
+            }
+        )
+        con.execute(
+            "UPDATE custom_lists SET rules_json=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+            (
+                json.dumps(updated_rules, separators=(",", ":"), sort_keys=True),
+                list_id,
+            ),
+        )
+        updated_count += 1
+    return updated_count
+
+
+def delete_personal_tag_in_smart_lists_in_connection(
+    con: sqlite3.Connection,
+    tag: str,
+) -> int:
+    """Remove a personal tag from smart list include_tags and exclude_tags."""
+    if not _table_exists(con, "custom_lists"):
+        return 0
+    rows = con.execute(
+        "SELECT id, rules_json FROM custom_lists WHERE list_kind = 'smart'"
+    ).fetchall()
+    updated_count = 0
+    for row in rows:
+        is_mapped = isinstance(row, (sqlite3.Row, Mapping))
+        list_id = int(row["id"] if is_mapped else row[0])
+        raw_rules = row["rules_json"] if is_mapped else row[1]
+        rules = parse_stored_smart_list_rules(raw_rules)
+        current_include = list(rules.get("include_tags") or [])
+        current_exclude = list(rules.get("exclude_tags") or [])
+        if not current_include and not current_exclude:
+            continue
+        next_include, include_changed = remove_personal_tag(current_include, tag)
+        next_exclude, exclude_changed = remove_personal_tag(current_exclude, tag)
+        if not include_changed and not exclude_changed:
+            continue
+        updated_rules = validate_smart_list_rules(
+            {
+                **rules,
+                "include_tags": next_include,
+                "exclude_tags": next_exclude,
+            }
+        )
+        con.execute(
+            "UPDATE custom_lists SET rules_json=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+            (
+                json.dumps(updated_rules, separators=(",", ":"), sort_keys=True),
+                list_id,
+            ),
+        )
+        updated_count += 1
+    return updated_count
