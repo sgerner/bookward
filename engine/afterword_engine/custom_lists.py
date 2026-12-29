@@ -9,6 +9,12 @@ import sqlite3
 from collections.abc import Mapping
 from typing import Any
 
+from .identity import (
+    ReadIdentityIndex,
+    WorkIdentityIndex,
+    book_row_exact_and_prefix_match_keys,
+    candidate_quality_identity_projection,
+)
 from .isbn import isbn_parts, normalize_isbn_identifier
 from .personal_tags import (
     MAX_PERSONAL_TAG_LENGTH,
@@ -410,6 +416,38 @@ def _serialize_smart_read(
     }
 
 
+def _smart_list_includes_shortlist(rules: Mapping[str, Any]) -> bool:
+    """Return whether a smart list queries shortlist candidates."""
+    scope = str(rules.get("scope") or "all")
+    return scope in ("all", "shortlist") and rules.get("min_rating") is None
+
+
+def _build_smart_list_read_identity_index(
+    con: sqlite3.Connection,
+) -> ReadIdentityIndex:
+    """Build a ReadIdentityIndex from reads with verified work IDs and read candidate ISBNs."""
+    from .ingestion import (
+        load_verified_read_metadata_rows_in_connection,
+        read_identity_rows_with_current_verified_work_ids,
+    )
+    from .quality import with_read_candidate_isbns
+
+    read_rows = [dict(row) for row in con.execute("SELECT * FROM reads").fetchall()]
+    if not read_rows:
+        return ReadIdentityIndex.from_reads(())
+    try:
+        read_metadata_rows = load_verified_read_metadata_rows_in_connection(con)
+    except sqlite3.OperationalError as exc:
+        if "no such column" not in str(exc).casefold():
+            raise
+        read_metadata_rows = []
+    projected_reads = read_identity_rows_with_current_verified_work_ids(
+        read_rows, read_metadata_rows
+    )
+    index = ReadIdentityIndex.from_reads(projected_reads)
+    return with_read_candidate_isbns(index, con)
+
+
 def _smart_list_sources(
     rules: dict[str, Any],
 ) -> list[tuple[str, str, list[Any]]]:
@@ -419,45 +457,154 @@ def _smart_list_sources(
     owned = rules.get("owned")
     min_rating = rules.get("min_rating")
 
-    shared_where: list[str] = []
-    shared_params: list[Any] = []
-    if book_format is not None:
-        shared_where.append("LOWER(TRIM(COALESCE(book_format, ''))) = ?")
-        shared_params.append(book_format)
-    if owned is True:
-        shared_where.append("COALESCE(owned, 0) = 1")
-    elif owned is False:
-        shared_where.append("COALESCE(owned, 0) = 0")
+    def _shared_conditions(prefix: str = "") -> tuple[list[str], list[Any]]:
+        where: list[str] = []
+        params: list[Any] = []
+        if book_format is not None:
+            where.append(f"LOWER(TRIM(COALESCE({prefix}book_format, ''))) = ?")
+            params.append(book_format)
+        if owned is True:
+            where.append(f"COALESCE({prefix}owned, 0) = 1")
+        elif owned is False:
+            where.append(f"COALESCE({prefix}owned, 0) = 0")
+        return where, params
 
     sources: list[tuple[str, str, list[Any]]] = []
-    if scope in ("all", "shortlist") and min_rating is None:
-        where = ["status IN (?, ?)", *shared_where]
-        params = [*SHORTLIST_CANDIDATE_STATUSES, *shared_params]
+    if _smart_list_includes_shortlist(rules):
+        cand_shared_where, cand_shared_params = _shared_conditions("c.")
+        where = ["c.status IN (?, ?)", *cand_shared_where]
+        params = [*SHORTLIST_CANDIDATE_STATUSES, *cand_shared_params]
         sources.append(("candidates", f"WHERE {' AND '.join(where)}", params))
     if scope in ("all", "history"):
-        where = list(shared_where)
-        params = list(shared_params)
+        read_where, read_params = _shared_conditions()
         if min_rating is not None:
-            where.append("rating IS NOT NULL AND rating >= ?")
-            params.append(float(min_rating))
-        clause = f"WHERE {' AND '.join(where)}" if where else ""
-        sources.append(("reads", clause, params))
+            read_where.append("rating IS NOT NULL AND rating >= ?")
+            read_params.append(float(min_rating))
+        clause = f"WHERE {' AND '.join(read_where)}" if read_where else ""
+        sources.append(("reads", clause, read_params))
     return sources
+
+
+def _query_smart_list_candidates_in_connection(
+    con: sqlite3.Connection,
+    where: str,
+    params: list[Any],
+    *,
+    full_columns: bool,
+) -> list[dict[str, Any]]:
+    """Query shortlist candidates with optional candidate_quality identity columns."""
+    if full_columns:
+        base_columns = (
+            "c.id, c.title, c.author, c.status, c.cover_url, c.isbn13, c.isbn10, "
+            "c.book_format, c.tags, c.owned, c.score, c.release_date, c.date_kind, "
+            "c.created_at, c.updated_at"
+        )
+    else:
+        base_columns = (
+            "c.id, c.title, c.author, c.status, c.isbn13, c.isbn10, "
+            "c.tags, c.created_at, c.updated_at"
+        )
+    if _table_exists(con, "candidate_quality"):
+        quality_projection = candidate_quality_identity_projection(con)
+        sql = (
+            f"SELECT {base_columns}, {quality_projection} "
+            f"FROM candidates c "
+            f"LEFT JOIN candidate_quality q ON q.candidate_id = c.id "
+            f"{where}"
+        )
+    else:
+        sql = f"SELECT {base_columns} FROM candidates c {where}"
+    return [dict(row) for row in con.execute(sql, params).fetchall()]
+
+
+def _filter_unread_smart_list_candidates(
+    candidates: list[dict[str, Any]],
+    include_keys: frozenset[str],
+    exclude_keys: frozenset[str],
+    read_identity_index: ReadIdentityIndex,
+) -> list[tuple[dict[str, Any], set[tuple[str, ...]], set[tuple[str, ...]]]]:
+    """Filter shortlist candidates by tag rules and exclude already-read works."""
+    from .quality import _projected_verified_identity_row
+
+    filtered: list[tuple[dict[str, Any], set[tuple[str, ...]], set[tuple[str, ...]]]] = []
+    for cand in candidates:
+        if not _matches_tag_rules(cand.get("tags"), include_keys, exclude_keys):
+            continue
+        projected = _projected_verified_identity_row(cand)
+        exact_keys, prefix_keys = book_row_exact_and_prefix_match_keys(projected)
+        if read_identity_index.matches(projected, candidate_keys=(exact_keys, prefix_keys)):
+            continue
+        filtered.append((cand, exact_keys, prefix_keys))
+    return filtered
+
+
+def _deduplicate_smart_list_candidates(
+    entries: list[tuple[dict[str, Any], set[tuple[str, ...]], set[tuple[str, ...]]]],
+) -> list[dict[str, Any]]:
+    """Deduplicate unread shortlist candidates by work identity.
+
+    Prefers ``saved`` over ``imported``, then newer timestamp, then lower ``id``.
+    """
+    if len(entries) <= 1:
+        return [cand for cand, _exact, _prefix in entries]
+
+    ordered = list(entries)
+    ordered.sort(key=lambda item: int(item[0]["id"]))
+    ordered.sort(
+        key=lambda item: str(item[0].get("updated_at") or item[0].get("created_at") or ""),
+        reverse=True,
+    )
+    ordered.sort(
+        key=lambda item: 0
+        if str(item[0].get("status") or "").strip().lower() == "saved"
+        else 1
+    )
+
+    seen_works = WorkIdentityIndex()
+    deduped: list[dict[str, Any]] = []
+    for cand, exact_keys, prefix_keys in ordered:
+        if seen_works.matches_keys(exact_keys, prefix_keys):
+            continue
+        seen_works.add_keys(exact_keys, prefix_keys)
+        deduped.append(cand)
+    return deduped
 
 
 def _count_smart_list_items_in_connection(
     con: sqlite3.Connection,
     list_id: int,
     rules: dict[str, Any],
+    *,
+    read_identity_index: ReadIdentityIndex | None = None,
 ) -> int:
-    """Count a smart list's books without loading, sorting or serializing them."""
+    """Count a smart list's books with the same filtering and deduplication as evaluation."""
     if rules.get("year_min") is not None or rules.get("year_max") is not None:
-        return len(_evaluate_smart_list_items_in_connection(con, list_id, rules))
+        return len(
+            _evaluate_smart_list_items_in_connection(
+                con,
+                list_id,
+                rules,
+                read_identity_index=read_identity_index,
+            )
+        )
     include_keys = frozenset(tag.casefold() for tag in (rules.get("include_tags") or []))
     exclude_keys = frozenset(tag.casefold() for tag in (rules.get("exclude_tags") or []))
     total = 0
     for table, where, params in _smart_list_sources(rules):
-        if include_keys or exclude_keys:
+        if table == "candidates":
+            active_read_index = (
+                read_identity_index
+                if read_identity_index is not None
+                else _build_smart_list_read_identity_index(con)
+            )
+            raw_candidates = _query_smart_list_candidates_in_connection(
+                con, where, params, full_columns=False
+            )
+            unread_entries = _filter_unread_smart_list_candidates(
+                raw_candidates, include_keys, exclude_keys, active_read_index
+            )
+            total += len(_deduplicate_smart_list_candidates(unread_entries))
+        elif include_keys or exclude_keys:
             total += sum(
                 _matches_tag_rules(row["tags"], include_keys, exclude_keys)
                 for row in con.execute(f"SELECT tags FROM {table} {where}", params)
@@ -473,6 +620,8 @@ def _evaluate_smart_list_items_in_connection(
     con: sqlite3.Connection,
     list_id: int,
     rules: dict[str, Any],
+    *,
+    read_identity_index: ReadIdentityIndex | None = None,
 ) -> list[dict[str, Any]]:
     """Dynamically evaluate smart list rules across shortlist candidates and reading history."""
     include_keys = frozenset(tag.casefold() for tag in (rules.get("include_tags") or []))
@@ -481,31 +630,43 @@ def _evaluate_smart_list_items_in_connection(
     year_max = rules.get("year_max")
     sort_by = str(rules.get("sort") or "recent")
 
-    matched_candidates: list[dict[str, Any]] = []
+    matched_candidate_entries: list[
+        tuple[dict[str, Any], set[tuple[str, ...]], set[tuple[str, ...]]]
+    ] = []
     matched_reads: list[dict[str, Any]] = []
 
     for table, where, params in _smart_list_sources(rules):
         if table == "candidates":
-            columns = (
-                "id, title, author, status, cover_url, isbn13, isbn10, "
-                "book_format, tags, owned, score, release_date, date_kind, "
-                "created_at, updated_at"
+            active_read_index = (
+                read_identity_index
+                if read_identity_index is not None
+                else _build_smart_list_read_identity_index(con)
             )
-            matched = matched_candidates
+            raw_candidates = _query_smart_list_candidates_in_connection(
+                con, where, params, full_columns=True
+            )
+            matched_candidate_entries = _filter_unread_smart_list_candidates(
+                raw_candidates, include_keys, exclude_keys, active_read_index
+            )
         else:
             columns = (
                 "id, title, author, rating, read_at, isbn, book_format, "
                 "tags, owned, openlibrary_work_id, created_at"
             )
-            matched = matched_reads
-        for row in con.execute(f"SELECT {columns} FROM {table} {where}", params):
-            if _matches_tag_rules(row["tags"], include_keys, exclude_keys):
-                matched.append(dict(row))
+            for row in con.execute(f"SELECT {columns} FROM {table} {where}", params):
+                if _matches_tag_rules(row["tags"], include_keys, exclude_keys):
+                    matched_reads.append(dict(row))
 
     if year_min is not None or year_max is not None:
-        attach_publication_years(con, matched_reads, matched_candidates)
-        filtered_candidates: list[dict[str, Any]] = []
-        for cand in matched_candidates:
+        attach_publication_years(
+            con,
+            matched_reads,
+            [cand for cand, _exact, _prefix in matched_candidate_entries],
+        )
+        filtered_candidate_entries: list[
+            tuple[dict[str, Any], set[tuple[str, ...]], set[tuple[str, ...]]]
+        ] = []
+        for cand, exact_keys, prefix_keys in matched_candidate_entries:
             pub_year = cand.get("first_publication_year")
             if pub_year is None and str(cand.get("date_kind") or "").strip().lower() != "source":
                 pub_year = _extract_year_from_string(cand.get("release_date"))
@@ -515,8 +676,8 @@ def _evaluate_smart_list_items_in_connection(
                 continue
             if year_max is not None and pub_year > year_max:
                 continue
-            filtered_candidates.append(cand)
-        matched_candidates = filtered_candidates
+            filtered_candidate_entries.append((cand, exact_keys, prefix_keys))
+        matched_candidate_entries = filtered_candidate_entries
 
         filtered_reads: list[dict[str, Any]] = []
         for read in matched_reads:
@@ -529,6 +690,8 @@ def _evaluate_smart_list_items_in_connection(
                 continue
             filtered_reads.append(read)
         matched_reads = filtered_reads
+
+    matched_candidates = _deduplicate_smart_list_candidates(matched_candidate_entries)
 
     entries: list[tuple[str, dict[str, Any]]] = [
         ("candidate", cand) for cand in matched_candidates
@@ -709,16 +872,24 @@ def list_custom_lists_in_connection(con: sqlite3.Connection) -> list[dict[str, A
             }
         )
     summaries: list[dict[str, Any]] = []
+    shared_read_identity_index: ReadIdentityIndex | None = None
     for row in list_rows:
         lid = int(row["id"])
         list_kind = str(row["list_kind"] or "manual")
         if list_kind == "smart":
             rules = parse_stored_smart_list_rules(row["rules_json"])
+            if _smart_list_includes_shortlist(rules) and shared_read_identity_index is None:
+                shared_read_identity_index = _build_smart_list_read_identity_index(con)
             summaries.append(
                 _serialize_list_summary(
                     row,
                     [],
-                    item_count=_count_smart_list_items_in_connection(con, lid, rules),
+                    item_count=_count_smart_list_items_in_connection(
+                        con,
+                        lid,
+                        rules,
+                        read_identity_index=shared_read_identity_index,
+                    ),
                     rules=rules,
                 )
             )

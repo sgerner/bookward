@@ -17555,6 +17555,17 @@ def _load_similarity_seeds(
             if entity_type == "candidate":
                 book = _projected_verified_identity_row(book)
             result[int(book["id"])] = (book, vector)
+    if entity_type == "read" and result:
+        verified_metadata_rows = load_verified_read_metadata_rows_in_connection(con)
+        if verified_metadata_rows:
+            projected_reads = read_identity_rows_with_current_verified_work_ids(
+                [book for book, _vec in result.values()],
+                verified_metadata_rows,
+            )
+            for projected_book in projected_reads:
+                read_id = int(projected_book["id"])
+                if read_id in result:
+                    result[read_id] = (projected_book, result[read_id][1])
     return result
 
 
@@ -17771,6 +17782,7 @@ def _apply_similarity_filter_in_connection(
                 seed_rows[entity_kind, seed_id] = (seed, vector)
         excluded_candidate_ids.update(list_candidate_ids)
 
+        seen_seed_works = WorkIdentityIndex()
         raw_seed_vectors: list[np.ndarray] = []
         raw_seed_rows: list[dict[str, Any]] = []
         expected_dims: int | None = None
@@ -17789,6 +17801,12 @@ def _apply_similarity_filter_in_connection(
                 expected_dims = int(len(vec))
             elif int(len(vec)) != expected_dims:
                 continue
+            if not np.any(vec):
+                continue
+            exact_keys, prefix_keys = book_row_exact_and_prefix_match_keys(seed)
+            if seen_seed_works.matches_keys(exact_keys, prefix_keys):
+                continue
+            seen_seed_works.add_keys(exact_keys, prefix_keys)
             raw_seed_vectors.append(vec)
             raw_seed_rows.append(seed)
 
