@@ -2929,6 +2929,11 @@ def set_account_status(account_id: str, status: str):
                 "WHERE profile_id=?",
                 (target["profile_id"],),
             )
+            con.execute(
+                "UPDATE password_setup_tokens SET revoked_at=? "
+                "WHERE account_id=? AND used_at IS NULL AND revoked_at IS NULL",
+                (iso(utc_now()), account_id),
+            )
     invalidate_auth_caches(account_id=account_id, profile_id=target["profile_id"])
 
 
