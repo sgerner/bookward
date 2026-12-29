@@ -16,6 +16,7 @@ npm-debug.log*
 **/*.bookward-restore-in-progress.json*
 engine
 docs
+benchmarks
 scripts
 .github
 .vscode
