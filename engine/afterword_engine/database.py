@@ -1,3 +1,4 @@
+import calendar
 import functools
 import json
 import logging
@@ -67,7 +68,12 @@ from .personal_tags import (
     remove_personal_tag,
     replace_personal_tag,
 )
-from .read_dates import _parse_read_datetime, read_day
+from .book_format import normalize_book_format
+from .read_dates import _parse_read_datetime, exact_read_day, read_day
+from .review_dimensions import (
+    parse_stored_review_dimensions,
+    serialize_review_dimensions_for_storage,
+)
 from .secret_diagnostics import decode_setting_value, diagnose_private_settings
 from .overlap_migration import (
     REVERSIBLE_OVERLAP_MIGRATION_MARKER,
@@ -230,6 +236,9 @@ RERANK_INPUT_GENERATION_MIGRATION_VERSION = 101
 OPENING_LINE_PREVIEW_MIGRATION_VERSION = 102
 BOOK_COMPANION_LINKS_MIGRATION_VERSION = 103
 SMART_CUSTOM_LISTS_MIGRATION_VERSION = 104
+READ_COMPLETION_METADATA_MIGRATION_VERSION = 105
+DNF_STOPPED_AT_MIGRATION_VERSION = 106
+OPENLIBRARY_AUTHOR_BACKLIST_CACHE_MIGRATION_VERSION = 107
 CALIBRE_DB_EPUB_SHELF_SOURCES_MIGRATION_MARKER = (
     "-- DYNAMIC_CALIBRE_DB_EPUB_SHELF_SOURCES_V94"
 )
@@ -351,7 +360,7 @@ def wake_due_deferrals() -> int:
     snoozed is. Nothing is written unless a row is due.
     """
     pending = (
-        "FROM candidates WHERE status='maybe_later' AND defer_until IS NOT NULL"
+        "FROM candidates WHERE status IN ('maybe_later','dnf') AND defer_until IS NOT NULL"
     )
     with connect() as con:
         earliest = con.execute(f"SELECT MIN(defer_until) {pending}").fetchone()[0]
@@ -369,10 +378,13 @@ def wake_due_deferrals() -> int:
         return 0
     with transaction() as con:
         return con.execute(
-            "UPDATE candidates SET status=COALESCE(defer_return_status,'recommended'),"
+            "UPDATE candidates SET "
+            "status=COALESCE(defer_return_status, CASE WHEN status='dnf' THEN 'saved' ELSE 'recommended' END),"
+            "dnf_reason=CASE WHEN status='dnf' THEN NULL ELSE dnf_reason END,"
+            "affects_taste=CASE WHEN status='dnf' THEN NULL ELSE affects_taste END,"
             "defer_until=NULL,defer_reason=NULL,defer_return_status=NULL,"
             "updated_at=CURRENT_TIMESTAMP "
-            "WHERE status='maybe_later' AND defer_until IS NOT NULL AND defer_until<=?",
+            "WHERE status IN ('maybe_later','dnf') AND defer_until IS NOT NULL AND defer_until<=?",
             (today,),
         ).rowcount
 
@@ -3788,6 +3800,54 @@ MIGRATIONS = [
         ALTER TABLE custom_lists ADD COLUMN rules_json TEXT;
         """,
     ),
+    (
+        READ_COMPLETION_METADATA_MIGRATION_VERSION,
+        """
+        ALTER TABLE read_completions ADD COLUMN book_format TEXT;
+        ALTER TABLE read_completions ADD COLUMN narrator TEXT;
+        ALTER TABLE read_completions ADD COLUMN audio_minutes INTEGER;
+        ALTER TABLE read_completions ADD COLUMN review_dimensions TEXT;
+        UPDATE read_completions
+        SET
+            book_format = (SELECT r.book_format FROM reads r WHERE r.id = read_completions.read_id),
+            narrator = (SELECT r.narrator FROM reads r WHERE r.id = read_completions.read_id),
+            audio_minutes = (SELECT r.audio_minutes FROM reads r WHERE r.id = read_completions.read_id),
+            review_dimensions = (
+                SELECT CASE
+                    WHEN r.review_dimensions IS NOT NULL AND TRIM(r.review_dimensions) NOT IN ('', '{}')
+                    THEN r.review_dimensions
+                    ELSE NULL
+                END
+                FROM reads r WHERE r.id = read_completions.read_id
+            )
+        WHERE (
+            SELECT COUNT(*) FROM read_completions rc2 WHERE rc2.read_id = read_completions.read_id
+        ) = 1;
+        """,
+    ),
+    (
+        DNF_STOPPED_AT_MIGRATION_VERSION,
+        """
+        ALTER TABLE candidates ADD COLUMN dnf_stopped_at TEXT;
+        ALTER TABLE feedback ADD COLUMN dnf_stopped_at TEXT;
+        ALTER TABLE feedback ADD COLUMN previous_dnf_stopped_at TEXT;
+        """,
+    ),
+    (
+        OPENLIBRARY_AUTHOR_BACKLIST_CACHE_MIGRATION_VERSION,
+        """
+        CREATE TABLE IF NOT EXISTS openlibrary_author_backlist_cache (
+            cache_key TEXT PRIMARY KEY,
+            ol_author_id TEXT NOT NULL DEFAULT '',
+            ol_author_name TEXT NOT NULL DEFAULT '',
+            resolution_source TEXT NOT NULL DEFAULT '',
+            total_works INTEGER NOT NULL DEFAULT 0,
+            payload_json TEXT NOT NULL DEFAULT '{}',
+            fetched_at TEXT NOT NULL,
+            expires_at TEXT NOT NULL
+        );
+        """,
+    ),
 ]
 
 # Digest settings are stored in the same encrypted key/value store as the
@@ -3811,6 +3871,7 @@ DIGEST_SETTING_DEFAULTS = {
     "digest_include_quote_resurface": "0",
     "digest_include_deadlines": "0",
     "digest_deadline_lookahead_days": "14",
+    "digest_include_reading_anniversaries": "0",
     "digest_app_url": "http://localhost:5173",
     "digest_discord_webhook_url": "",
     "digest_email_to": "",
@@ -5370,6 +5431,7 @@ GOODREADS_SHELF_SOURCES = (
     "custom_csv",
     "calibre_db",
     "epub_metadata",
+    "libby_timeline",
     "legacy",
 )
 
@@ -10575,6 +10637,7 @@ _LEGACY_PERSONAL_TABLES = (
     "association_requests",
     "association_cache",
     "openlibrary_availability_cache",
+    "openlibrary_author_backlist_cache",
     "read_metadata",
     "candidate_quality",
     "metadata_field_provenance",
@@ -10869,6 +10932,7 @@ def reset_profile_history(
                         score_batch_id=NULL,
                         dnf_reason=NULL,
                         affects_taste=NULL,
+                        dnf_stopped_at=NULL,
                         status=CASE
                             WHEN status IN ('saved','imported') THEN status
                             WHEN EXISTS (
@@ -10955,6 +11019,30 @@ def _normalize_completion_rating(raw: object) -> int | float | None:
     return int(numeric) if numeric.is_integer() else numeric
 
 
+READ_COMPLETION_SELECT_COLUMNS = (
+    "id, read_id, read_at, rating, review, source, created_at, "
+    "book_format, narrator, audio_minutes, review_dimensions"
+)
+
+
+def _normalize_completion_review_dimensions(raw: Any) -> dict[str, int | float] | None:
+    if raw is None:
+        return None
+    parsed = parse_stored_review_dimensions(raw)
+    return parsed if parsed else None
+
+
+def _serialize_completion_review_dimensions(
+    value: Mapping[str, int | float] | None,
+) -> str | None:
+    if not value:
+        return None
+    normalized = parse_stored_review_dimensions(value)
+    if not normalized:
+        return None
+    return serialize_review_dimensions_for_storage(normalized)
+
+
 def serialize_read_completion(row: Mapping[str, Any]) -> dict[str, Any]:
     raw_read_at = row.get("read_at")
     read_at_value = str(raw_read_at).strip() or None if raw_read_at is not None else None
@@ -10966,6 +11054,12 @@ def serialize_read_completion(row: Mapping[str, Any]) -> dict[str, Any]:
         "review": str(row.get("review") or ""),
         "source": str(row.get("source") or ""),
         "created_at": str(row.get("created_at") or ""),
+        "book_format": normalize_book_format(row.get("book_format")),
+        "narrator": normalize_contributor_credit(row.get("narrator")),
+        "audio_minutes": normalize_audio_minutes(row.get("audio_minutes")),
+        "review_dimensions": _normalize_completion_review_dimensions(
+            row.get("review_dimensions")
+        ),
     }
 
 
@@ -10999,15 +11093,14 @@ def fetch_read_completions_map(
             placeholders = ",".join("?" for _ in chunk)
             fetched.extend(
                 con.execute(
-                    "SELECT id, read_id, read_at, rating, review, source, created_at "
+                    f"SELECT {READ_COMPLETION_SELECT_COLUMNS} "
                     f"FROM read_completions WHERE read_id IN ({placeholders})",
                     chunk,
                 ).fetchall()
             )
     else:
         fetched = con.execute(
-            "SELECT id, read_id, read_at, rating, review, source, created_at "
-            "FROM read_completions"
+            f"SELECT {READ_COMPLETION_SELECT_COLUMNS} FROM read_completions"
         ).fetchall()
 
     grouped: dict[int, list[dict[str, Any]]] = {}
@@ -11308,6 +11401,176 @@ def select_resurfaced_quote(
         tag=tag,
     )
     return result["quote"], int(result["total"])
+
+
+REVIEW_EXCERPT_MAX_CHARS = 180
+
+
+def truncate_review_excerpt(
+    review: object,
+    *,
+    max_chars: int = REVIEW_EXCERPT_MAX_CHARS,
+) -> str:
+    """Normalize whitespace in a review and truncate cleanly to ``max_chars``."""
+    text = " ".join(str(review or "").split())
+    if not text:
+        return ""
+    if max_chars <= 0:
+        return ""
+    if len(text) <= max_chars:
+        return text
+    if max_chars <= 1:
+        return "…"
+    clipped = text[: max_chars - 1].rstrip()
+    last_space = clipped.rfind(" ")
+    if last_space >= max_chars // 2:
+        clipped = clipped[:last_space].rstrip()
+    return f"{clipped}…"
+
+
+def _anniversary_date_for_year(month: int, day: int, year: int) -> date:
+    """Return the calendar anniversary date in ``year`` (mapping Feb 29 -> Feb 28 in non-leap years)."""
+    if month == 2 and day == 29 and not calendar.isleap(year):
+        return date(year, 2, 28)
+    return date(year, month, day)
+
+
+def fetch_reading_anniversaries(
+    con: sqlite3.Connection,
+    *,
+    reference_date: date,
+    window: str = "week",
+    max_excerpt_chars: int = REVIEW_EXCERPT_MAX_CHARS,
+) -> list[dict[str, Any]]:
+    """Return prior-year reading completions matching ``reference_date`` within ``window``.
+
+    - ``window="day"`` matches only ``reference_date``.
+    - ``window="week"`` matches the 7-day rolling window centered on ``reference_date``
+      (``reference_date - 3 days`` through ``reference_date + 3 days``).
+    - Completions whose matching anniversary is not at least one year later, and
+      undated / partial dates (year-only or year-month), are excluded.
+    - February 29 completions match on February 28 in non-leap years and February 29
+      in leap years.
+    """
+    normalized_window = str(window or "week").strip().lower()
+    if normalized_window not in {"day", "week"}:
+        raise ValueError("window must be 'day' or 'week'.")
+
+    offsets = (0,) if normalized_window == "day" else (-3, -2, -1, 0, 1, 2, 3)
+    window_days = [reference_date + timedelta(days=offset) for offset in offsets]
+    window_years = sorted({day.year for day in window_days})
+    window_day_to_offset = {
+        day: (day - reference_date).days for day in window_days
+    }
+
+    has_completions_table = _table_exists(con, "read_completions")
+    if has_completions_table:
+        rows = con.execute(
+            """
+            SELECT
+                rc.id AS completion_id,
+                r.id AS read_id,
+                r.title AS title,
+                r.author AS author,
+                rc.read_at AS read_at,
+                rc.rating AS rating,
+                rc.review AS review
+            FROM read_completions rc
+            JOIN reads r ON r.id = rc.read_id
+            WHERE rc.read_at IS NOT NULL AND TRIM(rc.read_at) != ''
+            UNION ALL
+            SELECT
+                0 AS completion_id,
+                r.id AS read_id,
+                r.title AS title,
+                r.author AS author,
+                r.read_at AS read_at,
+                r.rating AS rating,
+                COALESCE(r.review, '') AS review
+            FROM reads r
+            WHERE r.read_at IS NOT NULL
+              AND TRIM(r.read_at) != ''
+              AND NOT EXISTS (
+                  SELECT 1 FROM read_completions rc WHERE rc.read_id = r.id
+              )
+            """
+        ).fetchall()
+    else:
+        rows = con.execute(
+            """
+            SELECT
+                0 AS completion_id,
+                r.id AS read_id,
+                r.title AS title,
+                r.author AS author,
+                r.read_at AS read_at,
+                r.rating AS rating,
+                COALESCE(r.review, '') AS review
+            FROM reads r
+            WHERE r.read_at IS NOT NULL AND TRIM(r.read_at) != ''
+            """
+        ).fetchall()
+
+    matches: list[dict[str, Any]] = []
+    for entry in rows:
+        completed_on = exact_read_day(entry["read_at"])
+        if completed_on is None:
+            continue
+
+        matched_anniversary: date | None = None
+        matched_offset: int | None = None
+        for target_year in window_years:
+            if target_year <= completed_on.year:
+                continue
+            anniv_date = _anniversary_date_for_year(
+                completed_on.month,
+                completed_on.day,
+                target_year,
+            )
+            offset = window_day_to_offset.get(anniv_date)
+            if offset is not None:
+                matched_anniversary = anniv_date
+                matched_offset = offset
+                break
+
+        if matched_anniversary is None or matched_offset is None:
+            continue
+
+        years_ago = matched_anniversary.year - completed_on.year
+        if years_ago <= 0:
+            continue
+
+        raw_rating = entry["rating"]
+        rating = float(raw_rating) if raw_rating is not None else None
+        matches.append(
+            {
+                "completion_id": int(entry["completion_id"]),
+                "read_id": int(entry["read_id"]),
+                "title": str(entry["title"] or "Untitled book"),
+                "author": str(entry["author"] or ""),
+                "read_at": completed_on.isoformat(),
+                "anniversary_date": matched_anniversary.isoformat(),
+                "day_offset": matched_offset,
+                "years_ago": years_ago,
+                "rating": rating,
+                "review_excerpt": truncate_review_excerpt(
+                    entry["review"],
+                    max_chars=max_excerpt_chars,
+                ),
+            }
+        )
+
+    matches.sort(
+        key=lambda item: (
+            abs(int(item["day_offset"])),
+            int(item["day_offset"]),
+            -int(str(item["read_at"])[:4]),
+            str(item["title"]).casefold(),
+            int(item["read_id"]),
+            int(item["completion_id"]),
+        )
+    )
+    return matches
 
 
 def fetch_book_quote_tags(con: sqlite3.Connection) -> list[dict[str, Any]]:
@@ -11750,23 +12013,66 @@ def resolve_earliest_read_at(
     return read_row.get("read_at")
 
 
+def stamp_completion_metadata_from_parent(con: sqlite3.Connection, read_id: int) -> None:
+    """Freeze parent fallbacks onto completions before the parent values change.
+
+    A completion with no format of its own is shown and counted with the
+    parent's, so copy it down first or a later reread would rewrite history.
+    Rubric scores have no fallback and describe only the newest completion.
+    """
+    rows = [
+        dict(row)
+        for row in con.execute(
+            "SELECT id, read_at, created_at FROM read_completions WHERE read_id=?",
+            (read_id,),
+        ).fetchall()
+    ]
+    if not rows:
+        return
+    con.execute(
+        "UPDATE read_completions SET "
+        "book_format=COALESCE(read_completions.book_format, r.book_format), "
+        "narrator=CASE WHEN COALESCE(read_completions.book_format, r.book_format, 'audiobook')='audiobook' "
+        "THEN COALESCE(read_completions.narrator, r.narrator) ELSE read_completions.narrator END, "
+        "audio_minutes=CASE WHEN COALESCE(read_completions.book_format, r.book_format, 'audiobook')='audiobook' "
+        "THEN COALESCE(read_completions.audio_minutes, r.audio_minutes) ELSE read_completions.audio_minutes END "
+        "FROM reads r WHERE r.id=read_completions.read_id AND read_completions.read_id=?",
+        (read_id,),
+    )
+    con.execute(
+        "UPDATE read_completions SET review_dimensions=COALESCE(review_dimensions, "
+        "(SELECT NULLIF(NULLIF(TRIM(review_dimensions), ''), '{}') FROM reads WHERE id=?)) "
+        "WHERE id=?",
+        (read_id, int(max(rows, key=completion_recency_key)["id"])),
+    )
+
+
 def sync_read_from_completions(
     con: sqlite3.Connection,
     read_id: int,
+    *,
+    force_fields: Collection[str] = (),
 ) -> dict[str, Any] | None:
-    """Synchronize reads.read_at, reads.rating, and reads.review from the newest completion."""
+    """Synchronize parent reads summary fields from the newest completion."""
     if not _table_exists(con, "read_completions"):
         return None
     completion_rows = [
         dict(row)
         for row in con.execute(
-            "SELECT id, read_id, read_at, rating, review, source, created_at "
+            f"SELECT {READ_COMPLETION_SELECT_COLUMNS} "
             "FROM read_completions WHERE read_id=?",
             (read_id,),
         ).fetchall()
     ]
     if not completion_rows:
         return None
+    parent_row = con.execute(
+        "SELECT book_format, narrator, audio_minutes, review_dimensions "
+        "FROM reads WHERE id=?",
+        (read_id,),
+    ).fetchone()
+    parent_data = dict(parent_row) if parent_row is not None else {}
+    forced = set(force_fields)
     completion_rows.sort(key=completion_recency_key, reverse=True)
     newest = completion_rows[0]
     effective_rating = next(
@@ -11777,18 +12083,58 @@ def sync_read_from_completions(
         (str(row.get("review") or "") for row in completion_rows if str(row.get("review") or "").strip()),
         "",
     )
+    newest_format = normalize_book_format(newest.get("book_format"))
+    if newest_format is not None or "book_format" in forced:
+        effective_book_format = newest_format
+    else:
+        effective_book_format = normalize_book_format(parent_data.get("book_format"))
+
+    newest_narrator = normalize_contributor_credit(newest.get("narrator"))
+    if newest_narrator is not None or "narrator" in forced:
+        effective_narrator = newest_narrator
+    else:
+        effective_narrator = normalize_contributor_credit(parent_data.get("narrator"))
+
+    newest_audio_minutes = normalize_audio_minutes(newest.get("audio_minutes"))
+    if newest_audio_minutes is not None or "audio_minutes" in forced:
+        effective_audio_minutes = newest_audio_minutes
+    else:
+        effective_audio_minutes = normalize_audio_minutes(parent_data.get("audio_minutes"))
+
+    newest_review_dimensions = _normalize_completion_review_dimensions(
+        newest.get("review_dimensions")
+    )
+    if newest_review_dimensions is not None or "review_dimensions" in forced:
+        effective_review_dimensions = newest_review_dimensions or {}
+    else:
+        effective_review_dimensions = parse_stored_review_dimensions(
+            parent_data.get("review_dimensions")
+        )
+    effective_review_dimensions_json = serialize_review_dimensions_for_storage(
+        effective_review_dimensions
+    )
+
     con.execute(
-        "UPDATE reads SET read_at=?, rating=?, review=? WHERE id=?",
+        "UPDATE reads SET read_at=?, rating=?, review=?, book_format=?, narrator=?, "
+        "audio_minutes=?, review_dimensions=? WHERE id=?",
         (
             newest.get("read_at"),
             effective_rating,
             effective_review,
+            effective_book_format,
+            effective_narrator,
+            effective_audio_minutes,
+            effective_review_dimensions_json,
             read_id,
         ),
     )
     synced = serialize_read_completion(newest)
     synced["rating"] = _normalize_completion_rating(effective_rating)
     synced["review"] = effective_review
+    synced["book_format"] = effective_book_format
+    synced["narrator"] = effective_narrator
+    synced["audio_minutes"] = effective_audio_minutes
+    synced["review_dimensions"] = effective_review_dimensions or None
     return synced
 
 
@@ -11800,6 +12146,10 @@ def upsert_read_completion(
     rating: float | None,
     review: str,
     source: str,
+    book_format: str | None = None,
+    narrator: str | None = None,
+    audio_minutes: int | None = None,
+    review_dimensions: Mapping[str, int | float] | None = None,
 ) -> tuple[int, bool]:
     """Insert or deduplicate a read_completions row for ``read_id``.
 
@@ -11809,10 +12159,14 @@ def upsert_read_completion(
         return 0, False
     normalized_read_at = str(read_at).strip() or None if read_at is not None else None
     normalized_review = str(review or "")
+    normalized_format = normalize_book_format(book_format)
+    normalized_narrator = normalize_contributor_credit(narrator)
+    normalized_audio_minutes = normalize_audio_minutes(audio_minutes)
+    serialized_dimensions = _serialize_completion_review_dimensions(review_dimensions)
     existing_rows = [
         dict(row)
         for row in con.execute(
-            "SELECT id, read_id, read_at, rating, review, source, created_at "
+            f"SELECT {READ_COMPLETION_SELECT_COLUMNS} "
             "FROM read_completions WHERE read_id=?",
             (read_id,),
         ).fetchall()
@@ -11849,16 +12203,49 @@ def upsert_read_completion(
         target_read_at = normalized_read_at if normalized_read_at is not None else match.get("read_at")
         target_rating = rating if rating is not None else match.get("rating")
         target_review = normalized_review if normalized_review else str(match.get("review") or "")
+        target_format = normalized_format if normalized_format is not None else match.get("book_format")
+        target_narrator = normalized_narrator if normalized_narrator is not None else match.get("narrator")
+        target_audio_minutes = (
+            normalized_audio_minutes
+            if normalized_audio_minutes is not None
+            else match.get("audio_minutes")
+        )
+        target_dimensions = (
+            serialized_dimensions
+            if serialized_dimensions is not None
+            else match.get("review_dimensions")
+        )
         con.execute(
-            "UPDATE read_completions SET read_at=?, rating=?, review=? WHERE id=?",
-            (target_read_at, target_rating, target_review, int(match["id"])),
+            "UPDATE read_completions SET read_at=?, rating=?, review=?, book_format=?, "
+            "narrator=?, audio_minutes=?, review_dimensions=? WHERE id=?",
+            (
+                target_read_at,
+                target_rating,
+                target_review,
+                target_format,
+                target_narrator,
+                target_audio_minutes,
+                target_dimensions,
+                int(match["id"]),
+            ),
         )
         return int(match["id"]), False
 
     cursor = con.execute(
-        "INSERT INTO read_completions (read_id, read_at, rating, review, source) "
-        "VALUES (?, ?, ?, ?, ?)",
-        (read_id, normalized_read_at, rating, normalized_review, str(source or "manual")),
+        "INSERT INTO read_completions ("
+        "read_id, read_at, rating, review, source, book_format, narrator, audio_minutes, review_dimensions"
+        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            read_id,
+            normalized_read_at,
+            rating,
+            normalized_review,
+            str(source or "manual"),
+            normalized_format,
+            normalized_narrator,
+            normalized_audio_minutes,
+            serialized_dimensions,
+        ),
     )
     return int(cursor.lastrowid or 0), True
 
@@ -11871,33 +12258,83 @@ def sync_latest_completion_from_read(
     rating: float | None,
     review: str,
     source: str,
+    book_format: str | None = None,
+    narrator: str | None = None,
+    audio_minutes: int | None = None,
+    review_dimensions: Mapping[str, int | float] | None = None,
     read_at_updated: bool = False,
     rating_updated: bool = False,
     review_updated: bool = False,
+    book_format_updated: bool = False,
+    narrator_updated: bool = False,
+    audio_minutes_updated: bool = False,
+    review_dimensions_updated: bool = False,
 ) -> None:
     """Keep the newest read_completions row synced with PUT /api/reading-history/{read_id}."""
     if not _table_exists(con, "read_completions"):
         return
+    serialized_dimensions = _serialize_completion_review_dimensions(review_dimensions)
     existing_rows = [
         dict(row)
         for row in con.execute(
-            "SELECT id, read_id, read_at, rating, review, source, created_at "
+            f"SELECT {READ_COMPLETION_SELECT_COLUMNS} "
             "FROM read_completions WHERE read_id=?",
             (read_id,),
         ).fetchall()
     ]
     if not existing_rows:
         con.execute(
-            "INSERT INTO read_completions (read_id, read_at, rating, review, source) "
-            "VALUES (?, ?, ?, ?, ?)",
-            (read_id, read_at, rating, str(review or ""), str(source or "manual")),
+            "INSERT INTO read_completions ("
+            "read_id, read_at, rating, review, source, book_format, narrator, audio_minutes, review_dimensions"
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                read_id,
+                read_at,
+                rating,
+                str(review or ""),
+                str(source or "manual"),
+                normalize_book_format(book_format),
+                normalize_contributor_credit(narrator),
+                normalize_audio_minutes(audio_minutes),
+                serialized_dimensions,
+            ),
         )
         return
     newest = max(existing_rows, key=completion_recency_key)
     next_read_at = read_at if read_at_updated else newest.get("read_at")
     next_rating = rating if rating_updated else newest.get("rating")
     next_review = str(review or "") if review_updated else str(newest.get("review") or "")
+    next_book_format = (
+        normalize_book_format(book_format)
+        if book_format_updated
+        else newest.get("book_format")
+    )
+    next_narrator = (
+        normalize_contributor_credit(narrator)
+        if narrator_updated
+        else newest.get("narrator")
+    )
+    next_audio_minutes = (
+        normalize_audio_minutes(audio_minutes)
+        if audio_minutes_updated
+        else newest.get("audio_minutes")
+    )
+    next_review_dimensions = (
+        serialized_dimensions
+        if review_dimensions_updated
+        else newest.get("review_dimensions")
+    )
     con.execute(
-        "UPDATE read_completions SET read_at=?, rating=?, review=? WHERE id=?",
-        (next_read_at, next_rating, next_review, int(newest["id"])),
+        "UPDATE read_completions SET read_at=?, rating=?, review=?, book_format=?, "
+        "narrator=?, audio_minutes=?, review_dimensions=? WHERE id=?",
+        (
+            next_read_at,
+            next_rating,
+            next_review,
+            next_book_format,
+            next_narrator,
+            next_audio_minutes,
+            next_review_dimensions,
+            int(newest["id"]),
+        ),
     )

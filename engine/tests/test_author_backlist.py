@@ -1,0 +1,508 @@
+"""Tests for on-demand cached Open Library author backlist lookup and shortlisting."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+
+import httpx
+import pytest
+import respx
+from fastapi.testclient import TestClient
+
+from afterword_engine import openlibrary_author_backlist as ol_backlist
+from afterword_engine.database import connect, initialize, row
+from afterword_engine.main import app
+from tests.auth_helpers import authenticated_headers
+
+
+@pytest.fixture(autouse=True)
+def _init_db():
+    initialize(seed_demo=False)
+
+
+def _insert_source(con, name: str = "Feed A") -> int:
+    cur = con.execute(
+        "INSERT INTO sources(name, url, enabled) VALUES (?, ?, 1)",
+        (name, f"https://example.com/{name.lower().replace(' ', '-')}.xml"),
+    )
+    return int(cur.lastrowid)
+
+
+def _insert_candidate(
+    con,
+    *,
+    source_id: int,
+    title: str,
+    author: str,
+    status: str = "recommended",
+    work_id: str = "",
+) -> int:
+    normalized_key = f"{title.lower()}::{author.lower()}"
+    cur = con.execute(
+        "INSERT INTO candidates("
+        "source_id, title, author, description, genres, explanation, "
+        "release_date, date_kind, score, status, normalized_key"
+        ") VALUES (?, ?, ?, '', '[]', '[]', '2020-01-01', 'publication', 85.0, ?, ?)",
+        (source_id, title, author, status, normalized_key),
+    )
+    cand_id = int(cur.lastrowid)
+    con.execute(
+        "INSERT OR REPLACE INTO candidate_quality("
+        "candidate_id, quality_status, flags_json, openlibrary_work_id"
+        ") VALUES (?, 'accepted', '[]', ?)",
+        (cand_id, work_id),
+    )
+    return cand_id
+
+
+def test_author_backlist_resolves_via_verified_work_and_matches_local_buckets():
+    with connect() as con:
+        source_id = _insert_source(con)
+        con.execute(
+            "INSERT INTO reads(title, author, rating, read_at, source, openlibrary_work_id) "
+            "VALUES (?, ?, ?, ?, 'manual', ?)",
+            ("The Left Hand of Darkness", "Ursula K. Le Guin", 5.0, "2024-01-10", "/works/OL59863W"),
+        )
+        shortlist_id = _insert_candidate(
+            con,
+            source_id=source_id,
+            title="The Dispossessed",
+            author="Ursula K. Le Guin",
+            status="saved",
+            work_id="/works/OL59852W",
+        )
+        discover_id = _insert_candidate(
+            con,
+            source_id=source_id,
+            title="The Lathe of Heaven",
+            author="Ursula K. Le Guin",
+            status="recommended",
+        )
+        past_id = _insert_candidate(
+            con,
+            source_id=source_id,
+            title="Rocannon's World",
+            author="Ursula K. Le Guin",
+            status="rejected",
+        )
+
+    with respx.mock(assert_all_called=True) as router:
+        search_route = router.get(
+            "https://openlibrary.org/search.json",
+            params__contains={"fields": "key,author_key,author_name"},
+        ).mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "docs": [
+                        {
+                            "key": "/works/OL59863W",
+                            "author_key": ["OL31356A"],
+                            "author_name": ["Ursula K. Le Guin"],
+                        }
+                    ]
+                },
+            )
+        )
+        works_route = router.get(
+            "https://openlibrary.org/search.json", params__contains={"author_key": "OL31356A"}
+        ).mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "numFound": 7,
+                    "docs": [
+                        {
+                            "key": "/works/OL59863W",
+                            "title": "The Left Hand of Darkness",
+                            "first_publish_year": 1969,
+                        },
+                        {
+                            "key": "/works/OL59852W",
+                            "title": "The Dispossessed",
+                            "first_publish_year": 1974,
+                        },
+                        {
+                            "key": "/works/OL59860W",
+                            "title": "The Lathe of Heaven",
+                            "first_publish_year": 1971,
+                        },
+                        {
+                            "key": "/works/OL59844W",
+                            "title": "Rocannon's World",
+                            "first_publish_year": 1966,
+                        },
+                        {
+                            "key": "/works/OL59870W",
+                            "title": "A Wizard of Earthsea",
+                            "first_publish_year": 1968,
+                        },
+                    ],
+                },
+            )
+        )
+
+        with TestClient(app) as client:
+            headers = authenticated_headers()
+            res = client.get(
+                "/api/authors/backlist",
+                params={"author": "Ursula K. Le Guin", "offset": 0, "limit": 5},
+                headers=headers,
+            )
+            assert res.status_code == 200
+            data = res.json()
+            assert data["status"] == "ok"
+            assert data["ol_author_id"] == "OL31356A"
+            assert data["resolution_source"] == "verified_work"
+            assert data["cached"] is False
+            assert data["total_works"] == 7
+            assert data["has_more"] is True
+            assert data["next_offset"] == 5
+            assert data["unread_count"] == 1
+
+            by_work = {item["work_id"]: item for item in data["works"]}
+            assert by_work["/works/OL59863W"]["local_status"] == "read"
+            assert by_work["/works/OL59852W"]["local_status"] == "shortlist"
+            assert by_work["/works/OL59852W"]["local_candidate_id"] == shortlist_id
+            assert by_work["/works/OL59860W"]["local_status"] == "discover"
+            assert by_work["/works/OL59860W"]["local_candidate_id"] == discover_id
+            assert by_work["/works/OL59844W"]["local_status"] == "past_decisions"
+            assert by_work["/works/OL59844W"]["local_candidate_id"] == past_id
+            assert by_work["/works/OL59870W"]["local_status"] == "unread"
+            assert by_work["/works/OL59870W"]["first_publication_year"] == 1968
+
+            # Second request within TTL returns cached results with zero extra Open Library HTTP calls.
+            cached_res = client.get(
+                "/api/authors/backlist",
+                params={"author": "Ursula K. Le Guin", "offset": 0, "limit": 5},
+                headers=headers,
+            )
+            assert cached_res.status_code == 200
+            assert cached_res.json()["cached"] is True
+            assert search_route.call_count == 1
+            assert works_route.call_count == 1
+
+
+def test_author_backlist_falls_back_to_author_search_and_paginates():
+    with respx.mock(assert_all_called=True) as router:
+        author_search = router.get("https://openlibrary.org/search/authors.json").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "docs": [
+                        {
+                            "key": "OL999999A",
+                            "name": "Different Person",
+                            "work_count": 100,
+                        },
+                        {
+                            "key": "OL7654321A",
+                            "name": "Tamsyn Muir",
+                            "work_count": 4,
+                        },
+                    ]
+                },
+            )
+        )
+        works_route = router.get(
+            "https://openlibrary.org/search.json", params__contains={"author_key": "OL7654321A"}
+        ).mock(
+            side_effect=[
+                httpx.Response(
+                    200,
+                    json={
+                        "numFound": 3,
+                        "docs": [
+                            {
+                                "key": "/works/OL201W",
+                                "title": "Gideon the Ninth",
+                                "first_publish_year": 2019,
+                            },
+                            {
+                                "key": "/works/OL202W",
+                                "title": "Harrow the Ninth",
+                                "first_publish_year": 2020,
+                            },
+                        ],
+                    },
+                ),
+                httpx.Response(
+                    200,
+                    json={
+                        "numFound": 3,
+                        "docs": [
+                            {
+                                "key": "/works/OL203W",
+                                "title": "Princess Floralinda and the Forty-Flight Tower",
+                                "first_publish_year": 2020,
+                            }
+                        ],
+                    },
+                ),
+            ]
+        )
+
+        with TestClient(app) as client:
+            headers = authenticated_headers()
+            page1 = client.get(
+                "/api/authors/backlist",
+                params={"author": "Tamsyn Muir", "offset": 0, "limit": 2},
+                headers=headers,
+            )
+            assert page1.status_code == 200
+            body1 = page1.json()
+            assert body1["resolution_source"] == "author_search"
+            assert body1["ol_author_id"] == "OL7654321A"
+            assert body1["has_more"] is True
+            assert body1["next_offset"] == 2
+            assert len(body1["works"]) == 2
+
+            # Page 2 reuses cached author resolution and fetches only the second works page.
+            page2 = client.get(
+                "/api/authors/backlist",
+                params={"author": "Tamsyn Muir", "offset": 2, "limit": 2},
+                headers=headers,
+            )
+            assert page2.status_code == 200
+            body2 = page2.json()
+            assert body2["has_more"] is False
+            assert body2["next_offset"] is None
+            assert [w["work_id"] for w in body2["works"]] == ["/works/OL203W"]
+            assert author_search.call_count == 1
+            assert works_route.call_count == 2
+
+
+def test_shortlist_backlist_work_saves_and_prevents_duplicates():
+    with connect() as con:
+        source_id = _insert_source(con)
+        con.execute(
+            "INSERT INTO reads(title, author, rating, read_at, source, openlibrary_work_id) "
+            "VALUES (?, ?, ?, ?, 'manual', ?)",
+            ("The Left Hand of Darkness", "Ursula K. Le Guin", 5.0, "2024-01-10", "/works/OL59863W"),
+        )
+        discover_id = _insert_candidate(
+            con,
+            source_id=source_id,
+            title="The Lathe of Heaven",
+            author="Ursula K. Le Guin",
+            status="recommended",
+        )
+
+    with TestClient(app) as client:
+        headers = authenticated_headers()
+
+        # 1. Brand-new unread work is added to Shortlist.
+        created = client.post(
+            "/api/authors/backlist/shortlist",
+            json={
+                "title": "A Wizard of Earthsea",
+                "author": "Ursula K. Le Guin",
+                "work_id": "/works/OL59870W",
+                "first_publication_year": 1968,
+            },
+            headers=headers,
+        )
+        assert created.status_code == 200
+        created_data = created.json()
+        assert created_data["already_shortlisted"] is False
+        cand_id = created_data["candidate"]["id"]
+        assert created_data["candidate"]["title"] == "A Wizard of Earthsea"
+        assert created_data["candidate"]["status"] == "saved"
+        assert created_data["candidate"]["first_publication_year"] == 1968
+
+        # 2. Shortlisting the same work again returns the existing candidate without duplicating.
+        duplicate = client.post(
+            "/api/authors/backlist/shortlist",
+            json={
+                "title": "A Wizard of Earthsea",
+                "author": "Ursula K. Le Guin",
+                "work_id": "/works/OL59870W",
+                "first_publication_year": 1968,
+            },
+            headers=headers,
+        )
+        assert duplicate.status_code == 200
+        assert duplicate.json()["already_shortlisted"] is True
+        assert duplicate.json()["candidate"]["id"] == cand_id
+
+        # 3. Shortlisting a work already in Discover promotes the existing row instead of duplicating.
+        promoted = client.post(
+            "/api/authors/backlist/shortlist",
+            json={
+                "title": "The Lathe of Heaven",
+                "author": "Ursula K. Le Guin",
+                "work_id": "/works/OL59860W",
+                "first_publication_year": 1971,
+            },
+            headers=headers,
+        )
+        assert promoted.status_code == 200
+        assert promoted.json()["already_shortlisted"] is False
+        assert promoted.json()["candidate"]["id"] == discover_id
+        assert promoted.json()["candidate"]["status"] == "saved"
+
+        # 4. Shortlisting a work already in Reading History returns 409 conflict.
+        already_read = client.post(
+            "/api/authors/backlist/shortlist",
+            json={
+                "title": "The Left Hand of Darkness",
+                "author": "Ursula K. Le Guin",
+                "work_id": "/works/OL59863W",
+                "first_publication_year": 1969,
+            },
+            headers=headers,
+        )
+        assert already_read.status_code == 409
+
+        # 5. Summary endpoint now includes both shortlisted books and remains local-only (no Open Library calls).
+        summary = client.get(
+            "/api/authors/summary",
+            params={"author": "Ursula K. Le Guin"},
+            headers=headers,
+        )
+        assert summary.status_code == 200
+        shortlist_titles = {item["title"] for item in summary.json()["shortlist"]}
+        assert shortlist_titles == {"A Wizard of Earthsea", "The Lathe of Heaven"}
+
+
+def test_author_backlist_rejects_narrator_and_translator_roles():
+    with TestClient(app) as client:
+        headers = authenticated_headers()
+        for role in ("narrator", "translator"):
+            res = client.get(
+                "/api/authors/backlist",
+                params={"author": "Moira Quirk", "role": role},
+                headers=headers,
+            )
+            assert res.status_code == 400
+            assert "only available for authors" in res.json()["detail"].lower()
+
+
+def test_author_backlist_does_not_cache_upstream_errors_so_retry_succeeds():
+    with respx.mock(assert_all_called=True) as router:
+        author_search = router.get("https://openlibrary.org/search/authors.json").mock(
+            side_effect=[
+                httpx.ConnectTimeout("timed out"),
+                httpx.Response(
+                    200,
+                    json={"docs": [{"key": "OL12345A", "name": "Octavia E. Butler", "work_count": 2}]},
+                ),
+            ]
+        )
+        works_route = router.get(
+            "https://openlibrary.org/search.json", params__contains={"author_key": "OL12345A"}
+        ).mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "numFound": 1,
+                    "docs": [
+                        {"key": "/works/OL500W", "title": "Kindred", "first_publish_year": 1979}
+                    ],
+                },
+            )
+        )
+
+        with TestClient(app) as client:
+            headers = authenticated_headers()
+            first = client.get(
+                "/api/authors/backlist",
+                params={"author": "Octavia E. Butler"},
+                headers=headers,
+            )
+            assert first.status_code == 502
+
+            retry = client.get(
+                "/api/authors/backlist",
+                params={"author": "Octavia E. Butler"},
+                headers=headers,
+            )
+            assert retry.status_code == 200
+            assert retry.json()["works"][0]["title"] == "Kindred"
+            assert author_search.call_count == 2
+            assert works_route.call_count == 1
+
+
+def test_cache_expiry_and_max_entries_cap():
+    now = datetime(2026, 12, 29, 12, 0, 0, tzinfo=UTC)
+    for idx in range(5):
+        ol_backlist._write_cache_entry(
+            cache_key=f"resolve:author-{idx}",
+            ol_author_id=f"OL{idx}A",
+            ol_author_name=f"Author {idx}",
+            resolution_source="author_search",
+            total_works=idx,
+            payload={"found": True},
+            ttl_seconds=3600,
+            now=now + timedelta(seconds=idx),
+            max_entries=3,
+        )
+
+    with connect() as con:
+        remaining = [
+            item["cache_key"]
+            for item in con.execute(
+                "SELECT cache_key FROM openlibrary_author_backlist_cache ORDER BY cache_key"
+            ).fetchall()
+        ]
+    assert remaining == ["resolve:author-2", "resolve:author-3", "resolve:author-4"]
+
+    # Reading after expiry returns None and purges the stale row.
+    expired = ol_backlist._read_cache_entry(
+        "resolve:author-4",
+        now=now + timedelta(seconds=4000),
+    )
+    assert expired is None
+    assert (
+        row(
+            "SELECT 1 FROM openlibrary_author_backlist_cache WHERE cache_key=?",
+            ("resolve:author-4",),
+        )
+        is None
+    )
+
+
+@pytest.mark.parametrize("status", ["maybe_later", "dnf"])
+def test_shortlisting_a_past_decision_behaves_like_a_save(status):
+    with connect() as con:
+        source_id = _insert_source(con)
+        cand_id = _insert_candidate(
+            con,
+            source_id=source_id,
+            title="The Telling",
+            author="Ursula K. Le Guin",
+            status=status,
+        )
+        con.execute(
+            "UPDATE candidates SET defer_until='2099-01-01', defer_reason='date', "
+            "defer_return_status='recommended', dnf_reason='pace', affects_taste=1 "
+            "WHERE id=?",
+            (cand_id,),
+        )
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/authors/backlist/shortlist",
+            json={"title": "The Telling", "author": "Ursula K. Le Guin"},
+            headers=authenticated_headers(),
+        )
+    assert response.status_code == 200, response.text
+
+    saved = row(
+        "SELECT status, defer_until, defer_reason, defer_return_status, dnf_reason, "
+        "affects_taste FROM candidates WHERE id=?",
+        (cand_id,),
+    )
+    assert dict(saved) == {
+        "status": "saved",
+        "defer_until": None,
+        "defer_reason": None,
+        "defer_return_status": None,
+        "dnf_reason": None,
+        "affects_taste": None,
+    }
+    assert row(
+        "SELECT COUNT(*) AS n FROM recommendation_events WHERE candidate_id=? "
+        "AND event_type='save'",
+        (cand_id,),
+    )["n"] == 1

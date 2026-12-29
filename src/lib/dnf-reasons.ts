@@ -112,6 +112,18 @@ export function formatDnfReasonLabel(reason: unknown): string | null {
   return normalized ? DNF_REASON_LABELS[normalized] : null;
 }
 
+export const MAX_DNF_STOPPED_AT_LENGTH = 120;
+
+export function normalizeDnfStoppedAt(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const cleaned = value.replace(/\s+/g, " ").trim();
+  if (!cleaned) return null;
+  if (cleaned.length > MAX_DNF_STOPPED_AT_LENGTH) {
+    return cleaned.slice(0, MAX_DNF_STOPPED_AT_LENGTH).trim() || null;
+  }
+  return cleaned;
+}
+
 export function isRevisitLaterDnfBook(book: {
   status: string;
   dnf_reason?: DnfReason | null;

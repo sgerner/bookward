@@ -1,13 +1,20 @@
 import type { RequestHandler } from "./$types";
+import { parseAudioMinutesPayload } from "#lib/audio-duration.js";
+import { parseBookFormatPayload, type BookFormat } from "#lib/book-format.js";
 import {
   normalizeIanaTimeZone,
   parseReadAtUpdatePayload,
 } from "#lib/reading-history-dates.js";
+import { parseContributorCreditPayload } from "#lib/reading-history-metadata.js";
 import {
   parseReadingHistoryId,
   parseStarRating,
 } from "#lib/reading-history-ratings.js";
 import { parseReadReviewPayload } from "#lib/reading-history-reviews.js";
+import {
+  parseReviewDimensionsPayload,
+  type ReviewDimensions,
+} from "#lib/review-dimensions.js";
 import { engine, engineStatus } from "#lib/server/engine.js";
 import type { ReadCompletion, ReadingHistoryItem } from "#lib/components/reader/types.js";
 
@@ -54,10 +61,28 @@ export const PUT: RequestHandler = async ({ params, request }) => {
   const hasReadAt = Object.prototype.hasOwnProperty.call(record, "read_at");
   const hasRating = Object.prototype.hasOwnProperty.call(record, "rating");
   const hasReview = Object.prototype.hasOwnProperty.call(record, "review");
+  const hasBookFormat = Object.prototype.hasOwnProperty.call(record, "book_format");
+  const hasNarrator = Object.prototype.hasOwnProperty.call(record, "narrator");
+  const hasAudioMinutes = Object.prototype.hasOwnProperty.call(record, "audio_minutes");
+  const hasReviewDimensions = Object.prototype.hasOwnProperty.call(
+    record,
+    "review_dimensions",
+  );
 
-  if (!hasReadAt && !hasRating && !hasReview) {
+  if (
+    !hasReadAt &&
+    !hasRating &&
+    !hasReview &&
+    !hasBookFormat &&
+    !hasNarrator &&
+    !hasAudioMinutes &&
+    !hasReviewDimensions
+  ) {
     return Response.json(
-      { message: "Provide read_at, rating, or review to update." },
+      {
+        message:
+          "Provide read_at, rating, review, book_format, narrator, audio_minutes, or review_dimensions to update.",
+      },
       { status: 400 },
     );
   }
@@ -66,6 +91,10 @@ export const PUT: RequestHandler = async ({ params, request }) => {
     read_at?: string | null;
     rating?: number | null;
     review?: string;
+    book_format?: BookFormat | null;
+    narrator?: string | null;
+    audio_minutes?: number | null;
+    review_dimensions?: ReviewDimensions | null;
     timezone?: string;
   } = {};
 
@@ -96,6 +125,42 @@ export const PUT: RequestHandler = async ({ params, request }) => {
       return Response.json({ message: parsedReview.message }, { status: 400 });
     }
     payload.review = parsedReview.value;
+  }
+
+  if (hasBookFormat) {
+    const parsedFormat = parseBookFormatPayload(record.book_format);
+    if (!parsedFormat.ok) {
+      return Response.json({ message: parsedFormat.message }, { status: 400 });
+    }
+    payload.book_format = parsedFormat.value;
+  }
+
+  if (hasNarrator) {
+    const parsedNarrator = parseContributorCreditPayload(record.narrator, "narrator");
+    if (!parsedNarrator.ok) {
+      return Response.json({ message: parsedNarrator.message }, { status: 400 });
+    }
+    payload.narrator = parsedNarrator.value;
+  }
+
+  if (hasAudioMinutes) {
+    const parsedAudio = parseAudioMinutesPayload(record.audio_minutes);
+    if (!parsedAudio.ok) {
+      return Response.json({ message: parsedAudio.message }, { status: 400 });
+    }
+    payload.audio_minutes = parsedAudio.value;
+  }
+
+  if (hasReviewDimensions) {
+    if (record.review_dimensions === null) {
+      payload.review_dimensions = null;
+    } else {
+      const parsedDimensions = parseReviewDimensionsPayload(record.review_dimensions);
+      if (!parsedDimensions.ok) {
+        return Response.json({ message: parsedDimensions.message }, { status: 400 });
+      }
+      payload.review_dimensions = parsedDimensions.value;
+    }
   }
 
   if (timezone) payload.timezone = timezone;

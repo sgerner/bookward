@@ -528,3 +528,217 @@ def test_auth_restore_revokes_unredeemed_setup_links_and_blocks_resurrection(tmp
             assert resp.status_code == 410
             assert resp.json()["code"] == "revoked"
             assert "session_token" not in resp.json()
+
+
+def test_disable_and_reenable_revokes_pending_invite_setup_link(tmp_path, monkeypatch):
+    _setup_env(tmp_path, monkeypatch)
+    with TestClient(app) as client:
+        headers, _ = _admin_headers(client)
+
+        created = client.post(
+            "/admin/accounts",
+            json={"username": "claire", "display_name": "Claire", "role": "user"},
+            headers=headers,
+        )
+        assert created.status_code == 200, created.text
+        account_id = created.json()["id"]
+        invite_token = created.json()["setup_link"]["token"]
+
+        listed_before = client.get("/admin/accounts", headers=headers)
+        assert listed_before.status_code == 200
+        claire_before = next(a for a in listed_before.json()["accounts"] if a["id"] == account_id)
+        assert claire_before["pending_setup_link"]["purpose"] == "invite"
+
+        disabled = client.put(
+            f"/admin/accounts/{account_id}/status",
+            json={"status": "disabled"},
+            headers=headers,
+        )
+        assert disabled.status_code == 200, disabled.text
+
+        listed_disabled = client.get("/admin/accounts", headers=headers)
+        assert listed_disabled.status_code == 200
+        claire_disabled = next(
+            a for a in listed_disabled.json()["accounts"] if a["id"] == account_id
+        )
+        assert claire_disabled["pending_setup_link"] is None
+
+        # Pre-disable invite link is revoked while disabled.
+        inspect_disabled = client.get(f"/auth/setup-link/{invite_token}")
+        assert inspect_disabled.status_code == 410
+        assert inspect_disabled.json()["code"] == "revoked"
+
+        # Re-enable the account; the pre-disable invite link must stay revoked.
+        reenabled = client.put(
+            f"/admin/accounts/{account_id}/status",
+            json={"status": "active"},
+            headers=headers,
+        )
+        assert reenabled.status_code == 200, reenabled.text
+
+        listed_reenabled = client.get("/admin/accounts", headers=headers)
+        assert listed_reenabled.status_code == 200
+        claire_reenabled = next(
+            a for a in listed_reenabled.json()["accounts"] if a["id"] == account_id
+        )
+        assert claire_reenabled["pending_setup_link"] is None
+
+        inspect_after = client.get(f"/auth/setup-link/{invite_token}")
+        assert inspect_after.status_code == 410
+        assert inspect_after.json()["code"] == "revoked"
+
+        redeem_after = client.post(
+            f"/auth/setup-link/{invite_token}",
+            json={"password": f"Attempt-{uuid.uuid4().hex}"},
+        )
+        assert redeem_after.status_code == 410
+        assert redeem_after.json()["code"] == "revoked"
+        assert "session_token" not in redeem_after.json()
+
+        # Re-issuing a new invite link after re-enabling works and can be redeemed.
+        reissued = client.post(f"/admin/accounts/{account_id}/setup-link", headers=headers)
+        assert reissued.status_code == 200, reissued.text
+        new_token = reissued.json()["token"]
+        assert reissued.json()["purpose"] == "invite"
+        redeemed = client.post(
+            f"/auth/setup-link/{new_token}",
+            json={"password": f"ValidPass-{uuid.uuid4().hex}"},
+        )
+        assert redeemed.status_code == 200, redeemed.text
+
+        # Disabling an account with no pending setup links succeeds cleanly.
+        disable_again = client.put(
+            f"/admin/accounts/{account_id}/status",
+            json={"status": "disabled"},
+            headers=headers,
+        )
+        assert disable_again.status_code == 200, disable_again.text
+
+
+def test_disable_and_reenable_revokes_pending_reset_link_and_preserves_prior_timestamps(
+    tmp_path, monkeypatch
+):
+    _setup_env(tmp_path, monkeypatch)
+    with TestClient(app) as client:
+        headers, admin_cred = _admin_headers(client)
+
+        created = client.post(
+            "/admin/accounts",
+            json={"username": "devon", "display_name": "Devon", "role": "user"},
+            headers=headers,
+        )
+        assert created.status_code == 200, created.text
+        account_id = created.json()["id"]
+        used_invite_token = created.json()["setup_link"]["token"]
+
+        # Redeem invite so the account has a used setup token row.
+        redeemed = client.post(
+            f"/auth/setup-link/{used_invite_token}",
+            json={"password": f"InitialPass-{uuid.uuid4().hex}"},
+        )
+        assert redeemed.status_code == 200, redeemed.text
+
+        # Issue a reset link and explicitly revoke it so the account has a pre-revoked row.
+        first_reset = client.post(
+            f"/admin/accounts/{account_id}/setup-link",
+            json={"current_password": admin_cred},
+            headers=headers,
+        )
+        assert first_reset.status_code == 200, first_reset.text
+        prior_revoked_token = first_reset.json()["token"]
+        revoke_resp = client.delete(f"/admin/accounts/{account_id}/setup-link", headers=headers)
+        assert revoke_resp.status_code == 200, revoke_resp.text
+
+        # Issue a second reset link that remains pending before disable.
+        second_reset = client.post(
+            f"/admin/accounts/{account_id}/setup-link",
+            json={"current_password": admin_cred},
+            headers=headers,
+        )
+        assert second_reset.status_code == 200, second_reset.text
+        pending_reset_token = second_reset.json()["token"]
+        assert second_reset.json()["purpose"] == "reset"
+
+        used_hash = hashlib.sha256(used_invite_token.encode("utf-8")).hexdigest()
+        prior_revoked_hash = hashlib.sha256(prior_revoked_token.encode("utf-8")).hexdigest()
+        pending_reset_hash = hashlib.sha256(pending_reset_token.encode("utf-8")).hexdigest()
+
+        with profiles.auth_connect() as con:
+            used_before = con.execute(
+                "SELECT used_at, revoked_at FROM password_setup_tokens WHERE token_hash=?",
+                (used_hash,),
+            ).fetchone()
+            prior_revoked_before = con.execute(
+                "SELECT used_at, revoked_at FROM password_setup_tokens WHERE token_hash=?",
+                (prior_revoked_hash,),
+            ).fetchone()
+            pending_before = con.execute(
+                "SELECT used_at, revoked_at FROM password_setup_tokens WHERE token_hash=?",
+                (pending_reset_hash,),
+            ).fetchone()
+        assert used_before["used_at"] is not None
+        assert used_before["revoked_at"] is None
+        assert prior_revoked_before["revoked_at"] is not None
+        assert pending_before["used_at"] is None
+        assert pending_before["revoked_at"] is None
+
+        # Disable and re-enable via set_account_status.
+        profiles.set_account_status(account_id, "disabled")
+        disabled_account = next(a for a in profiles.accounts_list() if a["id"] == account_id)
+        assert disabled_account["pending_setup_link"] is None
+
+        profiles.set_account_status(account_id, "active")
+        reenabled_account = next(a for a in profiles.accounts_list() if a["id"] == account_id)
+        assert reenabled_account["pending_setup_link"] is None
+
+        # Verify database timestamps: pending row is revoked, used/prior-revoked rows are untouched.
+        with profiles.auth_connect() as con:
+            used_after = con.execute(
+                "SELECT used_at, revoked_at FROM password_setup_tokens WHERE token_hash=?",
+                (used_hash,),
+            ).fetchone()
+            prior_revoked_after = con.execute(
+                "SELECT used_at, revoked_at FROM password_setup_tokens WHERE token_hash=?",
+                (prior_revoked_hash,),
+            ).fetchone()
+            pending_after = con.execute(
+                "SELECT used_at, revoked_at FROM password_setup_tokens WHERE token_hash=?",
+                (pending_reset_hash,),
+            ).fetchone()
+        assert used_after["used_at"] == used_before["used_at"]
+        assert used_after["revoked_at"] is None
+        assert prior_revoked_after["revoked_at"] == prior_revoked_before["revoked_at"]
+        assert pending_after["used_at"] is None
+        assert pending_after["revoked_at"] is not None
+
+        # Pre-disable reset link returns 410 revoked on GET and POST even after re-enable.
+        inspect_reset = client.get(f"/auth/setup-link/{pending_reset_token}")
+        assert inspect_reset.status_code == 410
+        assert inspect_reset.json()["code"] == "revoked"
+
+        redeem_reset = client.post(
+            f"/auth/setup-link/{pending_reset_token}",
+            json={"password": f"AttemptReset-{uuid.uuid4().hex}"},
+        )
+        assert redeem_reset.status_code == 410
+        assert redeem_reset.json()["code"] == "revoked"
+        assert "session_token" not in redeem_reset.json()
+
+        # Previously used invite link still reports 410 used.
+        inspect_used = client.get(f"/auth/setup-link/{used_invite_token}")
+        assert inspect_used.status_code == 410
+        assert inspect_used.json()["code"] == "used"
+
+        # Issuing a fresh reset link after re-enabling works normally.
+        fresh_reset = client.post(
+            f"/admin/accounts/{account_id}/setup-link",
+            json={"current_password": admin_cred},
+            headers=headers,
+        )
+        assert fresh_reset.status_code == 200, fresh_reset.text
+        fresh_redeem = client.post(
+            f"/auth/setup-link/{fresh_reset.json()['token']}",
+            json={"password": f"FreshResetPass-{uuid.uuid4().hex}"},
+        )
+        assert fresh_redeem.status_code == 200, fresh_redeem.text
+

@@ -7,6 +7,7 @@
     Calendar,
     EyeOff,
     Filter,
+    Library,
     Pencil,
     RefreshCw,
     RotateCcw,
@@ -33,6 +34,12 @@
     type FollowedAuthor,
     type MutedAuthor,
   } from "#lib/muted-authors.js";
+  import type {
+    AuthorBacklistLocalStatus,
+    AuthorBacklistResponse,
+    AuthorBacklistWorkItem,
+  } from "../../../routes/api/authors/backlist/+server.js";
+  import type { AuthorBacklistShortlistResponse } from "../../../routes/api/authors/backlist/shortlist/+server.js";
   import type {
     AuthorSummaryCandidateItem,
     AuthorSummaryResponse,
@@ -67,6 +74,7 @@
     optimisticDecision = undefined,
     onFilterCurrentTab = undefined,
     onFilterInView = undefined,
+    onShortlistWorkAdded = undefined,
     onClose,
   }: {
     open?: boolean;
@@ -93,6 +101,10 @@
       target: "discover" | "saved" | "decisions" | "history",
       authorName: string,
     ) => void;
+    onShortlistWorkAdded?: (
+      candidate: AuthorSummaryCandidateItem,
+      alreadyShortlisted: boolean,
+    ) => void;
     onClose: () => void;
   } = $props();
 
@@ -109,6 +121,19 @@
   let authorNoteSaving = $state(false);
   let authorNoteError = $state("");
   let retrySeq = $state(0);
+  let backlistLoading = $state(false);
+  let backlistLoadingMore = $state(false);
+  let backlistError = $state("");
+  let backlistLoadMoreError = $state("");
+  let backlistShortlistError = $state("");
+  let backlistStatus = $state<"idle" | "ok" | "not_found">("idle");
+  let backlistWorks = $state<AuthorBacklistWorkItem[]>([]);
+  let backlistTotalWorks = $state(0);
+  let backlistHasMore = $state(false);
+  let backlistNextOffset = $state<number | null>(null);
+  let backlistRetrySeq = $state(0);
+  let backlistShortlistPending = $state<Record<string, boolean>>({});
+  let backlistLoadMoreController: AbortController | null = null;
   let modalInstanceOpen = false;
   let modalSessionEpoch = 0;
   let modalContentEl = $state<HTMLDivElement | null>(null);
@@ -265,6 +290,38 @@
       : 0,
   );
 
+  function effectiveBacklistStatus(
+    work: AuthorBacklistWorkItem,
+  ): AuthorBacklistLocalStatus {
+    if (summary && work.local_candidate_id !== null) {
+      if (summary.shortlist.some((item) => item.id === work.local_candidate_id)) {
+        return "shortlist";
+      }
+      if (summary.discover.some((item) => item.id === work.local_candidate_id)) {
+        return "discover";
+      }
+      if (
+        summary.past_decisions.some((item) => item.id === work.local_candidate_id)
+      ) {
+        return "past_decisions";
+      }
+    }
+    return work.local_status;
+  }
+
+  function formatBacklistLocalStatus(status: AuthorBacklistLocalStatus): string {
+    if (status === "read") return "In Reading History";
+    if (status === "shortlist") return "In Shortlist";
+    if (status === "discover") return "In Discover";
+    if (status === "past_decisions") return "Past Decision";
+    return "Unread";
+  }
+
+  const unreadBacklistCount = $derived(
+    backlistWorks.filter((work) => effectiveBacklistStatus(work) === "unread")
+      .length,
+  );
+
   $effect(() => {
     const isOpen = open;
     void role;
@@ -281,8 +338,23 @@
     authorNoteDraft = "";
     authorNoteSaving = false;
     authorNoteError = "";
+    backlistLoadMoreController?.abort();
+    backlistLoadMoreController = null;
+    backlistLoading = false;
+    backlistLoadingMore = false;
+    backlistError = "";
+    backlistLoadMoreError = "";
+    backlistShortlistError = "";
+    backlistStatus = "idle";
+    backlistWorks = [];
+    backlistTotalWorks = 0;
+    backlistHasMore = false;
+    backlistNextOffset = null;
+    backlistShortlistPending = {};
     return () => {
       modalInstanceOpen = false;
+      backlistLoadMoreController?.abort();
+      backlistLoadMoreController = null;
     };
   });
 
@@ -341,6 +413,236 @@
 
   function retryLoad() {
     retrySeq += 1;
+  }
+
+  $effect(() => {
+    const trimmedAuthor = author.trim();
+    const trimmedKey = authorKey?.trim() ?? "";
+    const currentRetry = backlistRetrySeq;
+    const headers = profileHeaders;
+    void currentRetry;
+
+    if (!open || !isAuthor || (!trimmedAuthor && !trimmedKey)) {
+      backlistLoading = false;
+      backlistError = "";
+      return;
+    }
+
+    const controller = new AbortController();
+    const requestEpoch = modalSessionEpoch;
+    backlistLoading = true;
+    backlistError = "";
+    backlistLoadMoreError = "";
+    backlistShortlistError = "";
+
+    const params = new URLSearchParams();
+    if (trimmedAuthor) params.set("author", trimmedAuthor);
+    if (trimmedKey) params.set("key", trimmedKey);
+    params.set("offset", "0");
+    params.set("limit", "20");
+
+    void fetch(`/api/authors/backlist?${params.toString()}`, {
+      headers,
+      signal: controller.signal,
+    })
+      .then(async (response) => {
+        const payload = (await response.json().catch(() => null)) as
+          | (AuthorBacklistResponse & { message?: string })
+          | null;
+        if (!response.ok) {
+          const message =
+            payload && typeof payload.message === "string" && payload.message.trim()
+              ? payload.message
+              : "Open Library backlist could not be loaded.";
+          throw new Error(message);
+        }
+        if (!modalInstanceOpen || requestEpoch !== modalSessionEpoch) return;
+        const data = payload as AuthorBacklistResponse;
+        backlistStatus = data.status === "not_found" ? "not_found" : "ok";
+        backlistWorks = Array.isArray(data.works) ? data.works : [];
+        backlistTotalWorks = typeof data.total_works === "number" ? data.total_works : 0;
+        backlistHasMore = Boolean(data.has_more);
+        backlistNextOffset =
+          typeof data.next_offset === "number" ? data.next_offset : null;
+        backlistLoading = false;
+      })
+      .catch((err: unknown) => {
+        if (controller.signal.aborted) return;
+        if (!modalInstanceOpen || requestEpoch !== modalSessionEpoch) return;
+        backlistError =
+          err instanceof Error && err.message.trim()
+            ? err.message
+            : "Open Library backlist could not be loaded.";
+        backlistLoading = false;
+      });
+
+    return () => {
+      controller.abort();
+    };
+  });
+
+  function retryBacklistLoad() {
+    backlistRetrySeq += 1;
+  }
+
+  async function loadMoreBacklist() {
+    if (
+      !isAuthor ||
+      backlistLoadingMore ||
+      !backlistHasMore ||
+      backlistNextOffset === null
+    ) {
+      return;
+    }
+    const trimmedAuthor = author.trim();
+    const trimmedKey = authorKey?.trim() ?? "";
+    if (!trimmedAuthor && !trimmedKey) return;
+
+    backlistLoadMoreController?.abort();
+    const controller = new AbortController();
+    backlistLoadMoreController = controller;
+    const requestEpoch = modalSessionEpoch;
+    backlistLoadingMore = true;
+    backlistLoadMoreError = "";
+
+    const params = new URLSearchParams();
+    if (trimmedAuthor) params.set("author", trimmedAuthor);
+    if (trimmedKey) params.set("key", trimmedKey);
+    params.set("offset", String(backlistNextOffset));
+    params.set("limit", "20");
+
+    try {
+      const response = await fetch(`/api/authors/backlist?${params.toString()}`, {
+        headers: profileHeaders,
+        signal: controller.signal,
+      });
+      const payload = (await response.json().catch(() => null)) as
+        | (AuthorBacklistResponse & { message?: string })
+        | null;
+      if (!response.ok) {
+        const message =
+          payload && typeof payload.message === "string" && payload.message.trim()
+            ? payload.message
+            : "More Open Library works could not be loaded.";
+        throw new Error(message);
+      }
+      if (!modalInstanceOpen || requestEpoch !== modalSessionEpoch) return;
+      const data = payload as AuthorBacklistResponse;
+      const incoming = Array.isArray(data.works) ? data.works : [];
+      const seen = new Set(backlistWorks.map((item) => item.work_id));
+      const merged = [...backlistWorks];
+      for (const item of incoming) {
+        if (!seen.has(item.work_id)) {
+          seen.add(item.work_id);
+          merged.push(item);
+        }
+      }
+      backlistWorks = merged;
+      backlistTotalWorks =
+        typeof data.total_works === "number" ? data.total_works : backlistTotalWorks;
+      backlistHasMore = Boolean(data.has_more);
+      backlistNextOffset =
+        typeof data.next_offset === "number" ? data.next_offset : null;
+      backlistLoadingMore = false;
+    } catch (err: unknown) {
+      if (controller.signal.aborted) return;
+      if (!modalInstanceOpen || requestEpoch !== modalSessionEpoch) return;
+      backlistLoadMoreError =
+        err instanceof Error && err.message.trim()
+          ? err.message
+          : "More Open Library works could not be loaded.";
+      backlistLoadingMore = false;
+    }
+  }
+
+  async function shortlistBacklistWork(work: AuthorBacklistWorkItem) {
+    if (backlistShortlistPending[work.work_id]) return;
+    const requestEpoch = modalSessionEpoch;
+    backlistShortlistPending = {
+      ...backlistShortlistPending,
+      [work.work_id]: true,
+    };
+    backlistShortlistError = "";
+
+    try {
+      const response = await fetch("/api/authors/backlist/shortlist", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          ...profileHeaders,
+        },
+        body: JSON.stringify({
+          title: work.title,
+          author: work.author || resolvedName,
+          work_id: work.work_id,
+          first_publication_year: work.first_publication_year,
+        }),
+      });
+      const payload = (await response.json().catch(() => null)) as
+        | (AuthorBacklistShortlistResponse & { message?: string; detail?: string })
+        | null;
+      if (!response.ok || !payload?.candidate) {
+        const message =
+          (payload && typeof payload.message === "string" && payload.message.trim()) ||
+          (payload && typeof payload.detail === "string" && payload.detail.trim()) ||
+          "Book could not be added to your Shortlist.";
+        throw new Error(message);
+      }
+      if (!modalInstanceOpen || requestEpoch !== modalSessionEpoch) return;
+      const savedCandidate = payload.candidate;
+      backlistWorks = backlistWorks.map((item) =>
+        item.work_id === work.work_id
+          ? {
+              ...item,
+              local_status: "shortlist",
+              local_candidate_id: savedCandidate.id,
+            }
+          : item,
+      );
+      if (summary) {
+        const nextShortlist = [
+          savedCandidate,
+          ...summary.shortlist.filter((item) => item.id !== savedCandidate.id),
+        ];
+        const nextDiscover = summary.discover.filter(
+          (item) => item.id !== savedCandidate.id,
+        );
+        const nextPast = summary.past_decisions.filter(
+          (item) => item.id !== savedCandidate.id,
+        );
+        const upcomingCount = [...nextShortlist, ...nextDiscover].filter(
+          (item) => item.release_status === "upcoming",
+        ).length;
+        summary = {
+          ...summary,
+          upcoming_count: upcomingCount,
+          counts: {
+            read: summary.read.length,
+            shortlist: nextShortlist.length,
+            discover: nextDiscover.length,
+            past_decisions: nextPast.length,
+          },
+          shortlist: nextShortlist,
+          discover: nextDiscover,
+          past_decisions: nextPast,
+        };
+      }
+      onShortlistWorkAdded?.(savedCandidate, Boolean(payload.already_shortlisted));
+    } catch (err: unknown) {
+      if (!modalInstanceOpen || requestEpoch !== modalSessionEpoch) return;
+      const message =
+        err instanceof Error && err.message.trim()
+          ? err.message
+          : "Book could not be added to your Shortlist.";
+      backlistShortlistError = message;
+      announceActionError?.(message);
+    } finally {
+      if (modalInstanceOpen && requestEpoch === modalSessionEpoch) {
+        const nextPending = { ...backlistShortlistPending };
+        delete nextPending[work.work_id];
+        backlistShortlistPending = nextPending;
+      }
+    }
   }
 
   async function openAuthorNoteEditor() {
@@ -1262,6 +1564,166 @@
             <p class="text-xs text-surface-700-300">No past decisions for this {role}.</p>
           {/if}
         </section>
+        {/if}
+
+        {#if isAuthor}
+          <!-- Open Library Unread Backlist -->
+          <section
+            aria-labelledby="author-bucket-unread-backlist-heading"
+            data-author-bucket="unread_backlist"
+            class="border-t border-surface-300-700/40 pt-4"
+          >
+            <div class="mb-2 flex flex-wrap items-center justify-between gap-2">
+              <h3
+                id="author-bucket-unread-backlist-heading"
+                class="flex items-center gap-2 text-sm font-semibold text-surface-950-50"
+              >
+                <Library size={15} aria-hidden="true" />
+                <span>Unread Backlist</span>
+                {#if !backlistLoading && !backlistError && backlistStatus === "ok"}
+                  <span
+                    class="badge badge-sm preset-tonal-primary tabular-nums"
+                    data-author-backlist-unread-count
+                  >
+                    {unreadBacklistCount}
+                  </span>
+                {/if}
+              </h3>
+              <span class="text-xs text-surface-700-300">Open Library</span>
+            </div>
+
+            {#if backlistShortlistError}
+              <div class="mb-2" data-author-backlist-shortlist-error>
+                <InlineAlert message={backlistShortlistError} size="sm" />
+              </div>
+            {/if}
+
+            {#if backlistLoading}
+              <div
+                data-author-backlist-loading
+                aria-busy="true"
+                class="flex items-center gap-2 rounded-container bg-surface-500/10 p-3 text-xs text-surface-700-300"
+              >
+                <RefreshCw size={14} class="animate-spin" aria-hidden="true" />
+                <span>Checking Open Library backlist…</span>
+              </div>
+            {:else if backlistError}
+              <div
+                data-author-backlist-error
+                class="flex flex-col items-start gap-2.5 rounded-container bg-surface-500/10 p-3"
+              >
+                <InlineAlert message={backlistError} size="sm" />
+                <button
+                  type="button"
+                  data-author-backlist-retry
+                  class="btn btn-xs focus-ring min-h-8 px-3 text-xs preset-tonal-primary"
+                  onclick={retryBacklistLoad}
+                >
+                  <RefreshCw size={12} aria-hidden="true" />
+                  <span>Retry</span>
+                </button>
+              </div>
+            {:else if backlistStatus === "not_found" || backlistWorks.length === 0}
+              <p
+                data-author-backlist-empty
+                class="text-xs text-surface-700-300"
+              >
+                No additional works for {resolvedName} were found on Open Library.
+              </p>
+            {:else}
+              <ul class="space-y-2" data-author-backlist-list>
+                {#each backlistWorks as work (work.work_id)}
+                  {const status = $derived(effectiveBacklistStatus(work))}
+                  {const isSaving = $derived(Boolean(backlistShortlistPending[work.work_id]))}
+                  <li
+                    data-author-backlist-work-id={work.work_id}
+                    data-author-backlist-status={status}
+                    class="flex flex-wrap items-center justify-between gap-2 rounded-container bg-surface-500/10 p-3"
+                  >
+                    <div class="min-w-0 flex-1">
+                      <p class="text-reflow text-sm font-medium text-surface-950-50">
+                        {work.title}
+                      </p>
+                      <div class="mt-1 flex flex-wrap items-center gap-1.5 text-xs text-surface-700-300">
+                        {#if work.first_publication_year !== null}
+                          <span class="tabular-nums" data-author-backlist-year>
+                            {work.first_publication_year}
+                          </span>
+                        {/if}
+                        {#if status !== "unread"}
+                          <span
+                            data-author-backlist-local-badge={status}
+                            class={`badge badge-sm ${
+                              status === "read"
+                                ? "preset-tonal-success"
+                                : status === "shortlist"
+                                  ? "preset-tonal-secondary"
+                                  : status === "discover"
+                                    ? "preset-tonal-primary"
+                                    : "preset-tonal-surface"
+                            }`}
+                          >
+                            {formatBacklistLocalStatus(status)}
+                          </span>
+                        {/if}
+                      </div>
+                    </div>
+                    {#if status === "unread"}
+                      <div class="flex shrink-0 items-center">
+                        <button
+                          type="button"
+                          data-author-backlist-shortlist={work.work_id}
+                          aria-label={`Shortlist ${work.title}`}
+                          aria-disabled={isSaving || undefined}
+                          aria-busy={isSaving}
+                          class="btn btn-xs focus-ring min-h-9 px-2.5 text-xs preset-filled-primary-500"
+                          onclick={() => void shortlistBacklistWork(work)}
+                        >
+                          {#if isSaving}
+                            <RefreshCw size={13} class="animate-spin" aria-hidden="true" />
+                          {:else}
+                            <Bookmark size={13} aria-hidden="true" />
+                          {/if}
+                          <span>Shortlist</span>
+                        </button>
+                      </div>
+                    {/if}
+                  </li>
+                {/each}
+              </ul>
+
+              {#if backlistLoadMoreError}
+                <div class="mt-2" data-author-backlist-load-more-error>
+                  <InlineAlert message={backlistLoadMoreError} size="sm" />
+                </div>
+              {/if}
+
+              {#if backlistHasMore}
+                <div class="mt-3 flex items-center justify-between gap-2">
+                  <button
+                    type="button"
+                    data-author-backlist-load-more
+                    aria-disabled={backlistLoadingMore || undefined}
+                    aria-busy={backlistLoadingMore}
+                    class="btn btn-xs focus-ring min-h-9 px-3 text-xs preset-tonal-surface"
+                    onclick={() => void loadMoreBacklist()}
+                  >
+                    {#if backlistLoadingMore}
+                      <RefreshCw size={13} class="animate-spin" aria-hidden="true" />
+                      <span>Loading more…</span>
+                    {:else}
+                      <span>Load more works</span>
+                    {/if}
+                  </button>
+                  {#if backlistTotalWorks > backlistWorks.length}
+                    <span class="text-xs text-surface-700-300 tabular-nums">
+                      Showing {backlistWorks.length} of {backlistTotalWorks}
+                    </span>
+                  {/if}
+                </div>
+              {/if}
+            {/if}
+          </section>
         {/if}
       </div>
     {/if}

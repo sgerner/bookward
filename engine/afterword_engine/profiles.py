@@ -2929,6 +2929,11 @@ def set_account_status(account_id: str, status: str):
                 "WHERE profile_id=?",
                 (target["profile_id"],),
             )
+            con.execute(
+                "UPDATE password_setup_tokens SET revoked_at=? "
+                "WHERE account_id=? AND used_at IS NULL AND revoked_at IS NULL",
+                (iso(utc_now()), account_id),
+            )
     invalidate_auth_caches(account_id=account_id, profile_id=target["profile_id"])
 
 
@@ -4441,6 +4446,16 @@ def profile_ids(active_only: bool = True) -> list[str]:
     with auth_connect() as con:
         where = "WHERE status='active'" if active_only else ""
         return [row[0] for row in con.execute(f"SELECT id FROM profiles {where} ORDER BY created_at,id")]
+
+
+def disabled_profile_ids() -> list[str]:
+    with auth_connect() as con:
+        return [
+            row[0]
+            for row in con.execute(
+                "SELECT id FROM profiles WHERE status='disabled' ORDER BY created_at,id"
+            )
+        ]
 
 
 def profiles_journal_summary(*, include_recovery_hold: bool = True) -> list[dict]:

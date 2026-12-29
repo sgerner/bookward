@@ -4125,4 +4125,90 @@ describe("rejected lazy chunk imports across Reading History, Librarr, and view 
     expect(body).toContain("HTTP 401 Unauthorized");
     expect(body).toContain("2026-12-27T12:20:00+00:00");
   });
+
+  it("SSR-renders an inline alert in SettingsView when embedding_last_status is failed and hides it when cleared", async () => {
+    const settingsUrl = new URL("https://bookward.example/?view=settings");
+    mockPage.url = settingsUrl;
+    mockPage.shallow = null;
+
+    const resolved = await runLoad(settingsUrl.href);
+    const baseProps = {
+      data: resolved as never,
+      history: [],
+      backupStatus: resolved.backupStatus as never,
+      catalogQuality: resolved.catalogQuality as never,
+      hasLoadedCatalogQuality: true,
+      historyHydrated: true,
+      activeView: "settings",
+      sessionKey: {},
+      readingHistoryCacheKey: {},
+      profileHeaders: {},
+      librarrUrl: "",
+      librarrConnected: false,
+      configuredLibrarrMediaType: "audiobook",
+      optimisticLibrarr: () => undefined,
+      revealedApiToken: null,
+      setPending: () => () => undefined,
+      isPending: () => false,
+      go: () => undefined,
+      announceActionSuccess: () => undefined,
+      announceActionError: () => undefined,
+      onCatalogAuditCompleted: () => undefined,
+      motionDuration: () => 0,
+      motionDelay: () => 0,
+    };
+
+    const { body } = render(SettingsView as never, {
+      props: {
+        ...baseProps,
+        profile: {
+          ...(resolved.profile as Record<string, unknown>),
+          embedding_backend: "ollama",
+          embedding_model: "qwen3-embedding:0.6b",
+          embedding_url: "http://ollama:11434",
+          embedding_last_status: "failed",
+          embedding_last_attempt_at: "2026-12-29T11:42:10+00:00",
+          embedding_last_error:
+            "Could not connect to http://ollama:11434 (All connection attempts failed).",
+          embedding_failure_count: 1,
+          embedding_next_retry_at: "2026-12-29T11:52:10+00:00",
+          embedding_last_failed_job_kind: "score",
+        } as never,
+      } as never,
+    });
+    expect(body).toContain('role="alert"');
+    expect(body).toContain("Embedding scoring failed");
+    expect(body).toContain(
+      'on <time datetime="2026-12-29T11:42:10+00:00">2026-12-29T11:42:10+00:00</time> UTC',
+    );
+    expect(body).toContain(
+      "Could not connect to http://ollama:11434 (All connection attempts failed).",
+    );
+    expect(body).toContain(
+      'Next automatic retry at <time datetime="2026-12-29T11:52:10+00:00">2026-12-29T11:52:10+00:00</time> UTC.',
+    );
+    expect(body).toContain('action="?/rebuildEmbeddings"');
+    expect(body).toContain("Retry now");
+
+    const { body: clearedBody } = render(SettingsView as never, {
+      props: {
+        ...baseProps,
+        profile: {
+          ...(resolved.profile as Record<string, unknown>),
+          embedding_backend: "local",
+          embedding_model: "hashing-768",
+          embedding_url: "",
+          embedding_last_status: "",
+          embedding_last_attempt_at: "",
+          embedding_last_error: "",
+          embedding_failure_count: 0,
+          embedding_next_retry_at: "",
+          embedding_last_failed_job_kind: "",
+        } as never,
+      } as never,
+    });
+    expect(clearedBody).not.toContain("Embedding scoring failed");
+    expect(clearedBody).not.toContain("Embedding rebuild failed");
+    expect(clearedBody).not.toContain("Retry now");
+  });
 });

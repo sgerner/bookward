@@ -113,6 +113,7 @@ ACQUISITION_SOURCE_CSV_HEADERS: tuple[str, ...] = (
     "bookstore",
     "vendor",
     "store",
+    "library",
 )
 
 ACQUIRED_AT_CSV_HEADERS: tuple[str, ...] = (

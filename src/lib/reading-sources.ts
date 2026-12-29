@@ -11,6 +11,7 @@ const READING_SOURCE_LABELS: Record<string, string> = {
   fable_csv: "Fable CSV export",
   custom_csv: "Custom CSV export",
   epub_metadata: "EPUB / OPF metadata",
+  libby_timeline: "Libby Timeline export",
   goodreads_rss: "Goodreads read shelf RSS",
   manual: "Added in Bookward",
   manual_history: "Past read added in Bookward",
@@ -31,6 +32,7 @@ const READING_SOURCE_PROVIDERS: Record<string, string> = {
   fable_csv: "Fable",
   custom_csv: "Custom CSV",
   epub_metadata: "EPUB / OPF",
+  libby_timeline: "Libby",
 };
 
 export function formatReadingSourceLabel(source: string): string {

@@ -917,6 +917,18 @@ describe("WCAG 1.4.4 resize text and 1.4.12 text spacing reflow", () => {
             document.querySelector('#profile-menu-panel button[aria-label="Choose appearance"]').click();
           })()`);
 
+          // Wait for PopoverDialog's 180ms open tween (translateY(-8px) -> 0) to settle before measuring rects.
+          for (let attempt = 0; attempt < 40; attempt++) {
+            const settled = await cdp.eval<boolean>(`(() => {
+              const trigger = document.querySelector('#profile-menu-panel button[aria-label="Choose appearance"]');
+              const panelId = trigger?.getAttribute('aria-controls');
+              const panel = panelId ? document.getElementById(panelId) : null;
+              return Boolean(panel && !panel.hidden && !panel.style.transform);
+            })()`);
+            if (settled) break;
+            await new Promise((r) => setTimeout(r, 25));
+          }
+
           for (const cssMode of ["", "html { font-size: 200% !important; }"]) {
             await cdp.eval(
               `document.getElementById('mode-override').textContent = ${JSON.stringify(cssMode)}`,

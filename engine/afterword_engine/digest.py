@@ -39,11 +39,13 @@ from .config import settings
 from .contrast import load_contrast_read_rows, rank_contrast_recommendations
 from .database import (
     SAVED_FILTER_PRESETS_SETTING_KEY,
+    JobClaimError,
     RestoreEpochError,
     connect,
     content_warning_mode,
     content_warning_terms_list,
     fenced_async,
+    fetch_reading_anniversaries,
     followed_author_keys,
     is_book_author_muted,
     is_book_genre_muted,
@@ -57,7 +59,6 @@ from .database import (
     rows,
     saved_filter_presets_list,
     select_resurfaced_quote,
-    transaction,
     upsert_setting,
 )
 from .digest_email import render_digest_email
@@ -73,6 +74,7 @@ from .ingestion import (
     resolve_eligible_candidate_sources,
 )
 from .interaction_personalization import load_cached_candidate_vectors
+from .jobs import fenced_write_transaction, run_fenced_write_stage
 from .publication_year_metadata import attach_publication_years
 from .quality import (
     _projected_verified_identity_row,
@@ -101,8 +103,10 @@ from .security import (
     send_pinned_bytes_async,
     validate_public_url,
 )
+from .tenancy import ProfileDeletedError
 
 
+_FENCE_ERRORS = (RestoreEpochError, JobClaimError, ProfileDeletedError)
 CHANNELS = {"discord", "email", "webhook"}
 WEBHOOK_FORMATS = {"json", "text"}
 DISCORD_WEBHOOK_HOSTS = frozenset(
@@ -193,6 +197,9 @@ def digest_config(values: dict | None = None) -> dict:
         ),
         "deadline_lookahead_days": _int(
             values.get("digest_deadline_lookahead_days"), 14, 1, 90
+        ),
+        "include_reading_anniversaries": _bool(
+            values.get("digest_include_reading_anniversaries"), False
         ),
         "filter_preset_id": str(values.get("digest_filter_preset_id") or "").strip(),
         "app_url": str(
@@ -1216,12 +1223,32 @@ def _upcoming_deadlines(
     return deadlines
 
 
+MAX_DIGEST_ANNIVERSARIES = 10
+
+
+def _reading_anniversaries(
+    config: dict,
+    *,
+    today: date | None = None,
+) -> list[dict]:
+    if not config.get("include_reading_anniversaries"):
+        return []
+    reference_day = today or _digest_today(config)
+    with connect() as con:
+        return fetch_reading_anniversaries(
+            con,
+            reference_date=reference_day,
+            window="week",
+        )[:MAX_DIGEST_ANNIVERSARIES]
+
+
 def digest_preview(values: dict | None = None) -> dict:
     config = digest_config(values)
     preset, preset_missing = resolve_digest_filter_preset(config, values=values)
     items = _candidate_rows(config, preset=preset)
     resurfaced_quote = _preview_resurfaced_quote(config)
     upcoming_deadlines = _upcoming_deadlines(config)
+    reading_anniversaries = _reading_anniversaries(config)
     return {
         "period": period_key(timezone_name=config["timezone"]),
         "items": items,
@@ -1237,6 +1264,8 @@ def digest_preview(values: dict | None = None) -> dict:
         "include_deadlines": config["include_deadlines"],
         "deadline_lookahead_days": config["deadline_lookahead_days"],
         "upcoming_deadlines": upcoming_deadlines,
+        "include_reading_anniversaries": config["include_reading_anniversaries"],
+        "reading_anniversaries": reading_anniversaries,
     }
 
 
@@ -1375,6 +1404,48 @@ def _format_deadlines_lines(
     return deadline_lines
 
 
+def _format_anniversary_line(entry: Mapping[str, object]) -> str:
+    title = str(entry.get("title") or "Untitled book")
+    author = str(entry.get("author") or "").strip()
+    raw_years = entry.get("years_ago")
+    years_ago = int(raw_years) if isinstance(raw_years, (int, float)) else 0
+    raw_rating = entry.get("rating")
+    rating = float(raw_rating) if isinstance(raw_rating, (int, float)) else None
+    excerpt = str(entry.get("review_excerpt") or "").strip()
+
+    book_label = f"{title} — {author}" if author else title
+    meta_parts: list[str] = []
+    if years_ago > 0:
+        meta_parts.append(f"{years_ago} year{'s' if years_ago != 1 else ''} ago")
+    if rating is not None:
+        meta_parts.append(f"{rating:g}/5")
+    meta = f" ({' · '.join(meta_parts)})" if meta_parts else ""
+    excerpt_suffix = f" — “{excerpt}”" if excerpt else ""
+    return f"• {book_label}{meta}{excerpt_suffix}"
+
+
+def _format_anniversaries_lines(
+    reading_anniversaries: Sequence[Mapping[str, object]],
+    *,
+    max_items: int | None = None,
+) -> list[str]:
+    if not reading_anniversaries:
+        return []
+    visible = (
+        list(reading_anniversaries[:max_items])
+        if max_items is not None
+        else list(reading_anniversaries)
+    )
+    remaining = len(reading_anniversaries) - len(visible)
+    anniversary_lines = ["On this week in your reading history"]
+    anniversary_lines.extend(_format_anniversary_line(item) for item in visible)
+    if remaining > 0:
+        anniversary_lines.append(
+            f"… and {remaining} more reading anniversar{'y' if remaining == 1 else 'ies'}"
+        )
+    return anniversary_lines
+
+
 def _lines(
     items: list[dict],
     config: dict,
@@ -1385,6 +1456,8 @@ def _lines(
     resurfaced_quote: Mapping[str, object] | None = None,
     upcoming_deadlines: Sequence[Mapping[str, object]] = (),
     max_deadlines: int | None = None,
+    reading_anniversaries: Sequence[Mapping[str, object]] = (),
+    max_anniversaries: int | None = None,
 ) -> str:
     if test:
         return (
@@ -1415,6 +1488,15 @@ def _lines(
         lines.extend(
             _format_deadlines_lines(upcoming_deadlines, max_items=max_deadlines)
         )
+    if reading_anniversaries:
+        if items or upcoming_deadlines:
+            lines.append("")
+        lines.extend(
+            _format_anniversaries_lines(
+                reading_anniversaries,
+                max_items=max_anniversaries,
+            )
+        )
     if resurfaced_quote:
         lines.extend(_format_resurfaced_quote_lines(resurfaced_quote))
     if not items and upcoming_deadlines:
@@ -1433,6 +1515,7 @@ def _email_html(
     preset_name: str | None = None,
     resurfaced_quote: Mapping[str, object] | None = None,
     upcoming_deadlines: Sequence[Mapping[str, object]] = (),
+    reading_anniversaries: Sequence[Mapping[str, object]] = (),
 ) -> str:
     if test:
         return render_digest_email(
@@ -1467,6 +1550,7 @@ def _email_html(
             books=[],
             quote=_resurfaced_quote_parts(resurfaced_quote),
             deadlines=upcoming_deadlines,
+            anniversaries=reading_anniversaries,
         )
     titles = [str(item["title"]) for item in items[:2]]
     remaining = count - len(titles)
@@ -1490,6 +1574,7 @@ def _email_html(
         ],
         quote=_resurfaced_quote_parts(resurfaced_quote),
         deadlines=upcoming_deadlines,
+        anniversaries=reading_anniversaries,
     )
 
 
@@ -1502,7 +1587,9 @@ def _discord_payload(
     preset_name: str | None = None,
     resurfaced_quote: Mapping[str, object] | None = None,
     upcoming_deadlines: Sequence[Mapping[str, object]] = (),
+    reading_anniversaries: Sequence[Mapping[str, object]] = (),
 ) -> dict:
+    max_anniversaries: int | None = None
     content = _lines(
         items,
         config,
@@ -1511,10 +1598,28 @@ def _discord_payload(
         preset_name=preset_name,
         resurfaced_quote=resurfaced_quote,
         upcoming_deadlines=upcoming_deadlines,
+        reading_anniversaries=reading_anniversaries,
     )
-    # Discord rejects content over 2,000 characters. When deadlines push the
-    # message past the budget, reduce rendered deadline rows cleanly first
-    # before falling back to the hard 1,990-character guard.
+    # Discord rejects content over 2,000 characters. When anniversaries or
+    # deadlines push the message past the budget, reduce rendered rows cleanly
+    # first before falling back to the hard 1,990-character guard.
+    if len(content) > 1990 and reading_anniversaries:
+        for cap in range(len(reading_anniversaries) - 1, -1, -1):
+            candidate_content = _lines(
+                items,
+                config,
+                key,
+                test,
+                preset_name=preset_name,
+                resurfaced_quote=resurfaced_quote,
+                upcoming_deadlines=upcoming_deadlines,
+                reading_anniversaries=reading_anniversaries,
+                max_anniversaries=cap,
+            )
+            max_anniversaries = cap
+            content = candidate_content
+            if len(content) <= 1990:
+                break
     if len(content) > 1990 and upcoming_deadlines:
         for cap in range(len(upcoming_deadlines) - 1, 0, -1):
             candidate_content = _lines(
@@ -1526,6 +1631,8 @@ def _discord_payload(
                 resurfaced_quote=resurfaced_quote,
                 upcoming_deadlines=upcoming_deadlines,
                 max_deadlines=cap,
+                reading_anniversaries=reading_anniversaries,
+                max_anniversaries=max_anniversaries,
             )
             if len(candidate_content) <= 1990:
                 content = candidate_content
@@ -1540,6 +1647,8 @@ def _discord_payload(
                 resurfaced_quote=resurfaced_quote,
                 upcoming_deadlines=upcoming_deadlines,
                 max_deadlines=0,
+                reading_anniversaries=reading_anniversaries,
+                max_anniversaries=max_anniversaries,
             )
     return {"username": "Bookward", "content": content[:1990], "allowed_mentions": {"parse": []}}
 
@@ -1674,6 +1783,7 @@ def _webhook_payload(
     preset_name: str | None = None,
     resurfaced_quote: Mapping[str, object] | None = None,
     upcoming_deadlines: Sequence[Mapping[str, object]] = (),
+    reading_anniversaries: Sequence[Mapping[str, object]] = (),
 ) -> dict:
     fmt = str(config.get("webhook_format") or "json").strip().lower()
     if fmt not in WEBHOOK_FORMATS:
@@ -1696,6 +1806,7 @@ def _webhook_payload(
                 preset_name=preset_name,
                 resurfaced_quote=resurfaced_quote,
                 upcoming_deadlines=upcoming_deadlines,
+                reading_anniversaries=reading_anniversaries,
             ),
         }
     body: dict = {
@@ -1738,6 +1849,26 @@ def _webhook_payload(
                 "hold_status": deadline.get("hold_status"),
             }
             for deadline in upcoming_deadlines
+        ]
+    if not test and reading_anniversaries:
+        body["reading_anniversaries"] = [
+            {
+                "completion_id": int(str(entry.get("completion_id") or 0)),
+                "read_id": int(str(entry.get("read_id") or 0)),
+                "title": str(entry.get("title") or ""),
+                "author": str(entry.get("author") or ""),
+                "read_at": str(entry.get("read_at") or ""),
+                "anniversary_date": str(entry.get("anniversary_date") or ""),
+                "day_offset": int(str(entry.get("day_offset") or 0)),
+                "years_ago": int(str(entry.get("years_ago") or 0)),
+                "rating": (
+                    float(entry["rating"])
+                    if isinstance(entry.get("rating"), (int, float))
+                    else None
+                ),
+                "review_excerpt": str(entry.get("review_excerpt") or ""),
+            }
+            for entry in reading_anniversaries
         ]
     if not test and isinstance(resurfaced_quote, Mapping):
         quote_text = str(resurfaced_quote.get("quote_text") or "").strip()
@@ -2000,7 +2131,7 @@ def _extract_delivery_payload(stored: dict) -> tuple[dict, int | None]:
 
 def _insert_delivery(key: str, channel: str, recipient: str, payload: dict, candidate_ids: list[int]) -> str:
     delivery_id = str(uuid.uuid4())
-    with transaction() as con:
+    with fenced_write_transaction() as con:
         con.execute(
             "INSERT INTO notification_deliveries(id,period_key,channel,status,recipient,payload,candidate_ids) "
             "VALUES(?,?,?,'pending',?,?,?) ON CONFLICT(period_key,channel) DO UPDATE SET "
@@ -2014,7 +2145,7 @@ def _insert_delivery(key: str, channel: str, recipient: str, payload: dict, cand
 
 
 def _delivery_result(delivery_id: str, success: bool, error: str | None = None) -> None:
-    with transaction() as con:
+    with fenced_write_transaction() as con:
         if success:
             con.execute(
                 "UPDATE notification_deliveries SET status='sent',attempts=attempts+1,error=NULL,sent_at=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP WHERE id=?",
@@ -2033,7 +2164,7 @@ def _mark_period_sent(
 ) -> None:
     """Close the period using the union of picks actually sent on its channels."""
 
-    with transaction() as con:
+    with fenced_write_transaction() as con:
         # An earlier successful channel may include books the reader blocked
         # before recovery. Keep those seen unless their row disappeared or
         # became a different book.
@@ -2067,6 +2198,145 @@ def _mark_period_sent(
         _upsert_last_period_if_newer(key, con)
 
 
+def _prepare_send_digest_state(
+    config: dict,
+    values: dict | None,
+    key: str,
+    configured_channels: list[str],
+    *,
+    automatic: bool,
+) -> dict:
+    """Load pre-network digest inputs and existing deliveries on a worker thread."""
+
+    preset, _ = resolve_digest_filter_preset(config, values=values)
+    preset_name = str(preset["name"]) if preset else None
+    existing_deliveries = {
+        item["channel"]: item
+        for item in rows(
+            "SELECT channel,status,candidate_ids,attempts,payload FROM notification_deliveries WHERE period_key=? "
+            "ORDER BY created_at, rowid",
+            (key,),
+        )
+    }
+    # A retry may omit blocked books but must never replace them. Preserve
+    # the original order, including the empty list for deadline-only mail.
+    retry_ids: list[int] | None = None
+    for delivery in existing_deliveries.values():
+        previous = _delivery_candidate_ids(delivery["candidate_ids"])
+        if previous is None:
+            return {
+                "invalid_delivery_items": True,
+                "preset_name": preset_name,
+                "existing_deliveries": existing_deliveries,
+                "items": [],
+                "channels": [],
+                "upcoming_deadlines": [],
+                "resurfaced_quote": None,
+                "reading_anniversaries": [],
+            }
+        if retry_ids is None:
+            retry_ids = previous
+        else:
+            retained = set(previous)
+            retry_ids = [key_id for key_id in retry_ids if key_id in retained]
+    # An empty saved list is a deadline-only digest. Never consult the
+    # current recommendations when retrying a message that had no books.
+    items = [] if retry_ids == [] else _candidate_rows(config, preset=preset, retry_ids=retry_ids)
+    for delivery in existing_deliveries.values():
+        try:
+            stored = json.loads(delivery["payload"])
+        except (TypeError, ValueError):
+            stored = None
+        items = _matching_picks(items, stored) if isinstance(stored, dict) else []
+    channels = [
+        channel
+        for channel in configured_channels
+        if existing_deliveries.get(channel, {}).get("status") != "sent"
+        and (
+            not automatic
+            or int(existing_deliveries.get(channel, {}).get("attempts") or 0)
+            < MAX_DELIVERY_ATTEMPTS
+        )
+    ]
+    upcoming_deadlines = _upcoming_deadlines(config)
+    resurfaced_quote = (
+        _preview_resurfaced_quote(config)
+        if (items or upcoming_deadlines) and channels
+        else None
+    )
+    return {
+        "invalid_delivery_items": False,
+        "preset_name": preset_name,
+        "existing_deliveries": existing_deliveries,
+        "items": items,
+        "channels": channels,
+        "upcoming_deadlines": upcoming_deadlines,
+        "resurfaced_quote": resurfaced_quote,
+        "reading_anniversaries": (
+            _reading_anniversaries(config)
+            if (items or upcoming_deadlines) and channels
+            else []
+        ),
+    }
+
+
+def _load_retry_delivery_state(delivery_id: str, config: dict) -> dict:
+    """Load and validate stored delivery state for retry on a worker thread."""
+
+    delivery = row("SELECT * FROM notification_deliveries WHERE id=?", (delivery_id,))
+    if not delivery:
+        raise ValueError("Delivery not found")
+    if delivery["status"] == "sent":
+        return {"status": "duplicate"}
+    try:
+        raw_payload = json.loads(delivery["payload"] or "{}")
+    except (TypeError, json.JSONDecodeError):
+        return {"status": "invalid_payload"}
+    if not isinstance(raw_payload, dict):
+        return {"status": "invalid_payload"}
+    candidate_ids = _delivery_candidate_ids(delivery["candidate_ids"])
+    # Manual retry promises the stored payload, including rendered HTML.
+    # Refuse a stale payload instead of silently changing its contents.
+    items = _candidate_rows(config, retry_ids=candidate_ids) if candidate_ids else []
+    if candidate_ids != [int(item["id"]) for item in items] or (
+        _DELIVERY_PICKS_KEY in raw_payload
+        and raw_payload[_DELIVERY_PICKS_KEY] != [_pick_fingerprint(item) for item in items]
+    ):
+        return {"status": "stale_picks"}
+    payload, retry_quote_id = _extract_delivery_payload(raw_payload)
+    return {
+        "status": "ready",
+        "delivery": dict(delivery),
+        "payload": payload,
+        "retry_quote_id": retry_quote_id,
+    }
+
+
+def _complete_retry_delivery(
+    delivery_id: str,
+    period: str,
+    configured_channels: set[str],
+    *,
+    resurfaced_quote_id: int | None = None,
+) -> None:
+    """Record a successful retry delivery and close the period when all channels are sent."""
+
+    _delivery_result(delivery_id, True)
+    if not configured_channels:
+        return
+    delivered = rows(
+        "SELECT channel,status FROM notification_deliveries WHERE period_key=?",
+        (period,),
+    )
+    if configured_channels.issubset(
+        {item["channel"] for item in delivered if item["status"] == "sent"}
+    ):
+        _mark_period_sent(
+            period,
+            resurfaced_quote_id=resurfaced_quote_id,
+        )
+
+
 @fenced_async
 async def send_digest(
     values: dict | None = None,
@@ -2098,7 +2368,7 @@ async def send_digest(
                         config, subject, body, _email_html([], config, key, True)
                     )
                 return {"channel": channel, "status": "sent"}
-            except RestoreEpochError:
+            except _FENCE_ERRORS:
                 raise
             except Exception as exc:
                 return {
@@ -2120,58 +2390,37 @@ async def send_digest(
             "deliveries": test_deliveries,
         }
     configured_channels = list(channels)
-    preset, _ = resolve_digest_filter_preset(config, values=values)
-    preset_name = str(preset["name"]) if preset else None
-    existing_deliveries = {
-        item["channel"]: item
-        for item in rows(
-            "SELECT channel,status,candidate_ids,attempts,payload FROM notification_deliveries WHERE period_key=? "
-            "ORDER BY created_at, rowid",
-            (key,),
-        )
-    }
-    # A retry may omit blocked books but must never replace them. Preserve
-    # the original order, including the empty list for deadline-only mail.
-    retry_ids: list[int] | None = None
-    for delivery in existing_deliveries.values():
-        previous = _delivery_candidate_ids(delivery["candidate_ids"])
-        if previous is None:
-            if automatic:
-                # An invalid saved list cannot recover from a provider retry.
-                _mark_period_sent(key)
-            return {"status": "failed", "reason": "invalid_delivery_items",
-                    "period": key, "items": 0, "deliveries": []}
-        if retry_ids is None:
-            retry_ids = previous
-        else:
-            retained = set(previous)
-            retry_ids = [key_id for key_id in retry_ids if key_id in retained]
-    # An empty saved list is a deadline-only digest. Never consult the
-    # current recommendations when retrying a message that had no books.
-    items = [] if retry_ids == [] else _candidate_rows(config, preset=preset, retry_ids=retry_ids)
-    for delivery in existing_deliveries.values():
-        try:
-            stored = json.loads(delivery["payload"])
-        except (TypeError, ValueError):
-            stored = None
-        items = _matching_picks(items, stored) if isinstance(stored, dict) else []
-    channels = [
-        channel
-        for channel in channels
-        if existing_deliveries.get(channel, {}).get("status") != "sent"
-        and (
-            not automatic
-            or int(existing_deliveries.get(channel, {}).get("attempts") or 0)
-            < MAX_DELIVERY_ATTEMPTS
-        )
-    ]
-    upcoming_deadlines = _upcoming_deadlines(config)
+    prepared = await asyncio.to_thread(
+        _prepare_send_digest_state,
+        config,
+        values,
+        key,
+        configured_channels,
+        automatic=automatic,
+    )
+    if prepared["invalid_delivery_items"]:
+        if automatic:
+            # An invalid saved list cannot recover from a provider retry.
+            await run_fenced_write_stage(_mark_period_sent, key)
+        return {
+            "status": "failed",
+            "reason": "invalid_delivery_items",
+            "period": key,
+            "items": 0,
+            "deliveries": [],
+        }
+    preset_name = prepared["preset_name"]
+    existing_deliveries = prepared["existing_deliveries"]
+    items = prepared["items"]
+    channels = prepared["channels"]
+    upcoming_deadlines = prepared["upcoming_deadlines"]
+    resurfaced_quote = prepared["resurfaced_quote"]
     if not items and not upcoming_deadlines:
         # The scheduler records the period even when the threshold produced no
         # matches. An empty manual run leaves the schedule armed unless an
         # earlier channel already delivered and every remaining pick is blocked.
         if automatic or any(d["status"] == "sent" for d in existing_deliveries.values()):
-            _mark_period_sent(key)
+            await run_fenced_write_stage(_mark_period_sent, key)
         return {"status": "skipped", "reason": "no_new_recommendations", "period": key, "items": 0, "deliveries": []}
     if not channels:
         if (
@@ -2180,7 +2429,7 @@ async def send_digest(
             and configured_channels
             and all(existing_deliveries.get(channel, {}).get("status") == "sent" for channel in configured_channels)
         ):
-            _mark_period_sent(key)
+            await run_fenced_write_stage(_mark_period_sent, key)
             return {"status": "skipped", "reason": "already_delivered", "period": key, "items": len(items), "deliveries": []}
         if automatic and any(
             int(existing_deliveries.get(channel, {}).get("attempts") or 0)
@@ -2190,10 +2439,10 @@ async def send_digest(
             return {"status": "failed", "reason": "retry_limit_reached", "period": key, "items": len(items), "deliveries": []}
         return {"status": "skipped", "reason": "no_channels", "period": key, "items": len(items), "deliveries": []}
     candidate_ids = [int(item["id"]) for item in items]
-    resurfaced_quote = _preview_resurfaced_quote(config) if not test else None
     resurfaced_quote_id = (
         int(resurfaced_quote["id"]) if resurfaced_quote is not None else None
     )
+    reading_anniversaries = prepared["reading_anniversaries"]
     body = _lines(
         items,
         config,
@@ -2202,6 +2451,7 @@ async def send_digest(
         preset_name=preset_name,
         resurfaced_quote=resurfaced_quote,
         upcoming_deadlines=upcoming_deadlines,
+        reading_anniversaries=reading_anniversaries,
     )
     if test:
         subject = "Bookward weekly digest test"
@@ -2229,6 +2479,7 @@ async def send_digest(
                 preset_name=preset_name,
                 resurfaced_quote=resurfaced_quote,
                 upcoming_deadlines=upcoming_deadlines,
+                reading_anniversaries=reading_anniversaries,
             )
             recipient = "Discord webhook"
         elif channel == "webhook":
@@ -2240,6 +2491,7 @@ async def send_digest(
                 preset_name=preset_name,
                 resurfaced_quote=resurfaced_quote,
                 upcoming_deadlines=upcoming_deadlines,
+                reading_anniversaries=reading_anniversaries,
             )
             recipient = "Webhook"
         else:
@@ -2253,11 +2505,19 @@ async def send_digest(
                     preset_name=preset_name,
                     resurfaced_quote=resurfaced_quote,
                     upcoming_deadlines=upcoming_deadlines,
+                    reading_anniversaries=reading_anniversaries,
                 ),
             }
             recipient = config["email_to"]
         stored_payload = _stored_delivery_payload(payload, resurfaced_quote_id, items)
-        delivery_id = _insert_delivery(key, channel, recipient, stored_payload, candidate_ids)
+        delivery_id = await run_fenced_write_stage(
+            _insert_delivery,
+            key,
+            channel,
+            recipient,
+            stored_payload,
+            candidate_ids,
+        )
 
         pending.append((channel, payload, delivery_id))
 
@@ -2269,13 +2529,13 @@ async def send_digest(
                 await _send_webhook(config, payload)
             else:
                 await _send_email(config, subject, body, payload["html"])
-            _delivery_result(delivery_id, True)
+            await run_fenced_write_stage(_delivery_result, delivery_id, True)
             return {"id": delivery_id, "channel": channel, "status": "sent"}
-        except RestoreEpochError:
+        except _FENCE_ERRORS:
             raise
         except Exception as exc:
             error = safe_error_message(exc)
-            _delivery_result(delivery_id, False, error)
+            await run_fenced_write_stage(_delivery_result, delivery_id, False, error)
             return {"id": delivery_id, "channel": channel, "status": "failed", "error": error}
 
     deliveries = await asyncio.gather(
@@ -2295,7 +2555,11 @@ async def send_digest(
     # received the message. Failed channels remain retryable independently.
     fully_delivered = bool(configured_channels) and set(configured_channels).issubset(successful)
     if not test and fully_delivered:
-        _mark_period_sent(key, resurfaced_quote_id=resurfaced_quote_id)
+        await run_fenced_write_stage(
+            _mark_period_sent,
+            key,
+            resurfaced_quote_id=resurfaced_quote_id,
+        )
     return {
         "status": "sent" if (test and successful) or (not test and fully_delivered) else "failed",
         "period": key,
@@ -2306,35 +2570,23 @@ async def send_digest(
 
 @fenced_async
 async def retry_delivery(delivery_id: str, values: dict | None = None) -> dict:
-    delivery = row("SELECT * FROM notification_deliveries WHERE id=?", (delivery_id,))
-    if not delivery:
-        raise ValueError("Delivery not found")
-    if delivery["status"] == "sent":
-        return {"id": delivery_id, "status": "sent", "duplicate": True}
     config = digest_config(values)
-    channel = delivery["channel"]
-    try:
-        raw_payload = json.loads(delivery["payload"] or "{}")
-    except (TypeError, json.JSONDecodeError):
+    state = await asyncio.to_thread(_load_retry_delivery_state, delivery_id, config)
+    state_status = state["status"]
+    if state_status == "duplicate":
+        return {"id": delivery_id, "status": "sent", "duplicate": True}
+    if state_status == "invalid_payload":
         error = "Stored delivery payload is invalid"
-        _delivery_result(delivery_id, False, error)
+        await run_fenced_write_stage(_delivery_result, delivery_id, False, error)
         return {"id": delivery_id, "status": "failed", "error": error}
-    if not isinstance(raw_payload, dict):
-        error = "Stored delivery payload is invalid"
-        _delivery_result(delivery_id, False, error)
-        return {"id": delivery_id, "status": "failed", "error": error}
-    candidate_ids = _delivery_candidate_ids(delivery["candidate_ids"])
-    # Manual retry promises the stored payload, including rendered HTML.
-    # Refuse a stale payload instead of silently changing its contents.
-    items = _candidate_rows(config, retry_ids=candidate_ids) if candidate_ids else []
-    if candidate_ids != [int(item["id"]) for item in items] or (
-        _DELIVERY_PICKS_KEY in raw_payload
-        and raw_payload[_DELIVERY_PICKS_KEY] != [_pick_fingerprint(item) for item in items]
-    ):
+    if state_status == "stale_picks":
         # No attempt was made. Preserve the scheduler's remaining retry budget.
         error = "Some books in the stored digest are no longer eligible for delivery."
         return {"id": delivery_id, "status": "failed", "error": error}
-    payload, retry_quote_id = _extract_delivery_payload(raw_payload)
+    delivery = state["delivery"]
+    channel = delivery["channel"]
+    payload = state["payload"]
+    retry_quote_id = state["retry_quote_id"]
     try:
         if channel == "discord":
             await _send_discord(config, payload)
@@ -2349,25 +2601,19 @@ async def retry_delivery(delivery_id: str, values: dict | None = None) -> dict:
             )
         else:
             raise ValueError("Unsupported delivery channel")
-        _delivery_result(delivery_id, True)
-        configured_channels = set(config["channels"])
-        delivered = rows(
-            "SELECT channel,status FROM notification_deliveries WHERE period_key=?",
-            (delivery["period_key"],),
+        await run_fenced_write_stage(
+            _complete_retry_delivery,
+            delivery_id,
+            delivery["period_key"],
+            set(config["channels"]),
+            resurfaced_quote_id=retry_quote_id,
         )
-        if configured_channels and configured_channels.issubset(
-            {item["channel"] for item in delivered if item["status"] == "sent"}
-        ):
-            _mark_period_sent(
-                delivery["period_key"],
-                resurfaced_quote_id=retry_quote_id,
-            )
         return {"id": delivery_id, "status": "sent"}
-    except RestoreEpochError:
+    except _FENCE_ERRORS:
         raise
     except Exception as exc:
         error = safe_error_message(exc)
-        _delivery_result(delivery_id, False, error)
+        await run_fenced_write_stage(_delivery_result, delivery_id, False, error)
         return {"id": delivery_id, "status": "failed", "error": error}
 
 
@@ -2412,6 +2658,7 @@ def safe_digest_settings(values: dict | None = None, connection=None) -> dict:
         "include_quote_resurface": config["include_quote_resurface"],
         "include_deadlines": config["include_deadlines"],
         "deadline_lookahead_days": config["deadline_lookahead_days"],
+        "include_reading_anniversaries": config["include_reading_anniversaries"],
         "filter_preset_id": config["filter_preset_id"],
         "filter_preset_name": str(preset["name"]) if preset else None,
         "filter_preset_missing": preset_missing,

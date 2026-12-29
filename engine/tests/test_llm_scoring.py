@@ -2364,3 +2364,141 @@ def test_permanent_failure_does_not_expose_key_or_config_hash_in_settings_api(
     assert config_hash not in response.text
     assert llm_scoring.FAILURE_CONFIG_HASH_SETTING_KEY not in response.text
 
+
+def test_retry_llm_scoring_clears_permanent_401_hold_and_queues_job(
+    library, monkeypatch
+):
+    from datetime import UTC, datetime, timedelta
+    from fastapi.testclient import TestClient
+    from afterword_engine.main import app
+    from auth_helpers import authenticated_headers
+
+    clock = [datetime(2026, 12, 29, 10, 15, 0, tzinfo=UTC)]
+    monkeypatch.setattr(llm_scoring, "_utc_now", lambda: clock[0])
+
+    # Seed a prior success timestamp to verify audit history is preserved.
+    prior_success = "2026-12-28T18:10:00+00:00"
+    with transaction() as con:
+        upsert_settings(
+            {llm_scoring.LAST_SUCCESS_AT_SETTING_KEY: prior_success},
+            connection=con,
+        )
+
+    with pytest.raises(RuntimeError, match="HTTP 401"):
+        refresh(api([], [], status=401))
+
+    before = llm_scoring.safe_llm_scoring_settings()
+    expected_hold = (
+        clock[0] + timedelta(seconds=llm_scoring.RETRY_BACKOFF_SECONDS[-1])
+    ).isoformat(timespec="seconds")
+    assert before["last_status"] == "failed"
+    assert before["hold_until"] == expected_hold
+    assert before["last_attempt_at"] == clock[0].isoformat(timespec="seconds")
+    assert before["last_success_at"] == prior_success
+    assert llm_scoring._held_after_failure() is True
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/settings/llm-scoring/retry",
+            headers=authenticated_headers(),
+        )
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["queued"] is True
+    assert payload["skipped"] is None
+    assert payload["job_id"]
+    state = payload["llm_scoring"]
+    assert state["last_status"] == ""
+    assert state["last_error"] == ""
+    assert state["retry_count"] == 0
+    assert state["next_retry_at"] == ""
+    assert state["hold_until"] == ""
+    assert state["last_attempt_at"] == clock[0].isoformat(timespec="seconds")
+    assert state["last_success_at"] == prior_success
+    assert llm_scoring._held_after_failure() is False
+
+    # A second retry while the job is already queued deduplicates without creating another job.
+    second = llm_scoring.retry_llm_scoring()
+    assert second["queued"] is False
+    assert second["skipped"] == "already_running"
+    assert second["job_id"] == payload["job_id"]
+    queued_jobs = rows("SELECT id FROM jobs WHERE kind='llm_scores' AND status IN ('queued','running')")
+    assert len(queued_jobs) == 1
+
+
+def test_retry_llm_scoring_clears_exhausted_retry_hold(library, monkeypatch):
+    from datetime import UTC, datetime, timedelta
+
+    clock = [datetime(2026, 12, 29, 10, 0, 0, tzinfo=UTC)]
+    monkeypatch.setattr(llm_scoring, "_utc_now", lambda: clock[0])
+
+    for _ in range(llm_scoring.MAX_AUTO_RETRIES + 1):
+        with pytest.raises(RuntimeError, match="HTTP 503"):
+            refresh(api([], [], status=503))
+
+    before = llm_scoring.safe_llm_scoring_settings()
+    expected_hold = (
+        clock[0] + timedelta(seconds=llm_scoring.RETRY_BACKOFF_SECONDS[-1])
+    ).isoformat(timespec="seconds")
+    assert before["last_status"] == "failed"
+    assert before["retry_count"] == llm_scoring.MAX_AUTO_RETRIES
+    assert before["hold_until"] == expected_hold
+
+    result = llm_scoring.retry_llm_scoring()
+    assert result["queued"] is True
+    assert result["skipped"] is None
+    assert result["job_id"]
+    assert result["llm_scoring"]["retry_count"] == 0
+    assert result["llm_scoring"]["hold_until"] == ""
+    assert result["llm_scoring"]["last_status"] == ""
+
+
+def test_retry_llm_scoring_respects_budget_pause_empty_work_and_unconfigured(
+    library, monkeypatch
+):
+    from datetime import UTC, datetime
+    from fastapi.testclient import TestClient
+    from afterword_engine.main import app
+    from auth_helpers import authenticated_headers
+
+    clock = [datetime(2026, 12, 29, 10, 0, 0, tzinfo=UTC)]
+    monkeypatch.setattr(llm_scoring, "_utc_now", lambda: clock[0])
+
+    # Budget reached: keep monthly_budget_reached status and do not enqueue a job.
+    monkeypatch.setattr(settings, "llm_scoring_monthly_budget_usd", 0.0)
+    budget_result = llm_scoring.retry_llm_scoring()
+    assert budget_result["queued"] is False
+    assert budget_result["job_id"] is None
+    assert budget_result["skipped"] == "monthly_budget_reached"
+    assert budget_result["llm_scoring"]["last_status"] == "monthly_budget_reached"
+    assert rows("SELECT 1 FROM jobs WHERE kind='llm_scores'") == []
+
+    # Restore budget, trigger a 401 hold, remove pending books: retry still clears stale hold.
+    monkeypatch.setattr(settings, "llm_scoring_monthly_budget_usd", 10.0)
+    with pytest.raises(RuntimeError, match="HTTP 401"):
+        refresh(api([], [], status=401))
+    assert llm_scoring.safe_llm_scoring_settings()["hold_until"] != ""
+
+    with transaction() as con:
+        con.execute("DELETE FROM candidates")
+
+    empty_result = llm_scoring.retry_llm_scoring()
+    assert empty_result["queued"] is False
+    assert empty_result["job_id"] is None
+    assert empty_result["skipped"] == "nothing_pending"
+    assert empty_result["llm_scoring"]["last_status"] == ""
+    assert empty_result["llm_scoring"]["last_error"] == ""
+    assert empty_result["llm_scoring"]["hold_until"] == ""
+    assert rows("SELECT 1 FROM jobs WHERE kind='llm_scores'") == []
+
+    # Unconfigured scoring returns HTTP 400 on the FastAPI route.
+    monkeypatch.setattr(settings, "anthropic_api_key", "")
+    with TestClient(app) as client:
+        unconfigured = client.post(
+            "/api/settings/llm-scoring/retry",
+            headers=authenticated_headers(),
+        )
+    assert unconfigured.status_code == 400
+    assert "not configured" in unconfigured.json()["detail"].lower()
+
+

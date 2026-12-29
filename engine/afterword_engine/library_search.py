@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import re
 import sqlite3
+from collections.abc import Collection
 from typing import Any
 
 from .book_quotes import escape_like_pattern, format_quote_location
@@ -28,6 +30,19 @@ _ENTITY_TYPE_LABELS: dict[str, str] = {
 _VISIBLE_CANDIDATE_SQL = (
     "(c.status IN ('saved', 'imported', 'maybe_later', 'rejected', 'dnf') "
     "OR (c.status IN ('recommended', 'new') AND q.quality_status = 'accepted'))"
+)
+
+
+_CANDIDATE_TEXT_SQL = (
+    "(casefold(c.title) LIKE ? ESCAPE '\\' "
+    "OR casefold(c.author) LIKE ? ESCAPE '\\' "
+    "OR casefold(COALESCE(c.note, '')) LIKE ? ESCAPE '\\' "
+    "OR casefold(COALESCE(c.description, '')) LIKE ? ESCAPE '\\' "
+    "OR casefold(COALESCE(c.tags, '')) LIKE ? ESCAPE '\\' "
+    "OR casefold(COALESCE(c.isbn13, '')) LIKE ? ESCAPE '\\' "
+    "OR casefold(COALESCE(c.isbn10, '')) LIKE ? ESCAPE '\\' "
+    "OR casefold(COALESCE(c.shelf_location, '')) LIKE ? ESCAPE '\\' "
+    "OR casefold(COALESCE(c.recommended_by, '')) LIKE ? ESCAPE '\\')"
 )
 
 
@@ -98,7 +113,20 @@ def extract_search_snippet(text: str | None, term: str, max_length: int = 140) -
     return excerpt
 
 
-def _candidate_target(candidate_id: int, status: str) -> dict[str, Any]:
+def _candidate_target(
+    candidate_id: int,
+    status: str,
+    defer_until: str | None = None,
+    *,
+    waiting_candidate_ids: Collection[int] | None = None,
+) -> dict[str, Any]:
+    if waiting_candidate_ids is not None and candidate_id in waiting_candidate_ids:
+        return {
+            "view": "decisions",
+            "decision_filter": "waiting",
+            "candidate_id": candidate_id,
+            "open_details": True,
+        }
     normalized = (status or "").strip().casefold()
     if normalized in ("saved", "imported"):
         return {
@@ -112,10 +140,18 @@ def _candidate_target(candidate_id: int, status: str) -> dict[str, Any]:
             "candidate_id": candidate_id,
             "open_details": True,
         }
-    if normalized in ("maybe_later", "waiting"):
+    if normalized == "waiting":
         return {
             "view": "decisions",
             "decision_filter": "waiting",
+            "candidate_id": candidate_id,
+            "open_details": True,
+        }
+    if normalized == "maybe_later":
+        has_defer_until = bool(str(defer_until or "").strip())
+        return {
+            "view": "decisions",
+            "decision_filter": "waiting" if has_defer_until else "all",
             "candidate_id": candidate_id,
             "open_details": True,
         }
@@ -132,6 +168,34 @@ def _candidate_target(candidate_id: int, status: str) -> dict[str, Any]:
         "candidate_id": candidate_id,
         "open_details": True,
     }
+
+
+def _candidate_visibility_clause(
+    allowed_candidate_ids: frozenset[int] | None,
+    allowed_ids_json: str | None,
+) -> tuple[str, list[Any]]:
+    """Return SQL predicate and bind params for candidate eligibility."""
+    if allowed_candidate_ids is None:
+        return _VISIBLE_CANDIDATE_SQL, []
+    if not allowed_candidate_ids:
+        return "0", []
+    # Binding a JSON array via json_each uses a single SQLite parameter regardless of set size.
+    return "c.id IN (SELECT value FROM json_each(?))", [allowed_ids_json]
+
+
+def matching_candidate_ids(con: sqlite3.Connection, term: str) -> list[int]:
+    """Return every candidate a search for ``term`` could surface, visible or not."""
+    con.create_function("casefold", 1, _casefold, deterministic=True)
+    pattern = f"%{escape_like_pattern(term.casefold())}%"
+    rows = con.execute(
+        f"SELECT c.id FROM candidates c WHERE {_CANDIDATE_TEXT_SQL} "
+        "UNION SELECT candidate_id FROM book_copies WHERE candidate_id IS NOT NULL "
+        "AND casefold(COALESCE(note, '')) LIKE ? ESCAPE '\\' "
+        "UNION SELECT candidate_id FROM custom_list_items WHERE candidate_id IS NOT NULL "
+        "AND casefold(COALESCE(note, '')) LIKE ? ESCAPE '\\'",
+        [pattern] * 11,
+    ).fetchall()
+    return [int(row[0]) for row in rows]
 
 
 def _first_matched_field(
@@ -155,6 +219,10 @@ def _search_books(
     term: str,
     pattern: str,
     per_group_cap: int,
+    *,
+    allowed_candidate_ids: frozenset[int] | None = None,
+    allowed_ids_json: str | None = None,
+    waiting_candidate_ids: frozenset[int] | None = None,
 ) -> tuple[list[dict[str, Any]], int]:
     term_lower = term.casefold()
 
@@ -176,26 +244,22 @@ def _search_books(
     ).fetchone()
     read_total = int(read_total_row["total"]) if read_total_row else 0
 
-    cand_where = (
-        f"{_VISIBLE_CANDIDATE_SQL} AND "
-        "(casefold(c.title) LIKE ? ESCAPE '\\' "
-        "OR casefold(c.author) LIKE ? ESCAPE '\\' "
-        "OR casefold(COALESCE(c.note, '')) LIKE ? ESCAPE '\\' "
-        "OR casefold(COALESCE(c.description, '')) LIKE ? ESCAPE '\\' "
-        "OR casefold(COALESCE(c.tags, '')) LIKE ? ESCAPE '\\' "
-        "OR casefold(COALESCE(c.isbn13, '')) LIKE ? ESCAPE '\\' "
-        "OR casefold(COALESCE(c.isbn10, '')) LIKE ? ESCAPE '\\' "
-        "OR casefold(COALESCE(c.shelf_location, '')) LIKE ? ESCAPE '\\' "
-        "OR casefold(COALESCE(c.recommended_by, '')) LIKE ? ESCAPE '\\')"
+    cand_visibility_sql, cand_visibility_params = _candidate_visibility_clause(
+        allowed_candidate_ids,
+        allowed_ids_json,
     )
-    cand_params = [pattern] * 9
-    cand_total_row = con.execute(
-        "SELECT COUNT(*) AS total FROM candidates c "
-        "LEFT JOIN candidate_quality q ON q.candidate_id = c.id "
-        f"WHERE {cand_where}",
-        cand_params,
-    ).fetchone()
-    cand_total = int(cand_total_row["total"]) if cand_total_row else 0
+    cand_where = f"{cand_visibility_sql} AND {_CANDIDATE_TEXT_SQL}"
+    cand_params: list[Any] = [*cand_visibility_params, *([pattern] * 9)]
+    if allowed_candidate_ids is not None and not allowed_candidate_ids:
+        cand_total = 0
+    else:
+        cand_total_row = con.execute(
+            "SELECT COUNT(*) AS total FROM candidates c "
+            "LEFT JOIN candidate_quality q ON q.candidate_id = c.id "
+            f"WHERE {cand_where}",
+            cand_params,
+        ).fetchone()
+        cand_total = int(cand_total_row["total"]) if cand_total_row else 0
 
     total = read_total + cand_total
     if total == 0:
@@ -216,20 +280,23 @@ def _search_books(
         [*read_params, pattern, pattern, read_fetch_limit],
     ).fetchall()
 
-    cand_rows = con.execute(
-        "SELECT c.id, c.title, c.author, c.note, c.description, c.tags, c.isbn13, c.isbn10, "
-        "c.shelf_location, c.recommended_by, c.status, c.updated_at "
-        "FROM candidates c "
-        "LEFT JOIN candidate_quality q ON q.candidate_id = c.id "
-        f"WHERE {cand_where} "
-        "ORDER BY CASE WHEN c.status IN ('saved', 'imported') THEN 0 "
-        "WHEN c.status = 'recommended' THEN 1 ELSE 2 END, "
-        "CASE WHEN casefold(c.title) LIKE ? ESCAPE '\\' THEN 0 "
-        "WHEN casefold(COALESCE(c.note, '')) LIKE ? ESCAPE '\\' THEN 1 ELSE 2 END, "
-        "c.updated_at DESC, c.id DESC "
-        "LIMIT ?",
-        [*cand_params, pattern, pattern, cand_fetch_limit],
-    ).fetchall()
+    if cand_total == 0:
+        cand_rows = []
+    else:
+        cand_rows = con.execute(
+            "SELECT c.id, c.title, c.author, c.note, c.description, c.tags, c.isbn13, c.isbn10, "
+            "c.shelf_location, c.recommended_by, c.status, c.defer_until, c.updated_at "
+            "FROM candidates c "
+            "LEFT JOIN candidate_quality q ON q.candidate_id = c.id "
+            f"WHERE {cand_where} "
+            "ORDER BY CASE WHEN c.status IN ('saved', 'imported') THEN 0 "
+            "WHEN c.status = 'recommended' THEN 1 ELSE 2 END, "
+            "CASE WHEN casefold(c.title) LIKE ? ESCAPE '\\' THEN 0 "
+            "WHEN casefold(COALESCE(c.note, '')) LIKE ? ESCAPE '\\' THEN 1 ELSE 2 END, "
+            "c.updated_at DESC, c.id DESC "
+            "LIMIT ?",
+            [*cand_params, pattern, pattern, cand_fetch_limit],
+        ).fetchall()
 
     read_items: list[dict[str, Any]] = []
     for row in read_rows:
@@ -300,7 +367,12 @@ def _search_books(
                 "subtitle": str(row["author"] or ""),
                 "matched_field": matched_field,
                 "snippet": snippet,
-                "target": _candidate_target(int(row["id"]), status),
+                "target": _candidate_target(
+                    int(row["id"]),
+                    status,
+                    row["defer_until"],
+                    waiting_candidate_ids=waiting_candidate_ids,
+                ),
             }
         )
 
@@ -405,6 +477,10 @@ def _search_notes(
     term: str,
     pattern: str,
     per_group_cap: int,
+    *,
+    allowed_candidate_ids: frozenset[int] | None = None,
+    allowed_ids_json: str | None = None,
+    waiting_candidate_ids: frozenset[int] | None = None,
 ) -> tuple[list[dict[str, Any]], int]:
     term_lower = term.casefold()
 
@@ -420,12 +496,16 @@ def _search_notes(
     ).fetchone()
     entity_total = int(entity_total_row["total"]) if entity_total_row else 0
 
+    cand_visibility_sql, cand_visibility_params = _candidate_visibility_clause(
+        allowed_candidate_ids,
+        allowed_ids_json,
+    )
     copy_where = (
         "casefold(COALESCE(bc.note, '')) LIKE ? ESCAPE '\\' "
         "AND (bc.read_id IS NOT NULL OR bc.candidate_id IS NULL "
-        f"OR {_VISIBLE_CANDIDATE_SQL})"
+        f"OR {cand_visibility_sql})"
     )
-    copy_params = [pattern]
+    copy_params: list[Any] = [pattern, *cand_visibility_params]
     copy_total_row = con.execute(
         "SELECT COUNT(*) AS total FROM book_copies bc "
         "LEFT JOIN candidates c ON c.id = bc.candidate_id "
@@ -450,7 +530,8 @@ def _search_notes(
     copy_rows = con.execute(
         "SELECT bc.id, bc.read_id, bc.candidate_id, bc.book_format, bc.note, bc.updated_at, "
         "r.title AS read_title, r.author AS read_author, "
-        "c.title AS candidate_title, c.author AS candidate_author, c.status AS candidate_status "
+        "c.title AS candidate_title, c.author AS candidate_author, "
+        "c.status AS candidate_status, c.defer_until AS candidate_defer_until "
         "FROM book_copies bc "
         "LEFT JOIN reads r ON r.id = bc.read_id "
         "LEFT JOIN candidates c ON c.id = bc.candidate_id "
@@ -519,7 +600,10 @@ def _search_notes(
             }
         elif candidate_id is not None:
             target = _candidate_target(
-                int(candidate_id), str(row["candidate_status"] or "")
+                int(candidate_id),
+                str(row["candidate_status"] or ""),
+                row["candidate_defer_until"],
+                waiting_candidate_ids=waiting_candidate_ids,
             )
         else:
             target = {
@@ -560,6 +644,9 @@ def _search_lists(
     term: str,
     pattern: str,
     per_group_cap: int,
+    *,
+    allowed_candidate_ids: frozenset[int] | None = None,
+    allowed_ids_json: str | None = None,
 ) -> tuple[list[dict[str, Any]], int]:
     term_lower = term.casefold()
 
@@ -574,12 +661,16 @@ def _search_lists(
     ).fetchone()
     list_total = int(list_total_row["total"]) if list_total_row else 0
 
+    cand_visibility_sql, cand_visibility_params = _candidate_visibility_clause(
+        allowed_candidate_ids,
+        allowed_ids_json,
+    )
     item_where = (
         "casefold(COALESCE(cli.note, '')) LIKE ? ESCAPE '\\' "
         "AND (cli.candidate_id IS NULL OR "
-        f"{_VISIBLE_CANDIDATE_SQL})"
+        f"{cand_visibility_sql})"
     )
-    item_params = [pattern]
+    item_params: list[Any] = [pattern, *cand_visibility_params]
     item_total_row = con.execute(
         "SELECT COUNT(*) AS total FROM custom_list_items cli "
         "LEFT JOIN candidates c ON c.id = cli.candidate_id "
@@ -726,6 +817,8 @@ def search_library(
     query: str,
     types: tuple[str, ...] = ALLOWED_SEARCH_GROUPS,
     limit: int = DEFAULT_LIMIT,
+    allowed_candidate_ids: Collection[int] | None = None,
+    waiting_candidate_ids: Collection[int] | None = None,
 ) -> dict[str, Any]:
     """Run read-only grouped library search across requested groups."""
     term = validate_search_query(query)
@@ -752,16 +845,58 @@ def search_library(
         group_key: 0 for group_key in ALLOWED_SEARCH_GROUPS
     }
 
+    normalized_allowed: frozenset[int] | None = (
+        frozenset(int(cid) for cid in allowed_candidate_ids)
+        if allowed_candidate_ids is not None
+        else None
+    )
+    allowed_ids_json: str | None = (
+        json.dumps(sorted(normalized_allowed))
+        if normalized_allowed
+        else None
+    )
+    normalized_waiting: frozenset[int] | None = (
+        frozenset(int(cid) for cid in waiting_candidate_ids)
+        if waiting_candidate_ids is not None
+        else None
+    )
+
     con.create_function("casefold", 1, _casefold, deterministic=True)
 
-    searchers = {
-        "books": _search_books,
-        "quotes": _search_quotes,
-        "notes": _search_notes,
-        "lists": _search_lists,
-    }
     for group_key in types:
-        items, count = searchers[group_key](con, term, pattern, per_group_cap)
+        if group_key == "books":
+            items, count = _search_books(
+                con,
+                term,
+                pattern,
+                per_group_cap,
+                allowed_candidate_ids=normalized_allowed,
+                allowed_ids_json=allowed_ids_json,
+                waiting_candidate_ids=normalized_waiting,
+            )
+        elif group_key == "quotes":
+            items, count = _search_quotes(con, term, pattern, per_group_cap)
+        elif group_key == "notes":
+            items, count = _search_notes(
+                con,
+                term,
+                pattern,
+                per_group_cap,
+                allowed_candidate_ids=normalized_allowed,
+                allowed_ids_json=allowed_ids_json,
+                waiting_candidate_ids=normalized_waiting,
+            )
+        elif group_key == "lists":
+            items, count = _search_lists(
+                con,
+                term,
+                pattern,
+                per_group_cap,
+                allowed_candidate_ids=normalized_allowed,
+                allowed_ids_json=allowed_ids_json,
+            )
+        else:
+            continue
         raw_items[group_key] = items
         group_totals[group_key] = count
 

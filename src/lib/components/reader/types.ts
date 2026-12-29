@@ -64,6 +64,7 @@ export type PageProfile = Omit<
   | "saved_filter_presets"
   | "reading_goals"
   | "feed_tokens"
+  | "llm_scoring"
 > & {
   default_source_id?: number | null;
   muted_authors?: MutedAuthor[];
@@ -77,6 +78,14 @@ export type PageProfile = Omit<
   saved_filter_presets?: SavedFilterPreset[];
   reading_goals?: ReadingGoalsMap;
   feed_tokens?: FeedTokenEntry[];
+  llm_scoring?: ReaderPageData["profile"]["llm_scoring"];
+  embedding_last_status?: string;
+  embedding_last_attempt_at?: string;
+  embedding_last_success_at?: string;
+  embedding_last_error?: string;
+  embedding_failure_count?: number;
+  embedding_next_retry_at?: string;
+  embedding_last_failed_job_kind?: string;
   librarr_delivery_last_status?: string;
   librarr_delivery_last_attempt_at?: string;
   librarr_delivery_last_success_at?: string;
@@ -269,6 +278,8 @@ export type FormState =
         readyToImport: number;
         shelves: Record<string, number>;
         shelfItems: number;
+        activeLoans?: number;
+        activeHolds?: number;
         duplicatesMerged: number;
         skipped: number;
         invalidRatings: number;
@@ -315,6 +326,8 @@ export type FormState =
         totalRows: number;
         shelves: Record<string, number>;
         shelfItems: number;
+        activeLoans?: number;
+        activeHolds?: number;
         duplicatesMerged: number;
         skipped: number;
         invalidRatings: number;
@@ -412,6 +425,10 @@ export type ReadCompletion = {
   review: string;
   source: string;
   created_at: string;
+  book_format?: BookFormat | null;
+  narrator?: string | null;
+  audio_minutes?: number | null;
+  review_dimensions?: ReviewDimensions | null;
 };
 
 export type BookQuoteLocationType = "page" | "chapter" | "percent";

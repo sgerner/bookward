@@ -254,7 +254,7 @@ def test_fable_csv_import_maps_bookshelves_dates_isbns_and_zero_ratings(database
 def test_unrecognized_csv_exports_return_http_400_and_write_zero_rows(
     database, filename: str, payload: bytes
 ):
-    with pytest.raises(ValueError, match="Hardcover, or Fable"):
+    with pytest.raises(ValueError, match="Hardcover, Fable, or Libby Timeline"):
         import_csv(payload)
 
     with TestClient(app, headers=authenticated_headers()) as client:

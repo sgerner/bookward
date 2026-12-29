@@ -511,6 +511,10 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
                     "review": comp["review"],
                     "source": comp["source"],
                     "created_at": comp["created_at"],
+                    "book_format": comp["book_format"],
+                    "narrator": comp["narrator"],
+                    "audio_minutes": comp["audio_minutes"],
+                    "review_dimensions": comp["review_dimensions"],
                 }
                 for comp in raw_completions
             ]

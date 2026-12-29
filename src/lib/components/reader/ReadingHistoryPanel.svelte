@@ -201,6 +201,7 @@
   } from "#lib/reading-history-quotes.js";
   import {
     BOOK_FORMAT_OPTIONS,
+    formatBookFormatLabel,
     normalizeBookFormat,
     type BookFormat,
     type BookFormatFilter,
@@ -344,8 +345,11 @@
     type BookPaceFilter,
   } from "#lib/mood-pace.js";
   import {
+    REVIEW_DIMENSION_OPTIONS,
+    areReviewDimensionsEqual,
     hasReviewDimensions,
     normalizeReviewDimensions,
+    type ReviewDimensionKey,
     type ReviewDimensions,
   } from "#lib/review-dimensions.js";
   import {
@@ -483,6 +487,8 @@
     beginScoreMutation,
     onScoreJobQueued,
     customLists = undefined,
+    customListsLoading = false,
+    customListsError = "",
     onRefreshCustomLists = undefined,
     bookRelationships = undefined,
     onRefreshBookRelationships = undefined,
@@ -579,6 +585,8 @@
       trackedSeq?: number,
     ) => void;
     customLists?: readonly CustomListSummary[];
+    customListsLoading?: boolean;
+    customListsError?: string;
     onRefreshCustomLists?: () => Promise<void> | void;
     bookRelationships?: readonly BookRelationshipRecord[];
     onRefreshBookRelationships?: () => Promise<void> | void;
@@ -659,6 +667,9 @@
 
   let localCustomLists = $state<CustomListSummary[]>([]);
   let localCustomListsLoaded = $state(false);
+  let localCustomListsLoading = $state(false);
+  let localCustomListsError = $state("");
+  let localCustomListsFetchSeq = 0;
   let historyListsPanelOpen = $state(false);
   let selectedHistoryListId = $state<number | null>(null);
   let historyListsPanelRef = $state<{
@@ -667,6 +678,12 @@
 
   let effectiveCustomLists = $derived<readonly CustomListSummary[]>(
     customLists !== undefined ? customLists : localCustomLists,
+  );
+  let effectiveCustomListsLoading = $derived(
+    customLists !== undefined ? customListsLoading : localCustomListsLoading,
+  );
+  let effectiveCustomListsError = $derived(
+    customLists !== undefined ? customListsError : localCustomListsError,
   );
 
   function syncSelectedHistoryListId(lists: readonly CustomListSummary[]) {
@@ -684,19 +701,39 @@
     if (onRefreshCustomLists) {
       await onRefreshCustomLists();
     } else {
+      const seq = ++localCustomListsFetchSeq;
+      localCustomListsLoading = true;
+      localCustomListsError = "";
       try {
         const response = await fetch("/api/lists", {
           headers: { ...profileHeaders },
         });
-        if (response.ok) {
-          const payload = (await response.json().catch(() => ({}))) as {
-            lists?: unknown;
-          };
-          localCustomLists = normalizeCustomLists(payload.lists);
-          localCustomListsLoaded = true;
+        const payload = (await response.json().catch(() => ({}))) as Record<
+          string,
+          unknown
+        >;
+        if (seq !== localCustomListsFetchSeq) return;
+        if (!response.ok) {
+          localCustomListsError = payloadErrorMessage(
+            payload,
+            "Custom lists could not be loaded.",
+          );
+          return;
         }
-      } catch {
-        // Non-fatal: inline errors are shown on list actions.
+        localCustomLists = normalizeCustomLists(payload.lists);
+        localCustomListsLoaded = true;
+        localCustomListsError = "";
+      } catch (error) {
+        if (seq !== localCustomListsFetchSeq) return;
+        localCustomListsError = clientFetchErrorMessage(
+          error,
+          "Custom lists could not be loaded.",
+        );
+        return;
+      } finally {
+        if (seq === localCustomListsFetchSeq) {
+          localCustomListsLoading = false;
+        }
       }
     }
     syncSelectedHistoryListId(effectiveCustomLists);
@@ -1021,15 +1058,27 @@
   let historyBulkSelectAllButtonEl = $state<HTMLButtonElement | null>(null);
   let historyBulkClearButtonEl = $state<HTMLButtonElement | null>(null);
   let historyBulkDoneButtonEl = $state<HTMLButtonElement | null>(null);
+  type ReadthroughDraft = {
+    read_at: string;
+    rating: number | null;
+    review: string;
+    book_format: BookFormat | "";
+    narrator: string;
+    audio_minutes_input: string;
+    review_dimensions: ReviewDimensions;
+  };
+  type EditingCompletionDraft = ReadthroughDraft & { id: number };
+
+  const COMPLETION_RUBRIC_SCORES: readonly number[] = Array.from(
+    { length: 20 },
+    (_, idx) => (idx + 1) * 0.25,
+  );
+
   let openReadHistoryIds = $state<Set<number>>(new Set());
   let openNewReadthroughIds = $state<Set<number>>(new Set());
-  let newReadthroughDrafts = $state<
-    Record<number, { read_at: string; rating: number | null; review: string }>
-  >({});
+  let newReadthroughDrafts = $state<Record<number, ReadthroughDraft>>({});
   let newReadthroughErrors = $state<Record<number, string>>({});
-  let editingCompletionByReadId = $state<
-    Record<number, { id: number; read_at: string; rating: number | null; review: string }>
-  >({});
+  let editingCompletionByReadId = $state<Record<number, EditingCompletionDraft>>({});
   let editCompletionErrors = $state<Record<number, string>>({});
   let completionActionErrors = $state<Record<number, string>>({});
   let pendingCompletionReadIds = $state<Set<number>>(new Set());
@@ -1096,6 +1145,26 @@
   let resurfacedQuoteError = $state("");
   let resurfacedQuoteRequestSeq = 0;
   let resurfacedQuoteAbortController: AbortController | null = null;
+
+  type ReadingAnniversaryEntry = {
+    completion_id: number;
+    read_id: number;
+    title: string;
+    author: string;
+    read_at: string;
+    anniversary_date: string;
+    day_offset: number;
+    years_ago: number;
+    rating: number | null;
+    review_excerpt: string;
+  };
+  let anniversariesWindow = $state<"day" | "week">("week");
+  let anniversariesExpanded = $state(true);
+  let anniversariesItems = $state<ReadingAnniversaryEntry[]>([]);
+  let anniversariesHasWeekMatches = $state(false);
+  let anniversariesState = $state<"idle" | "loading" | "ready" | "error">("idle");
+  let anniversariesRequestSeq = 0;
+  let anniversariesAbortController: AbortController | null = null;
 
   function getItemQuotes(item: ReadingHistoryItem): BookQuote[] {
     return Array.isArray(item.quotes) ? item.quotes : [];
@@ -2409,6 +2478,95 @@
     }
   }
 
+  async function loadReadingAnniversaries(
+    windowMode: "day" | "week" = anniversariesWindow,
+  ) {
+    const seq = ++anniversariesRequestSeq;
+    anniversariesAbortController?.abort();
+    const controller = new AbortController();
+    anniversariesAbortController = controller;
+    const requestCacheKey = activeCacheKey;
+    anniversariesWindow = windowMode;
+    anniversariesState = "loading";
+
+    const params = new URLSearchParams({
+      date: formatLocalIsoDate(),
+      window: windowMode,
+    });
+
+    try {
+      const response = await fetch(`/api/reads/anniversaries?${params.toString()}`, {
+        headers: { ...profileHeaders },
+        signal: controller.signal,
+      });
+      if (
+        controller.signal.aborted ||
+        seq !== anniversariesRequestSeq ||
+        requestCacheKey !== activeCacheKey
+      ) {
+        return;
+      }
+      if (!response.ok) {
+        anniversariesItems = [];
+        anniversariesState = "error";
+        return;
+      }
+      const payload = (await response.json().catch(() => ({}))) as {
+        items?: unknown[];
+      };
+      if (
+        controller.signal.aborted ||
+        seq !== anniversariesRequestSeq ||
+        requestCacheKey !== activeCacheKey
+      ) {
+        return;
+      }
+      const items: ReadingAnniversaryEntry[] = Array.isArray(payload.items)
+        ? payload.items
+            .filter(
+              (entry): entry is Record<string, unknown> =>
+                Boolean(entry) && typeof entry === "object",
+            )
+            .map((entry) => ({
+              completion_id: Number(entry.completion_id ?? 0),
+              read_id: Number(entry.read_id ?? 0),
+              title: String(entry.title ?? ""),
+              author: String(entry.author ?? ""),
+              read_at: String(entry.read_at ?? ""),
+              anniversary_date: String(entry.anniversary_date ?? ""),
+              day_offset: Number(entry.day_offset ?? 0),
+              years_ago: Number(entry.years_ago ?? 0),
+              rating:
+                typeof entry.rating === "number" && Number.isFinite(entry.rating)
+                  ? entry.rating
+                  : null,
+              review_excerpt: String(entry.review_excerpt ?? ""),
+            }))
+        : [];
+      anniversariesItems = items;
+      if (windowMode === "week") {
+        anniversariesHasWeekMatches = items.length > 0;
+      } else if (items.length > 0) {
+        anniversariesHasWeekMatches = true;
+      }
+      anniversariesState = "ready";
+    } catch {
+      if (controller.signal.aborted || seq !== anniversariesRequestSeq) return;
+      anniversariesItems = [];
+      anniversariesState = "error";
+    }
+  }
+
+  async function jumpToAnniversaryBook(readId: number) {
+    if (!filteredReadingHistory.some((entry) => entry.id === readId)) {
+      resetAllReadingHistoryFilters();
+      await tick();
+    }
+    ensureReadHistoryItemVisible(readId);
+    await tick();
+    await openReadDetails(readId);
+  }
+
   function getItemCompletions(item: ReadingHistoryItem): ReadCompletion[] {
     if (Array.isArray(item.completions) && item.completions.length > 0) {
       return item.completions;
@@ -2452,6 +2610,10 @@
           read_at: formatLocalIsoDate(),
           rating: item.rating,
           review: "",
+          book_format: "",
+          narrator: "",
+          audio_minutes_input: "",
+          review_dimensions: {},
         },
       };
     }
@@ -2506,6 +2668,10 @@
         read_at: toReadAtInputValue(completion.read_at),
         rating: completion.rating,
         review: completion.review ?? "",
+        book_format: normalizeBookFormat(completion.book_format) ?? "",
+        narrator: completion.narrator ?? "",
+        audio_minutes_input: formatAudioDuration(completion.audio_minutes),
+        review_dimensions: normalizeReviewDimensions(completion.review_dimensions),
       },
     };
     clearEditCompletionError(item.id);
@@ -2562,6 +2728,22 @@
       ...(committedItem.review !== undefined
         ? { review: committedItem.review ?? "" }
         : {}),
+      ...(committedItem.book_format !== undefined
+        ? { book_format: normalizeBookFormat(committedItem.book_format) }
+        : {}),
+      ...(committedItem.narrator !== undefined
+        ? { narrator: normalizeContributorCredit(committedItem.narrator) }
+        : {}),
+      ...(committedItem.audio_minutes !== undefined
+        ? { audio_minutes: normalizeAudioMinutes(committedItem.audio_minutes) }
+        : {}),
+      ...(committedItem.review_dimensions !== undefined
+        ? {
+            review_dimensions: normalizeReviewDimensions(
+              committedItem.review_dimensions,
+            ),
+          }
+        : {}),
       source: committedItem.source || item.source,
       ...(committedItem.completions !== undefined
         ? { completions: committedItem.completions }
@@ -2609,6 +2791,10 @@
       read_at: "",
       rating: null,
       review: "",
+      book_format: "" as const,
+      narrator: "",
+      audio_minutes_input: "",
+      review_dimensions: {},
     };
     onRefreshToday?.();
     const timeZone = resolveBrowserTimeZone() || browserTimeZone;
@@ -2648,6 +2834,22 @@
         ?.focus({ preventScroll: true });
       return;
     }
+    const parsedAudio = parseAudioDurationInput(draft.audio_minutes_input);
+    if (!parsedAudio.ok) {
+      newReadthroughErrors = {
+        ...newReadthroughErrors,
+        [item.id]: parsedAudio.message,
+      };
+      ensureReadHistoryItemVisible(item.id);
+      await tick();
+      doc
+        ?.getElementById(`new-readthrough-audio-${item.id}`)
+        ?.focus({ preventScroll: true });
+      return;
+    }
+    const normalizedFormat = normalizeBookFormat(draft.book_format);
+    const normalizedNarrator = normalizeContributorCredit(draft.narrator);
+    const normalizedDimensions = normalizeReviewDimensions(draft.review_dimensions);
 
     const requestCacheKey = activeCacheKey;
     const generation = readingHistoryGeneration;
@@ -2674,6 +2876,12 @@
           read_at: parsedDate.value ?? null,
           rating: draft.rating,
           review: normalizedNote,
+          ...(normalizedFormat !== null ? { book_format: normalizedFormat } : {}),
+          ...(normalizedNarrator !== null ? { narrator: normalizedNarrator } : {}),
+          ...(parsedAudio.value !== null ? { audio_minutes: parsedAudio.value } : {}),
+          ...(hasReviewDimensions(normalizedDimensions)
+            ? { review_dimensions: normalizedDimensions }
+            : {}),
           ...(timeZone ? { timezone: timeZone } : {}),
         }),
       });
@@ -2768,6 +2976,22 @@
         ?.focus({ preventScroll: true });
       return;
     }
+    const parsedAudio = parseAudioDurationInput(draft.audio_minutes_input);
+    if (!parsedAudio.ok) {
+      editCompletionErrors = {
+        ...editCompletionErrors,
+        [item.id]: parsedAudio.message,
+      };
+      ensureReadHistoryItemVisible(item.id);
+      await tick();
+      doc
+        ?.getElementById(`edit-completion-audio-${item.id}-${draft.id}`)
+        ?.focus({ preventScroll: true });
+      return;
+    }
+    const normalizedFormat = normalizeBookFormat(draft.book_format);
+    const normalizedNarrator = normalizeContributorCredit(draft.narrator);
+    const normalizedDimensions = normalizeReviewDimensions(draft.review_dimensions);
 
     const requestCacheKey = activeCacheKey;
     const generation = readingHistoryGeneration;
@@ -2785,6 +3009,23 @@
 
     const existingCompletions = getItemCompletions(item);
     const originalCompletion = existingCompletions.find((c) => c.id === draft.id);
+    const originalFormat = normalizeBookFormat(originalCompletion?.book_format);
+    const originalNarrator = normalizeContributorCredit(
+      originalCompletion?.narrator,
+    );
+    const originalAudioMinutes = normalizeAudioMinutes(
+      originalCompletion?.audio_minutes,
+    );
+    const originalDimensions = normalizeReviewDimensions(
+      originalCompletion?.review_dimensions,
+    );
+    const bookFormatChanged = normalizedFormat !== originalFormat;
+    const narratorChanged = normalizedNarrator !== originalNarrator;
+    const audioMinutesChanged = parsedAudio.value !== originalAudioMinutes;
+    const reviewDimensionsChanged = !areReviewDimensionsEqual(
+      normalizedDimensions,
+      originalDimensions,
+    );
     const ratingEdited =
       draft.rating !== (originalCompletion?.rating ?? item.rating);
     const previousReadAt = item.read_at;
@@ -2823,6 +3064,16 @@
             read_at: nextReadAtValue,
             rating: draft.rating,
             review: normalizedNote,
+            ...(bookFormatChanged ? { book_format: normalizedFormat } : {}),
+            ...(narratorChanged ? { narrator: normalizedNarrator } : {}),
+            ...(audioMinutesChanged ? { audio_minutes: parsedAudio.value } : {}),
+            ...(reviewDimensionsChanged
+              ? {
+                  review_dimensions: hasReviewDimensions(normalizedDimensions)
+                    ? normalizedDimensions
+                    : null,
+                }
+              : {}),
             ...(timeZone ? { timezone: timeZone } : {}),
           }),
         },
@@ -3335,6 +3586,7 @@
           moods?: BookMood[];
           pace?: BookPace | null;
           review_dimensions?: ReviewDimensions;
+          completions?: ReadCompletion[];
           copies?: unknown;
           copy_count?: number;
           cover_url?: string | null;
@@ -3498,6 +3750,15 @@
             }
           : {}),
       });
+      if (Array.isArray(payload.item?.completions)) {
+        const nextCompletions = payload.item.completions;
+        markCachedReadingHistoryItem(requestCacheKey, item.id, {
+          completions: nextCompletions,
+        });
+        readingHistory = readingHistory.map((entry) =>
+          entry.id === item.id ? { ...entry, completions: nextCompletions } : entry,
+        );
+      }
       if (patch.cover_url !== undefined) {
         announceActionSuccess(
           patch.cover_url !== null
@@ -6143,6 +6404,8 @@
   onDestroy(() => {
     readingHistoryGeneration += 1;
     startedSeriesGeneration += 1;
+    anniversariesAbortController?.abort();
+    anniversariesAbortController = null;
     syncCacheSnapshot();
     detachScoreHost();
     unsubscribeCachedItems();
@@ -6760,6 +7023,14 @@
 
       resurfacedQuoteAbortController?.abort();
       resurfacedQuoteAbortController = null;
+      anniversariesAbortController?.abort();
+      anniversariesAbortController = null;
+      anniversariesRequestSeq += 1;
+      anniversariesWindow = "week";
+      anniversariesExpanded = true;
+      anniversariesItems = [];
+      anniversariesHasWeekMatches = false;
+      anniversariesState = "idle";
       resurfacedQuote = null;
       resurfacedQuoteTotal = 0;
       resurfacedQuoteDueCount = 0;
@@ -6812,6 +7083,13 @@
         untrack(() => startedSeriesState) === "idle"
       ) {
         void loadStartedSeries();
+      }
+      if (
+        isOpen &&
+        readingHistory.length > 0 &&
+        untrack(() => anniversariesState) === "idle"
+      ) {
+        void loadReadingAnniversaries("week");
       }
       const entry = getOrCreateReadingHistoryCacheEntry(activeCacheKey);
       if (
@@ -8198,6 +8476,143 @@
     data-history-books
   >
   {#if readingHistoryState === "ready"}
+    {#if anniversariesHasWeekMatches || anniversariesItems.length > 0}
+      <section
+        id="reading-history-anniversaries-card"
+        data-reading-anniversaries-card
+        aria-labelledby="reading-history-anniversaries-heading"
+        aria-busy={anniversariesState === "loading"}
+        class="card mb-4 min-w-0 bg-surface-50-950/60 p-4"
+      >
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="flex min-w-0 flex-wrap items-center gap-2">
+            <RotateCcwClock size={16} aria-hidden="true" class="shrink-0 text-primary-600-400" />
+            <h3
+              id="reading-history-anniversaries-heading"
+              class="text-sm font-semibold text-surface-950-50"
+            >
+              On this day in your reading history
+            </h3>
+            <span
+              data-reading-anniversaries-count
+              class="badge badge-sm rounded-full preset-tonal-primary tabular-nums"
+            >
+              {anniversariesItems.length}
+            </span>
+          </div>
+          <div class="flex flex-wrap items-center gap-2">
+            <div
+              role="group"
+              aria-label="Reading anniversaries time window"
+              class="inline-flex items-center gap-1"
+            >
+              <button
+                type="button"
+                data-anniversaries-window="day"
+                aria-pressed={anniversariesWindow === "day"}
+                class={`btn btn-xs btn-reflow min-h-8 rounded-full px-2.5 text-xs ${anniversariesWindow === "day" ? "preset-filled-primary-500 font-semibold" : "preset-tonal-surface"}`}
+                onclick={() => {
+                  if (anniversariesWindow !== "day") {
+                    void loadReadingAnniversaries("day");
+                  }
+                }}
+              >
+                Today
+              </button>
+              <button
+                type="button"
+                data-anniversaries-window="week"
+                aria-pressed={anniversariesWindow === "week"}
+                class={`btn btn-xs btn-reflow min-h-8 rounded-full px-2.5 text-xs ${anniversariesWindow === "week" ? "preset-filled-primary-500 font-semibold" : "preset-tonal-surface"}`}
+                onclick={() => {
+                  if (anniversariesWindow !== "week") {
+                    void loadReadingAnniversaries("week");
+                  }
+                }}
+              >
+                This week
+              </button>
+            </div>
+            <button
+              type="button"
+              data-reading-anniversaries-toggle
+              aria-expanded={anniversariesExpanded}
+              aria-controls="reading-history-anniversaries-list"
+              class="btn btn-xs btn-reflow min-h-8 preset-tonal-surface"
+              onclick={() => (anniversariesExpanded = !anniversariesExpanded)}
+            >
+              {anniversariesExpanded ? "Hide" : "Show"}
+              <ChevronDown
+                size={14}
+                aria-hidden="true"
+                class={`transition-transform motion-reduce:transition-none ${anniversariesExpanded ? "rotate-180" : ""}`}
+              />
+            </button>
+          </div>
+        </div>
+        {#if anniversariesExpanded}
+          <div id="reading-history-anniversaries-list" class="mt-3">
+            {#if anniversariesItems.length > 0}
+              <ul class="space-y-2.5">
+                {#each anniversariesItems as anniversary (`${anniversary.read_id}-${anniversary.completion_id}-${anniversary.read_at}`)}
+                  <li
+                    data-reading-anniversary-item={anniversary.read_id}
+                    class="rounded-container border border-surface-300-700/50 bg-surface-100-900/50 p-3"
+                  >
+                    <div class="flex flex-wrap items-start justify-between gap-2">
+                      <div class="min-w-0 flex-1">
+                        <p class="text-sm font-semibold text-surface-950-50 break-words">
+                          {anniversary.title}
+                        </p>
+                        {#if anniversary.author}
+                          <p class="text-xs text-surface-700-300 break-words">
+                            {anniversary.author}
+                          </p>
+                        {/if}
+                        <p class="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-surface-700-300 tabular-nums">
+                          <span class="badge badge-sm rounded-full preset-tonal-secondary">
+                            {anniversary.years_ago} {anniversary.years_ago === 1 ? "year" : "years"} ago
+                          </span>
+                          <span>Finished {formatHistoryDate(anniversary.read_at)}</span>
+                          {#if anniversary.rating !== null}
+                            <span class="inline-flex items-center gap-0.5 font-medium text-surface-900-100">
+                              <Star size={12} aria-hidden="true" class="fill-current text-warning-500" />
+                              {anniversary.rating}/5
+                            </span>
+                          {/if}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        data-reading-anniversary-open={anniversary.read_id}
+                        aria-label={`Open ${anniversary.title} in reading history`}
+                        class="btn btn-xs btn-reflow min-h-8 shrink-0 preset-tonal-surface"
+                        onclick={() => void jumpToAnniversaryBook(anniversary.read_id)}
+                      >
+                        Open book
+                      </button>
+                    </div>
+                    {#if anniversary.review_excerpt}
+                      <p class="mt-2 border-l-2 border-primary-500/50 pl-2.5 text-xs leading-5 text-surface-800-200 break-words">
+                        “{anniversary.review_excerpt}”
+                      </p>
+                    {/if}
+                  </li>
+                {/each}
+              </ul>
+            {:else if anniversariesState !== "loading"}
+              <p class="text-xs text-surface-700-300">
+                No books finished on this exact date in earlier years. Switch to <button
+                  type="button"
+                  class="underline hover:text-surface-950-50"
+                  onclick={() => void loadReadingAnniversaries("week")}
+                >This week</button> to see nearby anniversaries.
+              </p>
+            {/if}
+          </div>
+        {/if}
+      </section>
+    {/if}
     <div class="mb-3 grid grid-cols-[repeat(auto-fit,minmax(min(100%,9rem),1fr))] items-end gap-3 sm:flex sm:flex-wrap" role="group" aria-label="Filter and sort read books">
       <LabeledSelect
         id="reading-history-rating-filter"
@@ -9639,10 +10054,13 @@
       <CustomListsPanel
         bind:this={historyListsPanelRef}
         lists={effectiveCustomLists}
+        listsLoading={effectiveCustomListsLoading}
+        listsError={effectiveCustomListsError}
         selectedListId={selectedHistoryListId}
         {profileHeaders}
         onSelectList={(id) => (selectedHistoryListId = id)}
         onListsChanged={refreshHistoryCustomLists}
+        onRetryLists={refreshHistoryCustomLists}
         {onFindSimilarList}
         onClose={() => (historyListsPanelOpen = false)}
       />
@@ -10520,7 +10938,7 @@
                     data-add-read-tag={item.id}
                     disabled={readTagsPending}
                     class="focus-ring inline-flex min-h-7 items-center gap-1 rounded-lg border border-dashed border-surface-400-600 px-2 py-0.5 text-xs font-medium text-surface-700-300 transition-colors hover:border-primary-500 hover:text-surface-950-50 disabled:opacity-50"
-                    aria-label={`Add personal tag to ${item.title}`}
+                    aria-label={`Add tag to ${item.title}`}
                     onclick={() => void openReadTagsEditor(item)}
                   >
                     <Plus size={12} aria-hidden="true" />
@@ -11169,6 +11587,126 @@
                               }}
                               class="input min-h-8 w-full rounded-lg px-2.5 py-1 text-xs preset-tonal-surface"
                             />
+                            <div class="grid grid-cols-1 gap-1.5 sm:grid-cols-3">
+                              <select
+                                id={`edit-completion-format-${item.id}-${completion.id}`}
+                                data-edit-completion-format={completion.id}
+                                aria-label={`Edit readthrough format for ${item.title}`}
+                                disabled={completionPending}
+                                value={editingCompletion.book_format}
+                                onchange={(event) => {
+                                  const nextVal = (event.currentTarget as HTMLSelectElement).value;
+                                  editingCompletionByReadId = {
+                                    ...editingCompletionByReadId,
+                                    [item.id]: {
+                                      ...editingCompletion,
+                                      book_format: normalizeBookFormat(nextVal) ?? "",
+                                    },
+                                  };
+                                  clearEditCompletionError(item.id);
+                                }}
+                                class="select focus-ring min-h-8 w-full rounded-lg px-2 py-1 text-xs preset-tonal-surface"
+                              >
+                                <option value="">Format…</option>
+                                {#each BOOK_FORMAT_OPTIONS as opt (opt.value)}
+                                  <option value={opt.value}>{opt.label}</option>
+                                {/each}
+                              </select>
+                              {#if editingCompletion.book_format === "audiobook" || editingCompletion.narrator.trim() !== "" || editingCompletion.audio_minutes_input.trim() !== ""}
+                                <input
+                                  id={`edit-completion-narrator-${item.id}-${completion.id}`}
+                                  data-edit-completion-narrator={completion.id}
+                                  type="text"
+                                  aria-label={`Edit readthrough narrator for ${item.title}`}
+                                  placeholder="Narrator…"
+                                  maxlength={MAX_CONTRIBUTOR_CREDIT_LENGTH}
+                                  value={editingCompletion.narrator}
+                                  readonly={completionPending}
+                                  oninput={(event) => {
+                                    if (completionPending) return;
+                                    editingCompletionByReadId = {
+                                      ...editingCompletionByReadId,
+                                      [item.id]: {
+                                        ...editingCompletion,
+                                        narrator: (event.currentTarget as HTMLInputElement).value,
+                                      },
+                                    };
+                                    clearEditCompletionError(item.id);
+                                  }}
+                                  class="input focus-ring min-h-8 w-full rounded-lg px-2.5 py-1 text-xs preset-tonal-surface"
+                                />
+                                <input
+                                  id={`edit-completion-audio-${item.id}-${completion.id}`}
+                                  data-edit-completion-audio={completion.id}
+                                  type="text"
+                                  aria-label={`Edit readthrough audio duration for ${item.title}`}
+                                  placeholder="Duration (e.g. 12h 30m)…"
+                                  maxlength={32}
+                                  value={editingCompletion.audio_minutes_input}
+                                  readonly={completionPending}
+                                  oninput={(event) => {
+                                    if (completionPending) return;
+                                    editingCompletionByReadId = {
+                                      ...editingCompletionByReadId,
+                                      [item.id]: {
+                                        ...editingCompletion,
+                                        audio_minutes_input: (event.currentTarget as HTMLInputElement).value,
+                                      },
+                                    };
+                                    clearEditCompletionError(item.id);
+                                  }}
+                                  class="input focus-ring min-h-8 w-full rounded-lg px-2.5 py-1 text-xs tabular-nums preset-tonal-surface"
+                                />
+                              {/if}
+                            </div>
+                            <fieldset class="grid grid-cols-2 gap-1.5 sm:grid-cols-4">
+                              <legend class="sr-only">
+                                Edit rubric scores for {item.title}
+                              </legend>
+                              {#each REVIEW_DIMENSION_OPTIONS as dim (dim.key)}
+                                <div class="flex flex-col gap-0.5">
+                                  <label
+                                    for={`edit-completion-rubric-${dim.key}-${item.id}-${completion.id}`}
+                                    class="text-[11px] font-medium text-surface-700-300"
+                                  >
+                                    {dim.label}
+                                  </label>
+                                  <select
+                                    id={`edit-completion-rubric-${dim.key}-${item.id}-${completion.id}`}
+                                    data-edit-completion-rubric={`${completion.id}:${dim.key}`}
+                                    disabled={completionPending}
+                                    value={editingCompletion.review_dimensions[dim.key] !== undefined
+                                      ? String(editingCompletion.review_dimensions[dim.key])
+                                      : ""}
+                                    onchange={(event) => {
+                                      const rawVal = (event.currentTarget as HTMLSelectElement).value;
+                                      const nextDims: ReviewDimensions = {
+                                        ...editingCompletion.review_dimensions,
+                                      };
+                                      if (!rawVal) {
+                                        delete nextDims[dim.key as ReviewDimensionKey];
+                                      } else {
+                                        nextDims[dim.key as ReviewDimensionKey] = Number(rawVal);
+                                      }
+                                      editingCompletionByReadId = {
+                                        ...editingCompletionByReadId,
+                                        [item.id]: {
+                                          ...editingCompletion,
+                                          review_dimensions: nextDims,
+                                        },
+                                      };
+                                      clearEditCompletionError(item.id);
+                                    }}
+                                    class="select focus-ring min-h-8 w-full rounded-lg px-2 py-1 text-xs tabular-nums preset-tonal-surface"
+                                  >
+                                    <option value="">—</option>
+                                    {#each COMPLETION_RUBRIC_SCORES as score (score)}
+                                      <option value={String(score)}>{score}★</option>
+                                    {/each}
+                                  </select>
+                                </div>
+                              {/each}
+                            </fieldset>
                             <div class="flex flex-wrap items-center gap-1.5">
                               <button
                                 type="submit"
@@ -11204,6 +11742,46 @@
                                   </span>
                                 {/if}
                               </div>
+                              {#if completion.book_format || completion.narrator || (completion.audio_minutes != null && completion.audio_minutes > 0) || (completion.review_dimensions && hasReviewDimensions(completion.review_dimensions))}
+                                <div class="mt-1 flex flex-wrap items-center gap-1">
+                                  {#if completion.book_format}
+                                    <span
+                                      data-completion-format={completion.id}
+                                      class="inline-flex items-center rounded-full bg-surface-200-800 px-2 py-0.5 text-[11px] font-medium text-surface-800-200"
+                                    >
+                                      {formatBookFormatLabel(completion.book_format)}
+                                    </span>
+                                  {/if}
+                                  {#if completion.audio_minutes != null && completion.audio_minutes > 0}
+                                    <span
+                                      data-completion-audio={completion.id}
+                                      class="inline-flex items-center rounded-full bg-surface-200-800 px-2 py-0.5 text-[11px] font-medium tabular-nums text-surface-800-200"
+                                    >
+                                      {formatAudioDuration(completion.audio_minutes)}
+                                    </span>
+                                  {/if}
+                                  {#if completion.narrator}
+                                    <span
+                                      data-completion-narrator={completion.id}
+                                      class="inline-flex items-center rounded-full bg-surface-200-800 px-2 py-0.5 text-[11px] text-surface-700-300"
+                                    >
+                                      Narrated by {completion.narrator}
+                                    </span>
+                                  {/if}
+                                  {#if completion.review_dimensions && hasReviewDimensions(completion.review_dimensions)}
+                                    {#each REVIEW_DIMENSION_OPTIONS as dim (dim.key)}
+                                      {#if completion.review_dimensions[dim.key] !== undefined}
+                                        <span
+                                          data-completion-rubric={`${completion.id}:${dim.key}`}
+                                          class="inline-flex items-center rounded-full bg-primary-500/10 px-2 py-0.5 text-[11px] font-medium tabular-nums text-primary-900-100"
+                                        >
+                                          {dim.label} {completion.review_dimensions[dim.key]}★
+                                        </span>
+                                      {/if}
+                                    {/each}
+                                  {/if}
+                                </div>
+                              {/if}
                               {#if completion.review}
                                 <p class="mt-0.5 text-xs leading-4 text-surface-700-300 text-reflow">
                                   {completion.review}
@@ -11372,6 +11950,126 @@
                         }}
                         class="input min-h-8 w-full rounded-lg px-2.5 py-1 text-xs preset-tonal-surface"
                       />
+                      <div class="grid grid-cols-1 gap-1.5 sm:grid-cols-3">
+                        <select
+                          id={`new-readthrough-format-${item.id}`}
+                          data-new-readthrough-format={item.id}
+                          aria-label={`Readthrough format for ${item.title}`}
+                          disabled={completionPending}
+                          value={newReadthroughDraft.book_format}
+                          onchange={(event) => {
+                            const nextVal = (event.currentTarget as HTMLSelectElement).value;
+                            newReadthroughDrafts = {
+                              ...newReadthroughDrafts,
+                              [item.id]: {
+                                ...newReadthroughDraft,
+                                book_format: normalizeBookFormat(nextVal) ?? "",
+                              },
+                            };
+                            clearNewReadthroughError(item.id);
+                          }}
+                          class="select focus-ring min-h-8 w-full rounded-lg px-2 py-1 text-xs preset-tonal-surface"
+                        >
+                          <option value="">Format…</option>
+                          {#each BOOK_FORMAT_OPTIONS as opt (opt.value)}
+                            <option value={opt.value}>{opt.label}</option>
+                          {/each}
+                        </select>
+                        {#if newReadthroughDraft.book_format === "audiobook" || newReadthroughDraft.narrator.trim() !== "" || newReadthroughDraft.audio_minutes_input.trim() !== ""}
+                          <input
+                            id={`new-readthrough-narrator-${item.id}`}
+                            data-new-readthrough-narrator={item.id}
+                            type="text"
+                            aria-label={`Readthrough narrator for ${item.title}`}
+                            placeholder="Narrator…"
+                            maxlength={MAX_CONTRIBUTOR_CREDIT_LENGTH}
+                            value={newReadthroughDraft.narrator}
+                            readonly={completionPending}
+                            oninput={(event) => {
+                              if (completionPending) return;
+                              newReadthroughDrafts = {
+                                ...newReadthroughDrafts,
+                                [item.id]: {
+                                  ...newReadthroughDraft,
+                                  narrator: (event.currentTarget as HTMLInputElement).value,
+                                },
+                              };
+                              clearNewReadthroughError(item.id);
+                            }}
+                            class="input focus-ring min-h-8 w-full rounded-lg px-2.5 py-1 text-xs preset-tonal-surface"
+                          />
+                          <input
+                            id={`new-readthrough-audio-${item.id}`}
+                            data-new-readthrough-audio={item.id}
+                            type="text"
+                            aria-label={`Readthrough audio duration for ${item.title}`}
+                            placeholder="Duration (e.g. 12h 30m)…"
+                            maxlength={32}
+                            value={newReadthroughDraft.audio_minutes_input}
+                            readonly={completionPending}
+                            oninput={(event) => {
+                              if (completionPending) return;
+                              newReadthroughDrafts = {
+                                ...newReadthroughDrafts,
+                                [item.id]: {
+                                  ...newReadthroughDraft,
+                                  audio_minutes_input: (event.currentTarget as HTMLInputElement).value,
+                                },
+                              };
+                              clearNewReadthroughError(item.id);
+                            }}
+                            class="input focus-ring min-h-8 w-full rounded-lg px-2.5 py-1 text-xs tabular-nums preset-tonal-surface"
+                          />
+                        {/if}
+                      </div>
+                      <fieldset class="grid grid-cols-2 gap-1.5 sm:grid-cols-4">
+                        <legend class="sr-only">
+                          Rubric scores for {item.title} readthrough
+                        </legend>
+                        {#each REVIEW_DIMENSION_OPTIONS as dim (dim.key)}
+                          <div class="flex flex-col gap-0.5">
+                            <label
+                              for={`new-readthrough-rubric-${dim.key}-${item.id}`}
+                              class="text-[11px] font-medium text-surface-700-300"
+                            >
+                              {dim.label}
+                            </label>
+                            <select
+                              id={`new-readthrough-rubric-${dim.key}-${item.id}`}
+                              data-new-readthrough-rubric={`${item.id}:${dim.key}`}
+                              disabled={completionPending}
+                              value={newReadthroughDraft.review_dimensions[dim.key] !== undefined
+                                ? String(newReadthroughDraft.review_dimensions[dim.key])
+                                : ""}
+                              onchange={(event) => {
+                                const rawVal = (event.currentTarget as HTMLSelectElement).value;
+                                const nextDims: ReviewDimensions = {
+                                  ...newReadthroughDraft.review_dimensions,
+                                };
+                                if (!rawVal) {
+                                  delete nextDims[dim.key as ReviewDimensionKey];
+                                } else {
+                                  nextDims[dim.key as ReviewDimensionKey] = Number(rawVal);
+                                }
+                                newReadthroughDrafts = {
+                                  ...newReadthroughDrafts,
+                                  [item.id]: {
+                                    ...newReadthroughDraft,
+                                    review_dimensions: nextDims,
+                                  },
+                                };
+                                clearNewReadthroughError(item.id);
+                              }}
+                              class="select focus-ring min-h-8 w-full rounded-lg px-2 py-1 text-xs tabular-nums preset-tonal-surface"
+                            >
+                              <option value="">—</option>
+                              {#each COMPLETION_RUBRIC_SCORES as score (score)}
+                                <option value={String(score)}>{score}★</option>
+                              {/each}
+                            </select>
+                          </div>
+                        {/each}
+                      </fieldset>
                       <div class="flex flex-wrap items-center gap-1.5">
                         <button
                           type="submit"

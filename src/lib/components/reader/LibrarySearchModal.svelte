@@ -52,7 +52,6 @@
   let loading = $state(false);
   let errorMessage = $state("");
   let activeIndex = $state(0);
-  let closingForSelection = $state(false);
   let inputEl = $state<HTMLInputElement | null>(null);
   let optionElements = new Map<string, HTMLButtonElement>();
   let retrySeq = $state(0);
@@ -110,6 +109,9 @@
   const isQueryLongEnough = $derived(
     trimmedQuery.length >= LIBRARY_SEARCH_MIN_QUERY_LENGTH,
   );
+  const hasResults = $derived(
+    isQueryLongEnough && !errorMessage && flatItems.length > 0,
+  );
 
   const statusAnnouncement = $derived.by(() => {
     if (!open) return "";
@@ -140,7 +142,6 @@
   }
 
   function selectItem(item: LibrarySearchItem) {
-    closingForSelection = true;
     onSelect(item);
   }
 
@@ -193,7 +194,6 @@
   // Focus input and reset selection state each time the modal opens.
   $effect(() => {
     if (open) {
-      closingForSelection = false;
       activeIndex = 0;
       void tick().then(() => {
         inputEl?.focus();
@@ -283,7 +283,6 @@
   {open}
   ariaLabelledby={titleId}
   {opener}
-  restoreFocus={!closingForSelection}
   {onClose}
   class="mt-[min(10vh,6.5rem)] mb-auto w-[min(40rem,calc(100vw-2rem))] overflow-hidden rounded-xl border border-surface-300-700/60 preset-filled-surface-50-950 p-0 text-left shadow-2xl"
 >
@@ -311,9 +310,9 @@
         spellcheck="false"
         aria-label="Search library"
         aria-autocomplete="list"
-        aria-expanded={flatItems.length > 0}
-        aria-controls={listboxId}
-        aria-activedescendant={activeEntry?.optionId}
+        aria-expanded={hasResults}
+        aria-controls={hasResults ? listboxId : undefined}
+        aria-activedescendant={hasResults ? activeEntry?.optionId : undefined}
         placeholder="Search books, quotes, notes, and lists…"
         onkeydown={handleInputKeydown}
         class="min-h-8 w-full min-w-0 flex-1 border-none bg-transparent p-0 text-base text-surface-950-50 placeholder:text-surface-500 focus:outline-none focus:ring-0"
@@ -334,9 +333,6 @@
     />
 
     <div
-      id={listboxId}
-      role="listbox"
-      aria-label="Library search results"
       class="max-h-[min(28.75rem,calc(100dvh-14rem))] overflow-y-auto px-2 py-2.5"
     >
       {#if !isQueryLongEnough}
@@ -368,10 +364,16 @@
           No library matches for “{trimmedQuery}”.
         </p>
       {:else}
-        <div class="space-y-3">
+        <div
+          id={listboxId}
+          role="listbox"
+          aria-label="Library search results"
+          class="space-y-3"
+        >
           {#each sections as section (section.key)}
             <div role="group" aria-label={`${section.label} (${section.total})`}>
               <div
+                aria-hidden="true"
                 class="px-3 py-1 text-[11px] font-medium uppercase tracking-wider text-surface-600-400"
               >
                 {section.label} ({section.total})

@@ -104,6 +104,7 @@
   import {
     applyLlmRerankFormOverrides,
     llmCardStatus,
+    llmScoringCardStatus,
     pairwiseSettingsIssue,
     resetLlmRerankOverrides,
     selectLlmCatalogProvider,
@@ -1171,6 +1172,16 @@
         `${preview.shelfItems} shelf item${preview.shelfItems === 1 ? "" : "s"}`,
       );
     }
+    if ((preview.activeLoans ?? 0) > 0) {
+      parts.push(
+        `${preview.activeLoans} active loan${preview.activeLoans === 1 ? "" : "s"}`,
+      );
+    }
+    if ((preview.activeHolds ?? 0) > 0) {
+      parts.push(
+        `${preview.activeHolds} active hold${preview.activeHolds === 1 ? "" : "s"}`,
+      );
+    }
     if ((preview.uniqueTags ?? 0) > 0 && (preview.taggedBooks ?? 0) > 0) {
       parts.push(
         `${preview.uniqueTags} custom tag${preview.uniqueTags === 1 ? "" : "s"} across ${preview.taggedBooks} book${preview.taggedBooks === 1 ? "" : "s"}`,
@@ -1199,6 +1210,16 @@
     if (imp.shelfItems > 0) {
       parts.push(
         `${imp.shelfItems} shelf item${imp.shelfItems === 1 ? "" : "s"}`,
+      );
+    }
+    if ((imp.activeLoans ?? 0) > 0) {
+      parts.push(
+        `${imp.activeLoans} active loan${imp.activeLoans === 1 ? "" : "s"}`,
+      );
+    }
+    if ((imp.activeHolds ?? 0) > 0) {
+      parts.push(
+        `${imp.activeHolds} active hold${imp.activeHolds === 1 ? "" : "s"}`,
       );
     }
     if ((imp.uniqueTags ?? 0) > 0 && (imp.taggedBooks ?? 0) > 0) {
@@ -1595,6 +1616,41 @@
       last_status: llmRerank.last_status,
       last_error: llmRerank.last_error,
     }),
+  );
+  const llmScoring = $derived(
+    profile.llm_scoring ?? {
+      enabled: false,
+      model: "",
+      api_key_set: false,
+      monthly_budget_usd: 0,
+      month_spend_usd: 0,
+      last_status: "",
+      last_error: "",
+      last_attempt_at: "",
+      last_success_at: "",
+      retry_count: 0,
+      max_retries: 3,
+      next_retry_at: "",
+      hold_until: "",
+    },
+  );
+  const llmScoringStatus = $derived(
+    llmScoringCardStatus({
+      enabled: llmScoring.enabled,
+      last_status: llmScoring.last_status,
+      last_error: llmScoring.last_error,
+    }),
+  );
+  const llmScoringHasHold = $derived(
+    Boolean(
+      llmScoring.hold_until ||
+        llmScoring.next_retry_at ||
+        llmScoring.last_status === "failed" ||
+        llmScoring.last_status === "retry_scheduled",
+    ),
+  );
+  const llmScoringSpendSummary = $derived(
+    `$${llmScoring.month_spend_usd.toFixed(2)} / $${llmScoring.monthly_budget_usd.toFixed(2)}`,
   );
   const filteredLocalLlmModels = $derived.by(() => {
     const q = llmLocalModelSearch.trim().toLowerCase();
@@ -2009,6 +2065,7 @@
   let digestIncludeQuoteResurfaceOverride = $state<boolean | null>(null);
   let digestIncludeDeadlinesOverride = $state<boolean | null>(null);
   let digestDeadlineLookaheadDaysOverride = $state<string | null>(null);
+  let digestIncludeReadingAnniversariesOverride = $state<boolean | null>(null);
   let digestDiscordOverride = $state<boolean | null>(null);
   let digestEmailOverride = $state<boolean | null>(null);
   let digestDayOverride = $state<number | null>(null);
@@ -2067,6 +2124,18 @@
     direction: "lent" | "borrowed" | "hold" | null;
     hold_status: "waiting" | "ready" | "suspended" | null;
   };
+  type DigestPreviewAnniversary = {
+    completion_id: number;
+    read_id: number;
+    title: string;
+    author: string;
+    read_at: string;
+    anniversary_date: string;
+    day_offset: number;
+    years_ago: number;
+    rating: number | null;
+    review_excerpt: string;
+  };
   type DigestPreviewData = {
     period: string;
     items: DigestPreviewBook[];
@@ -2081,6 +2150,8 @@
     include_deadlines: boolean;
     deadline_lookahead_days: number;
     upcoming_deadlines: DigestPreviewDeadline[];
+    include_reading_anniversaries: boolean;
+    reading_anniversaries: DigestPreviewAnniversary[];
   };
 
   function digestDeadlineKindLabel(deadline: DigestPreviewDeadline): string {
@@ -2256,6 +2327,10 @@
     digestDeadlineLookaheadDaysOverride ??
       String(digestSettings.deadline_lookahead_days ?? 14),
   );
+  const digestIncludeReadingAnniversaries = $derived(
+    digestIncludeReadingAnniversariesOverride ??
+      Boolean(digestSettings.include_reading_anniversaries),
+  );
   const digestDiscord = $derived(
     digestDiscordOverride ?? digestSettings.channels.includes("discord"),
   );
@@ -2309,6 +2384,7 @@
     includeQuoteResurface: digestIncludeQuoteResurface,
     includeDeadlines: digestIncludeDeadlines,
     deadlineLookaheadDays: digestDeadlineLookaheadDays,
+    includeReadingAnniversaries: digestIncludeReadingAnniversaries,
     filterPresetId: digestFilterPresetId,
     appUrl: digestAppUrl,
     discordWebhook: digestDiscordWebhook,
@@ -2483,6 +2559,32 @@
                     : null,
               }))
           : [],
+        include_reading_anniversaries: Boolean(
+          body?.include_reading_anniversaries,
+        ),
+        reading_anniversaries: Array.isArray(body?.reading_anniversaries)
+          ? (body.reading_anniversaries as unknown[])
+              .filter(
+                (entry): entry is Record<string, unknown> =>
+                  Boolean(entry) && typeof entry === "object",
+              )
+              .map((entry) => ({
+                completion_id: Number(entry.completion_id ?? 0),
+                read_id: Number(entry.read_id ?? 0),
+                title: String(entry.title ?? ""),
+                author: String(entry.author ?? ""),
+                read_at: String(entry.read_at ?? ""),
+                anniversary_date: String(entry.anniversary_date ?? ""),
+                day_offset: Number(entry.day_offset ?? 0),
+                years_ago: Number(entry.years_ago ?? 0),
+                rating:
+                  typeof entry.rating === "number" &&
+                  Number.isFinite(entry.rating)
+                    ? entry.rating
+                    : null,
+                review_excerpt: String(entry.review_excerpt ?? ""),
+              }))
+          : [],
       };
     } catch (error) {
       if (controller.signal.aborted) return;
@@ -2594,6 +2696,7 @@
       includeQuoteResurface: digestIncludeQuoteResurfaceOverride,
       includeDeadlines: digestIncludeDeadlinesOverride,
       deadlineLookaheadDays: digestDeadlineLookaheadDaysOverride,
+      includeReadingAnniversaries: digestIncludeReadingAnniversariesOverride,
       discord: digestDiscordOverride,
       email: digestEmailOverride,
       webhook: digestWebhookOverride,
@@ -2616,6 +2719,8 @@
     const nextIncludeQuoteResurface =
       formData.get("includeQuoteResurface") === "on";
     const nextIncludeDeadlines = formData.get("includeDeadlines") === "on";
+    const nextIncludeReadingAnniversaries =
+      formData.get("includeReadingAnniversaries") === "on";
     const rawDeadlineLookahead = formData.get("deadlineLookaheadDays");
     const nextDeadlineLookaheadDays =
       rawDeadlineLookahead !== null && String(rawDeadlineLookahead).trim() !== ""
@@ -2631,6 +2736,7 @@
     digestIncludeQuoteResurfaceOverride = nextIncludeQuoteResurface;
     digestIncludeDeadlinesOverride = nextIncludeDeadlines;
     digestDeadlineLookaheadDaysOverride = nextDeadlineLookaheadDays;
+    digestIncludeReadingAnniversariesOverride = nextIncludeReadingAnniversaries;
     digestFilterPresetIdOverride = nextFilterPresetId;
     digestDiscordOverride = nextDiscord;
     digestEmailOverride = nextEmail;
@@ -2642,6 +2748,7 @@
         digestIncludeQuoteResurfaceOverride = null;
         digestIncludeDeadlinesOverride = null;
         digestDeadlineLookaheadDaysOverride = null;
+        digestIncludeReadingAnniversariesOverride = null;
         digestDiscordOverride = null;
         digestEmailOverride = null;
         digestWebhookOverride = null;
@@ -2680,6 +2787,8 @@
         digestIncludeDeadlinesOverride = previousOverrides.includeDeadlines;
         digestDeadlineLookaheadDaysOverride =
           previousOverrides.deadlineLookaheadDays;
+        digestIncludeReadingAnniversariesOverride =
+          previousOverrides.includeReadingAnniversaries;
         digestDiscordOverride = previousOverrides.discord;
         digestEmailOverride = previousOverrides.email;
         digestWebhookOverride = previousOverrides.webhook;
@@ -3501,7 +3610,7 @@
       </div>
     </div>
     <p class="mt-1 text-sm leading-6 text-surface-700-300">
-      Import completed books, ratings, and read dates from 9 built-in trackers, a Calibre <code>metadata.db</code> catalog, local <code>.epub</code> or <code>.opf</code> files, or any custom CSV/TSV with <code>Title</code> and <code>Author</code> columns. Bookward detects built-in formats automatically (including plain-text <code>.txt</code> TSV exports), syncs <code>to-read</code> and <code>currently-reading</code> shelf priors, and extracts <code>.epub</code>/<code>.opf</code> metadata locally in your browser without uploading full ebook binaries.
+      Import completed books, ratings, and read dates from 9 built-in trackers, a Calibre <code>metadata.db</code> catalog, local <code>.epub</code> or <code>.opf</code> files, or any custom CSV/TSV with <code>Title</code> and <code>Author</code> columns. Bookward detects built-in formats automatically (including plain-text <code>.txt</code> TSV exports and Libby <code>.json</code> timeline exports), syncs <code>to-read</code> and <code>currently-reading</code> shelf priors, and extracts <code>.epub</code>/<code>.opf</code> metadata locally in your browser without uploading full ebook binaries. A Libby Timeline CSV or JSON export syncs active loans and holds and closes returned loans; it does not add finished reads.
     </p>
     <div
       class="mt-3.5 flex flex-wrap items-center gap-1.5 rounded-container bg-surface-500/10 px-3 py-2"
@@ -3520,7 +3629,7 @@
     <div class="mt-4 min-w-0">
       <label
         class="block text-sm font-medium text-surface-800-200"
-        for="csv-import-file">CSV or TSV export</label
+        for="csv-import-file">CSV, TSV, or JSON export</label
       >
       <div class="mt-2 flex flex-col gap-2.5 sm:flex-row sm:items-center">
         <input
@@ -3529,7 +3638,7 @@
           class="input min-w-0 flex-1"
           name="file"
           type="file"
-          accept=".csv,.tsv,.txt,.db,text/csv,text/tab-separated-values,text/plain,application/x-sqlite3,application/vnd.sqlite3"
+          accept=".csv,.tsv,.txt,.json,.db,text/csv,text/tab-separated-values,text/plain,application/json,application/x-sqlite3,application/vnd.sqlite3"
           onchange={handleCsvFileChange}
           required={selectedEpubOpfCount === 0}
         />
@@ -3590,7 +3699,7 @@
         data-csv-preview-panel
       >
         <div
-          class={`rounded-r-lg border-l-4 px-3.5 py-2.5 ${activeCsvPreview.readyToImport === 0 && activeCsvPreview.shelfItems === 0 ? "border-warning-500 preset-tonal-warning" : "border-success-500 preset-tonal-success"}`}
+          class={`rounded-r-lg border-l-4 px-3.5 py-2.5 ${activeCsvPreview.readyToImport === 0 && activeCsvPreview.shelfItems === 0 && (activeCsvPreview.activeLoans ?? 0) === 0 && (activeCsvPreview.activeHolds ?? 0) === 0 ? "border-warning-500 preset-tonal-warning" : "border-success-500 preset-tonal-success"}`}
         >
           <p class="text-reflow font-medium">
             {formatCsvPreviewSummary(activeCsvPreview)}
@@ -4193,6 +4302,42 @@
         </h2>
       </div>
     </div>
+    {#if profile.embedding_last_status === "failed"}
+      <div
+        class="mb-4 flex flex-col justify-between gap-3 border-l-2 border-error-500 preset-tonal-error p-3 text-sm leading-6 sm:flex-row sm:items-center"
+        role="alert"
+      >
+        <p class="min-w-0 flex-1 break-words">
+          {profile.embedding_last_failed_job_kind === "rebuild_embeddings"
+            ? "Embedding rebuild failed"
+            : "Embedding scoring failed"}{#if profile.embedding_last_attempt_at}{" "}on <time datetime={profile.embedding_last_attempt_at}>{profile.embedding_last_attempt_at}</time> UTC{/if}.
+          {profile.embedding_last_error || "Check your embedding provider settings."}
+          {#if profile.embedding_next_retry_at}
+            Next automatic retry at <time datetime={profile.embedding_next_retry_at}>{profile.embedding_next_retry_at}</time> UTC.
+          {/if}
+        </p>
+        <form
+          method="POST"
+          action="?/rebuildEmbeddings"
+          {@attach enhance(setPending("rebuild-embeddings"))}
+          class="shrink-0 self-end sm:self-center"
+        >
+          <ProfileField profileId={data.user?.profile_id} view={activeView} />
+          <button
+            class="btn btn-sm btn-reflow min-h-9 preset-tonal-surface"
+            type="submit"
+            aria-disabled={isPending("rebuild-embeddings")}
+            aria-busy={isPending("rebuild-embeddings")}
+          >
+            {#if isPending("rebuild-embeddings")}<RefreshCw
+                size={14}
+                class="animate-spin"
+              />{/if}
+            Retry now
+          </button>
+        </form>
+      </div>
+    {/if}
     <form
       id="embedding-settings"
       aria-labelledby="settings-embeddings-heading"
@@ -5266,6 +5411,123 @@
     </form>
   </section>
   <section
+    hidden={visibleTab !== "recommendations"}
+    aria-labelledby="settings-claude-scoring-heading"
+    in:fly={{
+      y: 12,
+      duration: motionDuration(300),
+      delay: motionDelay(5),
+    }}
+    class="card bg-surface-50-950/60 p-5 sm:p-6"
+  >
+    <div class="mb-4 flex flex-wrap items-center justify-between gap-3">
+      <div class="flex min-w-0 flex-wrap items-center gap-3">
+        <span
+          class="grid size-10 shrink-0 place-items-center preset-tonal-secondary"
+          ><Sparkles size={19} /></span
+        >
+        <h2
+          id="settings-claude-scoring-heading"
+          class="text-reflow text-lg font-semibold text-surface-950-50"
+        >
+          Claude LLM scoring
+        </h2>
+      </div>
+      <div class="flex flex-wrap items-center gap-2">
+        {#if llmScoring.model}
+          <span class="badge shrink-0 preset-tonal-surface">{llmScoring.model}</span>
+        {/if}
+        <span class={`badge shrink-0 ${llmScoringStatus.badgeClass}`}
+          >{#if llmScoringStatus.alert}<TriangleAlert
+              size={13}
+            /> {/if}{llmScoringStatus.label}</span
+        >
+      </div>
+    </div>
+    <p class="text-sm leading-6 text-surface-700-300">
+      Background Claude scoring predicts ratings and save likelihood for new recommendations using your server environment configuration.
+    </p>
+    <div
+      class="mt-4 grid grid-cols-1 gap-4 rounded-container border border-surface-500/20 bg-surface-500/10 p-4 sm:grid-cols-3"
+    >
+      <div class="flex min-w-0 flex-col gap-0.5">
+        <span class="text-xs font-medium text-surface-700-300">API key</span>
+        <span class="text-sm font-medium text-surface-950-50">
+          {llmScoring.api_key_set ? "Configured on server" : "Not configured"}
+        </span>
+      </div>
+      <div class="flex min-w-0 flex-col gap-0.5 sm:border-l sm:border-surface-500/20 sm:pl-4">
+        <span class="text-xs font-medium text-surface-700-300">Monthly spend</span>
+        <span class="text-sm font-medium tabular-nums text-surface-950-50">
+          {llmScoringSpendSummary}
+        </span>
+      </div>
+      <div class="flex min-w-0 flex-col gap-0.5 sm:border-l sm:border-surface-500/20 sm:pl-4">
+        <span class="text-xs font-medium text-surface-700-300">Last succeeded (UTC)</span>
+        <span class="text-sm font-medium tabular-nums text-surface-950-50">
+          {#if llmScoring.last_success_at}
+            <time datetime={llmScoring.last_success_at}>{llmScoring.last_success_at}</time>
+          {:else}
+            Never
+          {/if}
+        </span>
+      </div>
+    </div>
+    {#if llmScoring.last_status === "monthly_budget_reached"}
+      <p
+        class="mt-4 break-words border-l-2 border-warning-500 preset-tonal-warning p-3 text-sm leading-6"
+        role="alert"
+      >
+        Monthly Claude scoring budget reached ({llmScoringSpendSummary}). Automatic scoring is paused until next month or until <code class="code-reflow">LLM_SCORING_MONTHLY_BUDGET_USD</code> is raised.
+      </p>
+    {:else if llmScoring.last_status === "retry_scheduled"}
+      <p
+        class="mt-4 break-words border-l-2 border-warning-500 preset-tonal-warning p-3 text-sm leading-6"
+        role="alert"
+      >
+        Claude scoring hit a transient error{#if llmScoring.last_attempt_at}{" "}on <time datetime={llmScoring.last_attempt_at}>{llmScoring.last_attempt_at}</time> UTC{/if}: {llmScoring.last_error || "Temporary provider failure."} Retry {llmScoring.retry_count} of {llmScoring.max_retries}{#if llmScoring.next_retry_at}{" "}scheduled for <time datetime={llmScoring.next_retry_at}>{llmScoring.next_retry_at}</time> UTC{/if}.
+      </p>
+    {:else if llmScoring.last_status === "failed" || llmScoring.last_error}
+      <p
+        class="mt-4 break-words border-l-2 border-error-500 preset-tonal-error p-3 text-sm leading-6"
+        role="alert"
+      >
+        Claude scoring failed{#if llmScoring.last_attempt_at}{" "}on <time datetime={llmScoring.last_attempt_at}>{llmScoring.last_attempt_at}</time> UTC{/if}: {llmScoring.last_error || "Check the server Anthropic API key and model configuration."}{#if llmScoring.hold_until}{llmScoring.last_error && !llmScoring.last_error.trim().endsWith(".") ? "." : ""}{" "}Automatic runs are paused until <time datetime={llmScoring.hold_until}>{llmScoring.hold_until}</time> UTC.{/if}
+      </p>
+    {/if}
+    <form
+      class="mt-4 flex flex-wrap items-center gap-3"
+      method="POST"
+      action="?/retryLlmScoring"
+      aria-labelledby="settings-claude-scoring-heading"
+      {@attach enhance(setPending("llm-scoring-retry"))}
+    >
+      <ProfileField profileId={data.user?.profile_id} view={activeView} />
+      <button
+        class="btn btn-reflow min-h-11 preset-tonal-surface border border-surface-500/30"
+        type="submit"
+        disabled={!llmScoring.enabled}
+        aria-disabled={!llmScoring.enabled || isPending("llm-scoring-retry")}
+        aria-busy={isPending("llm-scoring-retry")}
+      >
+        {#if isPending("llm-scoring-retry")}<RefreshCw
+            size={16}
+            class="animate-spin"
+          />{:else}<RefreshCw size={16} />{/if}
+        {llmScoringHasHold ? "Clear hold and retry" : "Run Claude scoring now"}
+      </button>
+      <span class="text-xs leading-5 text-surface-700-300">
+        {#if !llmScoring.enabled}
+          Configure <code class="code-reflow">ANTHROPIC_API_KEY</code> and <code class="code-reflow">LLM_SCORING_MODEL</code> on the server to enable.
+        {:else if llmScoringHasHold}
+          Clears the failure hold and queues a fresh scoring run.
+        {:else}
+          Queues a background Claude scoring run for pending recommendations.
+        {/if}
+      </span>
+    </form>
+  </section>
+  <section
     hidden={visibleTab !== "connections"}
     aria-labelledby="settings-api-access-heading"
     in:fly={{
@@ -5860,6 +6122,23 @@
                 />
               {/if}
             </div>
+            <div class="relative mt-4 flex min-w-0 items-center justify-between gap-4 border-t border-surface-300-700/40 pt-4 text-sm font-medium text-surface-800-200">
+              <div class="min-w-0 flex-1">
+                <label id="digest-include-reading-anniversaries-label" for="digest-include-reading-anniversaries" class="block cursor-pointer text-surface-950-50 after:absolute after:inset-0 after:z-10 after:content-['']">Include reading anniversaries</label>
+                <p id="digest-include-reading-anniversaries-description" class="mt-1 text-xs font-normal text-surface-700-300">Include books you finished this week in earlier years, along with star ratings and short review excerpts. Omitted automatically when no completions match.</p>
+              </div>
+              <SwitchControl
+                id="digest-include-reading-anniversaries"
+                name="includeReadingAnniversaries"
+                ariaLabelledBy="digest-include-reading-anniversaries-label"
+                ariaDescribedBy="digest-include-reading-anniversaries-description"
+                class="z-20"
+                bind:checked={
+                  () => digestIncludeReadingAnniversaries,
+                  (next) => (digestIncludeReadingAnniversariesOverride = next)
+                }
+              />
+            </div>
           </section>
 
           <section aria-labelledby="settings-digest-delivery-heading" class="min-w-0">
@@ -6117,6 +6396,41 @@
             {:else}
               <p class="mt-1 text-xs text-surface-700-300">
                 No loan due dates, hold expirations, or snoozed books due in the next {digestPreview.deadline_lookahead_days} {digestPreview.deadline_lookahead_days === 1 ? "day" : "days"}.
+              </p>
+            {/if}
+          </div>
+        {/if}
+        {#if digestPreview.include_reading_anniversaries}
+          <div
+            data-digest-preview-anniversaries
+            class="border-t border-surface-300-700/40 pt-3"
+          >
+            <p class="text-xs font-medium text-surface-700-300">
+              On this week in your reading history
+            </p>
+            {#if digestPreview.reading_anniversaries.length > 0}
+              <ul class="mt-2 space-y-2">
+                {#each digestPreview.reading_anniversaries as anniversary (`${anniversary.read_id}-${anniversary.completion_id}-${anniversary.read_at}`)}
+                  <li class="min-w-0 space-y-1 text-surface-800-200">
+                    <div class="flex min-w-0 flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
+                      <span class="min-w-0 break-words">
+                        <strong class="font-medium text-surface-950-50">{anniversary.title}</strong>{#if anniversary.author}{" — "}{anniversary.author}{/if}
+                      </span>
+                      <span class="shrink-0 text-xs text-surface-700-300 tabular-nums">
+                        {anniversary.years_ago} {anniversary.years_ago === 1 ? "year" : "years"} ago{#if anniversary.rating !== null}{` · ${anniversary.rating}/5`}{/if}
+                      </span>
+                    </div>
+                    {#if anniversary.review_excerpt}
+                      <p class="text-xs leading-5 text-surface-700-300 break-words">
+                        “{anniversary.review_excerpt}”
+                      </p>
+                    {/if}
+                  </li>
+                {/each}
+              </ul>
+            {:else}
+              <p class="mt-1 text-xs text-surface-700-300">
+                No prior-year completions match this week — this section will be omitted from the digest.
               </p>
             {/if}
           </div>

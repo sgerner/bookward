@@ -1,13 +1,21 @@
 from __future__ import annotations
 
 import sqlite3
+from datetime import date
 from pathlib import Path
 
 import pytest
 from auth_helpers import authenticated_headers
 from fastapi.testclient import TestClient
 
-from afterword_engine import evaluation, learning, profiles, scoring, shelf_evidence_index
+from afterword_engine import (
+    evaluation,
+    learning,
+    libby_timeline,
+    profiles,
+    scoring,
+    shelf_evidence_index,
+)
 from afterword_engine.config import settings
 from afterword_engine.database import (
     CUSTOM_CSV_SHELF_SOURCE_MIGRATION_VERSION,
@@ -71,7 +79,9 @@ def test_minimal_title_author_rating_csv_imports_as_custom_csv(database):
     ]
 
 
-def test_libby_export_imports_as_custom_csv(database):
+def test_libby_export_imports_as_custom_csv(database, monkeypatch):
+    # Loans lapse after their period, so pin "today" inside both of them.
+    monkeypatch.setattr(libby_timeline, "_today", lambda: date(2025, 2, 28))
     libby_csv = (
         "cover,title,author,publisher,isbn,timestamp,activity,details,library\n"
         'https://example.test/cover.jpg,Sea of Tranquility,Emily St. John Mandel,Knopf,9780593321447,"Feb 14, 2025 15:30",Borrowed,14 days,City Library\n'
@@ -79,28 +89,28 @@ def test_libby_export_imports_as_custom_csv(database):
     ).encode("utf-8")
 
     result = import_csv(libby_csv, include_shelves=True)
-    assert result["source"] == "custom_csv"
-    assert result["imported"] == 2
-    assert result["shelves"] == {"to-read": 0, "currently-reading": 0, "did-not-finish": 0}
+    assert result["source"] == "libby_timeline"
+    assert result["imported"] == 0
+    assert result["shelves"] == {"to-read": 0, "currently-reading": 2, "did-not-finish": 0}
 
-    stored = rows(
-        "SELECT title, author, isbn, read_at, source FROM reads "
-        "WHERE source='custom_csv' ORDER BY title"
+    stored_shelves = rows(
+        "SELECT title, author, isbn, shelf, source FROM goodreads_shelf_items "
+        "WHERE source='libby_timeline' ORDER BY title"
     )
-    assert stored == [
+    assert stored_shelves == [
         {
             "title": "Project Hail Mary",
             "author": "Andy Weir",
             "isbn": "9780593135204",
-            "read_at": "2025-03-01T12:00:00Z",
-            "source": "custom_csv",
+            "shelf": "currently-reading",
+            "source": "libby_timeline",
         },
         {
             "title": "Sea of Tranquility",
             "author": "Emily St. John Mandel",
             "isbn": "9780593321447",
-            "read_at": "2025-02-14",
-            "source": "custom_csv",
+            "shelf": "currently-reading",
+            "source": "libby_timeline",
         },
     ]
 

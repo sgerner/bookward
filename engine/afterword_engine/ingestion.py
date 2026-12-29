@@ -78,6 +78,14 @@ from .call_numbers import (
     parse_csv_lcc,
 )
 from .custom_lists import CustomListNoteMergeConflictError
+from .libby_timeline import (
+    LIBBY_ACTIVITY_HEADERS,
+    LIBBY_TIMELINE_SOURCE,
+    is_libby_timeline_csv_headers,
+    parse_libby_timeline_csv_rows,
+    persist_imported_book_loans,
+    try_parse_libby_timeline_json,
+)
 from .shelf_acquisition import (
     merge_verification,
     normalize_acquired_at,
@@ -2058,8 +2066,8 @@ def metadata_url(value, fallback=""):
     return ""
 
 SUPPORTED_IMPORT_FORMATS_ERROR = (
-    "CSV or TSV must match Goodreads, The StoryGraph, BookWyrm, Calibre, "
-    "Open Library, OpenReads, LibraryThing, Hardcover, or Fable export format, "
+    "CSV, TSV, or JSON must match Goodreads, The StoryGraph, BookWyrm, Calibre, "
+    "Open Library, OpenReads, LibraryThing, Hardcover, Fable, or Libby Timeline export format, "
     "or include Title and Author columns"
 )
 STORYGRAPH_IDENTIFYING_HEADERS = frozenset(
@@ -2312,6 +2320,7 @@ SHELF_CAPABLE_HEADERS_BY_SOURCE: dict[str, frozenset[str]] = {
     "fable_csv": frozenset({"bookshelves"}),
     "custom_csv": frozenset(CUSTOM_CSV_STATUS_HEADERS),
     "epub_metadata": frozenset({"status", "tags"}),
+    LIBBY_TIMELINE_SOURCE: LIBBY_ACTIVITY_HEADERS,
 }
 _COMPLETED_STATUS_VALUES = frozenset(
     {
@@ -2452,6 +2461,8 @@ def _detect_csv_source(fieldnames) -> str:
             and "exclude from recommendations" in headers
         ):
             return "custom_csv"
+        if is_libby_timeline_csv_headers(headers):
+            return LIBBY_TIMELINE_SOURCE
         if "author_text" in headers or "author text" in headers or (
             has_author_col and (headers & BOOKWYRM_IDENTIFYING_HEADERS)
         ):
@@ -4072,11 +4083,26 @@ def _parse_csv_import(
             source = "epub_metadata"
             row_iter = epub_rows
         else:
+            libby_parsed = try_parse_libby_timeline_json(
+                content,
+                batch_yield=_import_worker_batch_yield,
+            )
+            if libby_parsed is not None:
+                return libby_parsed
             text = _decode_tabular_bytes(content)
             try:
                 normalized_headers, source, row_iter = _open_tabular_rows(text)
             except csv.Error as exc:
                 raise ValueError("CSV is malformed") from exc
+            if source == LIBBY_TIMELINE_SOURCE:
+                try:
+                    return parse_libby_timeline_csv_rows(
+                        normalized_headers,
+                        row_iter,
+                        batch_yield=_import_worker_batch_yield,
+                    )
+                except csv.Error as exc:
+                    raise ValueError("CSV is malformed") from exc
     header_set = {header for header in normalized_headers if header}
     has_shelf_column = bool(header_set & SHELF_CAPABLE_HEADERS_BY_SOURCE[source])
     is_bookward_export_csv = (
@@ -5115,6 +5141,8 @@ def preview_csv(content: bytes) -> dict[str, Any]:
         "ready_to_import": parsed["ready_to_import"],
         "shelves": shelves,
         "shelf_items": sum(shelves.values()),
+        "active_loans": int(parsed.get("active_loans") or 0),
+        "active_holds": int(parsed.get("active_holds") or 0),
         "duplicates_merged": parsed["duplicates_merged"],
         "skipped": parsed["skipped"],
         "invalid_ratings": parsed["invalid_ratings"],
@@ -5148,6 +5176,7 @@ def import_csv(
     )
     parsed_reads = parsed["parsed_reads"]
     shelf_rows = parsed["shelf_rows"]
+    loan_operations = parsed.get("loan_operations") or ()
     source = parsed["source"]
     count = len(parsed_reads)
     has_shelf_rows = bool(shelf_rows)
@@ -5158,6 +5187,7 @@ def import_csv(
         replace_shelves=has_shelf_rows or parsed["has_shelf_column"],
         parsed_reads=parsed_reads,
         raw_read_keys=parsed["raw_read_keys"],
+        loan_operations=loan_operations,
         connection=connection,
         before_commit=before_commit,
     )
@@ -5168,6 +5198,8 @@ def import_csv(
         result.update(
             {
                 "total_rows": parsed["total_rows"],
+                "active_loans": int(parsed.get("active_loans") or 0),
+                "active_holds": int(parsed.get("active_holds") or 0),
                 "duplicates_merged": parsed["duplicates_merged"],
                 "skipped": parsed["skipped"],
                 "invalid_ratings": parsed["invalid_ratings"],
@@ -10623,6 +10655,7 @@ def _persist_imported_history(
     clear_shelves: Iterable[str] | None = None,
     parsed_reads: dict[tuple[str, ...], dict] | None = None,
     raw_read_keys: Iterable[tuple[str, str]] = (),
+    loan_operations: Sequence[dict[str, Any]] = (),
     connection=None,
     before_commit: Callable[[object], None] | None = None,
 ) -> dict[str, int]:
@@ -10662,7 +10695,8 @@ def _persist_imported_history(
             batch[0] == "shelf" and bool(batch[1] if len(batch) == 2 else batch[2])
             for batch in batch_items
         )
-        if read_count > 0 or has_shelf_rows:
+        adds_loans = any(op.get("action") == "upsert" for op in loan_operations)
+        if read_count > 0 or has_shelf_rows or adds_loans:
             purge_demo_reads(con)
         scoped_source: str | None = None
         scoped_clear_sources: tuple[str, ...] = ()
@@ -10790,6 +10824,9 @@ def _persist_imported_history(
 
         _import_worker_batch_yield()
         reconcile_hidden_candidates(con)
+        if loan_operations:
+            _import_worker_batch_yield()
+            persist_imported_book_loans(con, loan_operations)
         synced_shelves = {shelf: 0 for shelf in GOODREADS_SHELF_NAMES}
         shelf_sources = tuple(
             dict.fromkeys(

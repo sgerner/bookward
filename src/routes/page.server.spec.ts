@@ -6259,6 +6259,13 @@ describe("page actions", () => {
         type: "text/csv",
         expected: "Imported 2 books from Fable.",
       },
+      {
+        source: "libby_timeline",
+        imported: 3,
+        filename: "libbytimeline-activities.json",
+        type: "application/json",
+        expected: "Imported 3 books from Libby.",
+      },
     ];
 
     for (const item of cases) {
@@ -6293,6 +6300,67 @@ describe("page actions", () => {
         "http://127.0.0.1:8000/api/import/csv",
       );
     }
+  });
+
+  it("proxies Libby Timeline JSON preview with active loans and active holds counts", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          source: "libby_timeline",
+          total_rows: 5,
+          ready_to_import: 1,
+          shelves: { "to-read": 1, "currently-reading": 1, "did-not-finish": 0 },
+          shelf_items: 2,
+          active_loans: 1,
+          active_holds: 1,
+          duplicates_merged: 2,
+          skipped: 0,
+          invalid_ratings: 0,
+          importable_invalid_ratings: 0,
+          unique_tags: 0,
+          tagged_books: 0,
+          items: [
+            {
+              title: "The Left Hand of Darkness",
+              author: "Ursula K. Le Guin",
+              rating: null,
+              read_at: "2026-01-28",
+            },
+          ],
+          skip_reasons: [],
+          invalid_rating_rows: [],
+          duplicate_rows: [],
+        }),
+        {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        },
+      ),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const body = new FormData();
+    body.set(
+      "file",
+      new File([JSON.stringify({ version: 1, timeline: [] })], "libbytimeline-activities.json", {
+        type: "application/json",
+      }),
+    );
+    const result = await actions.previewCsv!({
+      request: new Request("http://afterword.test", { method: "POST", body }),
+    } as never);
+    expect(result).toMatchObject({
+      message:
+        "Detected Libby · 1 book ready · 2 shelf items · 1 active loan · 1 active hold.",
+      csvPreview: {
+        source: "libby_timeline",
+        provider: "Libby",
+        readyToImport: 1,
+        shelfItems: 2,
+        activeLoans: 1,
+        activeHolds: 1,
+        duplicatesMerged: 2,
+      },
+    });
   });
 
   async function advanceCsvJobTimers<T>(pending: T | Promise<T>, ms: number): Promise<T> {
@@ -6919,6 +6987,63 @@ describe("page actions", () => {
       },
     });
     expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("propagates cleared embedding status fields in configureEmbeddings delta", async () => {
+    const fetchMock = vi.fn().mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          saved: true,
+          embedding: { ok: true, checked: true },
+          rebuild_job_id: "job-rebuild-789",
+          settings: {
+            embedding_backend: "local",
+            embedding_model: "hashing-768",
+            embedding_url: "",
+            embedding_api_key_set: false,
+            embedding_last_status: "",
+            embedding_last_attempt_at: "",
+            embedding_last_success_at: "",
+            embedding_last_error: "",
+            embedding_failure_count: 0,
+            embedding_next_retry_at: "",
+            embedding_last_failed_job_kind: "",
+          },
+        }),
+        {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        },
+      ),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const body = new FormData();
+    body.set("backend", "local");
+    body.set("model", "hashing-768");
+    body.set("url", "");
+    body.set("apiKey", "");
+    const result = await actions.configureEmbeddings!({
+      request: new Request("http://afterword.test", { method: "POST", body }),
+    } as never);
+    expect(result).toEqual({
+      message: "Book matching settings saved and checked. Embedding rebuild queued.",
+      job_id: "job-rebuild-789",
+      delta: {
+        profile: {
+          embedding_backend: "local",
+          embedding_model: "hashing-768",
+          embedding_url: "",
+          embedding_api_key_set: false,
+          embedding_last_status: "",
+          embedding_last_attempt_at: "",
+          embedding_last_success_at: "",
+          embedding_last_error: "",
+          embedding_failure_count: 0,
+          embedding_next_retry_at: "",
+          embedding_last_failed_job_kind: "",
+        },
+      },
+    });
   });
 
   it("also reports a queued embedding rebuild when configureEmbeddings receives job_id", async () => {
@@ -14302,5 +14427,260 @@ describe("page actions", () => {
     expect(result.discover_similar_slice?.not_similar_to_candidates).toEqual([33]);
     expect(result.discover_similar_slice?.similar_anchor).toEqual(blendAnchor);
     expect(result.discover_similar_slice?.items.map((item) => item.id)).toEqual([44]);
+  });
+
+  it("normalizes llm_scoring in load and fallback, computes card statuses, and handles retryLlmScoring", async () => {
+    const { llmScoringCardStatus } = await import("#lib/llm-rerank-ui.js");
+
+    expect(
+      llmScoringCardStatus({ enabled: false, last_status: "failed", last_error: "HTTP 401" }),
+    ).toMatchObject({
+      state: "disabled",
+      label: "Disabled",
+      badgeClass: "preset-tonal-surface",
+      alert: false,
+    });
+    expect(
+      llmScoringCardStatus({ enabled: true, last_status: "succeeded", last_error: "" }),
+    ).toMatchObject({
+      state: "active",
+      label: "Active",
+      badgeClass: "preset-tonal-success",
+      alert: false,
+    });
+    expect(
+      llmScoringCardStatus({
+        enabled: true,
+        last_status: "retry_scheduled",
+        last_error: "HTTP 429",
+      }),
+    ).toMatchObject({
+      state: "retry_scheduled",
+      label: "Retry scheduled",
+      badgeClass: "preset-tonal-warning",
+      alert: true,
+    });
+    expect(
+      llmScoringCardStatus({
+        enabled: true,
+        last_status: "monthly_budget_reached",
+        last_error: "HTTP 429",
+      }),
+    ).toMatchObject({
+      state: "budget_paused",
+      label: "Budget paused",
+      badgeClass: "preset-tonal-warning",
+      alert: true,
+    });
+    expect(
+      llmScoringCardStatus({
+        enabled: true,
+        last_status: "failed",
+        last_error: "HTTP 401",
+      }),
+    ).toMatchObject({
+      state: "failed",
+      label: "Failed",
+      badgeClass: "preset-tonal-error",
+      alert: true,
+    });
+
+    const overview = {
+      recommendations: [],
+      history: [],
+      sources: [],
+      settings: {
+        embedding_backend: "local",
+        embedding_model: "hashing-768",
+        embedding_url: "",
+        embedding_api_key_set: false,
+        librarr_url: "",
+        librarr_api_key_set: false,
+        librarr_media_type: "audiobook",
+        digest: {},
+        llm_scoring: {
+          enabled: true,
+          model: "claude-sonnet-5-6",
+          api_key_set: true,
+          monthly_budget_usd: 10,
+          month_spend_usd: 1.42,
+          last_status: "failed",
+          last_error: "LLM scoring request failed: HTTP 401",
+          last_attempt_at: "2026-12-29T10:15:00+00:00",
+          last_success_at: "2026-12-28T18:10:00+00:00",
+          retry_count: 0,
+          max_retries: 3,
+          next_retry_at: "",
+          hold_until: "2026-12-29T14:15:00+00:00",
+        },
+      },
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes("/api/settings/llm-scoring/retry")) {
+          return new Response(
+            JSON.stringify({
+              job_id: "12345678-aaaa-bbbb-cccc-1234567890ab",
+              queued: true,
+              skipped: null,
+              llm_scoring: {
+                enabled: true,
+                model: "claude-sonnet-5-6",
+                api_key_set: true,
+                monthly_budget_usd: 10,
+                month_spend_usd: 1.42,
+                last_status: "",
+                last_error: "",
+                last_attempt_at: "2026-12-29T10:15:00+00:00",
+                last_success_at: "2026-12-28T18:10:00+00:00",
+                retry_count: 0,
+                max_retries: 3,
+                next_retry_at: "",
+                hold_until: "",
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(JSON.stringify(overview), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }),
+    );
+
+    const loaded = (await load({
+      url: new URL("http://afterword.test/?view=settings"),
+      locals: { user: null },
+    } as never)) as {
+      profile: {
+        llm_scoring: {
+          enabled: boolean;
+          model: string;
+          month_spend_usd: number;
+          monthly_budget_usd: number;
+          hold_until: string;
+        };
+      };
+    };
+    expect(loaded.profile.llm_scoring).toMatchObject({
+      enabled: true,
+      model: "claude-sonnet-5-6",
+      api_key_set: true,
+      monthly_budget_usd: 10,
+      month_spend_usd: 1.42,
+      last_status: "failed",
+      last_error: "LLM scoring request failed: HTTP 401",
+      hold_until: "2026-12-29T14:15:00+00:00",
+    });
+
+    const retryResult = (await actions.retryLlmScoring!({
+      request: new Request("http://afterword.test/?/retryLlmScoring", {
+        method: "POST",
+      }),
+    } as never)) as {
+      message: string;
+      delta?: { profile?: { llm_scoring?: Record<string, unknown> } };
+    };
+    expect(retryResult.message).toBe("Claude LLM scoring retry queued (12345678).");
+    expect(retryResult.delta?.profile?.llm_scoring).toMatchObject({
+      enabled: true,
+      last_status: "",
+      last_error: "",
+      hold_until: "",
+    });
+
+    // Verify skipped statuses and error handling.
+    const skippedCases = [
+      {
+        payload: { job_id: "existing-job", queued: false, skipped: "already_running" },
+        expected: "Claude LLM scoring is already queued or running.",
+      },
+      {
+        payload: { job_id: null, queued: false, skipped: "monthly_budget_reached" },
+        expected: "Claude LLM scoring is paused because the monthly budget has been reached.",
+      },
+      {
+        payload: { job_id: null, queued: false, skipped: "nothing_pending" },
+        expected: "Claude scoring hold cleared. No books currently need scoring.",
+      },
+    ];
+    for (const testCase of skippedCases) {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () =>
+          new Response(JSON.stringify(testCase.payload), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          }),
+        ),
+      );
+      const outcome = (await actions.retryLlmScoring!({
+        request: new Request("http://afterword.test/?/retryLlmScoring", {
+          method: "POST",
+        }),
+      } as never)) as { message: string };
+      expect(outcome.message).toBe(testCase.expected);
+    }
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        new Response(
+          JSON.stringify({ detail: "Claude LLM scoring is not configured on the server" }),
+          { status: 400, headers: { "content-type": "application/json" } },
+        ),
+      ),
+    );
+    const failedOutcome = (await actions.retryLlmScoring!({
+      request: new Request("http://afterword.test/?/retryLlmScoring", {
+        method: "POST",
+      }),
+    } as never)) as { status: number; data: { message: string } };
+    expect(failedOutcome.status).toBe(400);
+    expect(failedOutcome.data.message).toContain("not configured");
+
+    // Verify fallback profile defaults when engine returns a restore-fenced 503 on load.
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        if (String(input).includes("/api/overview")) {
+          return new Response(
+            JSON.stringify({
+              detail:
+                "Profile database is unavailable because an interrupted restore has not been recovered. Restore a valid backup or ask an administrator to clear the restore journal.",
+            }),
+            { status: 503, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(JSON.stringify({ backups: [] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }),
+    );
+    const fallbackLoaded = (await load({
+      url: new URL("http://afterword.test/?view=settings"),
+      locals: { user: null },
+    } as never)) as {
+      profile: { llm_scoring: Record<string, unknown> };
+    };
+    expect(fallbackLoaded.profile.llm_scoring).toEqual({
+      enabled: false,
+      model: "",
+      api_key_set: false,
+      monthly_budget_usd: 0,
+      month_spend_usd: 0,
+      last_status: "",
+      last_error: "",
+      last_attempt_at: "",
+      last_success_at: "",
+      retry_count: 0,
+      max_retries: 3,
+      next_retry_at: "",
+      hold_until: "",
+    });
   });
 });

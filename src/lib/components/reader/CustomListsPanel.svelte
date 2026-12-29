@@ -11,6 +11,7 @@
     Plus,
     Printer,
     Quote,
+    RefreshCw,
     Sparkles,
     Trash2,
     X,
@@ -20,6 +21,8 @@
   import ExportReferencesControl from "#lib/components/reader/ExportReferencesControl.svelte";
   import PrintableChecklistSheet from "#lib/components/reader/PrintableChecklistSheet.svelte";
   import StatusRegion from "#lib/components/StatusRegion.svelte";
+  import { resolveFocusTarget } from "#lib/actions/modal-focus.js";
+  import { isDocumentFocusLost } from "#lib/pending-focus.js";
   import {
     BOOK_FORMAT_OPTIONS,
     formatBookFormatLabel,
@@ -59,10 +62,13 @@
 
   type Props = {
     lists: readonly CustomListSummary[];
+    listsLoading?: boolean;
+    listsError?: string;
     selectedListId: number | null;
     profileHeaders: Record<string, string>;
     onSelectList: (listId: number | null) => void;
     onListsChanged: () => Promise<void> | void;
+    onRetryLists?: () => Promise<void> | void;
     onFindSimilarList?: (list: {
       id: number;
       name: string;
@@ -73,10 +79,13 @@
 
   let {
     lists,
+    listsLoading = false,
+    listsError = "",
     selectedListId,
     profileHeaders,
     onSelectList,
     onListsChanged,
+    onRetryLists,
     onFindSimilarList,
     onClose,
   }: Props = $props();
@@ -356,6 +365,24 @@
     const id = effectiveListId;
     void reloadDetail(id);
   });
+
+  let panelEl = $state<HTMLElement | null>(null);
+
+  // Retrying removes the pressed button, so put focus back inside the panel.
+  async function retryKeepingFocus(retry: () => Promise<void> | void) {
+    await retry();
+    await tick();
+    if (!panelEl || !isDocumentFocusLost(document)) return;
+    resolveFocusTarget(
+      [
+        "[data-custom-lists-retry]",
+        "[data-custom-list-detail-retry]",
+        '[data-custom-list-tab][aria-pressed="true"]',
+        "[data-custom-lists-new-button]",
+      ],
+      panelEl,
+    )?.focus({ preventScroll: true });
+  }
 
   async function handleCreateList(event: SubmitEvent) {
     event.preventDefault();
@@ -773,6 +800,7 @@
 </script>
 
 <section
+  bind:this={panelEl}
   data-custom-lists-panel
   aria-label="Curated personal lists"
   class="mb-6 rounded-container bg-surface-50-950/60 p-4 shadow-sm sm:p-5"
@@ -1123,10 +1151,60 @@
   {/if}
 
   {#if lists.length === 0}
-    <p class="rounded-xl border border-dashed border-surface-300-700/70 p-4 text-sm text-surface-700-300">
-      Create your first curated list to combine shortlisted books and finished reads in a custom order with personal notes.
-    </p>
+    {#if listsLoading}
+      <p
+        data-custom-lists-loading
+        class="rounded-xl border border-dashed border-surface-300-700/70 p-4 text-sm text-surface-700-300"
+      >
+        Loading personal lists…
+      </p>
+    {:else if listsError}
+      <div
+        role="alert"
+        data-custom-lists-load-error
+        class="flex flex-wrap items-center justify-between gap-3 rounded-container bg-error-500/10 px-3 py-2.5 text-xs font-medium text-error-700-300"
+      >
+        <p class="min-w-0 flex-1">{listsError}</p>
+        {#if onRetryLists}
+          <button
+            type="button"
+            data-custom-lists-retry
+            class="btn btn-xs min-h-9 shrink-0 gap-1.5 preset-tonal-surface"
+            onclick={() => void retryKeepingFocus(onRetryLists)}
+          >
+            <RefreshCw size={14} aria-hidden="true" />
+            <span>Retry</span>
+          </button>
+        {/if}
+      </div>
+    {:else}
+      <p class="rounded-xl border border-dashed border-surface-300-700/70 p-4 text-sm text-surface-700-300">
+        Create your first curated list to combine shortlisted books and finished reads in a custom order with personal notes.
+      </p>
+    {/if}
   {:else}
+    {#if listsError}
+      <div
+        role="alert"
+        data-custom-lists-load-error
+        class="mb-3 flex flex-wrap items-center justify-between gap-3 rounded-container bg-error-500/10 px-3 py-2 text-xs font-medium text-error-700-300"
+      >
+        <p class="min-w-0 flex-1">{listsError}</p>
+        {#if onRetryLists}
+          <button
+            type="button"
+            data-custom-lists-retry
+            disabled={listsLoading}
+            aria-busy={listsLoading}
+            class="btn btn-xs min-h-9 shrink-0 gap-1.5 preset-tonal-surface"
+            onclick={() => void retryKeepingFocus(onRetryLists)}
+          >
+            <RefreshCw size={14} aria-hidden="true" />
+            <span>Retry</span>
+          </button>
+        {/if}
+      </div>
+    {/if}
     <div
       role="group"
       aria-label="Select a personal list"
@@ -1170,9 +1248,24 @@
     {#if detailLoading && !detail}
       <p class="py-4 text-sm text-surface-700-300">Loading list…</p>
     {:else if detailError}
-      <p role="alert" class="rounded-container bg-error-500/10 px-3 py-2 text-xs font-medium text-error-700-300">
-        {detailError}
-      </p>
+      <div
+        role="alert"
+        data-custom-list-detail-error
+        class="flex flex-wrap items-center justify-between gap-3 rounded-container bg-error-500/10 px-3 py-2.5 text-xs font-medium text-error-700-300"
+      >
+        <p class="min-w-0 flex-1">{detailError}</p>
+        <button
+          type="button"
+          data-custom-list-detail-retry
+          disabled={detailLoading}
+          aria-busy={detailLoading}
+          class="btn btn-xs min-h-9 shrink-0 gap-1.5 preset-tonal-surface"
+          onclick={() => void retryKeepingFocus(reloadDetail)}
+        >
+          <RefreshCw size={14} aria-hidden="true" />
+          <span>Retry</span>
+        </button>
+      </div>
     {:else if detail}
       <div
         data-custom-list-detail={detail.id}

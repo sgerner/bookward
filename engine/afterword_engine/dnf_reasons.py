@@ -38,6 +38,39 @@ DNF_REASON_ERROR = (
     "writing_style, content, lost_interest, or other."
 )
 DNF_AFFECTS_TASTE_ERROR = "affects_taste must be a boolean or null"
+MAX_DNF_STOPPED_AT_LENGTH = 120
+DNF_STOPPED_AT_TYPE_ERROR = "dnf_stopped_at must be a string or null"
+DNF_STOPPED_AT_MAX_LENGTH_ERROR = (
+    f"Stopping note must be {MAX_DNF_STOPPED_AT_LENGTH} characters or fewer."
+)
+
+
+def normalize_dnf_stopped_at(value: Any) -> str | None:
+    """Normalize a stored or incoming one-time stopping-point note; returns None if empty."""
+    if value is None or isinstance(value, bool):
+        return None
+    if not isinstance(value, str):
+        return None
+    cleaned = " ".join(value.split()).strip()
+    if not cleaned:
+        return None
+    if len(cleaned) > MAX_DNF_STOPPED_AT_LENGTH:
+        cleaned = cleaned[:MAX_DNF_STOPPED_AT_LENGTH].strip()
+    return cleaned or None
+
+
+def validate_dnf_stopped_at(value: Any) -> str | None:
+    """Validate an incoming optional one-time stopping-point note."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, str):
+        raise ValueError(DNF_STOPPED_AT_TYPE_ERROR)
+    cleaned = " ".join(value.split()).strip()
+    if not cleaned:
+        return None
+    if len(cleaned) > MAX_DNF_STOPPED_AT_LENGTH:
+        raise ValueError(DNF_STOPPED_AT_MAX_LENGTH_ERROR)
+    return cleaned
 
 
 def normalize_dnf_reason(value: Any) -> str | None:

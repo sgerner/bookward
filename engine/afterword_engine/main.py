@@ -80,10 +80,12 @@ from .contrast import load_contrast_read_rows, rank_contrast_recommendations
 from .dnf_reasons import (
     default_dnf_affects_taste,
     normalize_dnf_reason,
+    normalize_dnf_stopped_at,
     normalize_stored_affects_taste,
     resolve_dnf_affects_taste,
     validate_affects_taste,
     validate_dnf_reason,
+    validate_dnf_stopped_at,
 )
 from .book_link_transfers import (
     BookLoanTransferConflictError,
@@ -103,6 +105,7 @@ from .custom_lists import (
     CustomListNoteMergeConflictError,
     LIST_ITEM_BOOK_TARGET_ERROR,
     LIST_ITEM_POSITION_ERROR,
+    _assert_manual_list_in_connection,
     _compact_list_positions_in_connection,
     add_custom_list_item_in_connection,
     create_custom_list_in_connection,
@@ -351,10 +354,14 @@ from .database import (
     reading_goals_map,
     rename_personal_tag,
     saved_filter_presets_list,
+    fetch_reading_anniversaries,
     select_resurfaced_quote_with_stats,
     set_quote_review_state,
     validate_reading_goal_year,
     summarize_personal_tags,
+    stamp_completion_metadata_from_parent,
+    READ_COMPLETION_SELECT_COLUMNS,
+    completion_recency_key,
     serialize_book_quote,
     serialize_read_completion,
     sync_latest_completion_from_read,
@@ -389,6 +396,8 @@ from .book_quotes import (
 from .library_search import (
     DEFAULT_LIMIT as LIBRARY_SEARCH_DEFAULT_LIMIT,
     MAX_LIMIT as LIBRARY_SEARCH_MAX_LIMIT,
+    MIN_QUERY_LENGTH as LIBRARY_SEARCH_MIN_QUERY_LENGTH,
+    matching_candidate_ids,
     parse_search_types,
     search_library,
     validate_search_limit,
@@ -489,6 +498,14 @@ from .covers import (
     validate_user_cover_url,
 )
 from .openlibrary_availability import lookup_openlibrary_availability
+from .openlibrary_author_backlist import (
+    DEFAULT_PAGE_LIMIT as AUTHOR_BACKLIST_DEFAULT_LIMIT,
+    MAX_PAGE_LIMIT as AUTHOR_BACKLIST_MAX_LIMIT,
+    OpenLibraryBacklistConflictError,
+    OpenLibraryBacklistError,
+    lookup_author_backlist,
+    shortlist_author_backlist_work,
+)
 from . import ingestion
 from .ingestion import (
     ExistingReadReconciler,
@@ -510,7 +527,7 @@ from .ingestion import (
     parse_pasted_book_list_detailed,
     preview_source,
     read_metadata_refresh_remaining,
-    read_work_identities_refresh_remaining,
+    read_work_identities_refresh_remaining as read_work_identities_refresh_remaining,
     read_identity_rows_with_current_verified_work_ids,
     refresh_read_metadata,
     refresh_read_work_identities,
@@ -578,6 +595,13 @@ _SCORING_CACHED_VECTORS = cached_vectors
 from .secret_diagnostics import (
     decode_setting_value,
     filter_untouched_unreadable_writes,
+)
+from .profile_readiness import (
+    ENRICHMENT_RETRY_POLL_SECONDS,
+    QUALITY_RECOVERY_CHAIN_DEFERRED_UNTIL_KEY,
+    prepare_profile_ready,
+    queue_post_upgrade_reconciliation,
+    queue_score_policy_upgrade,
 )
 from .secret_migration import migrate_profile_secrets
 from .secrets import (
@@ -736,6 +760,7 @@ from .llm_scoring import (
     queue_due_llm_scoring_retry,
     queue_llm_scoring_if_needed,
     refresh_llm_scores,
+    retry_llm_scoring,
     safe_llm_scoring_settings,
 )
 from .llm_reranker import (
@@ -805,10 +830,8 @@ GOODREADS_RSS_RETRY_COOLDOWN_SECONDS = 15 * 60
 SCHEDULER_INITIAL_DELAY_SECONDS = 5
 SCHEDULER_POLL_SECONDS = 60
 LIFESPAN_SHUTDOWN_TIMEOUT_SECONDS = 20.0
-ENRICHMENT_RETRY_POLL_SECONDS = 300
 QUALITY_RECOVERY_CHAIN_BUDGET_SECONDS = 120.0
 QUALITY_RECOVERY_CHAIN_STARTED_AT_KEY = "candidate_quality_recovery_chain_started_at"
-QUALITY_RECOVERY_CHAIN_DEFERRED_UNTIL_KEY = "candidate_quality_recovery_deferred_until"
 from .read_dates import GOODREADS_RSS_SYNC_HOUR_UTC
 LOGGER = logging.getLogger(__name__)
 
@@ -973,17 +996,23 @@ def _profile_needs_initial_sync() -> bool:
         return bool(has_enabled_source)
 
 
-def _ensure_profile_database(profile_id: str, *, queue_initial_sync: bool = True):
+def _ensure_profile_database(
+    profile_id: str,
+    *,
+    queue_initial_sync: bool = True,
+    reconcile: bool = True,
+):
     with profile_scope(profile_id):
         recover_interrupted_restore()
-        initialize(seed_demo=profile_id == "legacy")
-        try:
-            migrate_profile_secrets()
-        except Exception:
-            LOGGER.warning(
-                "Could not complete profile secret migration for %s; compatibility fallback keys remain active",
-                profile_id,
-            )
+        prepare_profile_ready(
+            profile_id=profile_id,
+            seed_demo=profile_id == "legacy",
+            reconcile=reconcile,
+            reconcile_fn=_queue_post_upgrade_reconciliation,
+            initialize_fn=initialize,
+            migrate_secrets_fn=migrate_profile_secrets,
+            logger=LOGGER,
+        )
         if (
             queue_initial_sync
             and profile_id != "legacy"
@@ -1641,6 +1670,7 @@ def _poll_source_schedule_for_profile(
             _queue_due_enrichment_retries()
             _queue_librarr_delivery_check()
         queue_due_llm_scoring_retry()
+        _queue_due_embedding_retry()
 
     _run_with_profile_scheduler_fence(profile_id, _poll)
 
@@ -1829,6 +1859,164 @@ async def check_librarr_deliveries(
 
     updated = await run_fenced_write_stage(_save)
     return {"checked": len(handoffs), "updated": updated}
+
+
+EMBEDDING_RETRY_BACKOFF_INITIAL_SECONDS = 10 * 60
+EMBEDDING_RETRY_BACKOFF_MAX_SECONDS = 6 * 60 * 60
+# A rebuild re-embeds the whole library, so a persistent failure must not
+# repeat forever. Later attempts are started by the reader.
+EMBEDDING_MAX_AUTO_RETRIES = 8
+
+EMBEDDING_STATUS_KEYS = (
+    "embedding_last_status",
+    "embedding_last_attempt_at",
+    "embedding_last_success_at",
+    "embedding_last_error",
+    "embedding_failure_count",
+    "embedding_next_retry_at",
+    "embedding_last_failed_job_kind",
+)
+
+EMBEDDING_FAILURE_KEYS = (
+    "embedding_last_error",
+    "embedding_failure_count",
+    "embedding_next_retry_at",
+    "embedding_last_failed_job_kind",
+)
+
+
+def _embedding_retry_backoff_seconds(failure_count: int) -> int:
+    exponent = min(max(failure_count - 1, 0), 20)
+    return min(
+        EMBEDDING_RETRY_BACKOFF_MAX_SECONDS,
+        EMBEDDING_RETRY_BACKOFF_INITIAL_SECONDS * (2**exponent),
+    )
+
+
+def _clear_embedding_status_on_connection(
+    con,
+    stored: Mapping[str, Any],
+    *,
+    clear_history: bool = False,
+) -> dict[str, str]:
+    updates: dict[str, str] = {}
+    if clear_history:
+        for key in EMBEDDING_STATUS_KEYS:
+            if str(stored.get(key) or ""):
+                updates[key] = ""
+    else:
+        if str(stored.get("embedding_last_status") or "") == "failed":
+            updates["embedding_last_status"] = ""
+        for key in EMBEDDING_FAILURE_KEYS:
+            if str(stored.get(key) or ""):
+                updates[key] = ""
+    if updates:
+        upsert_settings(updates, connection=con)
+    return {
+        key: updates.get(key, str(stored.get(key) or ""))
+        for key in EMBEDDING_STATUS_KEYS
+    }
+
+
+def _record_embedding_failure(
+    expected_fence: EmbeddingTargetFence,
+    *,
+    job_kind: str,
+    error: object,
+    api_key: str = "",
+    now: datetime | None = None,
+) -> None:
+    sanitized_error = sanitize_embedding_error(error, api_key=api_key)
+    attempted_at = now or datetime.now(UTC)
+    try:
+        with fenced_write_transaction(expected_fence=expected_fence) as con:
+            stored, _ = _load_private_settings(con)
+            if (
+                str(stored.get("embedding_api_key") or "").strip()
+                != str(api_key or "").strip()
+            ):
+                return
+            failure_count = (
+                _parse_non_negative_int(stored.get("embedding_failure_count")) + 1
+            )
+            next_retry_at = attempted_at + timedelta(
+                seconds=_embedding_retry_backoff_seconds(failure_count)
+            )
+            upsert_settings(
+                {
+                    "embedding_last_status": "failed",
+                    "embedding_last_attempt_at": attempted_at.isoformat(
+                        timespec="seconds"
+                    ),
+                    "embedding_last_error": sanitized_error,
+                    "embedding_failure_count": str(failure_count),
+                    "embedding_next_retry_at": (
+                        next_retry_at.isoformat(timespec="seconds")
+                        if failure_count <= EMBEDDING_MAX_AUTO_RETRIES
+                        else ""
+                    ),
+                    "embedding_last_failed_job_kind": job_kind,
+                },
+                connection=con,
+            )
+    except EmbeddingTargetSupersededError:
+        return
+
+
+def _record_embedding_success(
+    expected_fence: EmbeddingTargetFence,
+    *,
+    now: datetime | None = None,
+) -> None:
+    succeeded_at = (now or datetime.now(UTC)).isoformat(timespec="seconds")
+    try:
+        with fenced_write_transaction(expected_fence=expected_fence) as con:
+            upsert_settings(
+                {
+                    "embedding_last_status": "ok",
+                    "embedding_last_attempt_at": succeeded_at,
+                    "embedding_last_success_at": succeeded_at,
+                    "embedding_last_error": "",
+                    "embedding_failure_count": "",
+                    "embedding_next_retry_at": "",
+                    "embedding_last_failed_job_kind": "",
+                },
+                connection=con,
+            )
+    except EmbeddingTargetSupersededError:
+        return
+
+
+def _queue_due_embedding_retry(*, now: datetime | None = None) -> str | None:
+    current_time = now or datetime.now(UTC)
+    with connect() as con:
+        private, _ = _load_private_settings(con)
+    if private.get("embedding_last_status") != "failed":
+        return None
+    backend, _ = resolve_embedding_target(
+        private.get("embedding_backend") or settings.embedding_backend,
+        private.get("embedding_model") or settings.embedding_model,
+    )
+    if backend == "local":
+        if str(private.get("embedding_next_retry_at") or ""):
+            with transaction() as con:
+                upsert_settings({"embedding_next_retry_at": ""}, connection=con)
+        return None
+    if source_fetch_state.scores_are_fresh():
+        if str(private.get("embedding_next_retry_at") or ""):
+            with transaction() as con:
+                upsert_settings({"embedding_next_retry_at": ""}, connection=con)
+        return None
+    if active_job("rebuild_embeddings") or active_job("score"):
+        return None
+    next_retry_at = _parse_iso_utc(private.get("embedding_next_retry_at"))
+    if next_retry_at is None or current_time < next_retry_at:
+        return None
+    raw_kind = str(private.get("embedding_last_failed_job_kind") or "").strip()
+    job_kind = "rebuild_embeddings" if raw_kind == "rebuild_embeddings" else "score"
+    with transaction() as con:
+        upsert_settings({"embedding_next_retry_at": ""}, connection=con)
+        return enqueue_job(job_kind, dedupe=True, connection=con)
 
 
 async def source_scheduler_loop(stop):
@@ -2470,6 +2658,17 @@ async def _score_all_for_current_settings() -> tuple[int, bool]:
             )
     except EmbeddingTargetSupersededError:
         return 0, True
+    except Exception as exc:
+        if not isinstance(exc, (RestoreEpochError, ProfileDeletedError)):
+            await run_fenced_write_stage(
+                _record_embedding_failure,
+                fresh_fence,
+                job_kind="score",
+                error=exc,
+                api_key=str(fresh_config.get("embedding_api_key") or ""),
+            )
+        raise
+    await run_fenced_write_stage(_record_embedding_success, fresh_fence)
     followup = await run_fenced_write_stage(_finish_current_scores, scored, revision)
     return (0, True) if followup else (scored, False)
 
@@ -2512,28 +2711,14 @@ def _finish_current_scores(scored: int, revision: int) -> str | None:
 
 
 def _queue_score_policy_upgrade() -> None:
-    if not active_job("score") and source_fetch_state.stored_scores_need_new_policy():
-        enqueue_job("score", dedupe=True)
+    queue_score_policy_upgrade()
 
 
 def _queue_post_upgrade_reconciliation() -> None:
-    _queue_score_policy_upgrade()
-    if not active_job("metadata") and candidate_metadata_refresh_remaining():
-        enqueue_job("metadata", dedupe=True)
-    if (
-        not active_job("candidate_quality")
-        and not active_job("candidate_quality_recovery")
-        and not _is_quality_recovery_deferred()
-        and _has_due_quality_recovery()
-    ):
-        enqueue_job("candidate_quality_recovery", dedupe=True)
-    if (
-        not active_job("read_work_identities")
-        and read_work_identities_refresh_remaining()
-    ):
-        enqueue_job("read_work_identities", dedupe=True)
-    if not active_job("read_metadata") and read_metadata_refresh_remaining():
-        enqueue_job("read_metadata", dedupe=True)
+    queue_post_upgrade_reconciliation(
+        is_quality_recovery_deferred_fn=_is_quality_recovery_deferred,
+        has_due_quality_recovery_fn=_has_due_quality_recovery,
+    )
 
 
 @fenced_async
@@ -2672,6 +2857,17 @@ async def handle_job(kind: str):
                 "skipped": "superseded_embedding_target",
                 "followup_job_id": followup_job_id,
             }
+        except Exception as exc:
+            if not isinstance(exc, (RestoreEpochError, ProfileDeletedError)):
+                await run_fenced_write_stage(
+                    _record_embedding_failure,
+                    embedding_fence,
+                    job_kind="rebuild_embeddings",
+                    error=exc,
+                    api_key=str(config.get("embedding_api_key") or ""),
+                )
+            raise
+        await run_fenced_write_stage(_record_embedding_success, embedding_fence)
         followup = await run_fenced_write_stage(
             _finish_current_scores, rebuild_result["scored"], revision
         )
@@ -2698,6 +2894,17 @@ async def handle_job(kind: str):
                 "skipped": "superseded_embedding_target",
                 "followup_job_id": followup_job_id,
             }
+        except Exception as exc:
+            if not isinstance(exc, (RestoreEpochError, ProfileDeletedError)):
+                await run_fenced_write_stage(
+                    _record_embedding_failure,
+                    embedding_fence,
+                    job_kind="score",
+                    error=exc,
+                    api_key=str(config.get("embedding_api_key") or ""),
+                )
+            raise
+        await run_fenced_write_stage(_record_embedding_success, embedding_fence)
         followup = await run_fenced_write_stage(_finish_current_scores, scored, revision)
         if followup:
             return {"scored": 0, "digest_job_id": None, "followup_job_id": followup}
@@ -3138,13 +3345,15 @@ async def _engine_lifespan(app):
         try:
             with profile_scope("legacy"):
                 recover_interrupted_restore()
-                initialize(seed_demo=True)
-                try:
-                    migrate_profile_secrets()
-                except Exception:
-                    LOGGER.warning(
-                        "Could not complete profile secret migration for legacy; compatibility fallback keys remain active"
-                    )
+                prepare_profile_ready(
+                    profile_id="legacy",
+                    seed_demo=True,
+                    reconcile=False,
+                    reconcile_fn=_queue_post_upgrade_reconciliation,
+                    initialize_fn=initialize,
+                    migrate_secrets_fn=migrate_profile_secrets,
+                    logger=LOGGER,
+                )
                 legacy_tokens = rows("SELECT id,name,token_prefix,token_hash,created_at,last_used_at,revoked_at FROM api_tokens")
             migrate_auth_registry_key()
             identity_store.migrate_legacy_api_tokens(legacy_tokens)
@@ -3159,7 +3368,11 @@ async def _engine_lifespan(app):
     for profile_id in identity_store.profile_ids():
         if profile_id != "legacy":
             try:
-                _ensure_profile_database(profile_id, queue_initial_sync=False)
+                _ensure_profile_database(
+                    profile_id,
+                    queue_initial_sync=False,
+                    reconcile=False,
+                )
                 ready_profiles.add(profile_id)
             except Exception:
                 # A broken profile must not prevent the rest of the installation
@@ -3206,15 +3419,15 @@ async def _engine_lifespan(app):
     loop_liveness: dict[str, str] = {name: "running" for name in _BACKGROUND_LOOP_NAMES}
     app.state.background_loop_liveness = loop_liveness
     worker_params = inspect.signature(worker_loop).parameters
-    worker_kwargs = (
-        {"max_concurrency": settings.worker_max_concurrency}
-        if "max_concurrency" in worker_params
-        or any(
-            param.kind is inspect.Parameter.VAR_KEYWORD
-            for param in worker_params.values()
-        )
-        else {}
+    has_var_keyword = any(
+        param.kind is inspect.Parameter.VAR_KEYWORD
+        for param in worker_params.values()
     )
+    worker_kwargs: dict[str, Any] = {}
+    if "max_concurrency" in worker_params or has_var_keyword:
+        worker_kwargs["max_concurrency"] = settings.worker_max_concurrency
+    if "on_profile_ready" in worker_params or has_var_keyword:
+        worker_kwargs["on_profile_ready"] = _queue_post_upgrade_reconciliation
     worker = asyncio.create_task(worker_loop(handle_job, stop, **worker_kwargs))
     worker.add_done_callback(
         partial(
@@ -4938,6 +5151,7 @@ class DigestSettingsIn(BaseModel):
     include_quote_resurface: bool = False
     include_deadlines: bool = False
     deadline_lookahead_days: int = Field(default=14, ge=1, le=90)
+    include_reading_anniversaries: bool = False
     filter_preset_id: str | None = Field(default=None, max_length=MAX_FILTER_PRESET_ID_LENGTH)
     app_url: str | None = None
     # Optional secrets preserve the existing value when omitted and clear it
@@ -4985,6 +5199,7 @@ class FeedbackIn(BaseModel):
     run_id: str | None = Field(default=None, min_length=8, max_length=128)
     dnf_reason: str | None = None
     affects_taste: bool | None = None
+    dnf_stopped_at: str | None = None
     defer_until: str | None = None
     defer_reason: Literal["date", "release_date", "series_complete"] | None = None
     timezone: str | None = None
@@ -5004,6 +5219,11 @@ class FeedbackIn(BaseModel):
     def validate_affects_taste_field(cls, value: Any) -> bool | None:
         return validate_affects_taste(value)
 
+    @field_validator("dnf_stopped_at", mode="before")
+    @classmethod
+    def validate_dnf_stopped_at_field(cls, value: Any) -> str | None:
+        return validate_dnf_stopped_at(value)
+
     @field_validator("timezone", mode="before")
     @classmethod
     def validate_timezone_field(cls, value: Any) -> str | None:
@@ -5021,10 +5241,21 @@ class FeedbackIn(BaseModel):
 
     @model_validator(mode="after")
     def validate_deferral_fields(self) -> "FeedbackIn":
+        if self.dnf_stopped_at is not None and self.action != "dnf":
+            raise ValueError("dnf_stopped_at is only supported for dnf actions.")
         if self.defer_until is not None or self.defer_reason is not None:
-            if self.action != "maybe_later":
+            if self.action == "dnf":
+                if resolve_dnf_affects_taste(self.dnf_reason, self.affects_taste):
+                    raise HTTPException(
+                        400,
+                        "Retry dates are only supported for neutral situational Did not finish pauses (affects_taste=false).",
+                    )
+                if self.defer_until is None:
+                    raise ValueError("Choose a return date to schedule a retry.")
+                self.defer_reason = self.defer_reason or "date"
+            elif self.action != "maybe_later":
                 raise ValueError(
-                    "defer_until and defer_reason are only supported for maybe_later actions."
+                    "defer_until and defer_reason are only supported for maybe_later and situational dnf actions."
                 )
         if self.action == "maybe_later":
             if self.defer_until is None:
@@ -6587,6 +6818,10 @@ class ReadCompletionCreateIn(BaseModel):
     read_at: str | None = Field(default=None, max_length=64)
     rating: int | float | None = None
     review: str = ""
+    book_format: str | None = None
+    narrator: str | None = None
+    audio_minutes: int | None = None
+    review_dimensions: dict[str, int | float] | None = None
     timezone: str | None = Field(default=None, max_length=64)
 
     @field_validator("rating", mode="before")
@@ -6613,11 +6848,37 @@ class ReadCompletionCreateIn(BaseModel):
         validated = _validate_read_review(value)
         return validated or ""
 
+    @field_validator("book_format", mode="before")
+    @classmethod
+    def validate_book_format(cls, value: Any) -> str | None:
+        return _validate_book_format_input(value)
+
+    @field_validator("narrator", mode="before")
+    @classmethod
+    def validate_narrator(cls, value: Any) -> str | None:
+        return _validate_contributor_credit_input(value, "narrator")
+
+    @field_validator("audio_minutes", mode="before")
+    @classmethod
+    def validate_audio_minutes(cls, value: Any) -> int | None:
+        return validate_audio_minutes_input(value)
+
+    @field_validator("review_dimensions", mode="before")
+    @classmethod
+    def validate_review_dimensions(cls, value: Any) -> dict[str, int | float] | None:
+        if value is None:
+            return None
+        return _validate_review_dimensions_http(value)
+
 
 class ReadCompletionUpdateIn(BaseModel):
     read_at: str | None = Field(default=None, max_length=64)
     rating: int | float | None = None
     review: str | None = None
+    book_format: str | None = None
+    narrator: str | None = None
+    audio_minutes: int | None = None
+    review_dimensions: dict[str, int | float] | None = None
     timezone: str | None = Field(default=None, max_length=64)
 
     @field_validator("rating", mode="before")
@@ -6641,10 +6902,45 @@ class ReadCompletionUpdateIn(BaseModel):
     def validate_review(cls, value: Any) -> str | None:
         return _validate_read_review(value)
 
+    @field_validator("book_format", mode="before")
+    @classmethod
+    def validate_book_format(cls, value: Any) -> str | None:
+        return _validate_book_format_input(value)
+
+    @field_validator("narrator", mode="before")
+    @classmethod
+    def validate_narrator(cls, value: Any) -> str | None:
+        return _validate_contributor_credit_input(value, "narrator")
+
+    @field_validator("audio_minutes", mode="before")
+    @classmethod
+    def validate_audio_minutes(cls, value: Any) -> int | None:
+        return validate_audio_minutes_input(value)
+
+    @field_validator("review_dimensions", mode="before")
+    @classmethod
+    def validate_review_dimensions(cls, value: Any) -> dict[str, int | float] | None:
+        if value is None:
+            return None
+        return _validate_review_dimensions_http(value)
+
     @model_validator(mode="after")
     def require_at_least_one_field(self) -> "ReadCompletionUpdateIn":
-        if not ({"read_at", "rating", "review"} & self.model_fields_set):
-            raise ValueError("Provide read_at, rating, or review to update")
+        if not (
+            {
+                "read_at",
+                "rating",
+                "review",
+                "book_format",
+                "narrator",
+                "audio_minutes",
+                "review_dimensions",
+            }
+            & self.model_fields_set
+        ):
+            raise ValueError(
+                "Provide read_at, rating, review, book_format, narrator, audio_minutes, or review_dimensions to update"
+            )
         return self
 
 
@@ -6685,14 +6981,32 @@ class TelemetryBatchIn(BaseModel):
 
 class BulkFeedbackIn(BaseModel):
     ids: list[int] = Field(min_length=1, max_length=100)
-    action: Literal["save", "reject", "restore"]
+    action: Literal["save", "reject", "restore", "maybe_later"]
     run_id: str | None = Field(default=None, min_length=8, max_length=128)
     run_ids: dict[int, str] | None = None
+    defer_until: str | None = None
+    defer_reason: Literal["date", "release_date", "series_complete"] | None = None
+    timezone: str | None = None
 
     @field_validator("run_id", mode="before")
     @classmethod
     def normalize_run_id(cls, value: Any) -> Any:
         return _normalize_optional_run_id(value)
+
+    @field_validator("timezone", mode="before")
+    @classmethod
+    def validate_timezone_field(cls, value: Any) -> str | None:
+        return validated_iana_timezone(value)
+
+    @field_validator("defer_until", mode="before")
+    @classmethod
+    def validate_defer_until_field(cls, value: Any) -> str | None:
+        return validate_defer_until(value)
+
+    @field_validator("defer_reason", mode="before")
+    @classmethod
+    def validate_defer_reason_field(cls, value: Any) -> str | None:
+        return validate_defer_reason(value)
 
     @field_validator("run_ids")
     @classmethod
@@ -6714,6 +7028,19 @@ class BulkFeedbackIn(BaseModel):
                 raise ValueError("Recommendation run ID must be between 8 and 128 characters")
             normalized[int(raw_id)] = cleaned
         return normalized
+
+    @model_validator(mode="after")
+    def validate_deferral_fields(self) -> "BulkFeedbackIn":
+        if self.defer_until is not None or self.defer_reason is not None:
+            if self.action != "maybe_later":
+                raise ValueError(
+                    "defer_until and defer_reason are only supported for maybe_later actions."
+                )
+        if self.action == "maybe_later":
+            if self.defer_until is None:
+                raise ValueError("Choose a return date to snooze a book.")
+            self.defer_reason = self.defer_reason or "date"
+        return self
 
 
 class BulkUndoItemIn(BaseModel):
@@ -6823,6 +7150,144 @@ class BulkReadingHistoryEditIn(BaseModel):
             raise HTTPException(
                 400,
                 "Provide add_tags, remove_tags, exclude_from_recommendations, original_language, or country to update.",
+            )
+        return self
+
+
+def _validate_positive_id_list_http(value: Any, label: str) -> list[int]:
+    try:
+        return _validate_positive_id_list(value, label)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+class BulkCandidateRestoreItemIn(BaseModel):
+    id: int
+    tags: list[str] | None = None
+    owned: bool | None = None
+    book_format: str | None = None
+    remove_from_list_id: int | None = None
+
+    @field_validator("id", mode="before")
+    @classmethod
+    def validate_id(cls, value: Any) -> int:
+        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            raise HTTPException(400, "Candidate IDs must contain positive integers.")
+        return value
+
+    @field_validator("tags", mode="before")
+    @classmethod
+    def validate_tags(cls, value: Any) -> list[str] | None:
+        if value is None:
+            return None
+        return _validate_personal_tags(value)
+
+    @field_validator("owned", mode="before")
+    @classmethod
+    def validate_owned(cls, value: Any) -> bool | None:
+        if value is None:
+            return None
+        if isinstance(value, bool):
+            return value
+        raise HTTPException(400, "owned must be a boolean.")
+
+    @field_validator("book_format", mode="before")
+    @classmethod
+    def validate_book_format(cls, value: Any) -> str | None:
+        return _validate_book_format_input(value)
+
+    @field_validator("remove_from_list_id", mode="before")
+    @classmethod
+    def validate_remove_from_list_id(cls, value: Any) -> int | None:
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            raise HTTPException(400, "remove_from_list_id must be a positive integer.")
+        return value
+
+
+class BulkCandidateEditIn(BaseModel):
+    ids: list[int] = Field(default_factory=list)
+    add_tags: list[str] = Field(default_factory=list)
+    remove_tags: list[str] = Field(default_factory=list)
+    owned: bool | None = None
+    book_format: str | None = None
+    add_to_list_id: int | None = None
+    restore_items: list[BulkCandidateRestoreItemIn] | None = None
+
+    @field_validator("ids", mode="before")
+    @classmethod
+    def validate_ids(cls, value: Any) -> list[int]:
+        if value is None:
+            return []
+        return _validate_positive_id_list_http(value, "Candidate IDs")
+
+    @field_validator("add_tags", "remove_tags", mode="before")
+    @classmethod
+    def validate_tag_deltas(cls, value: Any) -> list[str]:
+        if value is None:
+            return []
+        return _validate_personal_tags(value)
+
+    @field_validator("owned", mode="before")
+    @classmethod
+    def validate_owned(cls, value: Any) -> bool | None:
+        if value is None:
+            return None
+        if isinstance(value, bool):
+            return value
+        raise HTTPException(400, "owned must be a boolean.")
+
+    @field_validator("book_format", mode="before")
+    @classmethod
+    def validate_book_format(cls, value: Any) -> str | None:
+        return _validate_book_format_input(value)
+
+    @field_validator("add_to_list_id", mode="before")
+    @classmethod
+    def validate_add_to_list_id(cls, value: Any) -> int | None:
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            raise HTTPException(400, "add_to_list_id must be a positive integer.")
+        return value
+
+    @field_validator("restore_items", mode="before")
+    @classmethod
+    def validate_restore_items_container(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        if not isinstance(value, list) or len(value) == 0 or len(value) > MAX_BULK_CURATION_IDS:
+            raise HTTPException(
+                400,
+                f"Select between 1 and {MAX_BULK_CURATION_IDS} books at a time.",
+            )
+        return value
+
+    @model_validator(mode="after")
+    def validate_operation(self) -> "BulkCandidateEditIn":
+        if self.restore_items is not None:
+            if len({item.id for item in self.restore_items}) > MAX_BULK_CURATION_IDS:
+                raise HTTPException(
+                    400,
+                    f"Select at most {MAX_BULK_CURATION_IDS} books at a time.",
+                )
+            return self
+        if not self.ids:
+            raise HTTPException(
+                400,
+                f"Select between 1 and {MAX_BULK_CURATION_IDS} books at a time.",
+            )
+        if (
+            not self.add_tags
+            and not self.remove_tags
+            and self.owned is None
+            and "book_format" not in self.model_fields_set
+            and self.add_to_list_id is None
+        ):
+            raise HTTPException(
+                400,
+                "Provide add_tags, remove_tags, owned, book_format, or add_to_list_id to update.",
             )
         return self
 
@@ -7712,6 +8177,9 @@ def _format_recommendation_item(
         normalize_stored_affects_taste(formatted.get("affects_taste"))
         if formatted.get("status") == "dnf"
         else None
+    )
+    formatted["dnf_stopped_at"] = normalize_dnf_stopped_at(
+        formatted.get("dnf_stopped_at")
     )
     formatted.setdefault("active_loan", None)
     formatted.setdefault("awards", [])
@@ -11487,6 +11955,7 @@ _SHELF_SOURCE_LABELS: dict[str, str] = {
     "fable_csv": "Fable",
     "custom_csv": "Custom CSV",
     "epub_metadata": "EPUB / OPF",
+    "libby_timeline": "Libby",
     "legacy": "Goodreads",
 }
 
@@ -12481,6 +12950,98 @@ def author_summary(
         }
 
 
+class AuthorBacklistShortlistIn(BaseModel):
+    title: str = Field(min_length=1, max_length=500)
+    author: str = Field(min_length=1, max_length=300)
+    work_id: str | None = Field(default=None, max_length=64)
+    first_publication_year: int | None = None
+
+
+@app.get("/api/authors/backlist")
+async def author_backlist(
+    author: str | None = None,
+    key: str | None = None,
+    role: str = "author",
+    offset: Annotated[int, Query(ge=0)] = 0,
+    limit: Annotated[
+        int, Query(ge=1, le=AUTHOR_BACKLIST_MAX_LIMIT)
+    ] = AUTHOR_BACKLIST_DEFAULT_LIMIT,
+):
+    """Look up paginated Open Library works for an author and match against local buckets."""
+    normalized_role = role.strip().lower()
+    if normalized_role != "author":
+        raise HTTPException(
+            400, "External backlist lookup is only available for authors."
+        )
+    raw_author = (author or "").strip()
+    raw_key = (key or "").strip()
+    if not raw_author and not raw_key:
+        raise HTTPException(400, "Author name or key is required.")
+    if len(raw_author) > 256 or len(raw_key) > 256:
+        raise HTTPException(400, "Author query is too long.")
+    try:
+        return await lookup_author_backlist(
+            author=raw_author,
+            key=raw_key,
+            offset=offset,
+            limit=limit,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except OpenLibraryBacklistError as exc:
+        raise HTTPException(502, str(exc)) from exc
+
+
+@app.post("/api/authors/backlist/shortlist")
+def shortlist_author_backlist(payload: AuthorBacklistShortlistIn):
+    """Add an unread Open Library backlist work to Shortlist without duplicating local records."""
+    try:
+        candidate_id, already_shortlisted = shortlist_author_backlist_work(
+            title=payload.title,
+            author=payload.author,
+            work_id=payload.work_id,
+            first_publication_year=payload.first_publication_year,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except OpenLibraryBacklistConflictError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    if not already_shortlisted:
+        # The same save as everywhere else: clears snooze/DNF state and teaches ranking.
+        _apply_feedback(candidate_id, FeedbackIn(action="save"), source="ui")
+
+    with connect() as connection:
+        matched_rows = _recommendation_rows(
+            connection,
+            statuses=("saved", "imported"),
+            candidate_ids=(candidate_id,),
+            include_imported=True,
+            limit=1,
+        )
+        if not matched_rows:
+            raise HTTPException(500, "Shortlisted book could not be loaded.")
+        candidate = matched_rows[0]
+        _hydrate_recommendation_series_labels([candidate], connection=connection)
+        release_status = _classify_release_status(
+            candidate.get("release_date"),
+            candidate.get("date_kind"),
+            first_publication_year=candidate.get("first_publication_year"),
+        )
+        serialized = _author_summary_candidate_payload(
+            candidate, release_status=release_status
+        )
+        if (
+            serialized["first_publication_year"] is None
+            and isinstance(payload.first_publication_year, int)
+        ):
+            serialized["first_publication_year"] = payload.first_publication_year
+    return {
+        "candidate": serialized,
+        "already_shortlisted": already_shortlisted,
+        "work_id": payload.work_id or "",
+    }
+
+
 @app.put("/api/reading-history/{read_id}/loan")
 def upsert_reading_history_loan(read_id: int, payload: BookLoanIn):
     """Create or update the active loan on a read entry without rescoring."""
@@ -13361,6 +13922,13 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
             new_source = "manual_history"
         elif read_at_updated and new_read_at is None and new_source == "manual":
             new_source = "manual_history"
+        if (
+            book_format_updated
+            or narrator_updated
+            or audio_minutes_updated
+            or review_dimensions_updated
+        ):
+            stamp_completion_metadata_from_parent(con, read_id)
         con.execute(
             "UPDATE reads SET rating=?, read_at=?, source=?, review=?, review_dimensions=?, "
             "exclude_from_recommendations=?, tags=?, owned=?, book_format=?, "
@@ -13408,7 +13976,15 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
             or last_verified_at_updated
         ):
             sync_primary_copy_from_parent(con, read_id=read_id)
-        if rating_updated or read_at_updated or review_updated:
+        if (
+            rating_updated
+            or read_at_updated
+            or review_updated
+            or book_format_updated
+            or narrator_updated
+            or audio_minutes_updated
+            or review_dimensions_updated
+        ):
             sync_latest_completion_from_read(
                 con,
                 read_id,
@@ -13416,11 +13992,29 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
                 rating=new_rating,
                 review=new_review,
                 source=new_source,
+                book_format=new_book_format,
+                narrator=new_narrator,
+                audio_minutes=new_audio_minutes,
+                review_dimensions=new_review_dimensions,
                 read_at_updated=read_at_updated,
                 rating_updated=rating_updated,
                 review_updated=review_updated,
+                book_format_updated=book_format_updated,
+                narrator_updated=narrator_updated,
+                audio_minutes_updated=audio_minutes_updated,
+                review_dimensions_updated=review_dimensions_updated,
             )
-            sync_read_from_completions(con, read_id)
+            force_sync_fields = [
+                field
+                for field, updated_flag in (
+                    ("book_format", book_format_updated),
+                    ("narrator", narrator_updated),
+                    ("audio_minutes", audio_minutes_updated),
+                    ("review_dimensions", review_dimensions_updated),
+                )
+                if updated_flag
+            ]
+            sync_read_from_completions(con, read_id, force_fields=force_sync_fields)
         updated = dict(
             con.execute(
                 "SELECT * FROM reads WHERE id=?",
@@ -13883,6 +14477,11 @@ def create_reading_history_completion(read_id: int, payload: ReadCompletionCreat
         else None
     )
     normalized_review = payload.review or ""
+    serialized_dimensions = (
+        serialize_review_dimensions_for_storage(payload.review_dimensions)
+        if payload.review_dimensions
+        else None
+    )
     with transaction() as con:
         existing = con.execute(
             "SELECT * FROM reads WHERE id=?",
@@ -13895,13 +14494,44 @@ def create_reading_history_completion(read_id: int, payload: ReadCompletionCreat
         old_earliest_read_at = resolve_earliest_read_at(
             dict(existing), fetch_earliest_read_at_map(con, [read_id])
         )
+        stamp_completion_metadata_from_parent(con, read_id)
         cursor = con.execute(
-            "INSERT INTO read_completions (read_id, read_at, rating, review, source) "
-            "VALUES (?, ?, ?, ?, ?)",
-            (read_id, normalized_read_at, payload.rating, normalized_review, "manual"),
+            "INSERT INTO read_completions ("
+            "read_id, read_at, rating, review, source, book_format, narrator, audio_minutes, review_dimensions"
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                read_id,
+                normalized_read_at,
+                payload.rating,
+                normalized_review,
+                "manual",
+                payload.book_format,
+                payload.narrator,
+                payload.audio_minutes,
+                serialized_dimensions,
+            ),
         )
         completion_id = int(cursor.lastrowid or 0)
-        sync_read_from_completions(con, read_id)
+        all_rows_after = [
+            dict(row)
+            for row in con.execute(
+                f"SELECT {READ_COMPLETION_SELECT_COLUMNS} FROM read_completions WHERE read_id=?",
+                (read_id,),
+            ).fetchall()
+        ]
+        newest_after = max(all_rows_after, key=completion_recency_key) if all_rows_after else None
+        force_fields: set[str] = set()
+        if newest_after is not None and int(newest_after["id"]) == completion_id:
+            force_fields.update(
+                {"book_format", "narrator", "audio_minutes", "review_dimensions"}
+                & payload.model_fields_set
+            )
+            if payload.book_format in ("print", "ebook"):
+                if payload.narrator is None:
+                    force_fields.add("narrator")
+                if payload.audio_minutes is None:
+                    force_fields.add("audio_minutes")
+        sync_read_from_completions(con, read_id, force_fields=force_fields)
         updated = dict(
             con.execute(
                 "SELECT * FROM reads WHERE id=?",
@@ -13910,7 +14540,7 @@ def create_reading_history_completion(read_id: int, payload: ReadCompletionCreat
         )
         created_row = dict(
             con.execute(
-                "SELECT id, read_id, read_at, rating, review, source, created_at "
+                f"SELECT {READ_COMPLETION_SELECT_COLUMNS} "
                 "FROM read_completions WHERE id=?",
                 (completion_id,),
             ).fetchone()
@@ -13961,6 +14591,10 @@ def update_reading_history_completion(
     read_at_updated = "read_at" in payload.model_fields_set
     rating_updated = "rating" in payload.model_fields_set
     review_updated = "review" in payload.model_fields_set
+    book_format_updated = "book_format" in payload.model_fields_set
+    narrator_updated = "narrator" in payload.model_fields_set
+    audio_minutes_updated = "audio_minutes" in payload.model_fields_set
+    review_dimensions_updated = "review_dimensions" in payload.model_fields_set
     normalized_read_at = (
         _normalize_read_at_input(payload.read_at, payload.timezone)
         if read_at_updated
@@ -13973,13 +14607,22 @@ def update_reading_history_completion(
         ).fetchone()
         if not existing_read:
             raise HTTPException(404, "Read entry not found")
-        existing_completion = con.execute(
-            "SELECT id, read_id, read_at, rating, review, source, created_at "
-            "FROM read_completions WHERE id=? AND read_id=?",
-            (completion_id, read_id),
-        ).fetchone()
+        stamp_completion_metadata_from_parent(con, read_id)
+        all_rows_before = [
+            dict(row)
+            for row in con.execute(
+                f"SELECT {READ_COMPLETION_SELECT_COLUMNS} "
+                "FROM read_completions WHERE read_id=?",
+                (read_id,),
+            ).fetchall()
+        ]
+        existing_completion = next(
+            (row for row in all_rows_before if int(row["id"]) == completion_id),
+            None,
+        )
         if not existing_completion:
             raise HTTPException(404, "Completion entry not found")
+        newest_before = max(all_rows_before, key=completion_recency_key) if all_rows_before else None
         old_read_at = existing_read["read_at"]
         old_rating = existing_read["rating"]
         old_earliest_read_at = resolve_earliest_read_at(
@@ -13996,11 +14639,69 @@ def update_reading_history_completion(
             if review_updated
             else str(existing_completion["review"] or "")
         )
-        con.execute(
-            "UPDATE read_completions SET read_at=?, rating=?, review=? WHERE id=? AND read_id=?",
-            (next_read_at, next_rating, next_review, completion_id, read_id),
+        next_book_format = (
+            payload.book_format
+            if book_format_updated
+            else existing_completion["book_format"]
         )
-        sync_read_from_completions(con, read_id)
+        next_narrator = (
+            payload.narrator
+            if narrator_updated
+            else existing_completion["narrator"]
+        )
+        next_audio_minutes = (
+            payload.audio_minutes
+            if audio_minutes_updated
+            else existing_completion["audio_minutes"]
+        )
+        next_review_dimensions = (
+            (
+                serialize_review_dimensions_for_storage(payload.review_dimensions)
+                if payload.review_dimensions
+                else None
+            )
+            if review_dimensions_updated
+            else existing_completion["review_dimensions"]
+        )
+        con.execute(
+            "UPDATE read_completions SET read_at=?, rating=?, review=?, book_format=?, "
+            "narrator=?, audio_minutes=?, review_dimensions=? WHERE id=? AND read_id=?",
+            (
+                next_read_at,
+                next_rating,
+                next_review,
+                next_book_format,
+                next_narrator,
+                next_audio_minutes,
+                next_review_dimensions,
+                completion_id,
+                read_id,
+            ),
+        )
+        all_rows_after = [
+            dict(row)
+            for row in con.execute(
+                f"SELECT {READ_COMPLETION_SELECT_COLUMNS} "
+                "FROM read_completions WHERE read_id=?",
+                (read_id,),
+            ).fetchall()
+        ]
+        newest_after = max(all_rows_after, key=completion_recency_key) if all_rows_after else None
+        force_fields: set[str] = set()
+        if newest_after is not None and int(newest_after["id"]) == completion_id:
+            force_fields.update(
+                {"book_format", "narrator", "audio_minutes", "review_dimensions"}
+                & payload.model_fields_set
+            )
+        if (
+            newest_before is not None
+            and newest_after is not None
+            and int(newest_before["id"]) != int(newest_after["id"])
+        ):
+            for field in ("book_format", "narrator", "audio_minutes", "review_dimensions"):
+                if newest_before.get(field) is not None:
+                    force_fields.add(field)
+        sync_read_from_completions(con, read_id, force_fields=force_fields)
         updated = dict(
             con.execute(
                 "SELECT * FROM reads WHERE id=?",
@@ -14009,7 +14710,7 @@ def update_reading_history_completion(
         )
         updated_completion_row = dict(
             con.execute(
-                "SELECT id, read_id, read_at, rating, review, source, created_at "
+                f"SELECT {READ_COMPLETION_SELECT_COLUMNS} "
                 "FROM read_completions WHERE id=?",
                 (completion_id,),
             ).fetchone()
@@ -14061,7 +14762,7 @@ def delete_reading_history_completion(read_id: int, completion_id: int):
         if not existing_read:
             raise HTTPException(404, "Read entry not found")
         existing_completion = con.execute(
-            "SELECT id FROM read_completions WHERE id=? AND read_id=?",
+            f"SELECT {READ_COMPLETION_SELECT_COLUMNS} FROM read_completions WHERE id=? AND read_id=?",
             (completion_id, read_id),
         ).fetchone()
         if not existing_completion:
@@ -14080,11 +14781,25 @@ def delete_reading_history_completion(read_id: int, completion_id: int):
         old_earliest_read_at = resolve_earliest_read_at(
             dict(existing_read), fetch_earliest_read_at_map(con, [read_id])
         )
+        newest_id = max(
+            con.execute(
+                "SELECT id, read_at, created_at FROM read_completions WHERE read_id=?",
+                (read_id,),
+            ).fetchall(),
+            key=lambda row: completion_recency_key(dict(row)),
+        )["id"]
+        # Only the newest completion's values live on the parent; deleting an
+        # older one must not clear them.
+        deleted_metadata_fields = [
+            field
+            for field in ("book_format", "narrator", "audio_minutes", "review_dimensions")
+            if completion_id == newest_id and existing_completion[field] is not None
+        ]
         con.execute(
             "DELETE FROM read_completions WHERE id=? AND read_id=?",
             (completion_id, read_id),
         )
-        sync_read_from_completions(con, read_id)
+        sync_read_from_completions(con, read_id, force_fields=deleted_metadata_fields)
         updated = dict(
             con.execute(
                 "SELECT * FROM reads WHERE id=?",
@@ -14426,6 +15141,62 @@ def search_book_quotes(
     }
 
 
+def _library_search_candidate_sets(
+    connection: sqlite3.Connection,
+    term: str,
+) -> tuple[frozenset[int], frozenset[int]]:
+    """Compute visible and waiting candidate IDs among those matching a search."""
+    # Judging the whole catalog costs seconds per keystroke; judge only the
+    # matches. Very broad terms fall back to it to stay within SQLite's limits.
+    matched = matching_candidate_ids(connection, term)
+    if not matched:
+        return frozenset(), frozenset()
+    candidate_ids = matched if len(matched) <= 10_000 else None
+    identity_context = _recommendation_identity_context(connection)
+    discover_rows = _eligible_recommendation_rows(
+        connection=connection,
+        statuses=("recommended", "new"),
+        identity_context=identity_context,
+        include_enrichments=False,
+        candidate_ids=candidate_ids,
+    )
+    shortlist_rows = _eligible_recommendation_rows(
+        connection=connection,
+        statuses=("saved", "imported"),
+        identity_context=identity_context,
+        include_imported=True,
+        include_content_warnings=False,
+        include_enrichments=False,
+        candidate_ids=candidate_ids,
+    )
+    waiting_rows = _eligible_recommendation_rows(
+        connection=connection,
+        statuses=("waiting",),
+        identity_context=identity_context,
+        include_content_warnings=False,
+        include_enrichments=False,
+        candidate_ids=candidate_ids,
+    )
+    decision_rows = _eligible_recommendation_rows(
+        connection=connection,
+        statuses=("rejected", "maybe_later", "dnf"),
+        identity_context=identity_context,
+        include_content_warnings=False,
+        include_enrichments=False,
+        candidate_ids=candidate_ids,
+    )
+    waiting_ids = frozenset(
+        int(item["id"]) for item in waiting_rows if item.get("id") is not None
+    )
+    allowed_ids = frozenset(
+        int(item["id"])
+        for rows_group in (discover_rows, shortlist_rows, waiting_rows, decision_rows)
+        for item in rows_group
+        if item.get("id") is not None
+    )
+    return allowed_ids, waiting_ids
+
+
 @app.get("/api/library/search")
 def unified_library_search(
     q: str = "",
@@ -14448,12 +15219,23 @@ def unified_library_search(
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
 
+    needs_candidates = len(term) >= LIBRARY_SEARCH_MIN_QUERY_LENGTH and any(
+        group_key in ("books", "notes", "lists") for group_key in selected_types
+    )
     with connect() as con:
+        allowed_candidate_ids: frozenset[int] | None = None
+        waiting_candidate_ids: frozenset[int] | None = None
+        if needs_candidates:
+            allowed_candidate_ids, waiting_candidate_ids = (
+                _library_search_candidate_sets(con, term)
+            )
         return search_library(
             con,
             query=term,
             types=selected_types,
             limit=parsed_limit,
+            allowed_candidate_ids=allowed_candidate_ids,
+            waiting_candidate_ids=waiting_candidate_ids,
         )
 
 
@@ -14580,6 +15362,42 @@ def advance_resurfaced_book_quote(
                 result["quote"] = serialize_book_quote(dict(refreshed))
 
     return result
+
+
+@app.get("/api/reads/anniversaries")
+def list_reading_anniversaries(
+    date: str | None = None,
+    window: str = "week",
+):
+    """Return prior-year reading completions matching a reference date or 7-day window."""
+    normalized_window = str(window or "week").strip().lower()
+    if normalized_window not in {"day", "week"}:
+        raise HTTPException(400, "window must be 'day' or 'week'.")
+
+    if date is not None and str(date).strip() != "":
+        raw_date = str(date).strip()
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw_date):
+            raise HTTPException(400, "date must be in YYYY-MM-DD format.")
+        try:
+            reference_date = datetime.strptime(raw_date, "%Y-%m-%d").date()
+        except ValueError as exc:
+            raise HTTPException(400, "date must be a valid calendar date.") from exc
+    else:
+        reference_date = datetime.now(UTC).date()
+
+    with connect() as con:
+        items = fetch_reading_anniversaries(
+            con,
+            reference_date=reference_date,
+            window=normalized_window,
+        )
+
+    return {
+        "reference_date": reference_date.isoformat(),
+        "window": normalized_window,
+        "items": items,
+        "count": len(items),
+    }
 
 
 def _resolve_canonical_entity_key(
@@ -17555,6 +18373,17 @@ def _load_similarity_seeds(
             if entity_type == "candidate":
                 book = _projected_verified_identity_row(book)
             result[int(book["id"])] = (book, vector)
+    if entity_type == "read" and result:
+        verified_metadata_rows = load_verified_read_metadata_rows_in_connection(con)
+        if verified_metadata_rows:
+            projected_reads = read_identity_rows_with_current_verified_work_ids(
+                [book for book, _vec in result.values()],
+                verified_metadata_rows,
+            )
+            for projected_book in projected_reads:
+                read_id = int(projected_book["id"])
+                if read_id in result:
+                    result[read_id] = (projected_book, result[read_id][1])
     return result
 
 
@@ -17771,6 +18600,7 @@ def _apply_similarity_filter_in_connection(
                 seed_rows[entity_kind, seed_id] = (seed, vector)
         excluded_candidate_ids.update(list_candidate_ids)
 
+        seen_seed_works = WorkIdentityIndex()
         raw_seed_vectors: list[np.ndarray] = []
         raw_seed_rows: list[dict[str, Any]] = []
         expected_dims: int | None = None
@@ -17789,6 +18619,12 @@ def _apply_similarity_filter_in_connection(
                 expected_dims = int(len(vec))
             elif int(len(vec)) != expected_dims:
                 continue
+            if not np.any(vec):
+                continue
+            exact_keys, prefix_keys = book_row_exact_and_prefix_match_keys(seed)
+            if seen_seed_works.matches_keys(exact_keys, prefix_keys):
+                continue
+            seen_seed_works.add_keys(exact_keys, prefix_keys)
             raw_seed_vectors.append(vec)
             raw_seed_rows.append(seed)
 
@@ -18742,7 +19578,9 @@ def _eligible_recommendation_rows(
             clauses.append("c.source_id=?")
             params.append(int(source_id))
     if is_waiting_view:
-        waiting_terms = ["(c.status='maybe_later' AND c.defer_until IS NOT NULL)"]
+        waiting_terms = [
+            "(c.status IN ('maybe_later','dnf') AND c.defer_until IS NOT NULL)"
+        ]
         if held_series:
             waiting_terms.append("c.status IN ('saved','imported')")
         clauses.append("(" + " OR ".join(waiting_terms) + ")")
@@ -18912,7 +19750,7 @@ def _eligible_recommendation_rows(
             item_series_held = held_key is not None
             if held_key is not None:
                 item["held_series_key"] = held_key
-            if item["status"] == "maybe_later" and item.get("defer_until"):
+            if item["status"] in {"maybe_later", "dnf"} and item.get("defer_until"):
                 projected_item = _projected_verified_identity_row(item)
                 exact_keys, prefix_keys = book_row_exact_and_prefix_match_keys(projected_item)
                 if read_identity_index is not None and read_identity_index.matches(
@@ -20408,6 +21246,9 @@ def _mark_candidate_read_in_connection(
             rating=target_rating,
             review=review or "",
             source=target_source,
+            book_format=target_book_format,
+            narrator=target_narrator,
+            audio_minutes=target_audio_minutes,
         )
     else:
         assert existing is not None
@@ -20547,6 +21388,7 @@ def _mark_candidate_read_in_connection(
             user_safe_cover_url(existing.get("custom_cover_url")) or None
         )
         target_custom_cover_url = existing_custom_cover_url or candidate_custom_cover_url
+        stamp_completion_metadata_from_parent(con, read_row_id)
         con.execute(
             "UPDATE reads SET rating=?, read_at=?, isbn=?, source=?, review=?, review_dimensions=?, tags=?, owned=?, book_format=?, narrator=?, translator=?, original_language=?, country=?, audio_minutes=?, page_count=?, content_warnings=?, "
             "shelf_location=?, acquisition_source=?, acquired_at=?, purchase_price=?, recommended_by=?, copy_condition=?, inventory_status=?, last_verified_at=?, moods=?, pace=?, custom_cover_url=? WHERE id=?",
@@ -20588,6 +21430,9 @@ def _mark_candidate_read_in_connection(
             rating=target_rating,
             review=target_review,
             source=target_source,
+            book_format=target_book_format,
+            narrator=target_narrator,
+            audio_minutes=target_audio_minutes,
         )
     transfer_summary = transfer_book_links_in_connection(
         con,
@@ -21027,7 +21872,7 @@ def _apply_feedback(
     with transaction() as con:
         candidate = con.execute(
             "SELECT c.id, c.title, c.author, c.source_url, c.genres, c.source_id, c.status, c.score, "
-            "c.shortlist_position, c.dnf_reason, c.affects_taste, "
+            "c.shortlist_position, c.dnf_reason, c.affects_taste, c.dnf_stopped_at, "
             "c.defer_until, c.defer_reason, c.defer_return_status, "
             "COALESCE(s.enabled, 0) AS source_enabled, s.name AS source_name, "
             "COALESCE(q.quality_status, 'pending') AS quality_status, "
@@ -21041,6 +21886,11 @@ def _apply_feedback(
         if not candidate:
             raise HTTPException(404, "Recommendation not found")
         previous_status = str(candidate["status"])
+        previous_dnf_reason = normalize_dnf_reason(candidate["dnf_reason"])
+        previous_affects_taste = normalize_stored_affects_taste(
+            candidate["affects_taste"]
+        )
+        previous_dnf_stopped_at = normalize_dnf_stopped_at(candidate["dnf_stopped_at"])
         previous_defer_until = normalize_defer_until(candidate["defer_until"])
         previous_defer_reason = normalize_defer_reason(candidate["defer_reason"])
         previous_defer_return_status = normalize_defer_return_status(
@@ -21050,43 +21900,6 @@ def _apply_feedback(
         previous_shortlist_position = _normalize_shortlist_position(
             candidate["shortlist_position"]
         )
-        next_defer_until: str | None = None
-        next_defer_reason: str | None = None
-        next_defer_return_status: str | None = None
-        if payload.action == "maybe_later":
-            next_defer_until = payload.defer_until
-            next_defer_reason = payload.defer_reason
-            if previous_status in {"saved", "imported"}:
-                next_defer_return_status = previous_status
-            elif was_on_shortlist:
-                next_defer_return_status = previous_defer_return_status
-            else:
-                next_defer_return_status = "recommended"
-        if payload.action == "restore":
-            if previous_status == "maybe_later" and was_on_shortlist:
-                status = str(previous_defer_return_status)
-            else:
-                status = _resolve_restore_target_status(
-                    candidate,
-                    previous_status=previous_status,
-                    con=con,
-                )
-        if (
-            status == previous_status
-            and payload.action != "restore"
-            and next_defer_until == previous_defer_until
-            and next_defer_reason == previous_defer_reason
-            and next_defer_return_status == previous_defer_return_status
-        ):
-            noop_result: dict[str, Any] = {
-                "id": candidate_id,
-                "status": status,
-            }
-            if payload.action == "maybe_later":
-                noop_result["defer_until"] = next_defer_until
-                noop_result["defer_reason"] = next_defer_reason
-                noop_result["defer_return_status"] = next_defer_return_status
-            return noop_result
         resolved_dnf_reason = (
             payload.dnf_reason if payload.action == "dnf" else None
         )
@@ -21098,6 +21911,72 @@ def _apply_feedback(
         stored_affects_taste = (
             int(resolved_affects_taste) if resolved_affects_taste is not None else None
         )
+        next_defer_until: str | None = None
+        next_defer_reason: str | None = None
+        next_defer_return_status: str | None = None
+        next_dnf_stopped_at: str | None = None
+        if payload.action == "maybe_later":
+            next_defer_until = payload.defer_until
+            next_defer_reason = payload.defer_reason
+            if previous_status in {"saved", "imported"}:
+                next_defer_return_status = previous_status
+                next_dnf_stopped_at = previous_dnf_stopped_at
+            elif was_on_shortlist:
+                next_defer_return_status = previous_defer_return_status
+                next_dnf_stopped_at = previous_dnf_stopped_at
+            else:
+                next_defer_return_status = "recommended"
+        elif payload.action == "dnf" and not resolved_affects_taste:
+            next_dnf_stopped_at = payload.dnf_stopped_at
+            if payload.defer_until is not None:
+                next_defer_until = payload.defer_until
+                next_defer_reason = payload.defer_reason or "date"
+                if previous_status in {"saved", "imported"}:
+                    next_defer_return_status = previous_status
+                elif previous_defer_return_status in {"saved", "imported"}:
+                    next_defer_return_status = previous_defer_return_status
+                else:
+                    next_defer_return_status = "saved"
+        elif payload.action == "save":
+            next_dnf_stopped_at = previous_dnf_stopped_at
+        if payload.action == "restore":
+            if previous_status == "maybe_later" and was_on_shortlist:
+                status = str(previous_defer_return_status)
+                next_dnf_stopped_at = previous_dnf_stopped_at
+            elif previous_status == "dnf" and previous_defer_until is not None:
+                status = (
+                    previous_defer_return_status
+                    if previous_defer_return_status in {"saved", "imported"}
+                    else "saved"
+                )
+                next_dnf_stopped_at = previous_dnf_stopped_at
+            else:
+                status = _resolve_restore_target_status(
+                    candidate,
+                    previous_status=previous_status,
+                    con=con,
+                )
+                if status in {"saved", "imported"}:
+                    next_dnf_stopped_at = previous_dnf_stopped_at
+        if (
+            status == previous_status
+            and payload.action != "restore"
+            and next_defer_until == previous_defer_until
+            and next_defer_reason == previous_defer_reason
+            and next_defer_return_status == previous_defer_return_status
+            and resolved_dnf_reason == previous_dnf_reason
+            and resolved_affects_taste == previous_affects_taste
+            and next_dnf_stopped_at == previous_dnf_stopped_at
+        ):
+            noop_result: dict[str, Any] = {
+                "id": candidate_id,
+                "status": status,
+            }
+            if payload.action == "maybe_later" or next_defer_until is not None:
+                noop_result["defer_until"] = next_defer_until
+                noop_result["defer_reason"] = next_defer_reason
+                noop_result["defer_return_status"] = next_defer_return_status
+            return noop_result
         stays_on_shortlist = was_on_shortlist and is_on_shortlist(
             status, next_defer_return_status
         )
@@ -21111,12 +21990,13 @@ def _apply_feedback(
         compacted_positions: list[dict[str, int]] | None = None
         if leaving_shortlist:
             con.execute(
-                "UPDATE candidates SET status=?,shortlist_position=NULL,dnf_reason=?,affects_taste=?,"
+                "UPDATE candidates SET status=?,shortlist_position=NULL,dnf_reason=?,affects_taste=?,dnf_stopped_at=?,"
                 "defer_until=?,defer_reason=?,defer_return_status=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
                 (
                     status,
                     resolved_dnf_reason,
                     stored_affects_taste,
+                    next_dnf_stopped_at,
                     next_defer_until,
                     next_defer_reason,
                     next_defer_return_status,
@@ -21133,12 +22013,13 @@ def _apply_feedback(
             recorded_previous_shortlist_position = previous_shortlist_position
         else:
             con.execute(
-                "UPDATE candidates SET status=?,dnf_reason=?,affects_taste=?,"
+                "UPDATE candidates SET status=?,dnf_reason=?,affects_taste=?,dnf_stopped_at=?,"
                 "defer_until=?,defer_reason=?,defer_return_status=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
                 (
                     status,
                     resolved_dnf_reason,
                     stored_affects_taste,
+                    next_dnf_stopped_at,
                     next_defer_until,
                     next_defer_reason,
                     next_defer_return_status,
@@ -21151,9 +22032,10 @@ def _apply_feedback(
             "INSERT INTO feedback("
             "candidate_id,action,previous_status,previous_shortlist_position,"
             "cleared_challenge_prompt_ids,dnf_reason,affects_taste,"
+            "dnf_stopped_at,previous_dnf_stopped_at,"
             "defer_until,defer_reason,defer_return_status,"
             "previous_defer_until,previous_defer_reason,previous_defer_return_status"
-            ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 candidate_id,
                 "pause" if is_pause else payload.action,
@@ -21162,6 +22044,8 @@ def _apply_feedback(
                 recorded_cleared_prompt_ids,
                 resolved_dnf_reason,
                 stored_affects_taste,
+                next_dnf_stopped_at,
+                previous_dnf_stopped_at,
                 next_defer_until,
                 next_defer_reason,
                 next_defer_return_status,
@@ -21278,7 +22162,11 @@ def _apply_feedback(
         "id": candidate_id,
         "status": status,
     }
-    if payload.action == "maybe_later" or previous_defer_until is not None:
+    if (
+        payload.action == "maybe_later"
+        or next_defer_until is not None
+        or previous_defer_until is not None
+    ):
         result["defer_until"] = next_defer_until
         result["defer_reason"] = next_defer_reason
         result["defer_return_status"] = next_defer_return_status
@@ -21292,6 +22180,12 @@ def _apply_feedback(
     elif previous_status == "dnf":
         result["dnf_reason"] = None
         result["affects_taste"] = None
+    if (
+        payload.action == "dnf"
+        or previous_dnf_stopped_at is not None
+        or next_dnf_stopped_at is not None
+    ):
+        result["dnf_stopped_at"] = next_dnf_stopped_at
     if leaving_shortlist and previous_shortlist_position is not None:
         result["shortlist_position"] = None
         result["positions"] = compacted_positions or []
@@ -21307,6 +22201,31 @@ def _apply_feedback(
 @app.post("/api/recommendations/{candidate_id}/feedback")
 def feedback(candidate_id: int, payload: FeedbackIn):
     return _apply_feedback(candidate_id, payload, source="ui")
+
+
+@app.delete("/api/recommendations/{candidate_id}/dnf-stopped-at")
+def clear_candidate_dnf_stopped_at(candidate_id: int):
+    """Clear a one-time DNF stopping-point note on an existing candidate without rescoring."""
+    if candidate_id <= 0:
+        raise HTTPException(404, "Candidate not found")
+    with transaction() as con:
+        existing = con.execute(
+            "SELECT id, status FROM candidates WHERE id=?",
+            (candidate_id,),
+        ).fetchone()
+        if not existing:
+            raise HTTPException(404, "Candidate not found")
+        con.execute(
+            "UPDATE candidates SET dnf_stopped_at=NULL, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+            (candidate_id,),
+        )
+        status = str(existing["status"] or "")
+    return {
+        "id": candidate_id,
+        "dnf_stopped_at": None,
+        "status": status,
+        "job_id": None,
+    }
 
 
 @app.put("/api/recommendations/{candidate_id}/note")
@@ -22853,6 +23772,7 @@ def _undo_feedback_in_connection(
 ):
     decision = con.execute(
         "SELECT id,action,previous_status,previous_shortlist_position,cleared_challenge_prompt_ids,undone_at,"
+        "dnf_stopped_at,previous_dnf_stopped_at,"
         "defer_until,defer_reason,defer_return_status,"
         "previous_defer_until,previous_defer_reason,previous_defer_return_status "
         "FROM feedback WHERE id=? AND candidate_id=?",
@@ -22878,7 +23798,7 @@ def _undo_feedback_in_connection(
         raise HTTPException(409, "Only the latest decision can be undone")
     current = con.execute(
         "SELECT c.status, c.shortlist_position, c.title, c.author, c.source_url, c.isbn13, c.isbn10, c.genres, "
-        "c.defer_until, c.defer_reason, c.defer_return_status, "
+        "c.dnf_stopped_at, c.defer_until, c.defer_reason, c.defer_return_status, "
         "COALESCE(q.quality_status, 'pending') AS quality_status, "
         "COALESCE(q.flags_json, '[]') AS flags_json "
         "FROM candidates c "
@@ -22889,6 +23809,7 @@ def _undo_feedback_in_connection(
     if not current:
         raise HTTPException(404, "Recommendation not found")
     current_status = str(current["status"])
+    current_dnf_stopped_at = normalize_dnf_stopped_at(current["dnf_stopped_at"])
     current_shortlist_position = _normalize_shortlist_position(
         current["shortlist_position"]
     )
@@ -22896,6 +23817,9 @@ def _undo_feedback_in_connection(
         decision["previous_shortlist_position"]
     )
     raw_previous_status = str(decision["previous_status"])
+    decision_prev_dnf_stopped_at = normalize_dnf_stopped_at(
+        decision["previous_dnf_stopped_at"]
+    )
     decision_prev_defer_until = normalize_defer_until(decision["previous_defer_until"])
     decision_prev_defer_reason = normalize_defer_reason(decision["previous_defer_reason"])
     decision_prev_defer_return_status = normalize_defer_return_status(
@@ -22936,6 +23860,11 @@ def _undo_feedback_in_connection(
         }
     if decision["action"] == "restore":
         expected_statuses = {"recommended", "new"}
+        if (
+            decision_prev_defer_until is not None
+            and decision_prev_defer_return_status in {"saved", "imported"}
+        ):
+            expected_statuses.add(decision_prev_defer_return_status)
     else:
         expected_statuses = {
             {
@@ -22945,9 +23874,10 @@ def _undo_feedback_in_connection(
                 "dnf": "dnf",
             }[decision["action"]]
         }
-        # A timed snooze may already have woken.
-        if decision["action"] == "maybe_later" and decision["defer_until"]:
-            expected_statuses.add(str(decision["defer_return_status"]))
+        # A timed snooze or scheduled situational DNF may already have woken.
+        if decision["action"] in {"maybe_later", "dnf"} and decision["defer_until"]:
+            default_return = "saved" if decision["action"] == "dnf" else "recommended"
+            expected_statuses.add(str(decision["defer_return_status"] or default_return))
             if decision["defer_return_status"] == "recommended":
                 expected_statuses.add("new")  # a rescore may since have demoted it
     is_hidden_duplicate_after_restore = (
@@ -23006,12 +23936,13 @@ def _undo_feedback_in_connection(
     shortlist_position_changed = False
     if leaving_shortlist:
         con.execute(
-            "UPDATE candidates SET status=?,shortlist_position=NULL,dnf_reason=?,affects_taste=?,"
+            "UPDATE candidates SET status=?,shortlist_position=NULL,dnf_reason=?,affects_taste=?,dnf_stopped_at=?,"
             "defer_until=?,defer_reason=?,defer_return_status=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
             (
                 previous_status,
                 restored_dnf_reason,
                 stored_restored_affects_taste,
+                decision_prev_dnf_stopped_at,
                 decision_prev_defer_until,
                 decision_prev_defer_reason,
                 decision_prev_defer_return_status,
@@ -23024,10 +23955,11 @@ def _undo_feedback_in_connection(
         shortlist_position_changed = current_shortlist_position is not None
     elif returning_to_shortlist:
         con.execute(
-            "UPDATE candidates SET status=?,shortlist_position=NULL,dnf_reason=NULL,affects_taste=NULL,"
+            "UPDATE candidates SET status=?,shortlist_position=NULL,dnf_reason=NULL,affects_taste=NULL,dnf_stopped_at=?,"
             "defer_until=?,defer_reason=?,defer_return_status=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
             (
                 previous_status,
+                decision_prev_dnf_stopped_at,
                 decision_prev_defer_until,
                 decision_prev_defer_reason,
                 decision_prev_defer_return_status,
@@ -23051,12 +23983,13 @@ def _undo_feedback_in_connection(
             restored_shortlist_position = None
     else:
         con.execute(
-            "UPDATE candidates SET status=?,dnf_reason=?,affects_taste=?,"
+            "UPDATE candidates SET status=?,dnf_reason=?,affects_taste=?,dnf_stopped_at=?,"
             "defer_until=?,defer_reason=?,defer_return_status=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
             (
                 previous_status,
                 restored_dnf_reason,
                 stored_restored_affects_taste,
+                decision_prev_dnf_stopped_at,
                 decision_prev_defer_until,
                 decision_prev_defer_reason,
                 decision_prev_defer_return_status,
@@ -23307,6 +24240,12 @@ def _undo_feedback_in_connection(
         undo_result["affects_taste"] = (
             restored_affects_taste if final_status == "dnf" else None
         )
+    if (
+        decision_prev_dnf_stopped_at is not None
+        or normalize_dnf_stopped_at(decision["dnf_stopped_at"]) is not None
+        or current_dnf_stopped_at is not None
+    ):
+        undo_result["dnf_stopped_at"] = decision_prev_dnf_stopped_at
     return undo_result
 
 
@@ -23432,7 +24371,7 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
             raise HTTPException(409, str(exc)) from exc
         promoted_prompt_count = primary_transfer_summary.get("reading_challenge_prompts", 0)
         con.execute(
-            "UPDATE candidates SET status='read',shortlist_position=NULL,dnf_reason=NULL,affects_taste=NULL,"
+            "UPDATE candidates SET status='read',shortlist_position=NULL,dnf_reason=NULL,affects_taste=NULL,dnf_stopped_at=NULL,"
             "defer_until=NULL,defer_reason=NULL,defer_return_status=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=?",
             (candidate_id,),
         )
@@ -23571,12 +24510,207 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
     }
 
 
+@app.post("/api/recommendations/bulk-edit")
+def bulk_edit_recommendations(payload: BulkCandidateEditIn):
+    """Atomically edit tags, owned status, book format, and/or personal list membership across up to 100 candidates without rescoring."""
+    restore_map: dict[int, BulkCandidateRestoreItemIn] = {}
+    if payload.restore_items is not None:
+        for item in payload.restore_items:
+            if item.id not in restore_map:
+                restore_map[item.id] = item
+        ids = list(restore_map.keys())
+    else:
+        ids = list(dict.fromkeys(payload.ids))
+
+    items_out: list[dict[str, Any]] = []
+    updated_count = 0
+    capped_count = 0
+    list_added_count = 0
+    list_skipped_existing_count = 0
+    list_removed_count = 0
+
+    try:
+        with transaction() as con:
+            target_list_id = payload.add_to_list_id if not restore_map else None
+            existing_list_candidate_ids: set[int] = set()
+            next_list_position = 1
+            if target_list_id is not None:
+                _assert_manual_list_in_connection(con, target_list_id)
+                existing_list_candidate_ids = {
+                    int(row["candidate_id"])
+                    for row in con.execute(
+                        "SELECT candidate_id FROM custom_list_items "
+                        "WHERE list_id=? AND candidate_id IS NOT NULL",
+                        (target_list_id,),
+                    ).fetchall()
+                }
+                max_row = con.execute(
+                    "SELECT COALESCE(MAX(position), 0) AS max_pos "
+                    "FROM custom_list_items WHERE list_id=?",
+                    (target_list_id,),
+                ).fetchone()
+                next_list_position = int(max_row["max_pos"]) + 1 if max_row else 1
+
+            placeholders = ",".join("?" for _ in ids)
+            rows = con.execute(
+                f"SELECT id, status, tags, owned, book_format FROM candidates WHERE id IN ({placeholders})",
+                ids,
+            ).fetchall()
+            rows_by_id = {int(item["id"]): item for item in rows}
+            found_ids = [candidate_id for candidate_id in ids if candidate_id in rows_by_id]
+            bulk_book_format_set = "book_format" in payload.model_fields_set
+            lists_to_compact: set[int] = set()
+
+            for candidate_id in found_ids:
+                item = rows_by_id[candidate_id]
+                previous_tags = parse_stored_personal_tags(item["tags"])
+                previous_owned = bool(item["owned"])
+                previous_book_format = normalize_book_format(item["book_format"])
+
+                capped_tags: list[str] = []
+                added_to_list_id: int | None = None
+                removed_from_list_id: int | None = None
+                list_changed = False
+
+                if restore_map:
+                    restore_item = restore_map[candidate_id]
+                    next_tags = (
+                        normalize_personal_tags(restore_item.tags)
+                        if restore_item.tags is not None
+                        else list(previous_tags)
+                    )
+                    next_owned = (
+                        bool(restore_item.owned)
+                        if restore_item.owned is not None
+                        else previous_owned
+                    )
+                    next_book_format = (
+                        normalize_book_format(restore_item.book_format)
+                        if "book_format" in restore_item.model_fields_set
+                        else previous_book_format
+                    )
+                    if restore_item.remove_from_list_id is not None:
+                        del_cursor = con.execute(
+                            "DELETE FROM custom_list_items WHERE list_id=? AND candidate_id=?",
+                            (restore_item.remove_from_list_id, candidate_id),
+                        )
+                        if del_cursor.rowcount and del_cursor.rowcount > 0:
+                            removed_from_list_id = restore_item.remove_from_list_id
+                            lists_to_compact.add(restore_item.remove_from_list_id)
+                            list_removed_count += 1
+                            list_changed = True
+                else:
+                    next_tags, capped_tags = _apply_bulk_personal_tag_delta(
+                        previous_tags,
+                        add_tags=payload.add_tags,
+                        remove_tags=payload.remove_tags,
+                    )
+                    next_owned = (
+                        bool(payload.owned)
+                        if payload.owned is not None
+                        else previous_owned
+                    )
+                    next_book_format = (
+                        normalize_book_format(payload.book_format)
+                        if bulk_book_format_set
+                        else previous_book_format
+                    )
+                    if target_list_id is not None:
+                        if candidate_id in existing_list_candidate_ids:
+                            list_skipped_existing_count += 1
+                        else:
+                            con.execute(
+                                "INSERT INTO custom_list_items "
+                                "(list_id, candidate_id, read_id, position, note) "
+                                "VALUES (?, ?, NULL, ?, '')",
+                                (target_list_id, candidate_id, next_list_position),
+                            )
+                            next_list_position += 1
+                            existing_list_candidate_ids.add(candidate_id)
+                            added_to_list_id = target_list_id
+                            list_added_count += 1
+                            list_changed = True
+
+                tags_changed = next_tags != previous_tags
+                owned_changed = next_owned != previous_owned
+                book_format_changed = next_book_format != previous_book_format
+                metadata_changed = tags_changed or owned_changed or book_format_changed
+                any_changed = metadata_changed or list_changed
+
+                if metadata_changed:
+                    con.execute(
+                        "UPDATE candidates SET tags=?, owned=?, book_format=?, "
+                        "updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                        (
+                            json.dumps(next_tags, ensure_ascii=False),
+                            int(next_owned),
+                            next_book_format,
+                            candidate_id,
+                        ),
+                    )
+                if book_format_changed:
+                    sync_primary_copy_from_parent(con, candidate_id=candidate_id)
+                if any_changed:
+                    updated_count += 1
+                if capped_tags:
+                    capped_count += 1
+
+                items_out.append(
+                    {
+                        "id": candidate_id,
+                        "status": str(item["status"] or ""),
+                        "tags": next_tags,
+                        "previous_tags": previous_tags,
+                        "owned": next_owned,
+                        "previous_owned": previous_owned,
+                        "book_format": next_book_format,
+                        "previous_book_format": previous_book_format,
+                        "added_to_list_id": added_to_list_id,
+                        "removed_from_list_id": removed_from_list_id,
+                        "changed": any_changed,
+                        "capped_tags": capped_tags,
+                    }
+                )
+
+            if target_list_id is not None and list_added_count > 0:
+                con.execute(
+                    "UPDATE custom_lists SET updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                    (target_list_id,),
+                )
+            for list_id_to_compact in sorted(lists_to_compact):
+                _compact_list_positions_in_connection(con, list_id_to_compact)
+                con.execute(
+                    "UPDATE custom_lists SET updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                    (list_id_to_compact,),
+                )
+    except CustomListNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+    return {
+        "updated": updated_count,
+        "skipped": len(ids) - len(found_ids),
+        "capped_count": capped_count,
+        "list_added_count": list_added_count,
+        "list_skipped_existing_count": list_skipped_existing_count,
+        "list_removed_count": list_removed_count,
+        "items": items_out,
+        "job_id": None,
+    }
+
+
 def _apply_bulk_feedback(
     payload: BulkFeedbackIn,
     *,
     source: str = "ui",
 ) -> dict[str, Any]:
-    status = {"save": "saved", "reject": "rejected", "restore": "recommended"}[payload.action]
+    status = {
+        "save": "saved",
+        "reject": "rejected",
+        "restore": "recommended",
+        "maybe_later": "maybe_later",
+    }[payload.action]
     ids = list(dict.fromkeys(payload.ids))
     decisions = []
     per_item_run_ids = dict(payload.run_ids or {})
@@ -23594,7 +24728,7 @@ def _apply_bulk_feedback(
         placeholders = ",".join("?" for _ in ids)
         rows_found = con.execute(
             "SELECT c.id, c.title, c.author, c.source_url, c.genres, c.source_id, c.status, c.score, "
-            "c.shortlist_position, c.defer_until, c.defer_reason, c.defer_return_status, "
+            "c.shortlist_position, c.dnf_stopped_at, c.defer_until, c.defer_reason, c.defer_return_status, "
             "COALESCE(s.enabled, 0) AS source_enabled, s.name AS source_name, "
             "COALESCE(q.quality_status, 'pending') AS quality_status, "
             "COALESCE(q.flags_json, '[]') AS flags_json "
@@ -23613,6 +24747,8 @@ def _apply_bulk_feedback(
             for candidate_id, item in rows_found_by_id.items()
         }
         found = [candidate_id for candidate_id in ids if candidate_id in candidate_rows]
+        if payload.action == "maybe_later" and found and payload.timezone:
+            upsert_setting("defer_timezone", payload.timezone, connection=con)
         target_statuses: dict[int, str] = {}
         if payload.action == "restore":
             for candidate_id in found:
@@ -23675,19 +24811,47 @@ def _apply_bulk_feedback(
             was_on_shortlist = is_on_shortlist(
                 previous_status, previous_defer_return_status
             )
+            next_defer_until: str | None = None
+            next_defer_reason: str | None = None
+            next_defer_return_status: str | None = None
+            if payload.action == "maybe_later":
+                next_defer_until = payload.defer_until
+                next_defer_reason = payload.defer_reason
+                if previous_status in {"saved", "imported"}:
+                    next_defer_return_status = previous_status
+                elif was_on_shortlist:
+                    next_defer_return_status = previous_defer_return_status
+                else:
+                    next_defer_return_status = "recommended"
             stays_on_shortlist = was_on_shortlist and is_on_shortlist(
-                target_status, None
+                target_status, next_defer_return_status
             )
             leaving_shortlist = was_on_shortlist and not stays_on_shortlist
-            is_pause = stays_on_shortlist and payload.action == "restore"
+            is_pause = stays_on_shortlist and payload.action in {"restore", "maybe_later"}
+            # As in _apply_feedback: the stopping note lasts while the book stays saved.
+            previous_dnf_stopped_at = normalize_dnf_stopped_at(previous["dnf_stopped_at"])
+            next_dnf_stopped_at = (
+                previous_dnf_stopped_at
+                if payload.action == "save"
+                or stays_on_shortlist
+                or target_status in {"saved", "imported"}
+                else None
+            )
             if leaving_shortlist:
                 any_left_shortlist = True
                 if previous_shortlist_position is not None:
                     any_ranked_left_shortlist = True
                 con.execute(
-                    "UPDATE candidates SET status=?,shortlist_position=NULL,dnf_reason=NULL,affects_taste=NULL,"
-                    "defer_until=NULL,defer_reason=NULL,defer_return_status=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=?",
-                    (target_status, candidate_id),
+                    "UPDATE candidates SET status=?,shortlist_position=NULL,dnf_reason=NULL,affects_taste=NULL,dnf_stopped_at=?,"
+                    "defer_until=?,defer_reason=?,defer_return_status=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                    (
+                        target_status,
+                        next_dnf_stopped_at,
+                        next_defer_until,
+                        next_defer_reason,
+                        next_defer_return_status,
+                        candidate_id,
+                    ),
                 )
                 cleared_prompt_ids = clear_unshortlisted_candidate_prompts_returning_ids(
                     con, candidate_id
@@ -23698,21 +24862,35 @@ def _apply_bulk_feedback(
                 recorded_previous_shortlist_position = previous_shortlist_position
             else:
                 con.execute(
-                    "UPDATE candidates SET status=?,dnf_reason=NULL,affects_taste=NULL,"
-                    "defer_until=NULL,defer_reason=NULL,defer_return_status=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=?",
-                    (target_status, candidate_id),
+                    "UPDATE candidates SET status=?,dnf_reason=NULL,affects_taste=NULL,dnf_stopped_at=?,"
+                    "defer_until=?,defer_reason=?,defer_return_status=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                    (
+                        target_status,
+                        next_dnf_stopped_at,
+                        next_defer_until,
+                        next_defer_reason,
+                        next_defer_return_status,
+                        candidate_id,
+                    ),
                 )
                 recorded_previous_shortlist_position = None
                 recorded_cleared_prompt_ids = None
             feedback_id = con.execute(
                 "INSERT INTO feedback(candidate_id,action,previous_status,previous_shortlist_position,cleared_challenge_prompt_ids,"
-                "previous_defer_until,previous_defer_reason,previous_defer_return_status) VALUES(?,?,?,?,?,?,?,?)",
+                "dnf_stopped_at,previous_dnf_stopped_at,"
+                "defer_until,defer_reason,defer_return_status,"
+                "previous_defer_until,previous_defer_reason,previous_defer_return_status) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     candidate_id,
                     "pause" if is_pause else payload.action,
                     previous_status,
                     recorded_previous_shortlist_position,
                     recorded_cleared_prompt_ids,
+                    next_dnf_stopped_at,
+                    previous_dnf_stopped_at,
+                    next_defer_until,
+                    next_defer_reason,
+                    next_defer_return_status,
                     previous_defer_until,
                     previous_defer_reason,
                     previous_defer_return_status,
@@ -23721,7 +24899,7 @@ def _apply_bulk_feedback(
             if is_pause:
                 decisions.append({"id": candidate_id, "decision_id": int(feedback_id)})
                 continue
-            if payload.action == "restore":
+            if payload.action in {"restore", "maybe_later"}:
                 _clear_explicit_feedback_outcomes(
                     con,
                     candidate_id,
@@ -23783,7 +24961,7 @@ def _apply_bulk_feedback(
             except ValueError as exc:
                 raise HTTPException(400, str(exc)) from exc
             if (
-                payload.action in {"save", "reject", "restore"}
+                payload.action in {"save", "reject", "restore", "maybe_later"}
                 and previous_status
                 and previous_status != "read"
             ):
@@ -23824,6 +25002,9 @@ def _apply_bulk_feedback(
         "ids": sorted(found),
         "decisions": decisions,
     }
+    if payload.action == "maybe_later":
+        bulk_result["defer_until"] = payload.defer_until
+        bulk_result["defer_reason"] = payload.defer_reason
     if any_ranked_left_shortlist:
         bulk_result["positions"] = compacted_positions or []
     return bulk_result
@@ -24872,6 +26053,8 @@ def _import_csv_and_enqueue_jobs(
     }
     for diag_key in (
         "total_rows",
+        "active_loans",
+        "active_holds",
         "duplicates_merged",
         "skipped",
         "invalid_ratings",
@@ -27005,6 +28188,17 @@ def test_llm_endpoint_alias(payload: LLMRerankTestIn = LLMRerankTestIn()):
     )
 
 
+@app.post("/api/settings/llm-scoring/retry")
+def retry_llm_scoring_settings():
+    result = retry_llm_scoring()
+    if result.get("skipped") == "not_configured":
+        raise HTTPException(
+            400,
+            "Claude LLM scoring is not configured on the server",
+        )
+    return result
+
+
 _MODELS_DEV_CACHE: dict[str, object] = {"expires_at": 0.0, "providers": []}
 _KNOWN_LLM_CHAT_URLS = {
     "openai": "https://api.openai.com/v1/chat/completions",
@@ -27912,6 +29106,9 @@ def _save_digest_settings(updates: dict):
         "digest_deadline_lookahead_days": str(
             merged.get("deadline_lookahead_days", 14)
         ),
+        "digest_include_reading_anniversaries": (
+            "1" if merged.get("include_reading_anniversaries") else "0"
+        ),
         "digest_filter_preset_id": str(merged.get("filter_preset_id") or "").strip(),
         "digest_app_url": next_app_url,
         "digest_app_url_custom": "1" if app_url_custom else "0",
@@ -28497,6 +29694,17 @@ def safe_settings(
         "community_ratings_enabled": settings.community_ratings_enabled,
         "embedding_url": private.get("embedding_url", settings.embedding_url),
         "embedding_api_key_set": bool(private.get("embedding_api_key")),
+        "embedding_last_status": private.get("embedding_last_status", ""),
+        "embedding_last_attempt_at": private.get("embedding_last_attempt_at", ""),
+        "embedding_last_success_at": private.get("embedding_last_success_at", ""),
+        "embedding_last_error": private.get("embedding_last_error", ""),
+        "embedding_failure_count": _parse_non_negative_int(
+            private.get("embedding_failure_count")
+        ),
+        "embedding_next_retry_at": private.get("embedding_next_retry_at", ""),
+        "embedding_last_failed_job_kind": private.get(
+            "embedding_last_failed_job_kind", ""
+        ),
         "librarr_url": private.get("librarr_url", ""),
         "librarr_api_key_set": bool(private.get("librarr_api_key")),
         "librarr_delivery_last_status": private.get("librarr_delivery_last_status", ""),
@@ -30132,6 +31340,26 @@ async def update_settings(payload: EngineSettings, request: Request):
                 final_values, unreadable_tx, untouched_engine_secrets
             )
             upsert_settings(to_write, connection=con)
+            embedding_status_after: dict[str, str] | None = None
+            # An unchanged save fixes nothing, so it keeps the failure and retry.
+            if embedding_changed:
+                target_changed = should_schedule_embedding_rebuild(
+                    before_values, final_values
+                )
+                # A new key or option queues no rebuild, so rerun what failed.
+                if (
+                    not target_changed
+                    and stored_before.get("embedding_last_status") == "failed"
+                ):
+                    enqueue_followup_job(
+                        stored_before.get("embedding_last_failed_job_kind") or "score",
+                        connection=con,
+                    )
+                embedding_status_after = _clear_embedding_status_on_connection(
+                    con,
+                    stored_before,
+                    clear_history=target_changed,
+                )
             if has_librarr_fields:
                 _clear_librarr_delivery_status_on_connection(
                     con,
@@ -30147,6 +31375,32 @@ async def update_settings(payload: EngineSettings, request: Request):
                 "librarr_api_key_set": bool(final_values["librarr_api_key"]),
                 "librarr_media_type": final_values["librarr_media_type"],
             }
+            if embedding_status_after is not None:
+                safe_final_settings.update(
+                    {
+                        "embedding_last_status": embedding_status_after.get(
+                            "embedding_last_status", ""
+                        ),
+                        "embedding_last_attempt_at": embedding_status_after.get(
+                            "embedding_last_attempt_at", ""
+                        ),
+                        "embedding_last_success_at": embedding_status_after.get(
+                            "embedding_last_success_at", ""
+                        ),
+                        "embedding_last_error": embedding_status_after.get(
+                            "embedding_last_error", ""
+                        ),
+                        "embedding_failure_count": _parse_non_negative_int(
+                            embedding_status_after.get("embedding_failure_count")
+                        ),
+                        "embedding_next_retry_at": embedding_status_after.get(
+                            "embedding_next_retry_at", ""
+                        ),
+                        "embedding_last_failed_job_kind": embedding_status_after.get(
+                            "embedding_last_failed_job_kind", ""
+                        ),
+                    }
+                )
             if has_librarr_fields:
                 refreshed_tx, _ = _load_private_settings(con)
                 safe_final_settings.update(

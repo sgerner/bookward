@@ -37,6 +37,7 @@ export type SavedDigestSettings = {
   include_quote_resurface?: boolean;
   include_deadlines?: boolean;
   deadline_lookahead_days?: number;
+  include_reading_anniversaries?: boolean;
   filter_preset_id?: string | null;
   filter_preset_name?: string | null;
   filter_preset_missing?: boolean;
@@ -75,6 +76,7 @@ export type DigestFormDraft = {
   includeQuoteResurface?: boolean;
   includeDeadlines?: boolean;
   deadlineLookaheadDays?: string;
+  includeReadingAnniversaries?: boolean;
   filterPresetId?: string;
   appUrl: string;
   discordWebhook: string;
@@ -161,6 +163,13 @@ export function hasUnsavedDigestChanges(
     const lookahead = draft.deadlineLookaheadDays.trim();
     const savedLookahead = Number(saved.deadline_lookahead_days ?? 14);
     if (!lookahead || Number(lookahead) !== savedLookahead) return true;
+  }
+  if (
+    draft.includeReadingAnniversaries !== undefined &&
+    Boolean(draft.includeReadingAnniversaries) !==
+      Boolean(saved.include_reading_anniversaries)
+  ) {
+    return true;
   }
   const savedChannels = Array.isArray(saved.channels) ? saved.channels : [];
   const savedDiscord = savedChannels.includes("discord");

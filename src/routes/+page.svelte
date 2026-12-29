@@ -119,13 +119,18 @@
     type ShortlistAgeBucketFilter,
   } from "#lib/shortlist-age.js";
   import {
+    SNOOZE_MONTHS_CHOICES,
     addMonthsIso,
     deferReasonSummary,
     deferralPresets,
     isBookDeferred,
     isOnActiveShortlist,
     localDayIso,
+    normalizeDeferReason,
+    normalizeDeferUntil,
     type DeferReason,
+    type SnoozeMonths,
+    type DeferReturnStatus,
     normalizeSnoozeMonths,
     snoozeLengthLabel,
   } from "#lib/deferrals.js";
@@ -159,11 +164,19 @@
   } from "#lib/audio-duration.js";
   import {
     BOOK_FORMAT_OPTIONS,
+    formatBookFormatLabel,
     normalizeBookFormat,
     normalizeBookFormatFilter,
     type BookFormat,
     type BookFormatFilter,
   } from "#lib/book-format.js";
+  import {
+    MAX_BULK_CURATION_IDS,
+    parseBulkTagInput,
+    pruneBulkSelectionToVisible,
+    type BulkCandidateEditResponse,
+    type BulkCandidateRestoreItem,
+  } from "#lib/bulk-curation.js";
   import {
     MAX_CONTRIBUTOR_CREDIT_LENGTH,
     normalizeContributorCredit,
@@ -421,11 +434,13 @@
   } from "#lib/live-status.js";
   import {
     DNF_REASON_OPTIONS,
+    MAX_DNF_STOPPED_AT_LENGTH,
     defaultDnfAffectsTaste,
     formatDnfReasonLabel,
     isRevisitLaterDnfBook,
     normalizeDnfAffectsTaste,
     normalizeDnfReason,
+    normalizeDnfStoppedAt,
     type DnfReason,
   } from "#lib/dnf-reasons.js";
   import {
@@ -1238,6 +1253,7 @@
     }>
   >([]);
   let similarAddRemoteLoading = $state(false);
+  let similarAddRemoteError = $state("");
   let similarAddHistory = $state.raw<
     Array<{ id: number; title: string; author: string }>
   >([]);
@@ -2211,6 +2227,38 @@
   let librarrNeedsInvalidate = false;
   let digestMode = $state(initialUrlState.digestMode);
   let selectedDigestIds = $state<Set<number>>(new Set());
+  let shortlistSelectMode = $state(false);
+  let selectedShortlistIds = $state<Set<number>>(new Set());
+  let shortlistBulkTagInput = $state("");
+  let shortlistBulkRemoveTag = $state("");
+  let shortlistBulkFormatValue = $state<"" | BookFormat | "__clear__">("");
+  let shortlistBulkListId = $state("");
+  let shortlistBulkSnoozeMonths = $state<SnoozeMonths>(
+    untrack(() => normalizeSnoozeMonths(data.profile?.snooze_months)),
+  );
+  let shortlistBulkSnoozeTouched = $state(false);
+  let shortlistBulkPending = $state(false);
+  let shortlistBulkError = $state("");
+  let shortlistBulkUndoPending = $state(false);
+  type ShortlistBulkUndoBanner =
+    | {
+        kind: "edit";
+        message: string;
+        restoreItems: BulkCandidateRestoreItem[];
+      }
+    | {
+        kind: "feedback";
+        message: string;
+        decisions: Array<{ id: number; decision_id: number }>;
+        fallbackSnapshots: Map<number, PageBook>;
+      };
+  let shortlistBulkUndoBanner = $state<ShortlistBulkUndoBanner | null>(null);
+  let shortlistSelectToggleButtonEl = $state<HTMLButtonElement | null>(null);
+  let shortlistBulkBarEl = $state<HTMLElement | null>(null);
+  let shortlistBulkSelectAllButtonEl = $state<HTMLButtonElement | null>(null);
+  let shortlistBulkClearButtonEl = $state<HTMLButtonElement | null>(null);
+  let shortlistBulkDoneButtonEl = $state<HTMLButtonElement | null>(null);
+  let shortlistBulkRequestSeq = 0;
   let apiTokenCopyStatus = $state<ApiTokenCopyStatus | null>(null);
   let revealedApiToken = $state<string | null>(null);
   let feedTokenCopyStatus = $state<ApiTokenCopyStatus | null>(null);
@@ -2280,14 +2328,27 @@
   let bookCoverUrlOverrides = $state<Record<number, string>>({});
   let openCoverPickerBookId = $state<number | null>(null);
   let bookDnfOverrides = $state<
-    Record<number, { dnf_reason: DnfReason | null; affects_taste: boolean | null }>
+    Record<
+      number,
+      {
+        dnf_reason: DnfReason | null;
+        affects_taste: boolean | null;
+        dnf_stopped_at?: string | null;
+        defer_until?: string | null;
+        defer_reason?: DeferReason | null;
+        defer_return_status?: DeferReturnStatus | null;
+      }
+    >
   >({});
+  let pendingClearDnfStoppedAtIds = $state<Set<number>>(new Set());
   let openDnfSelectorBookId = $state<number | null>(null);
   let openDeferBookId = $state<number | null>(null);
   let deferDraftDate = $state<string>("");
   let deferDraftReason = $state<DeferReason>("date");
   let dnfDraftReason = $state<DnfReason | null>(null);
   let dnfDraftAffectsTaste = $state<boolean>(true);
+  let dnfDraftDeferUntil = $state<string>("");
+  let dnfDraftStoppedAt = $state<string>("");
   let dnfRevisitLaterOnly = $state(false);
   let bookLoanOverrides = $state<Record<number, BookLoan | null>>({});
   let bookAwardOverrides = $state<Record<number, BookAward[]>>({});
@@ -2313,6 +2374,8 @@
   let shortlistPositionAnnouncementSeq = $state(0);
   let customLists = $state<CustomListSummary[]>([]);
   let customListsLoaded = $state(false);
+  let customListsLoading = $state(false);
+  let customListsError = $state("");
   let selectedCustomListId = $state<number | null>(null);
   let customListsPanelRef = $state<{
     reloadDetail: (id?: number | null) => Promise<void>;
@@ -2394,18 +2457,28 @@
   async function loadCustomLists(force = false) {
     if (!force && customListsLoaded) return;
     const seq = ++customListsFetchSeq;
+    customListsLoading = true;
+    customListsError = "";
     try {
       const response = await fetch("/api/lists", {
         headers: { ...profileHeaders },
       });
-      if (!response.ok) return;
-      const payload = (await response.json().catch(() => ({}))) as {
-        lists?: unknown;
-      };
+      const payload = (await response.json().catch(() => ({}))) as Record<
+        string,
+        unknown
+      >;
       if (seq !== customListsFetchSeq) return;
+      if (!response.ok) {
+        customListsError = payloadErrorMessage(
+          payload,
+          "Custom lists could not be loaded.",
+        );
+        return;
+      }
       const nextLists = normalizeCustomLists(payload.lists);
       customLists = nextLists;
       customListsLoaded = true;
+      customListsError = "";
       if (
         selectedCustomListId !== null &&
         !nextLists.some((entry) => entry.id === selectedCustomListId)
@@ -2415,8 +2488,16 @@
       if (shortlistPanel === "lists" && customListsPanelRef) {
         await customListsPanelRef.reloadDetail();
       }
-    } catch {
-      // Non-fatal: custom list actions surface their own inline errors.
+    } catch (error) {
+      if (seq !== customListsFetchSeq) return;
+      customListsError = clientFetchErrorMessage(
+        error,
+        "Custom lists could not be loaded.",
+      );
+    } finally {
+      if (seq === customListsFetchSeq) {
+        customListsLoading = false;
+      }
     }
   }
 
@@ -2488,6 +2569,17 @@
     librarySearchOpen = false;
   }
 
+  function focusLibrarySearchDestination(
+    targets: readonly FocusTarget[],
+    opener: Element | null | undefined,
+  ) {
+    void tick().then(() => {
+      if (typeof document === "undefined") return;
+      if (!isFocusLost() && document.activeElement !== opener) return;
+      resolveFocusTarget([...targets, opener])?.focus({ preventScroll: true });
+    });
+  }
+
   function handleLibrarySearchSelect(item: LibrarySearchItem) {
     const opener = librarySearchOpener;
     flushSync(() => {
@@ -2501,6 +2593,15 @@
     ) {
       go("saved");
       openCustomListDetail(target.list_id);
+      focusLibrarySearchDestination(
+        [
+          `[data-custom-list-tab="${target.list_id}"]`,
+          "[data-custom-lists-panel] [data-custom-lists-close]",
+          "[data-view-heading]",
+          "#main-content",
+        ],
+        opener,
+      );
       return;
     }
 
@@ -2525,6 +2626,14 @@
         setSearchForView("decisions", entityName);
       }
       go("decisions", "read");
+      focusLibrarySearchDestination(
+        [
+          "#main-content input[type='search']",
+          "[data-view-heading]",
+          "#main-content",
+        ],
+        opener,
+      );
       return;
     }
 
@@ -2557,6 +2666,10 @@
     if (typeof target.read_id === "number") {
       focusReadId = target.read_id;
       go("decisions", "read");
+      focusLibrarySearchDestination(
+        ["[data-view-heading]", "#main-content"],
+        opener,
+      );
       return;
     }
 
@@ -2565,6 +2678,14 @@
     } else {
       go(target.view);
     }
+    focusLibrarySearchDestination(
+      [
+        "#main-content input[type='search']",
+        "[data-view-heading]",
+        "#main-content",
+      ],
+      opener,
+    );
   }
 
   $effect(() => {
@@ -2587,8 +2708,18 @@
         if (activeView !== pending.targetView) return;
         if (detailsBooks.some((book) => book.id === pending.candidateId)) {
           void openBookDetails(pending.candidateId, pending.opener);
-        } else if (pending.fallbackTitle) {
-          setSearchForView(pending.targetView, pending.fallbackTitle);
+        } else {
+          if (pending.fallbackTitle) {
+            setSearchForView(pending.targetView, pending.fallbackTitle);
+          }
+          focusLibrarySearchDestination(
+            [
+              "#main-content input[type='search']",
+              "[data-view-heading]",
+              "#main-content",
+            ],
+            pending.opener,
+          );
         }
       });
     });
@@ -2599,6 +2730,9 @@
     void profileKey;
     customLists = [];
     customListsLoaded = false;
+    customListsLoading = false;
+    customListsError = "";
+    customListsFetchSeq += 1;
     shortlistPanel = null;
     selectedCustomListId = null;
     shortlistChecklistAnnouncement = "";
@@ -3813,6 +3947,18 @@
               ? {
                   dnf_reason: dnfOverride.dnf_reason,
                   affects_taste: dnfOverride.affects_taste,
+                  ...(dnfOverride.dnf_stopped_at !== undefined
+                    ? { dnf_stopped_at: dnfOverride.dnf_stopped_at }
+                    : {}),
+                  ...(dnfOverride.defer_until !== undefined
+                    ? { defer_until: dnfOverride.defer_until }
+                    : {}),
+                  ...(dnfOverride.defer_reason !== undefined
+                    ? { defer_reason: dnfOverride.defer_reason }
+                    : {}),
+                  ...(dnfOverride.defer_return_status !== undefined
+                    ? { defer_return_status: dnfOverride.defer_return_status }
+                    : {}),
                 }
               : {}),
             ...(loanOverride !== undefined ? { active_loan: loanOverride } : {}),
@@ -3971,6 +4117,18 @@
               ? {
                   dnf_reason: dnfOverride.dnf_reason,
                   affects_taste: dnfOverride.affects_taste,
+                  ...(dnfOverride.dnf_stopped_at !== undefined
+                    ? { dnf_stopped_at: dnfOverride.dnf_stopped_at }
+                    : {}),
+                  ...(dnfOverride.defer_until !== undefined
+                    ? { defer_until: dnfOverride.defer_until }
+                    : {}),
+                  ...(dnfOverride.defer_reason !== undefined
+                    ? { defer_reason: dnfOverride.defer_reason }
+                    : {}),
+                  ...(dnfOverride.defer_return_status !== undefined
+                    ? { defer_return_status: dnfOverride.defer_return_status }
+                    : {}),
                 }
               : {}),
             ...(loanOverride !== undefined ? { active_loan: loanOverride } : {}),
@@ -4065,9 +4223,12 @@
     bookCoverUrlOverrides = {};
     openCoverPickerBookId = null;
     bookDnfOverrides = {};
+    pendingClearDnfStoppedAtIds = new Set();
     openDnfSelectorBookId = null;
     dnfDraftReason = null;
     dnfDraftAffectsTaste = true;
+    dnfDraftDeferUntil = "";
+    dnfDraftStoppedAt = "";
     dnfRevisitLaterOnly = false;
     bookLoanOverrides = {};
     bookAwardOverrides = {};
@@ -7539,6 +7700,682 @@
     return allBooks.find((book) => book.id === candidateId);
   }
   const selectedDigestCount = $derived(selectedDigestIds.size);
+  const selectedShortlistCount = $derived(selectedShortlistIds.size);
+  const selectedShortlistTags = $derived.by(() => {
+    if (!selectedShortlistIds.size) return [] as string[];
+    const selectedItems = shortlistBooks.filter((book) =>
+      selectedShortlistIds.has(book.id),
+    );
+    return collectUniqueTags(selectedItems);
+  });
+  const manualCustomLists = $derived(
+    customLists.filter((list) => list.list_kind !== "smart"),
+  );
+
+  // Buttons disable while their request runs, and some stay disabled or vanish
+  // afterwards; either way the browser drops focus to the body.
+  async function keepShortlistBulkFocus(origin: Element | null) {
+    await tick();
+    const lost = () =>
+      document.activeElement === document.body ||
+      Boolean(document.activeElement?.matches(":disabled"));
+    if (activeView !== "saved" || !lost()) return;
+    if (
+      origin instanceof HTMLElement &&
+      origin.isConnected &&
+      !origin.matches(":disabled")
+    ) {
+      origin.focus({ preventScroll: true });
+    } else {
+      focusShortlistBulkToolbarFallback();
+    }
+  }
+
+  function focusShortlistBulkToolbarFallback() {
+    const selectAllFocusable =
+      shortlistBooks.length > 0 &&
+      shortlistBulkSelectAllButtonEl !== null &&
+      !shortlistBulkSelectAllButtonEl.disabled
+        ? shortlistBulkSelectAllButtonEl
+        : null;
+    (
+      selectAllFocusable ??
+      shortlistBulkDoneButtonEl ??
+      shortlistSelectToggleButtonEl
+    )?.focus({ preventScroll: true });
+  }
+
+  function reconcileShortlistSelection(): Set<number> {
+    const pruned = pruneBulkSelectionToVisible(
+      selectedShortlistIds,
+      shortlistBooks,
+    );
+    if (pruned === null) return selectedShortlistIds;
+    const shouldRestoreFocus =
+      pruned.size === 0 &&
+      typeof document !== "undefined" &&
+      shortlistBulkClearButtonEl !== null &&
+      document.activeElement === shortlistBulkClearButtonEl;
+    selectedShortlistIds = pruned;
+    if (shouldRestoreFocus) {
+      focusShortlistBulkToolbarFallback();
+    }
+    return pruned;
+  }
+
+  $effect(() => {
+    if (!shortlistBulkSnoozeTouched) {
+      shortlistBulkSnoozeMonths = snoozeMonths;
+    }
+  });
+
+  $effect(() => {
+    if (!shortlistSelectMode || selectedShortlistIds.size === 0) return;
+    reconcileShortlistSelection();
+  });
+
+  $effect(() => {
+    if (
+      shortlistBulkRemoveTag &&
+      !selectedShortlistTags.some(
+        (tag) => tag.toLowerCase() === shortlistBulkRemoveTag.toLowerCase(),
+      )
+    ) {
+      shortlistBulkRemoveTag = "";
+    }
+  });
+
+  $effect(() => {
+    if (
+      activeView !== "saved" &&
+      (shortlistSelectMode ||
+        selectedShortlistIds.size > 0 ||
+        shortlistBulkUndoBanner)
+    ) {
+      shortlistSelectMode = false;
+      selectedShortlistIds = new Set();
+      shortlistBulkTagInput = "";
+      shortlistBulkRemoveTag = "";
+      shortlistBulkFormatValue = "";
+      shortlistBulkListId = "";
+      shortlistBulkError = "";
+      shortlistBulkUndoBanner = null;
+    }
+  });
+
+  function toggleShortlistSelectMode() {
+    if (shortlistSelectMode) {
+      exitShortlistSelectMode({ restoreFocus: false });
+      return;
+    }
+    shortlistSelectMode = true;
+    selectedShortlistIds = new Set();
+    shortlistBulkTagInput = "";
+    shortlistBulkRemoveTag = "";
+    shortlistBulkFormatValue = "";
+    shortlistBulkListId = "";
+    shortlistBulkError = "";
+    if (!customListsLoaded) {
+      void loadCustomLists();
+    }
+  }
+
+  function exitShortlistSelectMode(
+    options: { restoreFocus?: boolean } = { restoreFocus: true },
+  ) {
+    const hadFocusInside =
+      options.restoreFocus !== false &&
+      typeof document !== "undefined" &&
+      document.activeElement instanceof Node &&
+      ((shortlistBulkBarEl !== null &&
+        shortlistBulkBarEl.contains(document.activeElement)) ||
+        (document.activeElement instanceof HTMLElement &&
+          document.activeElement.hasAttribute("data-shortlist-select-checkbox")));
+    shortlistSelectMode = false;
+    selectedShortlistIds = new Set();
+    shortlistBulkTagInput = "";
+    shortlistBulkRemoveTag = "";
+    shortlistBulkFormatValue = "";
+    shortlistBulkListId = "";
+    shortlistBulkError = "";
+    if (hadFocusInside) {
+      void tick().then(() => {
+        shortlistSelectToggleButtonEl?.focus({ preventScroll: true });
+      });
+    }
+  }
+
+  function toggleShortlistBookSelection(id: number) {
+    shortlistBulkError = "";
+    const next = new Set(selectedShortlistIds);
+    if (next.has(id)) {
+      next.delete(id);
+    } else {
+      if (next.size >= MAX_BULK_CURATION_IDS) {
+        shortlistBulkError = `You can select up to ${MAX_BULK_CURATION_IDS} books at a time.`;
+        return;
+      }
+      next.add(id);
+    }
+    selectedShortlistIds = next;
+  }
+
+  function selectVisibleShortlistBooks(items: readonly PageBook[]) {
+    const limited = items
+      .slice(0, MAX_BULK_CURATION_IDS)
+      .map((item) => item.id);
+    selectedShortlistIds = new Set(limited);
+    shortlistBulkError =
+      items.length > MAX_BULK_CURATION_IDS
+        ? `Selected the first ${MAX_BULK_CURATION_IDS} visible books (maximum per batch).`
+        : "";
+    announceActionSuccess(
+      `${limited.length} shortlist ${limited.length === 1 ? "book" : "books"} selected.`,
+    );
+  }
+
+  function clearShortlistSelection(
+    options: { restoreFocus?: boolean } = { restoreFocus: true },
+  ) {
+    const shouldRestoreFocus =
+      options.restoreFocus !== false &&
+      typeof document !== "undefined" &&
+      shortlistBulkClearButtonEl !== null &&
+      document.activeElement === shortlistBulkClearButtonEl;
+    selectedShortlistIds = new Set();
+    shortlistBulkRemoveTag = "";
+    shortlistBulkError = "";
+    if (shouldRestoreFocus) {
+      focusShortlistBulkToolbarFallback();
+    }
+  }
+
+  function dismissShortlistBulkUndoBanner() {
+    shortlistBulkUndoBanner = null;
+  }
+
+  async function applyShortlistBulkEdit(action: {
+    addTags?: string[];
+    removeTags?: string[];
+    owned?: boolean;
+    bookFormat?: BookFormat | null;
+    addToListId?: number;
+    addToListName?: string;
+  }) {
+    if (shortlistBulkPending) return;
+    const ids = [...reconcileShortlistSelection()];
+    if (!ids.length) {
+      shortlistBulkError = "Select at least one shortlist book first.";
+      return;
+    }
+    const addTags = action.addTags ?? [];
+    const removeTags = action.removeTags ?? [];
+    const hasOwned = action.owned !== undefined;
+    const hasBookFormat = Object.prototype.hasOwnProperty.call(
+      action,
+      "bookFormat",
+    );
+    const hasAddToList =
+      typeof action.addToListId === "number" &&
+      Number.isInteger(action.addToListId) &&
+      action.addToListId > 0;
+    if (
+      !addTags.length &&
+      !removeTags.length &&
+      !hasOwned &&
+      !hasBookFormat &&
+      !hasAddToList
+    ) {
+      return;
+    }
+
+    const seq = ++shortlistBulkRequestSeq;
+    const origin = document.activeElement;
+    shortlistBulkPending = true;
+    shortlistBulkError = "";
+    try {
+      const response = await fetch("/api/recommendations/bulk-edit", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          ...profileHeaders,
+        },
+        body: JSON.stringify({
+          ids,
+          add_tags: addTags,
+          remove_tags: removeTags,
+          ...(hasOwned ? { owned: action.owned } : {}),
+          ...(hasBookFormat ? { book_format: action.bookFormat ?? null } : {}),
+          ...(hasAddToList ? { add_to_list_id: action.addToListId } : {}),
+        }),
+      });
+      const payload = (await response.json().catch(() => ({}))) as Partial<
+        BulkCandidateEditResponse
+      > & { message?: string; detail?: string };
+      if (seq !== shortlistBulkRequestSeq) return;
+      if (!response.ok) {
+        throw new Error(
+          payloadErrorMessage(
+            payload,
+            "Bulk shortlist edit could not be saved.",
+          ),
+        );
+      }
+
+      const items = Array.isArray(payload.items) ? payload.items : [];
+      const changedItems = items.filter((item) => item.changed);
+      const updatedCount = Number(payload.updated ?? 0);
+      const cappedCount = Number(payload.capped_count ?? 0);
+      const listAddedCount = Number(payload.list_added_count ?? 0);
+      const listSkippedCount = Number(payload.list_skipped_existing_count ?? 0);
+
+      if (changedItems.length > 0) {
+        const nextTags = { ...bookTagsOverrides };
+        const nextOwned = { ...bookOwnedOverrides };
+        const nextFormats = { ...bookFormatOverrides };
+        for (const item of changedItems) {
+          nextTags[item.id] = item.tags;
+          nextOwned[item.id] = Boolean(item.owned);
+          nextFormats[item.id] = normalizeBookFormat(item.book_format);
+        }
+        bookTagsOverrides = nextTags;
+        bookOwnedOverrides = nextOwned;
+        bookFormatOverrides = nextFormats;
+      }
+
+      if (listAddedCount > 0) {
+        void loadCustomLists(true);
+      }
+
+      if (addTags.length > 0) shortlistBulkTagInput = "";
+      if (removeTags.length > 0) shortlistBulkRemoveTag = "";
+      if (hasBookFormat) shortlistBulkFormatValue = "";
+      if (hasAddToList) shortlistBulkListId = "";
+
+      const restoreItems: BulkCandidateRestoreItem[] = changedItems.map(
+        (item) => ({
+          id: item.id,
+          tags: item.previous_tags,
+          owned: item.previous_owned,
+          book_format: normalizeBookFormat(item.previous_book_format),
+          ...(item.added_to_list_id !== null
+            ? { remove_from_list_id: item.added_to_list_id }
+            : {}),
+        }),
+      );
+
+      let summaryMessage: string;
+      if (hasAddToList) {
+        const listLabel = action.addToListName?.trim()
+          ? `“${action.addToListName.trim()}”`
+          : "the selected list";
+        if (listAddedCount > 0) {
+          const skipSuffix =
+            listSkippedCount > 0
+              ? ` (${listSkippedCount} already in list)`
+              : "";
+          summaryMessage = `Added ${listAddedCount} ${listAddedCount === 1 ? "book" : "books"} to ${listLabel}${skipSuffix}.`;
+        } else {
+          summaryMessage = `All selected books are already in ${listLabel}.`;
+        }
+      } else if (updatedCount === 0) {
+        summaryMessage = "No shortlist books needed changes.";
+      } else if (addTags.length > 0) {
+        summaryMessage = `Added ${addTags.length === 1 ? `tag “${addTags[0]}”` : `${addTags.length} tags`} to ${updatedCount} ${updatedCount === 1 ? "book" : "books"}.`;
+      } else if (removeTags.length > 0) {
+        summaryMessage = `Removed tag “${removeTags[0]}” from ${updatedCount} ${updatedCount === 1 ? "book" : "books"}.`;
+      } else if (hasOwned) {
+        summaryMessage = action.owned
+          ? `Marked ${updatedCount} ${updatedCount === 1 ? "book" : "books"} as owned.`
+          : `Marked ${updatedCount} ${updatedCount === 1 ? "book" : "books"} as not owned.`;
+      } else if (hasBookFormat) {
+        const fmtLabel = formatBookFormatLabel(action.bookFormat ?? null);
+        summaryMessage = fmtLabel
+          ? `Set format to ${fmtLabel} on ${updatedCount} ${updatedCount === 1 ? "book" : "books"}.`
+          : `Cleared book format on ${updatedCount} ${updatedCount === 1 ? "book" : "books"}.`;
+      } else {
+        summaryMessage = `Updated ${updatedCount} shortlist ${updatedCount === 1 ? "book" : "books"}.`;
+      }
+      if (cappedCount > 0) {
+        summaryMessage += ` ${cappedCount} ${cappedCount === 1 ? "book reached" : "books reached"} the personal tag limit.`;
+      }
+
+      if (restoreItems.length > 0) {
+        shortlistBulkUndoBanner = {
+          kind: "edit",
+          message: summaryMessage,
+          restoreItems,
+        };
+      }
+      announceActionSuccess(summaryMessage);
+    } catch (error) {
+      if (seq !== shortlistBulkRequestSeq) return;
+      const errMsg =
+        error instanceof Error
+          ? error.message
+          : "Bulk shortlist edit could not be saved.";
+      shortlistBulkError = errMsg;
+      announceActionError(errMsg);
+    } finally {
+      if (seq === shortlistBulkRequestSeq) {
+        shortlistBulkPending = false;
+        void keepShortlistBulkFocus(origin);
+      }
+    }
+  }
+
+  function submitShortlistBulkAddTags() {
+    const parsed = parseBulkTagInput(shortlistBulkTagInput);
+    if (!parsed.ok) {
+      shortlistBulkError = parsed.message;
+      return;
+    }
+    void applyShortlistBulkEdit({ addTags: parsed.tags });
+  }
+
+  function submitShortlistBulkRemoveTag() {
+    if (!shortlistBulkRemoveTag.trim()) {
+      shortlistBulkError = "Choose a tag to remove.";
+      return;
+    }
+    void applyShortlistBulkEdit({ removeTags: [shortlistBulkRemoveTag] });
+  }
+
+  function submitShortlistBulkFormat() {
+    if (!shortlistBulkFormatValue) {
+      shortlistBulkError = "Choose a book format to apply.";
+      return;
+    }
+    const nextFormat =
+      shortlistBulkFormatValue === "__clear__"
+        ? null
+        : shortlistBulkFormatValue;
+    void applyShortlistBulkEdit({ bookFormat: nextFormat });
+  }
+
+  function submitShortlistBulkAddToList() {
+    const listId = Number(shortlistBulkListId);
+    if (!Number.isInteger(listId) || listId <= 0) {
+      shortlistBulkError = "Choose a personal list first.";
+      return;
+    }
+    const targetList = manualCustomLists.find((list) => list.id === listId);
+    void applyShortlistBulkEdit({
+      addToListId: listId,
+      addToListName: targetList?.name,
+    });
+  }
+
+  async function applyShortlistBulkFeedback(action: "maybe_later" | "restore") {
+    if (shortlistBulkPending) return;
+    const ids = [...reconcileShortlistSelection()];
+    if (!ids.length) {
+      shortlistBulkError = "Select at least one shortlist book first.";
+      return;
+    }
+    const fallbackSnapshots = new Map<number, PageBook>();
+    for (const book of shortlistBooks) {
+      if (ids.includes(book.id)) {
+        fallbackSnapshots.set(book.id, book);
+      }
+    }
+
+    const seq = ++shortlistBulkRequestSeq;
+    const origin = document.activeElement;
+    shortlistBulkPending = true;
+    shortlistBulkError = "";
+    const deferUntil =
+      action === "maybe_later"
+        ? addMonthsIso(shortlistBulkSnoozeMonths)
+        : undefined;
+    const browserTz =
+      typeof Intl !== "undefined"
+        ? Intl.DateTimeFormat().resolvedOptions().timeZone
+        : undefined;
+    try {
+      const response = await fetch("/api/recommendations/bulk-feedback", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          ...profileHeaders,
+        },
+        body: JSON.stringify({
+          ids,
+          action,
+          ...(action === "maybe_later"
+            ? {
+                defer_until: deferUntil,
+                defer_reason: "date",
+                ...(browserTz ? { timezone: browserTz } : {}),
+              }
+            : {}),
+        }),
+      });
+      const payload = (await response.json().catch(() => ({}))) as {
+        updated?: number;
+        status?: string;
+        ids?: number[];
+        decisions?: Array<{ id: number; decision_id: number }>;
+        defer_until?: string | null;
+        defer_reason?: DeferReason | null;
+        positions?: Array<{ id: number; shortlist_position: number | null }>;
+        message?: string;
+        detail?: string;
+      };
+      if (seq !== shortlistBulkRequestSeq) return;
+      if (!response.ok) {
+        throw new Error(
+          payloadErrorMessage(
+            payload,
+            action === "maybe_later"
+              ? "Selected books could not be snoozed."
+              : "Selected books could not be removed from shortlist.",
+          ),
+        );
+      }
+
+      const affectedIds = Array.isArray(payload.ids) ? payload.ids : ids;
+      const decisions = Array.isArray(payload.decisions)
+        ? payload.decisions.filter(
+            (item) =>
+              Number.isInteger(item?.id) &&
+              item.id > 0 &&
+              Number.isInteger(item?.decision_id) &&
+              item.decision_id > 0,
+          )
+        : [];
+      const positions = Array.isArray(payload.positions)
+        ? payload.positions
+        : undefined;
+
+      applyActionDelta(
+        {
+          books: affectedIds.map((id) => {
+            const prev = fallbackSnapshots.get(id);
+            if (action === "maybe_later") {
+              return {
+                id,
+                status: "maybe_later",
+                defer_until: payload.defer_until ?? deferUntil ?? null,
+                defer_reason: payload.defer_reason ?? "date",
+                defer_return_status:
+                  prev?.status === "imported" ? "imported" : "saved",
+              };
+            }
+            return {
+              id,
+              status: "recommended",
+              shortlist_position: null,
+              defer_until: null,
+              defer_reason: null,
+              defer_return_status: null,
+            };
+          }),
+          ...(positions ? { shortlistPositions: positions } : {}),
+        },
+        fallbackSnapshots,
+      );
+
+      selectedShortlistIds = new Set();
+      shortlistBulkRemoveTag = "";
+
+      const count = Number(payload.updated ?? affectedIds.length);
+      const summaryMessage =
+        action === "maybe_later"
+          ? `Snoozed ${count} ${count === 1 ? "book" : "books"} for ${snoozeLengthLabel(shortlistBulkSnoozeMonths)}.`
+          : `Removed ${count} ${count === 1 ? "book" : "books"} from your shortlist.`;
+
+      if (decisions.length > 0) {
+        shortlistBulkUndoBanner = {
+          kind: "feedback",
+          message: summaryMessage,
+          decisions,
+          fallbackSnapshots,
+        };
+      }
+      announceActionSuccess(summaryMessage);
+    } catch (error) {
+      if (seq !== shortlistBulkRequestSeq) return;
+      const errMsg =
+        error instanceof Error
+          ? error.message
+          : "Bulk shortlist action could not be saved.";
+      shortlistBulkError = errMsg;
+      announceActionError(errMsg);
+    } finally {
+      if (seq === shortlistBulkRequestSeq) {
+        shortlistBulkPending = false;
+        void keepShortlistBulkFocus(origin);
+      }
+    }
+  }
+
+  async function undoShortlistBulkAction() {
+    const banner = shortlistBulkUndoBanner;
+    if (!banner || shortlistBulkUndoPending) return;
+    const seq = ++shortlistBulkRequestSeq;
+    const origin = document.activeElement;
+    shortlistBulkUndoPending = true;
+    shortlistBulkError = "";
+    try {
+      if (banner.kind === "edit") {
+        const response = await fetch("/api/recommendations/bulk-edit", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            ...profileHeaders,
+          },
+          body: JSON.stringify({
+            restore_items: banner.restoreItems,
+          }),
+        });
+        const payload = (await response.json().catch(() => ({}))) as Partial<
+          BulkCandidateEditResponse
+        > & { message?: string; detail?: string };
+        if (seq !== shortlistBulkRequestSeq) return;
+        if (!response.ok) {
+          throw new Error(
+            payloadErrorMessage(
+              payload,
+              "Bulk shortlist edit could not be undone.",
+            ),
+          );
+        }
+        const items = Array.isArray(payload.items) ? payload.items : [];
+        if (items.length > 0) {
+          const nextTags = { ...bookTagsOverrides };
+          const nextOwned = { ...bookOwnedOverrides };
+          const nextFormats = { ...bookFormatOverrides };
+          for (const item of items) {
+            nextTags[item.id] = item.tags;
+            nextOwned[item.id] = Boolean(item.owned);
+            nextFormats[item.id] = normalizeBookFormat(item.book_format);
+          }
+          bookTagsOverrides = nextTags;
+          bookOwnedOverrides = nextOwned;
+          bookFormatOverrides = nextFormats;
+        }
+        if (Number(payload.list_removed_count ?? 0) > 0) {
+          void loadCustomLists(true);
+        }
+        shortlistBulkUndoBanner = null;
+        announceActionSuccess("Restored previous shortlist book values.");
+      } else {
+        const response = await fetch("/api/recommendations/bulk-undo", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            ...profileHeaders,
+          },
+          body: JSON.stringify({
+            decisions: banner.decisions,
+          }),
+        });
+        const payload = (await response.json().catch(() => ({}))) as {
+          items?: Array<{
+            id: number;
+            status: string;
+            shortlist_position?: number | null;
+            defer_until?: string | null;
+            defer_reason?: DeferReason | null;
+            defer_return_status?: string | null;
+          }>;
+          positions?: Array<{ id: number; shortlist_position: number | null }>;
+          message?: string;
+          detail?: string;
+        };
+        if (seq !== shortlistBulkRequestSeq) return;
+        if (!response.ok) {
+          throw new Error(
+            payloadErrorMessage(
+              payload,
+              "Bulk shortlist action could not be undone.",
+            ),
+          );
+        }
+        const restoredItems = Array.isArray(payload.items) ? payload.items : [];
+        const positions = Array.isArray(payload.positions)
+          ? payload.positions
+          : undefined;
+        applyActionDelta(
+          {
+            books: restoredItems.map((item) => ({
+              id: item.id,
+              status: item.status,
+              ...(item.shortlist_position !== undefined
+                ? { shortlist_position: item.shortlist_position }
+                : {}),
+              defer_until: item.defer_until ?? null,
+              defer_reason: item.defer_reason ?? null,
+              defer_return_status:
+                item.defer_return_status === "saved" ||
+                item.defer_return_status === "imported" ||
+                item.defer_return_status === "recommended"
+                  ? item.defer_return_status
+                  : null,
+            })),
+            ...(positions ? { shortlistPositions: positions } : {}),
+          },
+          banner.fallbackSnapshots,
+        );
+        shortlistBulkUndoBanner = null;
+        announceActionSuccess("Restored previous shortlist books and positions.");
+      }
+    } catch (error) {
+      if (seq !== shortlistBulkRequestSeq) return;
+      const errMsg =
+        error instanceof Error
+          ? error.message
+          : "Bulk shortlist action could not be undone.";
+      shortlistBulkError = errMsg;
+      announceActionError(errMsg);
+    } finally {
+      if (seq === shortlistBulkRequestSeq) {
+        shortlistBulkUndoPending = false;
+        void keepShortlistBulkFocus(origin);
+      }
+    }
+  }
   const selectedDigestEntries = $derived.by(() => {
     if (!selectedDigestIds.size) return [] as Array<{ id: number; runId: string }>;
     const activeList = digestRequested ? activeDigestReviewBooks : discoverViewBooks;
@@ -9332,6 +10169,7 @@
     similarAddQuery = "";
     similarAddRemoteResults = [];
     similarAddRemoteLoading = false;
+    similarAddRemoteError = "";
     if (similarAddDebounceTimer) {
       clearTimeout(similarAddDebounceTimer);
       similarAddDebounceTimer = null;
@@ -9344,12 +10182,33 @@
     similarAddHistoryLoading = false;
     similarAddHistoryError = "";
   }
-  async function loadSimilarAddHistory() {
+  async function focusSimilarAddInput() {
+    await tick();
+    if (!similarAddPickerOpen || typeof document === "undefined") return;
+    document
+      .querySelector<HTMLInputElement>(
+        "[data-similar-add-picker] [data-similar-add-input]",
+      )
+      ?.focus({ preventScroll: true });
+  }
+  function shouldRestoreSimilarAddFocus(retrySelector: string): boolean {
+    if (typeof document === "undefined") return false;
+    const active = document.activeElement;
+    if (!active || active === document.body) return true;
+    const retryEl = document.querySelector(retrySelector);
+    return Boolean(retryEl && (active === retryEl || retryEl.contains(active)));
+  }
+  async function loadSimilarAddHistory(options?: {
+    preserveErrorWhileLoading?: boolean;
+    restoreFocusToInput?: boolean;
+  }) {
     similarAddHistoryAbortController?.abort();
     const controller = new AbortController();
     similarAddHistoryAbortController = controller;
     similarAddHistoryLoading = true;
-    similarAddHistoryError = "";
+    if (!options?.preserveErrorWhileLoading) {
+      similarAddHistoryError = "";
+    }
     try {
       const response = await fetch("/api/reading-history", {
         headers: profileHeaders,
@@ -9359,13 +10218,141 @@
       const payload = (await response.json()) as {
         items?: typeof similarAddHistory;
       };
-      if (controller.signal.aborted) return;
+      if (
+        controller.signal.aborted ||
+        similarAddHistoryAbortController !== controller
+      ) {
+        return;
+      }
+      const restoreFocus =
+        Boolean(options?.restoreFocusToInput) &&
+        shouldRestoreSimilarAddFocus("[data-similar-add-history-retry]");
       similarAddHistory = payload.items ?? [];
+      similarAddHistoryError = "";
+      if (restoreFocus) {
+        await focusSimilarAddInput();
+      }
     } catch {
-      if (controller.signal.aborted) return;
+      if (
+        controller.signal.aborted ||
+        similarAddHistoryAbortController !== controller
+      ) {
+        return;
+      }
       similarAddHistoryError = "Reading history could not be loaded.";
+    } finally {
+      if (similarAddHistoryAbortController === controller) {
+        similarAddHistoryAbortController = null;
+        similarAddHistoryLoading = false;
+      }
     }
-    similarAddHistoryLoading = false;
+  }
+  async function fetchSimilarAddRemoteResults(
+    trimmed: string,
+    options?: {
+      preserveErrorWhileLoading?: boolean;
+      restoreFocusToInput?: boolean;
+    },
+  ) {
+    if (similarAddDebounceTimer) {
+      clearTimeout(similarAddDebounceTimer);
+      similarAddDebounceTimer = null;
+    }
+    similarAddAbortController?.abort();
+    similarAddAbortController = null;
+    if (!similarAddPickerOpen || trimmed.length < 2) {
+      similarAddRemoteResults = [];
+      similarAddRemoteLoading = false;
+      similarAddRemoteError = "";
+      return;
+    }
+    const controller = new AbortController();
+    similarAddAbortController = controller;
+    similarAddRemoteLoading = true;
+    if (!options?.preserveErrorWhileLoading) {
+      similarAddRemoteError = "";
+    }
+    const params = new URLSearchParams({
+      status: "all",
+      search: trimmed,
+      limit: "6",
+    });
+    try {
+      const response = await fetch(`/api/recommendations?${params.toString()}`, {
+        headers: profileHeaders,
+        signal: controller.signal,
+      });
+      if (!response.ok) throw new Error("request failed");
+      const payload = (await response.json()) as {
+        items?: Array<{ id?: unknown; title?: unknown; author?: unknown }>;
+      };
+      if (
+        controller.signal.aborted ||
+        similarAddAbortController !== controller
+      ) {
+        return;
+      }
+      const nextResults: Array<{
+        entityType: SimilarBookEntityType;
+        entityId: number;
+        title: string;
+        author: string;
+      }> = [];
+      for (const item of payload.items ?? []) {
+        if (
+          typeof item.id === "number" &&
+          Number.isSafeInteger(item.id) &&
+          item.id > 0 &&
+          typeof item.title === "string" &&
+          item.title.trim()
+        ) {
+          nextResults.push({
+            entityType: "candidate",
+            entityId: item.id,
+            title: item.title.trim(),
+            author: typeof item.author === "string" ? item.author.trim() : "",
+          });
+        }
+      }
+      const restoreFocus =
+        Boolean(options?.restoreFocusToInput) &&
+        shouldRestoreSimilarAddFocus("[data-similar-add-remote-retry]");
+      similarAddRemoteResults = nextResults;
+      similarAddRemoteError = "";
+      if (restoreFocus) {
+        await focusSimilarAddInput();
+      }
+    } catch {
+      if (
+        controller.signal.aborted ||
+        similarAddAbortController !== controller
+      ) {
+        return;
+      }
+      similarAddRemoteResults = [];
+      similarAddRemoteError = "Catalog search could not be completed.";
+    } finally {
+      if (similarAddAbortController === controller) {
+        similarAddAbortController = null;
+        similarAddRemoteLoading = false;
+      }
+    }
+  }
+  function retrySimilarAddRemoteSearch() {
+    if (similarAddRemoteLoading) return;
+    const trimmed = similarAddQuery.trim();
+    if (trimmed.length < 2) return;
+    void fetchSimilarAddRemoteResults(trimmed, {
+      preserveErrorWhileLoading: true,
+      restoreFocusToInput: true,
+    });
+  }
+  function retrySimilarAddHistory() {
+    if (similarAddHistoryLoading) return;
+    void loadSimilarAddHistory({
+      preserveErrorWhileLoading: true,
+      restoreFocusToInput: true,
+    });
   }
   async function focusSimilarControls() {
     await tick();
@@ -9393,10 +10380,18 @@
           : canAddPositiveSimilarSeed
             ? "positive"
             : "negative";
+    if (similarAddDebounceTimer) {
+      clearTimeout(similarAddDebounceTimer);
+      similarAddDebounceTimer = null;
+    }
+    similarAddAbortController?.abort();
+    similarAddAbortController = null;
     similarAddMode = nextMode;
     similarAddPickerOpen = true;
     similarAddQuery = "";
     similarAddRemoteResults = [];
+    similarAddRemoteLoading = false;
+    similarAddRemoteError = "";
     void loadSimilarAddHistory();
   }
   function updateSimilarAddQuery(value: string) {
@@ -9407,6 +10402,7 @@
     }
     similarAddAbortController?.abort();
     similarAddAbortController = null;
+    similarAddRemoteError = "";
     const trimmed = value.trim();
     if (trimmed.length < 2) {
       similarAddRemoteResults = [];
@@ -9416,56 +10412,7 @@
     similarAddRemoteLoading = true;
     similarAddDebounceTimer = setTimeout(() => {
       similarAddDebounceTimer = null;
-      const controller = new AbortController();
-      similarAddAbortController = controller;
-      const params = new URLSearchParams({
-        status: "all",
-        search: trimmed,
-        limit: "6",
-      });
-      void fetch(`/api/recommendations?${params.toString()}`, {
-        headers: profileHeaders,
-        signal: controller.signal,
-      })
-        .then(async (response) => {
-          if (!response.ok) return;
-          const payload = (await response.json()) as {
-            items?: Array<{ id?: unknown; title?: unknown; author?: unknown }>;
-          };
-          if (controller.signal.aborted) return;
-          const nextResults: Array<{
-            entityType: SimilarBookEntityType;
-            entityId: number;
-            title: string;
-            author: string;
-          }> = [];
-          for (const item of payload.items ?? []) {
-            if (
-              typeof item.id === "number" &&
-              Number.isSafeInteger(item.id) &&
-              item.id > 0 &&
-              typeof item.title === "string" &&
-              item.title.trim()
-            ) {
-              nextResults.push({
-                entityType: "candidate",
-                entityId: item.id,
-                title: item.title.trim(),
-                author: typeof item.author === "string" ? item.author.trim() : "",
-              });
-            }
-          }
-          similarAddRemoteResults = nextResults;
-        })
-        .catch(() => {
-          // Ignore aborts and transient search failures; local suggestions remain available.
-        })
-        .finally(() => {
-          if (similarAddAbortController === controller) {
-            similarAddAbortController = null;
-            similarAddRemoteLoading = false;
-          }
-        });
+      void fetchSimilarAddRemoteResults(trimmed);
     }, 180);
   }
   function applyDiscoverSimilarSeeds(nextSeeds: NormalizedSimilarSeeds) {
@@ -9952,6 +10899,11 @@
           excludeTags: savedExcludedTags,
         });
       }
+    }
+
+    if (customListsLoaded || customListsLoading || shortlistPanel === "lists") {
+      customListsLoaded = false;
+      void loadCustomLists(true);
     }
   }
   async function goToFollowedAuthorsSettings() {
@@ -10627,6 +11579,13 @@
     }
     if (overridesChanged) {
       bookStatusOverrides = cleanedOverrides;
+    }
+    // Committed data replaces the optimistic DNF guess, which would otherwise
+    // keep masking later stopping notes and return dates.
+    if (updates.some((item) => item.id in bookDnfOverrides)) {
+      const cleanedDnf = { ...bookDnfOverrides };
+      for (const item of updates) delete cleanedDnf[item.id];
+      bookDnfOverrides = cleanedDnf;
     }
     pruneShortlistPositionOverrides(updates.map((item) => item.id));
     if (!commitOptions?.skipRefill) {
@@ -12431,6 +13390,8 @@
     openDnfSelectorBookId = bookId;
     dnfDraftReason = null;
     dnfDraftAffectsTaste = true;
+    dnfDraftDeferUntil = "";
+    dnfDraftStoppedAt = "";
   }
 
   function toggleDeferPicker(book: PageBook) {
@@ -12448,10 +13409,83 @@
     if (dnfDraftReason === reason) {
       dnfDraftReason = null;
       dnfDraftAffectsTaste = true;
+      dnfDraftDeferUntil = "";
+      dnfDraftStoppedAt = "";
       return;
     }
     dnfDraftReason = reason;
     dnfDraftAffectsTaste = defaultDnfAffectsTaste(reason);
+    if (dnfDraftAffectsTaste) {
+      dnfDraftDeferUntil = "";
+      dnfDraftStoppedAt = "";
+    }
+  }
+
+  function toggleDnfDraftAffectsTaste() {
+    dnfDraftAffectsTaste = !dnfDraftAffectsTaste;
+    if (dnfDraftAffectsTaste) {
+      dnfDraftDeferUntil = "";
+      dnfDraftStoppedAt = "";
+    }
+  }
+
+  function dnfRetryPresets() {
+    return [
+      { key: "2w", label: "2 weeks", deferUntil: localDayIso(14) },
+      { key: "1m", label: "1 month", deferUntil: addMonthsIso(1) },
+      { key: "3m", label: "3 months", deferUntil: addMonthsIso(3) },
+    ];
+  }
+
+  async function clearBookDnfStoppedAt(book: PageBook) {
+    if (pendingClearDnfStoppedAtIds.has(book.id)) return;
+    const capturedEpoch = discoverSession.getEpoch();
+    const capturedProfileId = data.user?.profile_id;
+    const nextPending = new Set(pendingClearDnfStoppedAtIds);
+    nextPending.add(book.id);
+    pendingClearDnfStoppedAtIds = nextPending;
+    try {
+      const response = await fetch(`/api/recommendations/${book.id}/dnf-stopped-at`, {
+        method: "DELETE",
+        headers: { ...profileHeaders },
+      });
+      if (
+        discoverSession.getEpoch() !== capturedEpoch ||
+        data.user?.profile_id !== capturedProfileId
+      ) {
+        return;
+      }
+      if (!response.ok) {
+        const payload = (await response.json().catch(() => ({}))) as {
+          message?: string;
+          detail?: string;
+        };
+        throw new Error(
+          payloadErrorMessage(payload, "Stopping note could not be cleared."),
+        );
+      }
+      // Commit into the book data: a lasting override would hide later notes.
+      commitBookStatusDeltas(
+        [{ id: book.id, status: book.status, dnf_stopped_at: null }],
+        new Map([[book.id, book]]),
+      );
+      announceActionSuccess(`Cleared stopping note for ${book.title}.`);
+    } catch (error) {
+      if (
+        discoverSession.getEpoch() === capturedEpoch &&
+        data.user?.profile_id === capturedProfileId
+      ) {
+        announceActionError(
+          error instanceof Error
+            ? error.message
+            : "Stopping note could not be cleared.",
+        );
+      }
+    } finally {
+      const remaining = new Set(pendingClearDnfStoppedAtIds);
+      remaining.delete(book.id);
+      pendingClearDnfStoppedAtIds = remaining;
+    }
   }
 
   function optimisticBookStatus(
@@ -12462,6 +13496,10 @@
     optimisticDnfMeta?: {
       dnf_reason: DnfReason | null;
       affects_taste: boolean | null;
+      dnf_stopped_at?: string | null;
+      defer_until?: string | null;
+      defer_reason?: DeferReason | null;
+      defer_return_status?: DeferReturnStatus | null;
     },
   ): OptimisticChange | void {
     const discoverIndex = additionalDiscoverBooks.findIndex((item) => item.id === id);
@@ -12561,6 +13599,18 @@
                 ? {
                     dnf_reason: optimisticDnfMeta.dnf_reason,
                     affects_taste: optimisticDnfMeta.affects_taste,
+                    ...(optimisticDnfMeta.dnf_stopped_at !== undefined
+                      ? { dnf_stopped_at: optimisticDnfMeta.dnf_stopped_at }
+                      : {}),
+                    ...(optimisticDnfMeta.defer_until !== undefined
+                      ? { defer_until: optimisticDnfMeta.defer_until }
+                      : {}),
+                    ...(optimisticDnfMeta.defer_reason !== undefined
+                      ? { defer_reason: optimisticDnfMeta.defer_reason }
+                      : {}),
+                    ...(optimisticDnfMeta.defer_return_status !== undefined
+                      ? { defer_return_status: optimisticDnfMeta.defer_return_status }
+                      : {}),
                   }
                 : {}),
             },
@@ -12975,19 +14025,48 @@
       openDeferBookId = null;
     }
     let optimisticDnfMeta:
-      | { dnf_reason: DnfReason | null; affects_taste: boolean | null }
+      | {
+          dnf_reason: DnfReason | null;
+          affects_taste: boolean | null;
+          dnf_stopped_at?: string | null;
+          defer_until?: string | null;
+          defer_reason?: DeferReason | null;
+          defer_return_status?: DeferReturnStatus | null;
+        }
       | undefined;
     if (targetStatus === "dnf") {
       const parsedReason = normalizeDnfReason(formData.get("dnf_reason"));
       const parsedAffects = normalizeDnfAffectsTaste(
         formData.get("affects_taste"),
       );
+      const resolvedAffects =
+        parsedAffects !== null
+          ? parsedAffects
+          : defaultDnfAffectsTaste(parsedReason);
+      const parsedStoppedAt = !resolvedAffects
+        ? normalizeDnfStoppedAt(formData.get("dnf_stopped_at"))
+        : null;
+      const parsedDeferUntil = !resolvedAffects
+        ? normalizeDeferUntil(formData.get("defer_until"))
+        : null;
+      const parsedDeferReason =
+        parsedDeferUntil !== null
+          ? (normalizeDeferReason(formData.get("defer_reason")) ?? "date")
+          : null;
+      const parsedDeferReturn: DeferReturnStatus | null =
+        parsedDeferUntil !== null
+          ? existing?.status === "imported" ||
+            existing?.defer_return_status === "imported"
+            ? "imported"
+            : "saved"
+          : null;
       optimisticDnfMeta = {
         dnf_reason: parsedReason,
-        affects_taste:
-          parsedAffects !== null
-            ? parsedAffects
-            : defaultDnfAffectsTaste(parsedReason),
+        affects_taste: resolvedAffects,
+        dnf_stopped_at: parsedStoppedAt,
+        defer_until: parsedDeferUntil,
+        defer_reason: parsedDeferReason,
+        defer_return_status: parsedDeferReturn,
       };
     } else if (existing?.status === "dnf") {
       optimisticDnfMeta = { dnf_reason: null, affects_taste: null };
@@ -13165,7 +14244,10 @@
     };
   }
 
-  function optimisticImport(formData: FormData): OptimisticChange | undefined {
+  function optimisticImport(
+    formData: FormData,
+    onImported?: (id: number) => void,
+  ): OptimisticChange | undefined {
     const id = Number(formData.get("id"));
     if (!Number.isInteger(id)) return undefined;
     if (allBooks.find((item) => item.id === id)?.status === "read") return undefined;
@@ -13183,9 +14265,16 @@
         if (importedByServer) {
           notifications.clearUndoForBook(id);
           undoBookSnapshots.delete(id);
+          onImported?.(id);
         }
       },
     };
+  }
+
+  function optimisticDetailsImport(formData: FormData): OptimisticChange | undefined {
+    return optimisticImport(formData, (id) => {
+      if (detailsBookId === id) closeBookDetails();
+    });
   }
 
   function optimisticShortlistBulk(formData: FormData): OptimisticChange | void {
@@ -16439,14 +17528,11 @@
             type="button"
             data-library-search-trigger
             class="btn min-h-11 min-w-11 shrink-0 items-center gap-2 rounded-full border border-surface-300-700/70 bg-surface-100-900/70 px-3 text-surface-800-200 transition-colors hover:border-surface-400-600 hover:bg-surface-200-800/80 hover:text-surface-950-50"
-            aria-label="Search library"
             aria-keyshortcuts="Meta+K Control+K"
             title="Search library (⌘K / Ctrl+K)"
             onclick={(event) => openLibrarySearch(event.currentTarget)}
           >
-            <Search size={17} strokeWidth={1.9} aria-hidden="true" />
-            <span class="hidden text-xs font-medium sm:inline">Search library</span>
-            <kbd
+            <Search size={17} strokeWidth={1.9} aria-hidden="true" /><span class="sr-only text-xs font-medium sm:not-sr-only sm:inline">Search library</span><kbd
               aria-hidden="true"
               class="hidden rounded border border-surface-300-700/70 bg-surface-200-800/90 px-1.5 py-0.5 font-sans text-[11px] font-medium text-surface-600-400 sm:inline"
               >⌘K</kbd
@@ -17605,6 +18691,17 @@
                 {@render panelToggle("lists", ListOrdered, customLists.length > 0 ? `Lists (${customLists.length})` : "Lists")}
                 {@render panelToggle("views", Bookmark, "Saved views")}
                 {@render panelToggle("export", Printer, "Print & export")}
+                <button
+                  bind:this={shortlistSelectToggleButtonEl}
+                  type="button"
+                  data-shortlist-select-toggle
+                  class={`btn btn-sm btn-reflow min-h-11 shrink-0 ${shortlistSelectMode ? "preset-filled-secondary-500" : "preset-tonal-surface"}`}
+                  aria-pressed={shortlistSelectMode}
+                  disabled={!shortlistSelectMode && shortlistBooks.length === 0}
+                  onclick={toggleShortlistSelectMode}
+                >
+                  <Check size={15} aria-hidden="true" /> {shortlistSelectMode ? "Done selecting" : "Select"}
+                </button>
             </div>
           </div>
         {/snippet}
@@ -17614,10 +18711,13 @@
               <CustomListsPanel
                 bind:this={customListsPanelRef}
                 lists={customLists}
+                listsLoading={customListsLoading}
+                listsError={customListsError}
                 selectedListId={selectedCustomListId}
                 {profileHeaders}
                 onSelectList={(id) => (selectedCustomListId = id)}
                 onListsChanged={() => loadCustomLists(true)}
+                onRetryLists={() => loadCustomLists(true)}
                 onFindSimilarList={(list) =>
                   selectDiscoverSimilar({
                     entityType: "list",
@@ -18354,6 +19454,269 @@
               <option value={suggestion}></option>
             {/each}
           </datalist>
+          {#if shortlistBulkUndoBanner}
+            <div
+              data-shortlist-bulk-undo-banner
+              role="group"
+              aria-label="Shortlist bulk edit undo notification"
+              class="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-container preset-tonal-success px-4 py-3 text-sm"
+            >
+              <p class="min-w-0 flex-1 text-surface-950-50">{shortlistBulkUndoBanner.message}</p>
+              <div class="flex shrink-0 items-center gap-2">
+                <button
+                  type="button"
+                  data-shortlist-bulk-undo-btn
+                  class="btn btn-sm min-h-9 preset-tonal-primary"
+                  disabled={shortlistBulkUndoPending}
+                  aria-busy={shortlistBulkUndoPending}
+                  onclick={() => void undoShortlistBulkAction()}
+                >
+                  {#if shortlistBulkUndoPending}<RefreshCw size={14} class="animate-spin" />{:else}<RotateCcwClock size={14} aria-hidden="true" />{/if}
+                  Undo
+                </button>
+                <button
+                  type="button"
+                  data-shortlist-bulk-undo-dismiss
+                  class="btn btn-icon btn-sm min-h-8 min-w-8 preset-tonal-surface"
+                  aria-label="Dismiss shortlist undo notification"
+                  onclick={dismissShortlistBulkUndoBanner}
+                >
+                  <X size={15} aria-hidden="true" />
+                </button>
+              </div>
+            </div>
+          {/if}
+          {#if shortlistSelectMode}
+            <section
+              bind:this={shortlistBulkBarEl}
+              data-shortlist-bulk-bar
+              aria-label="Shortlist bulk actions"
+              class="mb-5 flex flex-col gap-3 rounded-container preset-tonal-secondary p-4"
+            >
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div class="flex flex-wrap items-center gap-2">
+                  <span
+                    class="badge preset-filled-secondary-500 tabular-nums"
+                    data-shortlist-selected-count
+                  >
+                    {selectedShortlistCount} selected
+                  </span>
+                  <button
+                    bind:this={shortlistBulkSelectAllButtonEl}
+                    type="button"
+                    data-shortlist-select-all
+                    class="btn btn-sm btn-reflow min-h-9 preset-tonal-surface"
+                    disabled={shortlistBulkPending || shortlistBooks.length === 0}
+                    onclick={() => selectVisibleShortlistBooks(shortlistBooks)}
+                  >
+                    Select all visible
+                  </button>
+                  {#if selectedShortlistCount > 0}
+                    <button
+                      bind:this={shortlistBulkClearButtonEl}
+                      type="button"
+                      data-shortlist-clear-selection
+                      class="btn btn-sm btn-reflow min-h-9 preset-tonal-surface"
+                      disabled={shortlistBulkPending}
+                      onclick={() => clearShortlistSelection()}
+                    >
+                      Clear selection
+                    </button>
+                  {/if}
+                </div>
+                <button
+                  bind:this={shortlistBulkDoneButtonEl}
+                  type="button"
+                  data-shortlist-select-done
+                  class="btn btn-sm btn-reflow min-h-9 preset-tonal-surface"
+                  disabled={shortlistBulkPending}
+                  onclick={() => exitShortlistSelectMode({ restoreFocus: true })}
+                >
+                  Done
+                </button>
+              </div>
+              <div class="flex flex-wrap items-end gap-2.5">
+                <form
+                  class="flex min-w-[16rem] flex-1 flex-wrap items-end gap-2 sm:flex-nowrap"
+                  onsubmit={(event) => {
+                    event.preventDefault();
+                    submitShortlistBulkAddTags();
+                  }}
+                >
+                  <label class="block min-w-0 flex-1 text-xs font-medium text-surface-800-200">
+                    <span>Add tags (comma-separated)</span>
+                    <input
+                      type="text"
+                      data-shortlist-bulk-add-input
+                      list="shortlist-tag-suggestions"
+                      class="input mt-1 min-h-10 w-full preset-tonal-surface"
+                      placeholder="e.g. priority, book club"
+                      bind:value={shortlistBulkTagInput}
+                      disabled={shortlistBulkPending}
+                    />
+                  </label>
+                  <button
+                    type="submit"
+                    data-shortlist-bulk-add-btn
+                    class="btn btn-sm btn-reflow min-h-10 shrink-0 preset-filled-primary-500"
+                    disabled={shortlistBulkPending || selectedShortlistCount === 0}
+                    aria-busy={shortlistBulkPending}
+                  >
+                    {#if shortlistBulkPending}<RefreshCw size={14} class="animate-spin" />{:else}<Tag size={14} aria-hidden="true" />{/if}
+                    Add tags
+                  </button>
+                </form>
+                {#if selectedShortlistTags.length > 0}
+                  <div class="flex flex-wrap items-end gap-2">
+                    <label class="block min-w-[10rem] text-xs font-medium text-surface-800-200">
+                      <span>Remove tag</span>
+                      <select
+                        data-shortlist-bulk-remove-select
+                        class="select mt-1 min-h-10 w-full preset-tonal-surface"
+                        bind:value={shortlistBulkRemoveTag}
+                        disabled={shortlistBulkPending}
+                      >
+                        <option value="">Choose tag…</option>
+                        {#each selectedShortlistTags as tag (tag)}
+                          <option value={tag}>{tag}</option>
+                        {/each}
+                      </select>
+                    </label>
+                    <button
+                      type="button"
+                      data-shortlist-bulk-remove-tag-btn
+                      class="btn btn-sm btn-reflow min-h-10 shrink-0 preset-tonal-surface"
+                      disabled={shortlistBulkPending || !shortlistBulkRemoveTag}
+                      onclick={submitShortlistBulkRemoveTag}
+                    >
+                      Remove tag
+                    </button>
+                  </div>
+                {/if}
+                <div class="flex flex-wrap items-end gap-2">
+                  <label class="block min-w-[9.5rem] text-xs font-medium text-surface-800-200">
+                    <span>Book format</span>
+                    <select
+                      data-shortlist-bulk-format-select
+                      class="select mt-1 min-h-10 w-full preset-tonal-surface"
+                      bind:value={shortlistBulkFormatValue}
+                      disabled={shortlistBulkPending}
+                    >
+                      <option value="">Choose format…</option>
+                      {#each BOOK_FORMAT_OPTIONS as opt (opt.value)}
+                        <option value={opt.value}>{opt.label}</option>
+                      {/each}
+                      <option value="__clear__">Clear format</option>
+                    </select>
+                  </label>
+                  <button
+                    type="button"
+                    data-shortlist-bulk-format-btn
+                    class="btn btn-sm btn-reflow min-h-10 shrink-0 preset-tonal-surface"
+                    disabled={shortlistBulkPending || selectedShortlistCount === 0 || !shortlistBulkFormatValue}
+                    onclick={submitShortlistBulkFormat}
+                  >
+                    Set format
+                  </button>
+                </div>
+                {#if manualCustomLists.length > 0}
+                  <div class="flex flex-wrap items-end gap-2">
+                    <label class="block min-w-[11rem] text-xs font-medium text-surface-800-200">
+                      <span>Add to personal list</span>
+                      <select
+                        data-shortlist-bulk-list-select
+                        class="select mt-1 min-h-10 w-full preset-tonal-surface"
+                        bind:value={shortlistBulkListId}
+                        disabled={shortlistBulkPending}
+                      >
+                        <option value="">Choose list…</option>
+                        {#each manualCustomLists as list (list.id)}
+                          <option value={String(list.id)}>{list.name}</option>
+                        {/each}
+                      </select>
+                    </label>
+                    <button
+                      type="button"
+                      data-shortlist-bulk-list-btn
+                      class="btn btn-sm btn-reflow min-h-10 shrink-0 preset-tonal-surface"
+                      disabled={shortlistBulkPending || selectedShortlistCount === 0 || !shortlistBulkListId}
+                      onclick={submitShortlistBulkAddToList}
+                    >
+                      <ListOrdered size={14} aria-hidden="true" /> Add to list
+                    </button>
+                  </div>
+                {/if}
+                <div class="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    data-shortlist-bulk-owned-btn
+                    class="btn btn-sm btn-reflow min-h-10 shrink-0 preset-tonal-surface"
+                    disabled={shortlistBulkPending || selectedShortlistCount === 0}
+                    aria-busy={shortlistBulkPending}
+                    onclick={() => void applyShortlistBulkEdit({ owned: true })}
+                  >
+                    Mark owned
+                  </button>
+                  <button
+                    type="button"
+                    data-shortlist-bulk-unowned-btn
+                    class="btn btn-sm btn-reflow min-h-10 shrink-0 preset-tonal-surface"
+                    disabled={shortlistBulkPending || selectedShortlistCount === 0}
+                    aria-busy={shortlistBulkPending}
+                    onclick={() => void applyShortlistBulkEdit({ owned: false })}
+                  >
+                    Not owned
+                  </button>
+                </div>
+                <div class="flex flex-wrap items-end gap-2">
+                  <label class="block min-w-[8.5rem] text-xs font-medium text-surface-800-200">
+                    <span>Snooze for</span>
+                    <select
+                      data-shortlist-bulk-snooze-select
+                      class="select mt-1 min-h-10 w-full preset-tonal-surface"
+                      value={String(shortlistBulkSnoozeMonths)}
+                      disabled={shortlistBulkPending}
+                      onchange={(event) => {
+                        shortlistBulkSnoozeTouched = true;
+                        shortlistBulkSnoozeMonths = normalizeSnoozeMonths(
+                          Number(event.currentTarget.value),
+                        );
+                      }}
+                    >
+                      {#each SNOOZE_MONTHS_CHOICES as months (months)}
+                        <option value={String(months)}>{snoozeLengthLabel(months)}</option>
+                      {/each}
+                    </select>
+                  </label>
+                  <button
+                    type="button"
+                    data-shortlist-bulk-snooze-btn
+                    class="btn btn-sm btn-reflow min-h-10 shrink-0 preset-tonal-warning"
+                    disabled={shortlistBulkPending || selectedShortlistCount === 0}
+                    aria-busy={shortlistBulkPending}
+                    onclick={() => void applyShortlistBulkFeedback("maybe_later")}
+                  >
+                    <AlarmClock size={14} aria-hidden="true" /> Snooze
+                  </button>
+                  <button
+                    type="button"
+                    data-shortlist-bulk-remove-btn
+                    class="btn btn-sm btn-reflow min-h-10 shrink-0 preset-tonal-error"
+                    disabled={shortlistBulkPending || selectedShortlistCount === 0}
+                    aria-busy={shortlistBulkPending}
+                    onclick={() => void applyShortlistBulkFeedback("restore")}
+                  >
+                    Remove
+                  </button>
+                </div>
+              </div>
+              {#if shortlistBulkError}
+                <p class="text-xs font-medium text-error-700-300" role="alert" data-shortlist-bulk-error>
+                  {shortlistBulkError}
+                </p>
+              {/if}
+            </section>
+          {/if}
           {#if shortlistChecklistItems.length > 0}
             <PrintableChecklistSheet
               active={shortlistChecklistPrintActive}
@@ -18728,7 +20091,7 @@
                         </li>
                       {/each}
                     </ul>
-                  {:else}
+                  {:else if similarAddHistoryLoading || similarAddRemoteLoading || !similarAddRemoteError}
                     <p class="px-1 text-xs text-surface-600-400">
                       {#if similarAddHistoryLoading}
                         Loading your reading history...
@@ -18741,10 +20104,69 @@
                       {/if}
                     </p>
                   {/if}
+                  {#if similarAddRemoteError}
+                    <div
+                      data-similar-add-remote-error
+                      class="flex flex-wrap items-center justify-between gap-2"
+                    >
+                      <InlineAlert
+                        size="sm"
+                        message={similarAddRemoteError}
+                        class="min-w-0 flex-1"
+                      />
+                      <button
+                        type="button"
+                        data-similar-add-remote-retry
+                        class="btn btn-sm btn-reflow focus-ring min-h-8 shrink-0 preset-tonal-secondary"
+                        onclick={(event) => {
+                          if (similarAddRemoteLoading) {
+                            event.preventDefault();
+                            return;
+                          }
+                          retrySimilarAddRemoteSearch();
+                        }}
+                        aria-disabled={similarAddRemoteLoading}
+                        aria-busy={similarAddRemoteLoading}
+                      >
+                        <RefreshCw
+                          size={14}
+                          class={similarAddRemoteLoading ? "animate-spin" : ""}
+                          aria-hidden="true"
+                        /><span>Retry search</span>
+                      </button>
+                    </div>
+                  {/if}
                   {#if similarAddHistoryError}
-                    <p role="alert" class="px-1 text-xs text-error-600-400">
-                      {similarAddHistoryError}
-                    </p>
+                    <div
+                      data-similar-add-history-error
+                      class="flex flex-wrap items-center justify-between gap-2"
+                    >
+                      <InlineAlert
+                        size="sm"
+                        message={similarAddHistoryError}
+                        class="min-w-0 flex-1"
+                      />
+                      <button
+                        type="button"
+                        data-similar-add-history-retry
+                        class="btn btn-sm btn-reflow focus-ring min-h-8 shrink-0 preset-tonal-secondary"
+                        onclick={(event) => {
+                          if (similarAddHistoryLoading) {
+                            event.preventDefault();
+                            return;
+                          }
+                          retrySimilarAddHistory();
+                        }}
+                        aria-disabled={similarAddHistoryLoading}
+                        aria-busy={similarAddHistoryLoading}
+                      >
+                        <RefreshCw
+                          size={14}
+                          class={similarAddHistoryLoading ? "animate-spin" : ""}
+                          aria-hidden="true"
+                        /><span>Retry history</span>
+                      </button>
+                    </div>
                   {/if}
                 </div>
               {/if}
@@ -19145,7 +20567,7 @@
                     </BookCoverTrigger>
               {#snippet bookStatus()}
                   {#if view === "decisions"}<span class={`badge badge-sm ${decisionVariant}`}>{decisionLabel}</span>{/if}
-                  {#if view === "decisions" && (book.series_held || (book.status === "maybe_later" && book.defer_until))}
+                  {#if view === "decisions" && (book.series_held || ((book.status === "maybe_later" || book.status === "dnf") && book.defer_until))}
                     <span data-defer-badge={book.id} class="badge badge-sm preset-tonal-secondary">
                       {deferReasonSummary(book.defer_until, book.defer_reason, book.series_held)}
                     </span>
@@ -19170,6 +20592,25 @@
                         title="Does not count as a negative recommendation signal"
                       >Revisit later</span>
                     {/if}
+                  {/if}
+                  {#if (view === "decisions" || view === "saved") && book.dnf_stopped_at}
+                    <span
+                      data-dnf-stopped-at-badge={book.id}
+                      class="badge badge-sm preset-tonal-tertiary inline-flex max-w-full items-center gap-1"
+                    >
+                      <span class="truncate">Stopped at: {book.dnf_stopped_at}</span>
+                      <button
+                        type="button"
+                        data-clear-dnf-stopped-at={book.id}
+                        data-pending-trigger
+                        class="focus-ring ml-0.5 inline-flex size-5 shrink-0 items-center justify-center rounded-full hover:bg-surface-500/20"
+                        aria-label={`Clear stopping note for ${book.title}`}
+                        title="Clear stopping note"
+                        aria-disabled={pendingClearDnfStoppedAtIds.has(book.id) || undefined}
+                        aria-busy={pendingClearDnfStoppedAtIds.has(book.id)}
+                        onclick={() => void clearBookDnfStoppedAt(book)}
+                      ><X size={12} aria-hidden="true" /></button>
+                    </span>
                   {/if}
                   {#if view === "saved" && book.librarr_problem}<span class="badge badge-sm preset-tonal-warning" data-librarr-problem-badge>{librarrProblemLabel(book.librarr_problem)}</span>{:else if book.status === "imported"}<span class="badge badge-sm preset-tonal-success">Added to Librarr</span>{/if}
                   {#if isUpcomingRelease}<span class="badge badge-sm preset-tonal-primary" data-upcoming-badge>Upcoming</span>{/if}
@@ -19539,7 +20980,7 @@
                         <button
                           type="submit"
                           class="btn btn-xs btn-reflow min-h-9 preset-tonal-secondary"
-                          aria-label={`Save personal note for ${book.title}`}
+                          aria-label={`Save note for ${book.title}`}
                           data-save-book-note={book.id}
                           disabled={noteUnchanged && !notePending}
                           aria-disabled={notePending}
@@ -19582,7 +21023,7 @@
                           type="button"
                           data-edit-book-note={book.id}
                           class="focus-ring inline-flex min-h-8 items-center text-xs font-medium text-primary-700-300 hover:underline"
-                          aria-label={`Edit personal note for ${book.title}`}
+                          aria-label={`Edit note for ${book.title}`}
                           onclick={() => void openBookNoteEditor(book)}
                         >Edit note</button>
                       </div>
@@ -19594,7 +21035,7 @@
                         type="button"
                         data-add-book-note={book.id}
                         class="btn btn-xs btn-reflow min-h-9 preset-tonal-surface"
-                        aria-label={`Add personal note for ${book.title}`}
+                        aria-label={`Add note for ${book.title}`}
                         onclick={() => void openBookNoteEditor(book)}
                       ><NotebookPen size={14} aria-hidden="true" /> Add note</button>
                     </div>
@@ -19637,9 +21078,71 @@
                         aria-pressed={dnfDraftAffectsTaste}
                         aria-label="Affects taste recommendations"
                         class={`btn btn-sm min-h-9 px-2.5 text-xs ${dnfDraftAffectsTaste ? "preset-filled-warning-500" : "preset-tonal-secondary"}`}
-                        onclick={() => (dnfDraftAffectsTaste = !dnfDraftAffectsTaste)}
+                        onclick={toggleDnfDraftAffectsTaste}
                       >{dnfDraftAffectsTaste ? "Taste: On" : "Taste: Off"}</button>
                     </div>
+                    {#if !dnfDraftAffectsTaste}
+                      {const retryPresets = $derived(dnfRetryPresets())}
+                      {#if dnfDraftDeferUntil}
+                        <input type="hidden" name="defer_reason" value="date" />
+                        <input type="hidden" name="timezone" value={Intl.DateTimeFormat().resolvedOptions().timeZone} />
+                      {/if}
+                      <div class="space-y-2 border-t border-surface-300-700/60 pt-2">
+                        <div class="space-y-1.5">
+                          <label class="block text-xs font-medium text-surface-700-300" for={`dnf-stopped-at-inline-${book.id}`}>
+                            Where did you stop? (optional)
+                          </label>
+                          <input
+                            id={`dnf-stopped-at-inline-${book.id}`}
+                            type="text"
+                            name="dnf_stopped_at"
+                            data-dnf-stopped-at-input={book.id}
+                            maxlength={MAX_DNF_STOPPED_AT_LENGTH}
+                            placeholder="e.g. Chapter 8 or 45%"
+                            class="input min-h-9 w-full rounded-lg px-2.5 py-1 text-xs preset-tonal-surface focus-ring"
+                            value={dnfDraftStoppedAt}
+                            oninput={(event) => (dnfDraftStoppedAt = event.currentTarget.value)}
+                          />
+                        </div>
+                        <div class="space-y-1.5">
+                          <label class="block text-xs font-medium text-surface-700-300" for={`dnf-retry-date-inline-${book.id}`}>
+                            Retry date (optional — returns to Shortlist)
+                          </label>
+                          <div class="flex flex-wrap gap-1.5" role="group" aria-label="Retry date presets">
+                            {#each retryPresets as preset (preset.key)}
+                              <button
+                                type="button"
+                                data-dnf-retry-preset={preset.key}
+                                aria-pressed={dnfDraftDeferUntil === preset.deferUntil}
+                                class={`btn btn-xs min-h-8 ${dnfDraftDeferUntil === preset.deferUntil ? "preset-filled-secondary-500" : "preset-tonal-surface"}`}
+                                onclick={() =>
+                                  (dnfDraftDeferUntil =
+                                    dnfDraftDeferUntil === preset.deferUntil ? "" : preset.deferUntil)}
+                              >{preset.label}</button>
+                            {/each}
+                          </div>
+                          <div class="flex flex-wrap items-center gap-2">
+                            <input
+                              id={`dnf-retry-date-inline-${book.id}`}
+                              type="date"
+                              name="defer_until"
+                              data-dnf-retry-date-input={book.id}
+                              min={localDayIso(1)}
+                              class="input min-h-9 w-44 rounded-lg px-2.5 py-1 text-xs preset-tonal-surface focus-ring"
+                              value={dnfDraftDeferUntil}
+                              oninput={(event) => (dnfDraftDeferUntil = event.currentTarget.value)}
+                            />
+                            {#if dnfDraftDeferUntil}
+                              <button
+                                type="button"
+                                class="btn btn-xs min-h-8 preset-tonal-surface"
+                                onclick={() => (dnfDraftDeferUntil = "")}
+                              >Clear date</button>
+                            {/if}
+                          </div>
+                        </div>
+                      </div>
+                    {/if}
                     <div class="flex flex-wrap items-center gap-2 pt-0.5">
                       <button
                         type="submit"
@@ -19686,6 +21189,21 @@
                         checked={selectedDigestIds.has(book.id)}
                         onchange={() => toggleDigestBook(book.id)}
                         aria-label={`Select ${book.title} for shortlist`}
+                      />
+                    </label>
+                  {:else if view === "saved" && shortlistSelectMode}
+                    <label class="grid size-8 shrink-0 cursor-pointer place-items-center rounded-base preset-filled-surface-50-950 opacity-95 shadow-lg sm:absolute sm:left-3 sm:top-3 sm:z-30" title={`Select ${book.title}`}>
+                      <input
+                        class="checkbox size-6 accent-secondary-500"
+                        type="checkbox"
+                        data-shortlist-select-checkbox={book.id}
+                        checked={selectedShortlistIds.has(book.id)}
+                        onchange={(event) => {
+                          toggleShortlistBookSelection(book.id);
+                          // The cap can refuse the tick the browser already drew.
+                          event.currentTarget.checked = selectedShortlistIds.has(book.id);
+                        }}
+                        aria-label={`Select ${book.title}`}
                       />
                     </label>
                   {/if}
@@ -19978,9 +21496,71 @@
                                   aria-pressed={dnfDraftAffectsTaste}
                                   aria-label="Affects taste recommendations"
                                   class={`btn btn-sm min-h-8 px-2.5 text-xs ${dnfDraftAffectsTaste ? "preset-filled-warning-500" : "preset-tonal-secondary"}`}
-                                  onclick={() => (dnfDraftAffectsTaste = !dnfDraftAffectsTaste)}
+                                  onclick={toggleDnfDraftAffectsTaste}
                                 >{dnfDraftAffectsTaste ? "Taste: On" : "Taste: Off"}</button>
                               </div>
+                              {#if !dnfDraftAffectsTaste}
+                                {const retryPresets = $derived(dnfRetryPresets())}
+                                {#if dnfDraftDeferUntil}
+                                  <input type="hidden" name="defer_reason" value="date" />
+                                  <input type="hidden" name="timezone" value={Intl.DateTimeFormat().resolvedOptions().timeZone} />
+                                {/if}
+                                <div class="space-y-2 border-t border-surface-300-700/60 pt-2">
+                                  <div class="space-y-1">
+                                    <label class="block text-xs font-medium text-surface-700-300" for={`dnf-stopped-at-menu-${book.id}`}>
+                                      Where did you stop? (optional)
+                                    </label>
+                                    <input
+                                      id={`dnf-stopped-at-menu-${book.id}`}
+                                      type="text"
+                                      name="dnf_stopped_at"
+                                      data-dnf-stopped-at-input={book.id}
+                                      maxlength={MAX_DNF_STOPPED_AT_LENGTH}
+                                      placeholder="e.g. Chapter 8 or 45%"
+                                      class="input min-h-8 w-full rounded-lg px-2 py-1 text-xs preset-tonal-surface focus-ring"
+                                      value={dnfDraftStoppedAt}
+                                      oninput={(event) => (dnfDraftStoppedAt = event.currentTarget.value)}
+                                    />
+                                  </div>
+                                  <div class="space-y-1">
+                                    <label class="block text-xs font-medium text-surface-700-300" for={`dnf-retry-date-menu-${book.id}`}>
+                                      Retry date (optional)
+                                    </label>
+                                    <div class="flex flex-wrap gap-1" role="group" aria-label="Retry date presets">
+                                      {#each retryPresets as preset (preset.key)}
+                                        <button
+                                          type="button"
+                                          data-dnf-retry-preset={preset.key}
+                                          aria-pressed={dnfDraftDeferUntil === preset.deferUntil}
+                                          class={`btn btn-xs min-h-7 ${dnfDraftDeferUntil === preset.deferUntil ? "preset-filled-secondary-500" : "preset-tonal-surface"}`}
+                                          onclick={() =>
+                                            (dnfDraftDeferUntil =
+                                              dnfDraftDeferUntil === preset.deferUntil ? "" : preset.deferUntil)}
+                                        >{preset.label}</button>
+                                      {/each}
+                                    </div>
+                                    <div class="flex flex-wrap items-center gap-1.5">
+                                      <input
+                                        id={`dnf-retry-date-menu-${book.id}`}
+                                        type="date"
+                                        name="defer_until"
+                                        data-dnf-retry-date-input={book.id}
+                                        min={localDayIso(1)}
+                                        class="input min-h-8 w-full rounded-lg px-2 py-1 text-xs preset-tonal-surface focus-ring"
+                                        value={dnfDraftDeferUntil}
+                                        oninput={(event) => (dnfDraftDeferUntil = event.currentTarget.value)}
+                                      />
+                                      {#if dnfDraftDeferUntil}
+                                        <button
+                                          type="button"
+                                          class="btn btn-xs min-h-7 preset-tonal-surface"
+                                          onclick={() => (dnfDraftDeferUntil = "")}
+                                        >Clear date</button>
+                                      {/if}
+                                    </div>
+                                  </div>
+                                </div>
+                              {/if}
                               <div class="flex flex-wrap items-center gap-2 pt-0.5">
                                 <button
                                   type="submit"
@@ -20130,7 +21710,7 @@
                         >{#if isPending(`release-series-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<ArrowRight size={15} />{/if} Wake now</button>
                       </form>
                     {:else if isPastDecision}
-                    {const isTimedDeferral = $derived(book.status === "maybe_later" && Boolean(book.defer_until))}
+                    {const isTimedDeferral = $derived((book.status === "maybe_later" || book.status === "dnf") && Boolean(book.defer_until))}
                     {const returnsToShortlist = $derived(isTimedDeferral && (book.defer_return_status === "saved" || book.defer_return_status === "imported"))}
                     {#if !returnsToShortlist}
                     <form in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(1, 20) }} method="POST" action="?/decide" {@attach enhance(setPending(`save-${book.id}`, optimisticDecision))}>
@@ -20149,14 +21729,14 @@
                     >{#if markReadChunkLoadingBookId === book.id}<RefreshCw size={15} class="animate-spin" />{:else}<Check size={15} class="hidden @min-[19.75rem]:block" />{/if} Mark Read</button>
                     <form in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(2, 20) }} method="POST" action="?/decide" {@attach enhance(setPending(`restore-${book.id}`, optimisticDecision))}>
                       <ProfileField profileId={data.user?.profile_id} view={activeView} />
-                      <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="recommended" /><button type="submit" data-card-action="restore" class={`btn btn-sm btn-reflow min-h-10 ${isTimedDeferral ? "preset-filled-primary-500" : "preset-tonal-surface"}`} aria-label={isTimedDeferral ? `Wake ${book.title} now` : `Return to Discover: ${book.title}`} title={returnsToShortlist ? "Return to Shortlist now" : isBookRestorable(book) ? "Return to Discover" : disabledRestoreMessage(book)} disabled={!isBookRestorable(book)} aria-disabled={isPending(`restore-${book.id}`)} aria-busy={isPending(`restore-${book.id}`)}>{#if isPending(`restore-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<ArrowRight size={15} />{/if} {isTimedDeferral ? "Wake now" : "Return"}</button>
+                      <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="recommended" /><button type="submit" data-card-action="restore" class={`btn btn-sm btn-reflow min-h-10 ${isTimedDeferral ? "preset-filled-primary-500" : "preset-tonal-surface"}`} aria-label={isTimedDeferral ? `Wake now: ${book.title}` : `Return to Discover: ${book.title}`} title={returnsToShortlist ? "Return to Shortlist now" : isBookRestorable(book) ? "Return to Discover" : disabledRestoreMessage(book)} disabled={!isBookRestorable(book)} aria-disabled={isPending(`restore-${book.id}`)} aria-busy={isPending(`restore-${book.id}`)}>{#if isPending(`restore-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<ArrowRight size={15} />{/if} {isTimedDeferral ? "Wake now" : "Return"}</button>
                     </form>
                     {#if isTimedDeferral}
                       <button
                         type="button"
                         data-card-action="reschedule"
                         class={`btn btn-sm btn-reflow min-h-10 ${openDeferBookId === book.id ? "preset-tonal-warning" : "preset-tonal-surface"}`}
-                        aria-label={`Change return date for ${book.title}`}
+                        aria-label={`Change date for ${book.title}`}
                         aria-expanded={openDeferBookId === book.id}
                         onclick={() => toggleDeferPicker(book)}
                       ><Clock size={15} aria-hidden="true" /> Change date</button>
@@ -20176,7 +21756,12 @@
                   >
                     <ProfileField profileId={data.user?.profile_id} view={activeView} />
                     <input type="hidden" name="id" value={book.id} />
-                    <input type="hidden" name="status" value="maybe_later" />
+                    <input type="hidden" name="status" value={book.status === "dnf" ? "dnf" : "maybe_later"} />
+                    {#if book.status === "dnf"}
+                      {#if book.dnf_reason}<input type="hidden" name="dnf_reason" value={book.dnf_reason} />{/if}
+                      <input type="hidden" name="affects_taste" value="false" />
+                      {#if book.dnf_stopped_at}<input type="hidden" name="dnf_stopped_at" value={book.dnf_stopped_at} />{/if}
+                    {/if}
                     <input type="hidden" name="defer_reason" value={deferDraftReason} />
                     <input type="hidden" name="timezone" value={Intl.DateTimeFormat().resolvedOptions().timeZone} />
                     <span class="text-xs font-semibold text-surface-900-100">Change return date</span>
@@ -20387,7 +21972,7 @@
                     {#if view === "saved"}
                     {#if librarrConnected}
                       {#if book.status === "saved"}
-                        <form in:fly={{ y: 8, duration: motionDuration(180) }} method="POST" action="?/importLibrar" onsubmit={() => setTimeout(closeBookDetails)} {@attach enhance(setPending(`import-${book.id}`, optimisticImport))}>
+                        <form in:fly={{ y: 8, duration: motionDuration(180) }} method="POST" action="?/importLibrar" {@attach enhance(setPending(`import-${book.id}`, optimisticDetailsImport))}>
                           <ProfileField profileId={data.user?.profile_id} view={activeView} />
                           <input type="hidden" name="id" value={book.id} />{#if getBookAttributionRunId(book.id)}<input type="hidden" name="run_id" value={getBookAttributionRunId(book.id)} />{/if}<button type="submit" data-card-action="import" class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500" aria-label={`Add ${configuredLibrarrMediaType === "ebook" ? "ebook" : "audiobook"} to waitlist: ${book.title} by ${book.author}`} aria-disabled={isPending(`import-${book.id}`)} aria-busy={isPending(`import-${book.id}`)}>{#if isPending(`import-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<Library size={15} />{/if} Add {configuredLibrarrMediaType === "ebook" ? "ebook" : "audiobook"} to waitlist</button>
                         </form>
@@ -20619,7 +22204,7 @@
                           data-add-book-tag={book.id}
                           disabled={tagsPending}
                           class="focus-ring inline-flex min-h-7 items-center gap-1 rounded-lg border border-dashed border-surface-400-600 px-2 py-0.5 text-xs font-medium text-surface-700-300 transition-colors hover:border-primary-500 hover:text-surface-950-50 disabled:opacity-50"
-                          aria-label={`Add personal tag to ${book.title}`}
+                          aria-label={`Add tag to ${book.title}`}
                           onclick={() => void openBookTagsEditor(book)}
                         >
                           <Plus size={12} aria-hidden="true" />
@@ -21400,6 +22985,8 @@
             beginScoreMutation={beginReaderScoreMutation}
             onScoreJobQueued={handleReaderScoreJobQueued}
             {customLists}
+            {customListsLoading}
+            {customListsError}
             onRefreshCustomLists={() => loadCustomLists(true)}
             {bookRelationships}
             onRefreshBookRelationships={() => loadBookRelationships()}
@@ -21749,6 +23336,14 @@
           : undefined
       }
       onFilterInView={(target, name) => leaveProfile(() => filterAuthorInView(target, name))}
+      onShortlistWorkAdded={(_candidate, alreadyShortlisted) => {
+        if (!alreadyShortlisted) {
+          workspaceShortlistCount += 1;
+        }
+        if (hydratedSlices.saved) {
+          hydratedSlices = { ...hydratedSlices, saved: false };
+        }
+      }}
       onClose={closeAuthorBacklistModal}
     />
   {/if}

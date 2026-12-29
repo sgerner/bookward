@@ -547,4 +547,42 @@ describe("personal tags keyboard focus, URL reload, and stale filter sync in Chr
     expect(parsed.searchAfterRemove).not.toContain("tag=favorites");
     expect(parsed.historyExcludedChipText).toBe("-favorites");
   });
+
+  it("aligns Shortlist and Reading History Add tag accessible names with their exact visible labels", async () => {
+    await session.evaluate(`(async () => {
+      const harness = window.__personalTagsHarness;
+      await harness.mountShortlistWithUrl("/?view=saved");
+      for (let i = 0; i < 60 && !document.querySelector('article[data-book-card="201"]'); i += 1) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      ${OPEN_BOOK_DETAILS}
+      await openDetails(201);
+    })()`);
+
+    const shortlistAddTagAx = await session.getAxSummary('[data-add-book-tag="201"]');
+    const shortlistAddTagVisible = await session.evaluate<string>(
+      `(document.querySelector('[data-add-book-tag="201"]')?.innerText ?? '').replace(/\\s+/g, ' ').trim()`,
+    );
+    expect(shortlistAddTagVisible).toBe("Add tag");
+    expect(shortlistAddTagAx.name).toBe("Add tag to Piranesi");
+    expect(shortlistAddTagAx.name.startsWith(shortlistAddTagVisible)).toBe(true);
+
+    await session.evaluate(`(async () => {
+      const harness = window.__personalTagsHarness;
+      harness.mountReadingHistory();
+      for (let i = 0; i < 60 && !document.querySelector('[data-read-card="401"]'); i += 1) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      ${OPEN_BOOK_DETAILS}
+      await openDetails(401);
+    })()`);
+
+    const historyAddTagAx = await session.getAxSummary('[data-add-read-tag="401"]');
+    const historyAddTagVisible = await session.evaluate<string>(
+      `(document.querySelector('[data-add-read-tag="401"]')?.innerText ?? '').replace(/\\s+/g, ' ').trim()`,
+    );
+    expect(historyAddTagVisible).toBe("Add tag");
+    expect(historyAddTagAx.name).toBe("Add tag to Dune");
+    expect(historyAddTagAx.name.startsWith(historyAddTagVisible)).toBe(true);
+  });
 });

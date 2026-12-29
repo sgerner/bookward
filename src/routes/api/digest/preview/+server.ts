@@ -34,6 +34,19 @@ export type DigestPreviewDeadline = {
   hold_status: "waiting" | "ready" | "suspended" | null;
 };
 
+export type DigestPreviewAnniversary = {
+  completion_id: number;
+  read_id: number;
+  title: string;
+  author: string;
+  read_at: string;
+  anniversary_date: string;
+  day_offset: number;
+  years_ago: number;
+  rating: number | null;
+  review_excerpt: string;
+};
+
 export type DigestPreviewResponse = {
   period: string;
   items: DigestPreviewItem[];
@@ -49,6 +62,8 @@ export type DigestPreviewResponse = {
   include_deadlines?: boolean;
   deadline_lookahead_days?: number;
   upcoming_deadlines?: DigestPreviewDeadline[];
+  include_reading_anniversaries?: boolean;
+  reading_anniversaries?: DigestPreviewAnniversary[];
 };
 
 const errorMessage = (error: unknown) =>
@@ -129,6 +144,31 @@ function projectResurfacedQuote(
   };
 }
 
+function projectAnniversary(raw: unknown): DigestPreviewAnniversary | null {
+  if (!raw || typeof raw !== "object") return null;
+  const candidate = raw as Record<string, unknown>;
+  const title = String(candidate.title ?? "").trim();
+  const readAt = String(candidate.read_at ?? "").trim();
+  if (!title || !readAt) return null;
+  const rawRating = candidate.rating;
+  const rating =
+    typeof rawRating === "number" && Number.isFinite(rawRating)
+      ? rawRating
+      : null;
+  return {
+    completion_id: Number(candidate.completion_id ?? 0),
+    read_id: Number(candidate.read_id ?? 0),
+    title,
+    author: String(candidate.author ?? ""),
+    read_at: readAt,
+    anniversary_date: String(candidate.anniversary_date ?? ""),
+    day_offset: Number(candidate.day_offset ?? 0),
+    years_ago: Number(candidate.years_ago ?? 0),
+    rating,
+    review_excerpt: String(candidate.review_excerpt ?? ""),
+  };
+}
+
 export const GET: RequestHandler = async () => {
   try {
     const preview = await engine<DigestPreviewResponse>("/api/digest/preview");
@@ -157,6 +197,15 @@ export const GET: RequestHandler = async () => {
             .map((entry) => projectDeadline(entry))
             .filter((entry): entry is DigestPreviewDeadline => entry !== null)
         : [];
+    const includeReadingAnniversaries = Boolean(
+      preview.include_reading_anniversaries,
+    );
+    const readingAnniversaries =
+      includeReadingAnniversaries && Array.isArray(preview.reading_anniversaries)
+        ? preview.reading_anniversaries
+            .map((entry) => projectAnniversary(entry))
+            .filter((entry): entry is DigestPreviewAnniversary => entry !== null)
+        : [];
     return Response.json({
       period: String(preview.period ?? ""),
       items,
@@ -176,6 +225,8 @@ export const GET: RequestHandler = async () => {
       include_deadlines: includeDeadlines,
       deadline_lookahead_days: deadlineLookaheadDays,
       upcoming_deadlines: upcomingDeadlines,
+      include_reading_anniversaries: includeReadingAnniversaries,
+      reading_anniversaries: readingAnniversaries,
     });
   } catch (error) {
     return Response.json({ message: errorMessage(error) }, { status: engineStatus(error) });

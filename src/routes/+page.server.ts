@@ -136,8 +136,11 @@ import {
 } from "#lib/server/overview.js";
 import {
   DNF_REASON_PRESETS,
+  MAX_DNF_STOPPED_AT_LENGTH,
+  defaultDnfAffectsTaste,
   normalizeDnfAffectsTaste,
   normalizeDnfReason,
+  normalizeDnfStoppedAt,
 } from "#lib/dnf-reasons.js";
 import {
   formatDeferUntilLabel,
@@ -258,6 +261,13 @@ type Overview = {
     embedding_model: string;
     embedding_url: string;
     embedding_api_key_set: boolean;
+    embedding_last_status?: string;
+    embedding_last_attempt_at?: string;
+    embedding_last_success_at?: string;
+    embedding_last_error?: string;
+    embedding_failure_count?: number;
+    embedding_next_retry_at?: string;
+    embedding_last_failed_job_kind?: string;
     librarr_url: string;
     librarr_api_key_set: boolean;
     librarr_delivery_last_status?: string;
@@ -299,6 +309,21 @@ type Overview = {
       last_attempt_at?: string;
       last_success_at?: string;
       cooldown_until?: string;
+    };
+    llm_scoring?: {
+      enabled?: boolean;
+      model?: string;
+      api_key_set?: boolean;
+      monthly_budget_usd?: number;
+      month_spend_usd?: number;
+      last_status?: string;
+      last_error?: string;
+      last_attempt_at?: string;
+      last_success_at?: string;
+      retry_count?: number;
+      max_retries?: number;
+      next_retry_at?: string;
+      hold_until?: string;
     };
     api_tokens: Array<{
       id: number;
@@ -356,6 +381,7 @@ type DigestSettings = {
   include_quote_resurface?: boolean;
   include_deadlines?: boolean;
   deadline_lookahead_days?: number;
+  include_reading_anniversaries?: boolean;
   filter_preset_id?: string;
   filter_preset_name?: string | null;
   filter_preset_missing?: boolean;
@@ -409,6 +435,36 @@ const toProfileLlmRerank = (
   last_attempt_at: raw?.last_attempt_at ?? "",
   last_success_at: raw?.last_success_at ?? "",
   cooldown_until: raw?.cooldown_until ?? "",
+});
+
+const toProfileLlmScoring = (
+  raw: Overview["settings"]["llm_scoring"] | undefined,
+) => ({
+  enabled: raw?.enabled ?? false,
+  model: raw?.model ?? "",
+  api_key_set: raw?.api_key_set ?? false,
+  monthly_budget_usd:
+    typeof raw?.monthly_budget_usd === "number" && Number.isFinite(raw.monthly_budget_usd)
+      ? raw.monthly_budget_usd
+      : 0,
+  month_spend_usd:
+    typeof raw?.month_spend_usd === "number" && Number.isFinite(raw.month_spend_usd)
+      ? raw.month_spend_usd
+      : 0,
+  last_status: raw?.last_status ?? "",
+  last_error: raw?.last_error ?? "",
+  last_attempt_at: raw?.last_attempt_at ?? "",
+  last_success_at: raw?.last_success_at ?? "",
+  retry_count:
+    typeof raw?.retry_count === "number" && Number.isFinite(raw.retry_count)
+      ? raw.retry_count
+      : 0,
+  max_retries:
+    typeof raw?.max_retries === "number" && Number.isFinite(raw.max_retries)
+      ? raw.max_retries
+      : 3,
+  next_retry_at: raw?.next_retry_at ?? "",
+  hold_until: raw?.hold_until ?? "",
 });
 
 const NON_DISCOVER_VIEWS = new Set(["saved", "decisions", "sources", "settings"]);
@@ -963,6 +1019,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
         include_quote_resurface: false,
         include_deadlines: false,
         deadline_lookahead_days: 14,
+        include_reading_anniversaries: false,
         app_url: url.origin,
         discord_webhook_set: false,
         email_to: "",
@@ -1050,6 +1107,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
           source_sync_interval_hours: 24,
           digest: defaultDigest,
           llm_rerank: toProfileLlmRerank(undefined),
+          llm_scoring: toProfileLlmScoring(undefined),
           api_tokens: [],
           feed_tokens: [],
           muted_authors: [] as MutedAuthor[],
@@ -1556,6 +1614,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
       librar_connected: overview.settings.librarr_api_key_set ? 1 : 0,
       ...overview.settings,
       llm_rerank: toProfileLlmRerank(overview.settings.llm_rerank),
+      llm_scoring: toProfileLlmScoring(overview.settings.llm_scoring),
       source_sync_interval_hours: overview.settings.source_sync_interval_hours ?? 24,
       digest: overview.settings.digest,
       // Keep the UI compatible while an already-running engine is being
@@ -1863,6 +1922,8 @@ type CsvEngineResponse = {
   source?: string;
   shelves?: SyncedShelves;
   shelf_items?: number;
+  active_loans?: number;
+  active_holds?: number;
   job_id?: string | number | null;
   total_rows?: number;
   duplicates_merged?: number;
@@ -1884,6 +1945,8 @@ type CsvPreviewEngineResponse = {
   ready_to_import?: number;
   shelves?: SyncedShelves;
   shelf_items?: number;
+  active_loans?: number;
+  active_holds?: number;
   duplicates_merged?: number;
   skipped?: number;
   invalid_ratings?: number;
@@ -1975,6 +2038,14 @@ async function handleCsvPreview(request: Request) {
         : shelves["to-read"] + shelves["currently-reading"] + shelves["did-not-finish"];
     const readyToImport = Math.max(0, Math.trunc(Number(result.ready_to_import ?? 0) || 0));
     const totalRows = Math.max(0, Math.trunc(Number(result.total_rows ?? readyToImport) || 0));
+    const activeLoans = Math.max(
+      0,
+      Math.trunc(Number(result.active_loans ?? 0) || 0),
+    );
+    const activeHolds = Math.max(
+      0,
+      Math.trunc(Number(result.active_holds ?? 0) || 0),
+    );
     const duplicatesMerged = Math.max(
       0,
       Math.trunc(Number(result.duplicates_merged ?? 0) || 0),
@@ -2040,6 +2111,16 @@ async function handleCsvPreview(request: Request) {
     if (shelfItems > 0) {
       summaryParts.push(`${shelfItems} shelf item${shelfItems === 1 ? "" : "s"}`);
     }
+    if (activeLoans > 0) {
+      summaryParts.push(
+        `${activeLoans} active loan${activeLoans === 1 ? "" : "s"}`,
+      );
+    }
+    if (activeHolds > 0) {
+      summaryParts.push(
+        `${activeHolds} active hold${activeHolds === 1 ? "" : "s"}`,
+      );
+    }
     if (uniqueTags > 0 && taggedBooks > 0) {
       summaryParts.push(
         `${uniqueTags} custom tag${uniqueTags === 1 ? "" : "s"} across ${taggedBooks} book${taggedBooks === 1 ? "" : "s"}`,
@@ -2059,6 +2140,8 @@ async function handleCsvPreview(request: Request) {
         readyToImport,
         shelves,
         shelfItems,
+        ...(activeLoans > 0 ? { activeLoans } : {}),
+        ...(activeHolds > 0 ? { activeHolds } : {}),
         duplicatesMerged,
         skipped,
         invalidRatings,
@@ -2140,6 +2223,8 @@ async function handleCsvImport(request: Request) {
       : `Imported ${result.imported} ${noun} from ${provider}`;
     const hasDiagnostics =
       typeof result.total_rows === "number" ||
+      typeof result.active_loans === "number" ||
+      typeof result.active_holds === "number" ||
       typeof result.duplicates_merged === "number" ||
       typeof result.skipped === "number" ||
       typeof result.invalid_ratings === "number" ||
@@ -2155,6 +2240,14 @@ async function handleCsvImport(request: Request) {
               : shelves["to-read"] +
                 shelves["currently-reading"] +
                 shelves["did-not-finish"];
+          const activeLoans = Math.max(
+            0,
+            Math.trunc(Number(result.active_loans ?? 0) || 0),
+          );
+          const activeHolds = Math.max(
+            0,
+            Math.trunc(Number(result.active_holds ?? 0) || 0),
+          );
           const duplicatesMerged = Math.max(
             0,
             Math.trunc(Number(result.duplicates_merged ?? 0) || 0),
@@ -2192,6 +2285,8 @@ async function handleCsvImport(request: Request) {
             ),
             shelves,
             shelfItems,
+            ...(activeLoans > 0 ? { activeLoans } : {}),
+            ...(activeHolds > 0 ? { activeHolds } : {}),
             duplicatesMerged,
             skipped,
             invalidRatings,
@@ -2782,6 +2877,19 @@ export const actions: Actions = {
       }
       affectsTaste = parsedAffects;
     }
+    const rawDnfStoppedAt = data.get("dnf_stopped_at");
+    let dnfStoppedAt: string | undefined;
+    if (status.data === "dnf" && typeof rawDnfStoppedAt === "string") {
+      const cleanedStoppedAt = rawDnfStoppedAt.replace(/\s+/g, " ").trim();
+      if (cleanedStoppedAt.length > MAX_DNF_STOPPED_AT_LENGTH) {
+        return fail(400, {
+          message: `Stopping note must be ${MAX_DNF_STOPPED_AT_LENGTH} characters or fewer.`,
+        });
+      }
+      if (cleanedStoppedAt) {
+        dnfStoppedAt = cleanedStoppedAt;
+      }
+    }
     const rawDeferUntil = data.get("defer_until");
     const trimmedDeferUntil =
       typeof rawDeferUntil === "string" ? rawDeferUntil.trim() : "";
@@ -2792,12 +2900,32 @@ export const actions: Actions = {
         return fail(400, { message: "Choose a valid return date." });
       }
       deferUntil = parsedDeferUntil;
+    } else if (status.data === "dnf" && trimmedDeferUntil) {
+      const effectiveDraftAffectsTaste =
+        affectsTaste !== undefined
+          ? affectsTaste
+          : defaultDnfAffectsTaste(dnfReason ?? null);
+      if (effectiveDraftAffectsTaste) {
+        return fail(400, {
+          message:
+            "Retry dates are only supported for neutral situational Did not finish pauses.",
+        });
+      }
+      const parsedDeferUntil = normalizeDeferUntil(trimmedDeferUntil);
+      if (!parsedDeferUntil) {
+        return fail(400, { message: "Choose a valid return date." });
+      }
+      deferUntil = parsedDeferUntil;
     }
     const rawDeferReason = data.get("defer_reason");
     const trimmedDeferReason =
       typeof rawDeferReason === "string" ? rawDeferReason.trim().toLowerCase() : "";
     let deferReason: DeferReason | undefined;
-    if (status.data === "maybe_later" && deferUntil && trimmedDeferReason) {
+    if (
+      (status.data === "maybe_later" || status.data === "dnf") &&
+      deferUntil &&
+      trimmedDeferReason
+    ) {
       const parsedDeferReason = normalizeDeferReason(trimmedDeferReason);
       if (!parsedDeferReason) {
         return fail(400, { message: "Invalid deferral reason." });
@@ -2819,6 +2947,7 @@ export const actions: Actions = {
         positions?: unknown;
         dnf_reason?: unknown;
         affects_taste?: unknown;
+        dnf_stopped_at?: unknown;
         defer_until?: unknown;
         defer_reason?: unknown;
         defer_return_status?: unknown;
@@ -2830,6 +2959,7 @@ export const actions: Actions = {
           ...(runId ? { run_id: runId } : {}),
           ...(dnfReason !== undefined ? { dnf_reason: dnfReason } : {}),
           ...(affectsTaste !== undefined ? { affects_taste: affectsTaste } : {}),
+          ...(dnfStoppedAt !== undefined ? { dnf_stopped_at: dnfStoppedAt } : {}),
           ...(deferUntil !== undefined ? { defer_until: deferUntil } : {}),
           ...(deferReason !== undefined ? { defer_reason: deferReason } : {}),
           ...(deferUntil !== undefined && data.get("timezone")
@@ -2853,6 +2983,10 @@ export const actions: Actions = {
         result !== null &&
         typeof result === "object" &&
         "affects_taste" in result;
+      const hasDnfStoppedAtResult =
+        result !== null &&
+        typeof result === "object" &&
+        "dnf_stopped_at" in result;
       const hasDeferUntilResult =
         result !== null &&
         typeof result === "object" &&
@@ -2870,6 +3004,9 @@ export const actions: Actions = {
         : undefined;
       const effectiveAffectsTaste = hasAffectsTasteResult
         ? normalizeDnfAffectsTaste(result.affects_taste)
+        : undefined;
+      const effectiveDnfStoppedAt = hasDnfStoppedAtResult
+        ? normalizeDnfStoppedAt(result.dnf_stopped_at)
         : undefined;
       const effectiveDeferUntil = hasDeferUntilResult
         ? normalizeDeferUntil(result.defer_until)
@@ -2890,7 +3027,9 @@ export const actions: Actions = {
         saved: "Saved to your shortlist.",
         rejected: "Passed on this recommendation.",
         maybe_later: `Snoozed until ${snoozedLabel}.`,
-        dnf: "Marked as Did not finish.",
+        dnf: snoozedLabel
+          ? `Paused until ${snoozedLabel}.`
+          : "Marked as Did not finish.",
         recommended: movedToDormantNew
           ? "Removed from your shortlist."
           : wokeToShortlist
@@ -2928,6 +3067,9 @@ export const actions: Actions = {
               ...(hasDnfReasonResult ? { dnf_reason: effectiveDnfReason ?? null } : {}),
               ...(hasAffectsTasteResult
                 ? { affects_taste: effectiveAffectsTaste ?? null }
+                : {}),
+              ...(hasDnfStoppedAtResult
+                ? { dnf_stopped_at: effectiveDnfStoppedAt ?? null }
                 : {}),
               ...(hasDeferUntilResult ? { defer_until: effectiveDeferUntil ?? null } : {}),
               ...(hasDeferReasonResult ? { defer_reason: effectiveDeferReason ?? null } : {}),
@@ -2970,6 +3112,7 @@ export const actions: Actions = {
           positions?: unknown;
           dnf_reason?: unknown;
           affects_taste?: unknown;
+          dnf_stopped_at?: unknown;
           defer_until?: unknown;
           defer_reason?: unknown;
           defer_return_status?: unknown;
@@ -2997,6 +3140,8 @@ export const actions: Actions = {
           result !== null && typeof result === "object" && "dnf_reason" in result;
         const hasUndoAffectsTaste =
           result !== null && typeof result === "object" && "affects_taste" in result;
+        const hasUndoDnfStoppedAt =
+          result !== null && typeof result === "object" && "dnf_stopped_at" in result;
         const hasUndoDeferUntil =
           result !== null && typeof result === "object" && "defer_until" in result;
         const hasUndoDeferReason =
@@ -3018,6 +3163,9 @@ export const actions: Actions = {
                   : {}),
                 ...(hasUndoAffectsTaste
                   ? { affects_taste: normalizeDnfAffectsTaste(result.affects_taste) }
+                  : {}),
+                ...(hasUndoDnfStoppedAt
+                  ? { dnf_stopped_at: normalizeDnfStoppedAt(result.dnf_stopped_at) }
                   : {}),
                 ...(hasUndoDeferUntil
                   ? { defer_until: normalizeDeferUntil(result.defer_until) }
@@ -6429,6 +6577,13 @@ export const actions: Actions = {
           embedding_model?: string;
           embedding_url?: string;
           embedding_api_key_set?: boolean;
+          embedding_last_status?: string;
+          embedding_last_attempt_at?: string;
+          embedding_last_success_at?: string;
+          embedding_last_error?: string;
+          embedding_failure_count?: number;
+          embedding_next_retry_at?: string;
+          embedding_last_failed_job_kind?: string;
         };
       }>(
         "/api/settings",
@@ -6457,6 +6612,23 @@ export const actions: Actions = {
             : submittedKey.trim()
               ? true
               : undefined;
+      const embeddingStatusDelta =
+        typeof saved?.settings?.embedding_last_status === "string"
+          ? {
+              embedding_last_status: saved.settings.embedding_last_status,
+              embedding_last_attempt_at:
+                saved.settings.embedding_last_attempt_at ?? "",
+              embedding_last_success_at:
+                saved.settings.embedding_last_success_at ?? "",
+              embedding_last_error: saved.settings.embedding_last_error ?? "",
+              embedding_failure_count:
+                saved.settings.embedding_failure_count ?? 0,
+              embedding_next_retry_at:
+                saved.settings.embedding_next_retry_at ?? "",
+              embedding_last_failed_job_kind:
+                saved.settings.embedding_last_failed_job_kind ?? "",
+            }
+          : {};
       const rebuildJobId = normalizeQueuedJobId(
         saved?.rebuild_job_id ?? saved?.job_id,
       );
@@ -6477,6 +6649,7 @@ export const actions: Actions = {
               ...(apiKeySet !== undefined
                 ? { embedding_api_key_set: apiKeySet }
                 : {}),
+              ...embeddingStatusDelta,
             },
           },
         },
@@ -6830,6 +7003,46 @@ export const actions: Actions = {
       return fail(engineStatus(error), { message: message(error) });
     }
   },
+  retryLlmScoring: async ({ request }) => {
+    try {
+      const result = await engine<{
+        job_id?: string | null;
+        queued?: boolean;
+        skipped?: string | null;
+        llm_scoring?: Overview["settings"]["llm_scoring"];
+      }>("/api/settings/llm-scoring/retry", {
+        method: "POST",
+        body: "{}",
+        ...(request.signal ? { signal: request.signal } : {}),
+      });
+      let statusMessage = "Claude LLM scoring retry queued.";
+      if (result.skipped === "already_running") {
+        statusMessage = "Claude LLM scoring is already queued or running.";
+      } else if (result.skipped === "monthly_budget_reached") {
+        statusMessage =
+          "Claude LLM scoring is paused because the monthly budget has been reached.";
+      } else if (result.skipped === "nothing_pending") {
+        statusMessage =
+          "Claude scoring hold cleared. No books currently need scoring.";
+      } else if (result.job_id) {
+        statusMessage = `Claude LLM scoring retry queued (${result.job_id.slice(0, 8)}).`;
+      }
+      return {
+        message: statusMessage,
+        ...(result.llm_scoring
+          ? {
+              delta: {
+                profile: {
+                  llm_scoring: toProfileLlmScoring(result.llm_scoring),
+                },
+              },
+            }
+          : {}),
+      };
+    } catch (error) {
+      return fail(engineStatus(error), { message: message(error) });
+    }
+  },
   rebuildEmbeddings: async () => {
     try {
       const result = await engine<{ job_id: string }>(
@@ -7068,6 +7281,7 @@ export const actions: Actions = {
       include_quote_resurface: data.get("includeQuoteResurface") === "on",
       include_deadlines: data.get("includeDeadlines") === "on",
       deadline_lookahead_days: deadlineLookaheadDays.data,
+      include_reading_anniversaries: data.get("includeReadingAnniversaries") === "on",
       filter_preset_id: filterPresetId.data,
       app_url: appUrl.data,
       email_to: emailTo,

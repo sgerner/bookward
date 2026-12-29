@@ -788,4 +788,51 @@ describe("inline personal note editor and local note search on Shortlist and His
     expect(result.backupStatusAfterStaleSuccess).not.toContain("Saved personal note");
     expect(result.backupActiveAriaLabel).toBe("Search shortlist");
   });
+
+  it("aligns Add note, Edit note, and Save note accessible names with their exact visible labels", async () => {
+    await session.evaluate(`(async () => {
+      window.__bookNotesHarness.switchProfile('profile-a11y-1', [
+        { id: 201, title: 'The Left Hand of Darkness', author: 'Ursula K. Le Guin', status: 'saved', score: 94, note: 'Winter cabin trip shortlist' },
+        { id: 202, title: 'A Psalm for the Wild-Built', author: 'Becky Chambers', status: 'saved', score: 91, note: '' },
+      ]);
+      await window.__bookNotesHarness.goToView('saved');
+      await new Promise((r) => setTimeout(r, 40));
+      ${OPEN_BOOK_DETAILS}
+      await openDetails(202);
+    })()`);
+
+    const addNoteAx = await session.getAxSummary('[data-add-book-note="202"]');
+    const addNoteVisible = await session.evaluate<string>(
+      `(document.querySelector('[data-add-book-note="202"]')?.innerText ?? '').replace(/\\s+/g, ' ').trim()`,
+    );
+    expect(addNoteVisible).toBe("Add note");
+    expect(addNoteAx.name).toBe("Add note for A Psalm for the Wild-Built");
+    expect(addNoteAx.name.startsWith(addNoteVisible)).toBe(true);
+
+    await session.evaluate(`(async () => {
+      ${OPEN_BOOK_DETAILS}
+      await openDetails(201);
+    })()`);
+
+    const editNoteAx = await session.getAxSummary('[data-edit-book-note="201"]');
+    const editNoteVisible = await session.evaluate<string>(
+      `(document.querySelector('[data-edit-book-note="201"]')?.innerText ?? '').replace(/\\s+/g, ' ').trim()`,
+    );
+    expect(editNoteVisible).toBe("Edit note");
+    expect(editNoteAx.name).toBe("Edit note for The Left Hand of Darkness");
+    expect(editNoteAx.name.startsWith(editNoteVisible)).toBe(true);
+
+    await session.evaluate(`(async () => {
+      document.querySelector('[data-edit-book-note="201"]').click();
+      await new Promise((r) => setTimeout(r, 30));
+    })()`);
+
+    const saveNoteAx = await session.getAxSummary('[data-save-book-note="201"]');
+    const saveNoteVisible = await session.evaluate<string>(
+      `(document.querySelector('[data-save-book-note="201"]')?.innerText ?? '').replace(/\\s+/g, ' ').trim()`,
+    );
+    expect(saveNoteVisible).toBe("Save note");
+    expect(saveNoteAx.name).toBe("Save note for The Left Hand of Darkness");
+    expect(saveNoteAx.name.startsWith(saveNoteVisible)).toBe(true);
+  });
 });

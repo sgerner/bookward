@@ -109,6 +109,67 @@ export function llmCardStatus(settings: {
   };
 }
 
+export type LlmScoringSettingsView = {
+  enabled: boolean;
+  model: string;
+  api_key_set: boolean;
+  monthly_budget_usd: number;
+  month_spend_usd: number;
+  last_status: string;
+  last_error: string;
+  last_attempt_at: string;
+  last_success_at: string;
+  retry_count: number;
+  max_retries: number;
+  next_retry_at: string;
+  hold_until: string;
+};
+
+export function llmScoringCardStatus(settings: {
+  enabled: boolean;
+  last_status?: string;
+  last_error?: string;
+}) {
+  if (!settings.enabled) {
+    return {
+      state: "disabled" as const,
+      label: "Disabled",
+      badgeClass: "preset-tonal-surface",
+      alert: false,
+    };
+  }
+  if (settings.last_status === "monthly_budget_reached") {
+    return {
+      state: "budget_paused" as const,
+      label: "Budget paused",
+      badgeClass: "preset-tonal-warning",
+      alert: true,
+    };
+  }
+  if (settings.last_status === "retry_scheduled") {
+    return {
+      state: "retry_scheduled" as const,
+      label: "Retry scheduled",
+      badgeClass: "preset-tonal-warning",
+      alert: true,
+    };
+  }
+  if (settings.last_status === "failed" || Boolean(settings.last_error?.trim())) {
+    return {
+      state: "failed" as const,
+      label: "Failed",
+      badgeClass: "preset-tonal-error",
+      alert: true,
+    };
+  }
+  return {
+    state: "active" as const,
+    label: "Active",
+    badgeClass: "preset-tonal-success",
+    alert: false,
+  };
+}
+
 export function applyLlmRerankFormOverrides(formData: FormData): LlmRerankOverrides {
   return {
     enabled: formData.get("enabled") === "on",

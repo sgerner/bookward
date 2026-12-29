@@ -305,3 +305,111 @@ def test_source_scheduler_loop_polls_due_llm_scoring_retries_per_profile(
 
     assert llm_retry_checks == [owner_pid, reader_pid]
 
+
+def test_source_scheduler_loop_polls_due_embedding_retries_per_profile(
+    scheduler_env: tuple[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    owner_pid, reader_pid = scheduler_env
+    embedding_retry_checks: list[str] = []
+
+    monkeypatch.setattr(main_module, "source_sync_is_due", lambda: False)
+    monkeypatch.setattr(main_module, "_queue_due_enrichment_retries", lambda: {})
+    monkeypatch.setattr(main_module, "queue_due_llm_scoring_retry", lambda: None)
+    monkeypatch.setattr(
+        main_module,
+        "_queue_due_embedding_retry",
+        lambda: embedding_retry_checks.append(current_profile_id() or "") or None,
+    )
+
+    main_module._poll_source_schedule_for_profile(owner_pid, False)
+    main_module._poll_source_schedule_for_profile(reader_pid, False)
+
+    assert embedding_retry_checks == [owner_pid, reader_pid]
+
+
+def test_queue_due_embedding_retry_gates_on_due_time_freshness_active_jobs_and_backend(
+    scheduler_env: tuple[str, str]
+) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from afterword_engine import source_fetch_state
+    from afterword_engine.database import private_settings, rows, transaction, upsert_settings
+
+    owner_pid, _ = scheduler_env
+    now = datetime(2026, 12, 29, 12, 0, 0, tzinfo=UTC)
+
+    with profile_scope(owner_pid):
+        # 1. Not due yet -> no job queued
+        with transaction() as con:
+            source_fetch_state.mark_scores_stale(con)
+            upsert_settings(
+                {
+                    "embedding_backend": "ollama",
+                    "embedding_model": "qwen3-embedding:0.6b",
+                    "embedding_url": "http://ollama:11434",
+                    "embedding_last_status": "failed",
+                    "embedding_last_failed_job_kind": "rebuild_embeddings",
+                    "embedding_next_retry_at": (now + timedelta(minutes=5)).isoformat(
+                        timespec="seconds"
+                    ),
+                },
+                connection=con,
+            )
+
+        assert main_module._queue_due_embedding_retry(now=now) is None
+        assert rows("SELECT kind FROM jobs WHERE kind IN ('score','rebuild_embeddings')") == []
+
+        # 2. Due -> enqueues rebuild_embeddings and clears embedding_next_retry_at
+        queued_id = main_module._queue_due_embedding_retry(
+            now=now + timedelta(minutes=5)
+        )
+        assert queued_id is not None
+        jobs_after = rows(
+            "SELECT id, kind, status FROM jobs WHERE kind='rebuild_embeddings'"
+        )
+        assert len(jobs_after) == 1
+        assert jobs_after[0]["id"] == queued_id
+        assert private_settings().get("embedding_next_retry_at", "") == ""
+
+        # 3. Active embedding job suppresses another retry even if next_retry_at is due
+        with transaction() as con:
+            upsert_settings(
+                {
+                    "embedding_next_retry_at": now.isoformat(timespec="seconds"),
+                    "embedding_last_failed_job_kind": "score",
+                },
+                connection=con,
+            )
+        assert main_module._queue_due_embedding_retry(now=now + timedelta(minutes=10)) is None
+
+        # Clear active jobs for next checks
+        with transaction() as con:
+            con.execute("DELETE FROM jobs")
+
+        # 4. Fresh scores suppress retry and clear embedding_next_retry_at
+        with transaction() as con:
+            source_fetch_state.mark_scores_fresh(con)
+            upsert_settings(
+                {"embedding_next_retry_at": now.isoformat(timespec="seconds")},
+                connection=con,
+            )
+        assert main_module._queue_due_embedding_retry(now=now + timedelta(minutes=10)) is None
+        assert private_settings().get("embedding_next_retry_at", "") == ""
+        assert rows("SELECT id FROM jobs") == []
+
+        # 5. Switching to local skips retry and clears embedding_next_retry_at
+        with transaction() as con:
+            source_fetch_state.mark_scores_stale(con)
+            upsert_settings(
+                {
+                    "embedding_backend": "local",
+                    "embedding_model": "hashing-768",
+                    "embedding_next_retry_at": now.isoformat(timespec="seconds"),
+                },
+                connection=con,
+            )
+        assert main_module._queue_due_embedding_retry(now=now + timedelta(minutes=10)) is None
+        assert private_settings().get("embedding_next_retry_at", "") == ""
+        assert rows("SELECT id FROM jobs") == []
+
+
