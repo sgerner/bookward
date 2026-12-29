@@ -123,6 +123,16 @@ describe("BookCompanionLinksControl in Chromium", () => {
       text: "Author Interview",
     });
 
+    const toggleSelector = '[data-book-companion-link-toggle="shortlist-77"]';
+    const closedWithLinksText = await session.evaluate<string>(
+      `document.querySelector(${JSON.stringify(toggleSelector)})?.textContent?.trim() ?? ""`,
+    );
+    const closedWithLinksAx = await session.getAxSummary(toggleSelector);
+    expect(closedWithLinksText).toBe("Edit companion links");
+    expect(closedWithLinksAx.role).toBe("button");
+    expect(closedWithLinksAx.name).toBe("Edit companion links for Piranesi");
+    expect(closedWithLinksAx.name?.startsWith(closedWithLinksText)).toBe(true);
+
     // Open editor
     await session.evaluate(
       `document.querySelector('[data-book-companion-link-toggle="shortlist-77"]').click()`,
@@ -134,6 +144,14 @@ describe("BookCompanionLinksControl in Chromium", () => {
         ),
       )
       .toBe(true);
+
+    const openToggleText = await session.evaluate<string>(
+      `document.querySelector(${JSON.stringify(toggleSelector)})?.textContent?.trim() ?? ""`,
+    );
+    const openToggleAx = await session.getAxSummary(toggleSelector);
+    expect(openToggleText).toBe("Close");
+    expect(openToggleAx.name).toBe("Close companion links for Piranesi");
+    expect(openToggleAx.name?.startsWith(openToggleText)).toBe(true);
 
     // Attempt to save javascript: URL -> blocked with alert
     await session.evaluate(`(() => {
@@ -248,5 +266,45 @@ describe("BookCompanionLinksControl in Chromium", () => {
         `document.activeElement?.getAttribute("data-book-companion-link-toggle")`,
       ),
     ).toBe("shortlist-77");
+
+    // Delete remaining link #2 and verify closed-without-links accessible name matches visible text
+    await session.evaluate(
+      `document.querySelector('[data-book-companion-link-toggle="shortlist-77"]').click()`,
+    );
+    await expect
+      .poll(() =>
+        session.evaluate(
+          `Boolean(document.querySelector('[data-book-companion-link-delete="shortlist-77-2"]'))`,
+        ),
+      )
+      .toBe(true);
+    await session.evaluate(
+      `document.querySelector('[data-book-companion-link-delete="shortlist-77-2"]').click()`,
+    );
+    await expect
+      .poll(() =>
+        session.evaluate(
+          `document.querySelectorAll('[data-book-companion-link]').length`,
+        ),
+      )
+      .toBe(0);
+    await session.evaluate(
+      `document.querySelector('[data-book-companion-link-toggle="shortlist-77"]').click()`,
+    );
+    await expect
+      .poll(() =>
+        session.evaluate(
+          `Boolean(document.querySelector('[data-book-companion-link-form="shortlist-77"]'))`,
+        ),
+      )
+      .toBe(false);
+
+    const closedWithoutLinksText = await session.evaluate<string>(
+      `document.querySelector(${JSON.stringify(toggleSelector)})?.textContent?.trim() ?? ""`,
+    );
+    const closedWithoutLinksAx = await session.getAxSummary(toggleSelector);
+    expect(closedWithoutLinksText).toBe("Companion links");
+    expect(closedWithoutLinksAx.name).toBe("Companion links for Piranesi");
+    expect(closedWithoutLinksAx.name?.startsWith(closedWithoutLinksText)).toBe(true);
   });
 });
