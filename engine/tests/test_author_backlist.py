@@ -87,7 +87,10 @@ def test_author_backlist_resolves_via_verified_work_and_matches_local_buckets():
         )
 
     with respx.mock(assert_all_called=True) as router:
-        search_route = router.get("https://openlibrary.org/search.json").mock(
+        search_route = router.get(
+            "https://openlibrary.org/search.json",
+            params__contains={"fields": "key,author_key,author_name"},
+        ).mock(
             return_value=httpx.Response(
                 200,
                 json={
@@ -102,37 +105,37 @@ def test_author_backlist_resolves_via_verified_work_and_matches_local_buckets():
             )
         )
         works_route = router.get(
-            "https://openlibrary.org/authors/OL31356A/works.json"
+            "https://openlibrary.org/search.json", params__contains={"author_key": "OL31356A"}
         ).mock(
             return_value=httpx.Response(
                 200,
                 json={
-                    "size": 7,
-                    "entries": [
+                    "numFound": 7,
+                    "docs": [
                         {
                             "key": "/works/OL59863W",
                             "title": "The Left Hand of Darkness",
-                            "first_publish_date": "1969",
+                            "first_publish_year": 1969,
                         },
                         {
                             "key": "/works/OL59852W",
                             "title": "The Dispossessed",
-                            "first_publish_date": "May 1974",
+                            "first_publish_year": 1974,
                         },
                         {
                             "key": "/works/OL59860W",
                             "title": "The Lathe of Heaven",
-                            "first_publish_date": "1971",
+                            "first_publish_year": 1971,
                         },
                         {
                             "key": "/works/OL59844W",
                             "title": "Rocannon's World",
-                            "first_publish_date": "1966",
+                            "first_publish_year": 1966,
                         },
                         {
                             "key": "/works/OL59870W",
                             "title": "A Wizard of Earthsea",
-                            "first_publish_date": "1968",
+                            "first_publish_year": 1968,
                         },
                     ],
                 },
@@ -202,23 +205,23 @@ def test_author_backlist_falls_back_to_author_search_and_paginates():
             )
         )
         works_route = router.get(
-            "https://openlibrary.org/authors/OL7654321A/works.json"
+            "https://openlibrary.org/search.json", params__contains={"author_key": "OL7654321A"}
         ).mock(
             side_effect=[
                 httpx.Response(
                     200,
                     json={
-                        "size": 3,
-                        "entries": [
+                        "numFound": 3,
+                        "docs": [
                             {
                                 "key": "/works/OL201W",
                                 "title": "Gideon the Ninth",
-                                "first_publish_date": "2019",
+                                "first_publish_year": 2019,
                             },
                             {
                                 "key": "/works/OL202W",
                                 "title": "Harrow the Ninth",
-                                "first_publish_date": "2020",
+                                "first_publish_year": 2020,
                             },
                         ],
                     },
@@ -226,12 +229,12 @@ def test_author_backlist_falls_back_to_author_search_and_paginates():
                 httpx.Response(
                     200,
                     json={
-                        "size": 3,
-                        "entries": [
+                        "numFound": 3,
+                        "docs": [
                             {
                                 "key": "/works/OL203W",
                                 "title": "Princess Floralinda and the Forty-Flight Tower",
-                                "first_publish_date": "2020",
+                                "first_publish_year": 2020,
                             }
                         ],
                     },
@@ -387,14 +390,14 @@ def test_author_backlist_does_not_cache_upstream_errors_so_retry_succeeds():
             ]
         )
         works_route = router.get(
-            "https://openlibrary.org/authors/OL12345A/works.json"
+            "https://openlibrary.org/search.json", params__contains={"author_key": "OL12345A"}
         ).mock(
             return_value=httpx.Response(
                 200,
                 json={
-                    "size": 1,
-                    "entries": [
-                        {"key": "/works/OL500W", "title": "Kindred", "first_publish_date": "1979"}
+                    "numFound": 1,
+                    "docs": [
+                        {"key": "/works/OL500W", "title": "Kindred", "first_publish_year": 1979}
                     ],
                 },
             )
@@ -457,3 +460,49 @@ def test_cache_expiry_and_max_entries_cap():
         )
         is None
     )
+
+
+@pytest.mark.parametrize("status", ["maybe_later", "dnf"])
+def test_shortlisting_a_past_decision_behaves_like_a_save(status):
+    with connect() as con:
+        source_id = _insert_source(con)
+        cand_id = _insert_candidate(
+            con,
+            source_id=source_id,
+            title="The Telling",
+            author="Ursula K. Le Guin",
+            status=status,
+        )
+        con.execute(
+            "UPDATE candidates SET defer_until='2099-01-01', defer_reason='date', "
+            "defer_return_status='recommended', dnf_reason='pace', affects_taste=1 "
+            "WHERE id=?",
+            (cand_id,),
+        )
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/authors/backlist/shortlist",
+            json={"title": "The Telling", "author": "Ursula K. Le Guin"},
+            headers=authenticated_headers(),
+        )
+    assert response.status_code == 200, response.text
+
+    saved = row(
+        "SELECT status, defer_until, defer_reason, defer_return_status, dnf_reason, "
+        "affects_taste FROM candidates WHERE id=?",
+        (cand_id,),
+    )
+    assert dict(saved) == {
+        "status": "saved",
+        "defer_until": None,
+        "defer_reason": None,
+        "defer_return_status": None,
+        "dnf_reason": None,
+        "affects_taste": None,
+    }
+    assert row(
+        "SELECT COUNT(*) AS n FROM recommendation_events WHERE candidate_id=? "
+        "AND event_type='save'",
+        (cand_id,),
+    )["n"] == 1
