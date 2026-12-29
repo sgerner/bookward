@@ -462,6 +462,9 @@ def fetch_pending_deferral_rows(con: sqlite3.Connection) -> list[dict[str, Any]]
             c.id,
             COALESCE(NULLIF(TRIM(c.title), ''), 'Untitled book') AS title,
             COALESCE(NULLIF(TRIM(c.author), ''), '') AS author,
+            c.status,
+            c.dnf_reason,
+            c.dnf_stopped_at,
             c.defer_until,
             c.defer_reason,
             c.defer_return_status,
@@ -480,7 +483,7 @@ def fetch_pending_deferral_rows(con: sqlite3.Connection) -> list[dict[str, Any]]
             q.quality_status AS quality_status
         FROM candidates c
         LEFT JOIN candidate_quality q ON q.candidate_id = c.id
-        WHERE c.status = 'maybe_later'
+        WHERE c.status IN ('maybe_later', 'dnf')
           AND c.defer_until IS NOT NULL
           AND TRIM(c.defer_until) != ''
         ORDER BY c.defer_until ASC, c.id ASC
@@ -553,6 +556,9 @@ def _build_deferral_description(item: Mapping[str, Any], defer_day: date) -> str
         lines.append("Returns to: Shortlist")
     else:
         lines.append("Returns to: Discover")
+    stopped_at = _clean_text(item.get("dnf_stopped_at"))
+    if stopped_at:
+        lines.append(f"Stopped at: {stopped_at}")
     synopsis = _clean_text(item.get("synopsis")) or _clean_text(item.get("description"))
     if synopsis:
         lines.append("")

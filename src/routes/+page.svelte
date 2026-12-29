@@ -126,8 +126,11 @@
     isBookDeferred,
     isOnActiveShortlist,
     localDayIso,
+    normalizeDeferReason,
+    normalizeDeferUntil,
     type DeferReason,
     type SnoozeMonths,
+    type DeferReturnStatus,
     normalizeSnoozeMonths,
     snoozeLengthLabel,
   } from "#lib/deferrals.js";
@@ -431,11 +434,13 @@
   } from "#lib/live-status.js";
   import {
     DNF_REASON_OPTIONS,
+    MAX_DNF_STOPPED_AT_LENGTH,
     defaultDnfAffectsTaste,
     formatDnfReasonLabel,
     isRevisitLaterDnfBook,
     normalizeDnfAffectsTaste,
     normalizeDnfReason,
+    normalizeDnfStoppedAt,
     type DnfReason,
   } from "#lib/dnf-reasons.js";
   import {
@@ -2323,14 +2328,28 @@
   let bookCoverUrlOverrides = $state<Record<number, string>>({});
   let openCoverPickerBookId = $state<number | null>(null);
   let bookDnfOverrides = $state<
-    Record<number, { dnf_reason: DnfReason | null; affects_taste: boolean | null }>
+    Record<
+      number,
+      {
+        dnf_reason: DnfReason | null;
+        affects_taste: boolean | null;
+        dnf_stopped_at?: string | null;
+        defer_until?: string | null;
+        defer_reason?: DeferReason | null;
+        defer_return_status?: DeferReturnStatus | null;
+      }
+    >
   >({});
+  let bookDnfStoppedAtOverrides = $state<Record<number, string | null>>({});
+  let pendingClearDnfStoppedAtIds = $state<Set<number>>(new Set());
   let openDnfSelectorBookId = $state<number | null>(null);
   let openDeferBookId = $state<number | null>(null);
   let deferDraftDate = $state<string>("");
   let deferDraftReason = $state<DeferReason>("date");
   let dnfDraftReason = $state<DnfReason | null>(null);
   let dnfDraftAffectsTaste = $state<boolean>(true);
+  let dnfDraftDeferUntil = $state<string>("");
+  let dnfDraftStoppedAt = $state<string>("");
   let dnfRevisitLaterOnly = $state(false);
   let bookLoanOverrides = $state<Record<number, BookLoan | null>>({});
   let bookAwardOverrides = $state<Record<number, BookAward[]>>({});
@@ -3838,6 +3857,10 @@
       book.id in bookPaceOverrides ? bookPaceOverrides[book.id] : undefined;
     const dnfOverride =
       book.id in bookDnfOverrides ? bookDnfOverrides[book.id] : undefined;
+    const dnfStoppedAtOverride =
+      book.id in bookDnfStoppedAtOverrides
+        ? bookDnfStoppedAtOverrides[book.id]
+        : undefined;
     const loanOverride =
       book.id in bookLoanOverrides ? bookLoanOverrides[book.id] : undefined;
     const awardOverride =
@@ -3878,6 +3901,7 @@
       moodsOverride === undefined &&
       paceOverride === undefined &&
       dnfOverride === undefined &&
+      dnfStoppedAtOverride === undefined &&
       loanOverride === undefined &&
       awardOverride === undefined &&
       copyOverride === undefined &&
@@ -3929,7 +3953,22 @@
               ? {
                   dnf_reason: dnfOverride.dnf_reason,
                   affects_taste: dnfOverride.affects_taste,
+                  ...(dnfOverride.dnf_stopped_at !== undefined
+                    ? { dnf_stopped_at: dnfOverride.dnf_stopped_at }
+                    : {}),
+                  ...(dnfOverride.defer_until !== undefined
+                    ? { defer_until: dnfOverride.defer_until }
+                    : {}),
+                  ...(dnfOverride.defer_reason !== undefined
+                    ? { defer_reason: dnfOverride.defer_reason }
+                    : {}),
+                  ...(dnfOverride.defer_return_status !== undefined
+                    ? { defer_return_status: dnfOverride.defer_return_status }
+                    : {}),
                 }
+              : {}),
+            ...(dnfStoppedAtOverride !== undefined
+              ? { dnf_stopped_at: dnfStoppedAtOverride }
               : {}),
             ...(loanOverride !== undefined ? { active_loan: loanOverride } : {}),
             ...(awardOverride !== undefined ? { awards: awardOverride } : {}),
@@ -3996,6 +4035,10 @@
       book.id in bookPaceOverrides ? bookPaceOverrides[book.id] : undefined;
     const dnfOverride =
       book.id in bookDnfOverrides ? bookDnfOverrides[book.id] : undefined;
+    const dnfStoppedAtOverride =
+      book.id in bookDnfStoppedAtOverrides
+        ? bookDnfStoppedAtOverrides[book.id]
+        : undefined;
     const loanOverride =
       book.id in bookLoanOverrides ? bookLoanOverrides[book.id] : undefined;
     const awardOverride =
@@ -4036,6 +4079,7 @@
       moodsOverride === undefined &&
       paceOverride === undefined &&
       dnfOverride === undefined &&
+      dnfStoppedAtOverride === undefined &&
       loanOverride === undefined &&
       awardOverride === undefined &&
       copyOverride === undefined &&
@@ -4087,7 +4131,22 @@
               ? {
                   dnf_reason: dnfOverride.dnf_reason,
                   affects_taste: dnfOverride.affects_taste,
+                  ...(dnfOverride.dnf_stopped_at !== undefined
+                    ? { dnf_stopped_at: dnfOverride.dnf_stopped_at }
+                    : {}),
+                  ...(dnfOverride.defer_until !== undefined
+                    ? { defer_until: dnfOverride.defer_until }
+                    : {}),
+                  ...(dnfOverride.defer_reason !== undefined
+                    ? { defer_reason: dnfOverride.defer_reason }
+                    : {}),
+                  ...(dnfOverride.defer_return_status !== undefined
+                    ? { defer_return_status: dnfOverride.defer_return_status }
+                    : {}),
                 }
+              : {}),
+            ...(dnfStoppedAtOverride !== undefined
+              ? { dnf_stopped_at: dnfStoppedAtOverride }
               : {}),
             ...(loanOverride !== undefined ? { active_loan: loanOverride } : {}),
             ...(awardOverride !== undefined ? { awards: awardOverride } : {}),
@@ -4181,9 +4240,13 @@
     bookCoverUrlOverrides = {};
     openCoverPickerBookId = null;
     bookDnfOverrides = {};
+    bookDnfStoppedAtOverrides = {};
+    pendingClearDnfStoppedAtIds = new Set();
     openDnfSelectorBookId = null;
     dnfDraftReason = null;
     dnfDraftAffectsTaste = true;
+    dnfDraftDeferUntil = "";
+    dnfDraftStoppedAt = "";
     dnfRevisitLaterOnly = false;
     bookLoanOverrides = {};
     bookAwardOverrides = {};
@@ -13313,6 +13376,8 @@
     openDnfSelectorBookId = bookId;
     dnfDraftReason = null;
     dnfDraftAffectsTaste = true;
+    dnfDraftDeferUntil = "";
+    dnfDraftStoppedAt = "";
   }
 
   function toggleDeferPicker(book: PageBook) {
@@ -13330,10 +13395,82 @@
     if (dnfDraftReason === reason) {
       dnfDraftReason = null;
       dnfDraftAffectsTaste = true;
+      dnfDraftDeferUntil = "";
+      dnfDraftStoppedAt = "";
       return;
     }
     dnfDraftReason = reason;
     dnfDraftAffectsTaste = defaultDnfAffectsTaste(reason);
+    if (dnfDraftAffectsTaste) {
+      dnfDraftDeferUntil = "";
+      dnfDraftStoppedAt = "";
+    }
+  }
+
+  function toggleDnfDraftAffectsTaste() {
+    dnfDraftAffectsTaste = !dnfDraftAffectsTaste;
+    if (dnfDraftAffectsTaste) {
+      dnfDraftDeferUntil = "";
+      dnfDraftStoppedAt = "";
+    }
+  }
+
+  function dnfRetryPresets() {
+    return [
+      { key: "2w", label: "2 weeks", deferUntil: localDayIso(14) },
+      { key: "1m", label: "1 month", deferUntil: addMonthsIso(1) },
+      { key: "3m", label: "3 months", deferUntil: addMonthsIso(3) },
+    ];
+  }
+
+  async function clearBookDnfStoppedAt(book: PageBook) {
+    if (pendingClearDnfStoppedAtIds.has(book.id)) return;
+    const capturedEpoch = discoverSession.getEpoch();
+    const capturedProfileId = data.user?.profile_id;
+    const nextPending = new Set(pendingClearDnfStoppedAtIds);
+    nextPending.add(book.id);
+    pendingClearDnfStoppedAtIds = nextPending;
+    try {
+      const response = await fetch(`/api/recommendations/${book.id}/dnf-stopped-at`, {
+        method: "DELETE",
+        headers: { ...profileHeaders },
+      });
+      if (
+        discoverSession.getEpoch() !== capturedEpoch ||
+        data.user?.profile_id !== capturedProfileId
+      ) {
+        return;
+      }
+      if (!response.ok) {
+        const payload = (await response.json().catch(() => ({}))) as {
+          message?: string;
+          detail?: string;
+        };
+        throw new Error(
+          payloadErrorMessage(payload, "Stopping note could not be cleared."),
+        );
+      }
+      bookDnfStoppedAtOverrides = {
+        ...bookDnfStoppedAtOverrides,
+        [book.id]: null,
+      };
+      announceActionSuccess(`Cleared stopping note for ${book.title}.`);
+    } catch (error) {
+      if (
+        discoverSession.getEpoch() === capturedEpoch &&
+        data.user?.profile_id === capturedProfileId
+      ) {
+        announceActionError(
+          error instanceof Error
+            ? error.message
+            : "Stopping note could not be cleared.",
+        );
+      }
+    } finally {
+      const remaining = new Set(pendingClearDnfStoppedAtIds);
+      remaining.delete(book.id);
+      pendingClearDnfStoppedAtIds = remaining;
+    }
   }
 
   function optimisticBookStatus(
@@ -13344,6 +13481,10 @@
     optimisticDnfMeta?: {
       dnf_reason: DnfReason | null;
       affects_taste: boolean | null;
+      dnf_stopped_at?: string | null;
+      defer_until?: string | null;
+      defer_reason?: DeferReason | null;
+      defer_return_status?: DeferReturnStatus | null;
     },
   ): OptimisticChange | void {
     const discoverIndex = additionalDiscoverBooks.findIndex((item) => item.id === id);
@@ -13443,6 +13584,18 @@
                 ? {
                     dnf_reason: optimisticDnfMeta.dnf_reason,
                     affects_taste: optimisticDnfMeta.affects_taste,
+                    ...(optimisticDnfMeta.dnf_stopped_at !== undefined
+                      ? { dnf_stopped_at: optimisticDnfMeta.dnf_stopped_at }
+                      : {}),
+                    ...(optimisticDnfMeta.defer_until !== undefined
+                      ? { defer_until: optimisticDnfMeta.defer_until }
+                      : {}),
+                    ...(optimisticDnfMeta.defer_reason !== undefined
+                      ? { defer_reason: optimisticDnfMeta.defer_reason }
+                      : {}),
+                    ...(optimisticDnfMeta.defer_return_status !== undefined
+                      ? { defer_return_status: optimisticDnfMeta.defer_return_status }
+                      : {}),
                   }
                 : {}),
             },
@@ -13857,19 +14010,48 @@
       openDeferBookId = null;
     }
     let optimisticDnfMeta:
-      | { dnf_reason: DnfReason | null; affects_taste: boolean | null }
+      | {
+          dnf_reason: DnfReason | null;
+          affects_taste: boolean | null;
+          dnf_stopped_at?: string | null;
+          defer_until?: string | null;
+          defer_reason?: DeferReason | null;
+          defer_return_status?: DeferReturnStatus | null;
+        }
       | undefined;
     if (targetStatus === "dnf") {
       const parsedReason = normalizeDnfReason(formData.get("dnf_reason"));
       const parsedAffects = normalizeDnfAffectsTaste(
         formData.get("affects_taste"),
       );
+      const resolvedAffects =
+        parsedAffects !== null
+          ? parsedAffects
+          : defaultDnfAffectsTaste(parsedReason);
+      const parsedStoppedAt = !resolvedAffects
+        ? normalizeDnfStoppedAt(formData.get("dnf_stopped_at"))
+        : null;
+      const parsedDeferUntil = !resolvedAffects
+        ? normalizeDeferUntil(formData.get("defer_until"))
+        : null;
+      const parsedDeferReason =
+        parsedDeferUntil !== null
+          ? (normalizeDeferReason(formData.get("defer_reason")) ?? "date")
+          : null;
+      const parsedDeferReturn: DeferReturnStatus | null =
+        parsedDeferUntil !== null
+          ? existing?.status === "imported" ||
+            existing?.defer_return_status === "imported"
+            ? "imported"
+            : "saved"
+          : null;
       optimisticDnfMeta = {
         dnf_reason: parsedReason,
-        affects_taste:
-          parsedAffects !== null
-            ? parsedAffects
-            : defaultDnfAffectsTaste(parsedReason),
+        affects_taste: resolvedAffects,
+        dnf_stopped_at: parsedStoppedAt,
+        defer_until: parsedDeferUntil,
+        defer_reason: parsedDeferReason,
+        defer_return_status: parsedDeferReturn,
       };
     } else if (existing?.status === "dnf") {
       optimisticDnfMeta = { dnf_reason: null, affects_taste: null };
@@ -20370,7 +20552,7 @@
                     </BookCoverTrigger>
               {#snippet bookStatus()}
                   {#if view === "decisions"}<span class={`badge badge-sm ${decisionVariant}`}>{decisionLabel}</span>{/if}
-                  {#if view === "decisions" && (book.series_held || (book.status === "maybe_later" && book.defer_until))}
+                  {#if view === "decisions" && (book.series_held || ((book.status === "maybe_later" || book.status === "dnf") && book.defer_until))}
                     <span data-defer-badge={book.id} class="badge badge-sm preset-tonal-secondary">
                       {deferReasonSummary(book.defer_until, book.defer_reason, book.series_held)}
                     </span>
@@ -20395,6 +20577,25 @@
                         title="Does not count as a negative recommendation signal"
                       >Revisit later</span>
                     {/if}
+                  {/if}
+                  {#if (view === "decisions" || view === "saved") && book.dnf_stopped_at}
+                    <span
+                      data-dnf-stopped-at-badge={book.id}
+                      class="badge badge-sm preset-tonal-tertiary inline-flex max-w-full items-center gap-1"
+                    >
+                      <span class="truncate">Stopped at: {book.dnf_stopped_at}</span>
+                      <button
+                        type="button"
+                        data-clear-dnf-stopped-at={book.id}
+                        data-pending-trigger
+                        class="focus-ring ml-0.5 inline-flex size-5 shrink-0 items-center justify-center rounded-full hover:bg-surface-500/20"
+                        aria-label={`Clear stopping note for ${book.title}`}
+                        title="Clear stopping note"
+                        aria-disabled={pendingClearDnfStoppedAtIds.has(book.id) || undefined}
+                        aria-busy={pendingClearDnfStoppedAtIds.has(book.id)}
+                        onclick={() => void clearBookDnfStoppedAt(book)}
+                      ><X size={12} aria-hidden="true" /></button>
+                    </span>
                   {/if}
                   {#if view === "saved" && book.librarr_problem}<span class="badge badge-sm preset-tonal-warning" data-librarr-problem-badge>{librarrProblemLabel(book.librarr_problem)}</span>{:else if book.status === "imported"}<span class="badge badge-sm preset-tonal-success">Added to Librarr</span>{/if}
                   {#if isUpcomingRelease}<span class="badge badge-sm preset-tonal-primary" data-upcoming-badge>Upcoming</span>{/if}
@@ -20862,9 +21063,71 @@
                         aria-pressed={dnfDraftAffectsTaste}
                         aria-label="Affects taste recommendations"
                         class={`btn btn-sm min-h-9 px-2.5 text-xs ${dnfDraftAffectsTaste ? "preset-filled-warning-500" : "preset-tonal-secondary"}`}
-                        onclick={() => (dnfDraftAffectsTaste = !dnfDraftAffectsTaste)}
+                        onclick={toggleDnfDraftAffectsTaste}
                       >{dnfDraftAffectsTaste ? "Taste: On" : "Taste: Off"}</button>
                     </div>
+                    {#if !dnfDraftAffectsTaste}
+                      {const retryPresets = $derived(dnfRetryPresets())}
+                      {#if dnfDraftDeferUntil}
+                        <input type="hidden" name="defer_reason" value="date" />
+                        <input type="hidden" name="timezone" value={Intl.DateTimeFormat().resolvedOptions().timeZone} />
+                      {/if}
+                      <div class="space-y-2 border-t border-surface-300-700/60 pt-2">
+                        <div class="space-y-1.5">
+                          <label class="block text-xs font-medium text-surface-700-300" for={`dnf-stopped-at-inline-${book.id}`}>
+                            Where did you stop? (optional)
+                          </label>
+                          <input
+                            id={`dnf-stopped-at-inline-${book.id}`}
+                            type="text"
+                            name="dnf_stopped_at"
+                            data-dnf-stopped-at-input={book.id}
+                            maxlength={MAX_DNF_STOPPED_AT_LENGTH}
+                            placeholder="e.g. Chapter 8 or 45%"
+                            class="input min-h-9 w-full rounded-lg px-2.5 py-1 text-xs preset-tonal-surface focus-ring"
+                            value={dnfDraftStoppedAt}
+                            oninput={(event) => (dnfDraftStoppedAt = event.currentTarget.value)}
+                          />
+                        </div>
+                        <div class="space-y-1.5">
+                          <label class="block text-xs font-medium text-surface-700-300" for={`dnf-retry-date-inline-${book.id}`}>
+                            Retry date (optional — returns to Shortlist)
+                          </label>
+                          <div class="flex flex-wrap gap-1.5" role="group" aria-label="Retry date presets">
+                            {#each retryPresets as preset (preset.key)}
+                              <button
+                                type="button"
+                                data-dnf-retry-preset={preset.key}
+                                aria-pressed={dnfDraftDeferUntil === preset.deferUntil}
+                                class={`btn btn-xs min-h-8 ${dnfDraftDeferUntil === preset.deferUntil ? "preset-filled-secondary-500" : "preset-tonal-surface"}`}
+                                onclick={() =>
+                                  (dnfDraftDeferUntil =
+                                    dnfDraftDeferUntil === preset.deferUntil ? "" : preset.deferUntil)}
+                              >{preset.label}</button>
+                            {/each}
+                          </div>
+                          <div class="flex flex-wrap items-center gap-2">
+                            <input
+                              id={`dnf-retry-date-inline-${book.id}`}
+                              type="date"
+                              name="defer_until"
+                              data-dnf-retry-date-input={book.id}
+                              min={localDayIso(1)}
+                              class="input min-h-9 w-44 rounded-lg px-2.5 py-1 text-xs preset-tonal-surface focus-ring"
+                              value={dnfDraftDeferUntil}
+                              oninput={(event) => (dnfDraftDeferUntil = event.currentTarget.value)}
+                            />
+                            {#if dnfDraftDeferUntil}
+                              <button
+                                type="button"
+                                class="btn btn-xs min-h-8 preset-tonal-surface"
+                                onclick={() => (dnfDraftDeferUntil = "")}
+                              >Clear date</button>
+                            {/if}
+                          </div>
+                        </div>
+                      </div>
+                    {/if}
                     <div class="flex flex-wrap items-center gap-2 pt-0.5">
                       <button
                         type="submit"
@@ -21214,9 +21477,71 @@
                                   aria-pressed={dnfDraftAffectsTaste}
                                   aria-label="Affects taste recommendations"
                                   class={`btn btn-sm min-h-8 px-2.5 text-xs ${dnfDraftAffectsTaste ? "preset-filled-warning-500" : "preset-tonal-secondary"}`}
-                                  onclick={() => (dnfDraftAffectsTaste = !dnfDraftAffectsTaste)}
+                                  onclick={toggleDnfDraftAffectsTaste}
                                 >{dnfDraftAffectsTaste ? "Taste: On" : "Taste: Off"}</button>
                               </div>
+                              {#if !dnfDraftAffectsTaste}
+                                {const retryPresets = $derived(dnfRetryPresets())}
+                                {#if dnfDraftDeferUntil}
+                                  <input type="hidden" name="defer_reason" value="date" />
+                                  <input type="hidden" name="timezone" value={Intl.DateTimeFormat().resolvedOptions().timeZone} />
+                                {/if}
+                                <div class="space-y-2 border-t border-surface-300-700/60 pt-2">
+                                  <div class="space-y-1">
+                                    <label class="block text-xs font-medium text-surface-700-300" for={`dnf-stopped-at-menu-${book.id}`}>
+                                      Where did you stop? (optional)
+                                    </label>
+                                    <input
+                                      id={`dnf-stopped-at-menu-${book.id}`}
+                                      type="text"
+                                      name="dnf_stopped_at"
+                                      data-dnf-stopped-at-input={book.id}
+                                      maxlength={MAX_DNF_STOPPED_AT_LENGTH}
+                                      placeholder="e.g. Chapter 8 or 45%"
+                                      class="input min-h-8 w-full rounded-lg px-2 py-1 text-xs preset-tonal-surface focus-ring"
+                                      value={dnfDraftStoppedAt}
+                                      oninput={(event) => (dnfDraftStoppedAt = event.currentTarget.value)}
+                                    />
+                                  </div>
+                                  <div class="space-y-1">
+                                    <label class="block text-xs font-medium text-surface-700-300" for={`dnf-retry-date-menu-${book.id}`}>
+                                      Retry date (optional)
+                                    </label>
+                                    <div class="flex flex-wrap gap-1" role="group" aria-label="Retry date presets">
+                                      {#each retryPresets as preset (preset.key)}
+                                        <button
+                                          type="button"
+                                          data-dnf-retry-preset={preset.key}
+                                          aria-pressed={dnfDraftDeferUntil === preset.deferUntil}
+                                          class={`btn btn-xs min-h-7 ${dnfDraftDeferUntil === preset.deferUntil ? "preset-filled-secondary-500" : "preset-tonal-surface"}`}
+                                          onclick={() =>
+                                            (dnfDraftDeferUntil =
+                                              dnfDraftDeferUntil === preset.deferUntil ? "" : preset.deferUntil)}
+                                        >{preset.label}</button>
+                                      {/each}
+                                    </div>
+                                    <div class="flex flex-wrap items-center gap-1.5">
+                                      <input
+                                        id={`dnf-retry-date-menu-${book.id}`}
+                                        type="date"
+                                        name="defer_until"
+                                        data-dnf-retry-date-input={book.id}
+                                        min={localDayIso(1)}
+                                        class="input min-h-8 w-full rounded-lg px-2 py-1 text-xs preset-tonal-surface focus-ring"
+                                        value={dnfDraftDeferUntil}
+                                        oninput={(event) => (dnfDraftDeferUntil = event.currentTarget.value)}
+                                      />
+                                      {#if dnfDraftDeferUntil}
+                                        <button
+                                          type="button"
+                                          class="btn btn-xs min-h-7 preset-tonal-surface"
+                                          onclick={() => (dnfDraftDeferUntil = "")}
+                                        >Clear date</button>
+                                      {/if}
+                                    </div>
+                                  </div>
+                                </div>
+                              {/if}
                               <div class="flex flex-wrap items-center gap-2 pt-0.5">
                                 <button
                                   type="submit"
@@ -21366,7 +21691,7 @@
                         >{#if isPending(`release-series-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<ArrowRight size={15} />{/if} Wake now</button>
                       </form>
                     {:else if isPastDecision}
-                    {const isTimedDeferral = $derived(book.status === "maybe_later" && Boolean(book.defer_until))}
+                    {const isTimedDeferral = $derived((book.status === "maybe_later" || book.status === "dnf") && Boolean(book.defer_until))}
                     {const returnsToShortlist = $derived(isTimedDeferral && (book.defer_return_status === "saved" || book.defer_return_status === "imported"))}
                     {#if !returnsToShortlist}
                     <form in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(1, 20) }} method="POST" action="?/decide" {@attach enhance(setPending(`save-${book.id}`, optimisticDecision))}>
@@ -21412,7 +21737,12 @@
                   >
                     <ProfileField profileId={data.user?.profile_id} view={activeView} />
                     <input type="hidden" name="id" value={book.id} />
-                    <input type="hidden" name="status" value="maybe_later" />
+                    <input type="hidden" name="status" value={book.status === "dnf" ? "dnf" : "maybe_later"} />
+                    {#if book.status === "dnf"}
+                      {#if book.dnf_reason}<input type="hidden" name="dnf_reason" value={book.dnf_reason} />{/if}
+                      <input type="hidden" name="affects_taste" value="false" />
+                      {#if book.dnf_stopped_at}<input type="hidden" name="dnf_stopped_at" value={book.dnf_stopped_at} />{/if}
+                    {/if}
                     <input type="hidden" name="defer_reason" value={deferDraftReason} />
                     <input type="hidden" name="timezone" value={Intl.DateTimeFormat().resolvedOptions().timeZone} />
                     <span class="text-xs font-semibold text-surface-900-100">Change return date</span>

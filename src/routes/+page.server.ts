@@ -136,8 +136,11 @@ import {
 } from "#lib/server/overview.js";
 import {
   DNF_REASON_PRESETS,
+  MAX_DNF_STOPPED_AT_LENGTH,
+  defaultDnfAffectsTaste,
   normalizeDnfAffectsTaste,
   normalizeDnfReason,
+  normalizeDnfStoppedAt,
 } from "#lib/dnf-reasons.js";
 import {
   formatDeferUntilLabel,
@@ -2872,6 +2875,19 @@ export const actions: Actions = {
       }
       affectsTaste = parsedAffects;
     }
+    const rawDnfStoppedAt = data.get("dnf_stopped_at");
+    let dnfStoppedAt: string | undefined;
+    if (status.data === "dnf" && typeof rawDnfStoppedAt === "string") {
+      const cleanedStoppedAt = rawDnfStoppedAt.replace(/\s+/g, " ").trim();
+      if (cleanedStoppedAt.length > MAX_DNF_STOPPED_AT_LENGTH) {
+        return fail(400, {
+          message: `Stopping note must be ${MAX_DNF_STOPPED_AT_LENGTH} characters or fewer.`,
+        });
+      }
+      if (cleanedStoppedAt) {
+        dnfStoppedAt = cleanedStoppedAt;
+      }
+    }
     const rawDeferUntil = data.get("defer_until");
     const trimmedDeferUntil =
       typeof rawDeferUntil === "string" ? rawDeferUntil.trim() : "";
@@ -2882,12 +2898,32 @@ export const actions: Actions = {
         return fail(400, { message: "Choose a valid return date." });
       }
       deferUntil = parsedDeferUntil;
+    } else if (status.data === "dnf" && trimmedDeferUntil) {
+      const effectiveDraftAffectsTaste =
+        affectsTaste !== undefined
+          ? affectsTaste
+          : defaultDnfAffectsTaste(dnfReason ?? null);
+      if (effectiveDraftAffectsTaste) {
+        return fail(400, {
+          message:
+            "Retry dates are only supported for neutral situational Did not finish pauses.",
+        });
+      }
+      const parsedDeferUntil = normalizeDeferUntil(trimmedDeferUntil);
+      if (!parsedDeferUntil) {
+        return fail(400, { message: "Choose a valid return date." });
+      }
+      deferUntil = parsedDeferUntil;
     }
     const rawDeferReason = data.get("defer_reason");
     const trimmedDeferReason =
       typeof rawDeferReason === "string" ? rawDeferReason.trim().toLowerCase() : "";
     let deferReason: DeferReason | undefined;
-    if (status.data === "maybe_later" && deferUntil && trimmedDeferReason) {
+    if (
+      (status.data === "maybe_later" || status.data === "dnf") &&
+      deferUntil &&
+      trimmedDeferReason
+    ) {
       const parsedDeferReason = normalizeDeferReason(trimmedDeferReason);
       if (!parsedDeferReason) {
         return fail(400, { message: "Invalid deferral reason." });
@@ -2909,6 +2945,7 @@ export const actions: Actions = {
         positions?: unknown;
         dnf_reason?: unknown;
         affects_taste?: unknown;
+        dnf_stopped_at?: unknown;
         defer_until?: unknown;
         defer_reason?: unknown;
         defer_return_status?: unknown;
@@ -2920,6 +2957,7 @@ export const actions: Actions = {
           ...(runId ? { run_id: runId } : {}),
           ...(dnfReason !== undefined ? { dnf_reason: dnfReason } : {}),
           ...(affectsTaste !== undefined ? { affects_taste: affectsTaste } : {}),
+          ...(dnfStoppedAt !== undefined ? { dnf_stopped_at: dnfStoppedAt } : {}),
           ...(deferUntil !== undefined ? { defer_until: deferUntil } : {}),
           ...(deferReason !== undefined ? { defer_reason: deferReason } : {}),
           ...(deferUntil !== undefined && data.get("timezone")
@@ -2943,6 +2981,10 @@ export const actions: Actions = {
         result !== null &&
         typeof result === "object" &&
         "affects_taste" in result;
+      const hasDnfStoppedAtResult =
+        result !== null &&
+        typeof result === "object" &&
+        "dnf_stopped_at" in result;
       const hasDeferUntilResult =
         result !== null &&
         typeof result === "object" &&
@@ -2960,6 +3002,9 @@ export const actions: Actions = {
         : undefined;
       const effectiveAffectsTaste = hasAffectsTasteResult
         ? normalizeDnfAffectsTaste(result.affects_taste)
+        : undefined;
+      const effectiveDnfStoppedAt = hasDnfStoppedAtResult
+        ? normalizeDnfStoppedAt(result.dnf_stopped_at)
         : undefined;
       const effectiveDeferUntil = hasDeferUntilResult
         ? normalizeDeferUntil(result.defer_until)
@@ -2980,7 +3025,9 @@ export const actions: Actions = {
         saved: "Saved to your shortlist.",
         rejected: "Passed on this recommendation.",
         maybe_later: `Snoozed until ${snoozedLabel}.`,
-        dnf: "Marked as Did not finish.",
+        dnf: snoozedLabel
+          ? `Paused until ${snoozedLabel}.`
+          : "Marked as Did not finish.",
         recommended: movedToDormantNew
           ? "Removed from your shortlist."
           : wokeToShortlist
@@ -3018,6 +3065,9 @@ export const actions: Actions = {
               ...(hasDnfReasonResult ? { dnf_reason: effectiveDnfReason ?? null } : {}),
               ...(hasAffectsTasteResult
                 ? { affects_taste: effectiveAffectsTaste ?? null }
+                : {}),
+              ...(hasDnfStoppedAtResult
+                ? { dnf_stopped_at: effectiveDnfStoppedAt ?? null }
                 : {}),
               ...(hasDeferUntilResult ? { defer_until: effectiveDeferUntil ?? null } : {}),
               ...(hasDeferReasonResult ? { defer_reason: effectiveDeferReason ?? null } : {}),
@@ -3060,6 +3110,7 @@ export const actions: Actions = {
           positions?: unknown;
           dnf_reason?: unknown;
           affects_taste?: unknown;
+          dnf_stopped_at?: unknown;
           defer_until?: unknown;
           defer_reason?: unknown;
           defer_return_status?: unknown;
@@ -3087,6 +3138,8 @@ export const actions: Actions = {
           result !== null && typeof result === "object" && "dnf_reason" in result;
         const hasUndoAffectsTaste =
           result !== null && typeof result === "object" && "affects_taste" in result;
+        const hasUndoDnfStoppedAt =
+          result !== null && typeof result === "object" && "dnf_stopped_at" in result;
         const hasUndoDeferUntil =
           result !== null && typeof result === "object" && "defer_until" in result;
         const hasUndoDeferReason =
@@ -3108,6 +3161,9 @@ export const actions: Actions = {
                   : {}),
                 ...(hasUndoAffectsTaste
                   ? { affects_taste: normalizeDnfAffectsTaste(result.affects_taste) }
+                  : {}),
+                ...(hasUndoDnfStoppedAt
+                  ? { dnf_stopped_at: normalizeDnfStoppedAt(result.dnf_stopped_at) }
                   : {}),
                 ...(hasUndoDeferUntil
                   ? { defer_until: normalizeDeferUntil(result.defer_until) }
