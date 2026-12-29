@@ -231,6 +231,56 @@ def _deadlines_block(deadlines: Sequence[Mapping[str, object]]) -> str:
     )
 
 
+def _anniversaries_block(anniversaries: Sequence[Mapping[str, object]]) -> str:
+    if not anniversaries:
+        return ""
+    rows_html: list[str] = []
+    for index, entry in enumerate(anniversaries):
+        title = str(entry.get("title") or "Untitled book")
+        author = str(entry.get("author") or "").strip()
+        raw_years = entry.get("years_ago")
+        years_ago = int(raw_years) if isinstance(raw_years, (int, float)) else 0
+        read_at = str(entry.get("read_at") or "").strip()
+        raw_rating = entry.get("rating")
+        rating = float(raw_rating) if isinstance(raw_rating, (int, float)) else None
+        excerpt = str(entry.get("review_excerpt") or "").strip()
+
+        title_line = f"{title} — {author}" if author else title
+        meta_parts: list[str] = []
+        if years_ago > 0:
+            meta_parts.append(f"{years_ago} year{'s' if years_ago != 1 else ''} ago")
+        if read_at:
+            meta_parts.append(read_at)
+        if rating is not None:
+            rating_str = f"{rating:g}/5"
+            meta_parts.append(f"Rated {rating_str}")
+
+        excerpt_html = (
+            f'<p class="ink" style="margin:6px 0 0;{_SANS}font-size:13px;line-height:1.5;color:#37314d;word-break:break-word;">'
+            f'“{escape(excerpt)}”</p>'
+            if excerpt
+            else ""
+        )
+        border = "border-top:1px solid #e0dcee;" if index > 0 else ""
+        rows_html.append(
+            f'<tr><td style="padding:10px 0;{border}">'
+            f'<p class="ink" style="margin:0;{_SANS}font-size:15px;line-height:1.4;font-weight:600;color:#211a3d;word-break:break-word;">'
+            f"{escape(title_line)}</p>"
+            f'<p class="muted" style="margin:4px 0 0;{_SANS}font-size:13px;line-height:1.45;color:#625c78;">'
+            f"{escape(' · '.join(meta_parts))}</p>"
+            f"{excerpt_html}"
+            "</td></tr>"
+        )
+    return (
+        f'<tr><td style="padding:0 0 14px;">{_TABLE} class="card" bgcolor="#ffffff" '
+        'style="background-color:#ffffff;border:1px solid #e0dcee;border-radius:14px;">'
+        f'<tr><td style="padding:20px;">'
+        f'<h2 class="accent" style="margin:0 0 8px;{_SANS}font-size:14px;font-weight:700;color:#5a45c7;">On this week in your reading history</h2>'
+        f'{_TABLE}>{"".join(rows_html)}</table>'
+        "</td></tr></table></td></tr>"
+    )
+
+
 def render_digest_email(
     *,
     heading: str,
@@ -241,6 +291,7 @@ def render_digest_email(
     books: Sequence[Mapping[str, object]] = (),
     quote: tuple[str, str, str] | None = None,
     deadlines: Sequence[Mapping[str, object]] = (),
+    anniversaries: Sequence[Mapping[str, object]] = (),
 ) -> str:
     """Render the message. ``quote`` is ``(text, attribution, note)``."""
 
@@ -248,6 +299,7 @@ def render_digest_email(
         _book_card(book, link, featured=index == 0) for index, book in enumerate(books)
     )
     deadlines_html = _deadlines_block(deadlines)
+    anniversaries_html = _anniversaries_block(anniversaries)
     quote_html = _quote_block(*quote) if quote else ""
     closing = (
         f'<tr><td align="center" style="padding:10px 0 28px;">{_button(button_label, link)}</td></tr>'
@@ -284,7 +336,7 @@ def render_digest_email(
         f'<h1 style="margin:34px 0 0;{_SERIF}font-size:34px;line-height:1.15;font-weight:700;color:#ffffff;">{escape(heading)}</h1>'
         f'<p style="margin:12px 0 24px;{_SANS}font-size:16px;line-height:1.5;color:#e6e1ff;">{escape(intro)}</p>'
         f"{_button(button_label, link)}</td></tr></table></td></tr>"
-        f"{cards}{deadlines_html}{closing}{quote_html}"
+        f"{cards}{deadlines_html}{anniversaries_html}{closing}{quote_html}"
         f'<tr><td class="muted" align="center" style="padding:6px 20px 24px;{_SANS}font-size:12px;line-height:1.6;color:#625c78;">'
         f"{score_note}You get this email because weekly digests are set up in your Bookward settings."
         "</td></tr></table></td></tr></table></body></html>"

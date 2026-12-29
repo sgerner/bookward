@@ -1097,6 +1097,26 @@
   let resurfacedQuoteRequestSeq = 0;
   let resurfacedQuoteAbortController: AbortController | null = null;
 
+  type ReadingAnniversaryEntry = {
+    completion_id: number;
+    read_id: number;
+    title: string;
+    author: string;
+    read_at: string;
+    anniversary_date: string;
+    day_offset: number;
+    years_ago: number;
+    rating: number | null;
+    review_excerpt: string;
+  };
+  let anniversariesWindow = $state<"day" | "week">("week");
+  let anniversariesExpanded = $state(true);
+  let anniversariesItems = $state<ReadingAnniversaryEntry[]>([]);
+  let anniversariesHasWeekMatches = $state(false);
+  let anniversariesState = $state<"idle" | "loading" | "ready" | "error">("idle");
+  let anniversariesRequestSeq = 0;
+  let anniversariesAbortController: AbortController | null = null;
+
   function getItemQuotes(item: ReadingHistoryItem): BookQuote[] {
     return Array.isArray(item.quotes) ? item.quotes : [];
   }
@@ -2407,6 +2427,95 @@
       target?.scrollIntoView({ behavior: "smooth", block: "center" });
       target?.focus({ preventScroll: true });
     }
+  }
+
+  async function loadReadingAnniversaries(
+    windowMode: "day" | "week" = anniversariesWindow,
+  ) {
+    const seq = ++anniversariesRequestSeq;
+    anniversariesAbortController?.abort();
+    const controller = new AbortController();
+    anniversariesAbortController = controller;
+    const requestCacheKey = activeCacheKey;
+    anniversariesWindow = windowMode;
+    anniversariesState = "loading";
+
+    const params = new URLSearchParams({
+      date: formatLocalIsoDate(),
+      window: windowMode,
+    });
+
+    try {
+      const response = await fetch(`/api/reads/anniversaries?${params.toString()}`, {
+        headers: { ...profileHeaders },
+        signal: controller.signal,
+      });
+      if (
+        controller.signal.aborted ||
+        seq !== anniversariesRequestSeq ||
+        requestCacheKey !== activeCacheKey
+      ) {
+        return;
+      }
+      if (!response.ok) {
+        anniversariesItems = [];
+        anniversariesState = "error";
+        return;
+      }
+      const payload = (await response.json().catch(() => ({}))) as {
+        items?: unknown[];
+      };
+      if (
+        controller.signal.aborted ||
+        seq !== anniversariesRequestSeq ||
+        requestCacheKey !== activeCacheKey
+      ) {
+        return;
+      }
+      const items: ReadingAnniversaryEntry[] = Array.isArray(payload.items)
+        ? payload.items
+            .filter(
+              (entry): entry is Record<string, unknown> =>
+                Boolean(entry) && typeof entry === "object",
+            )
+            .map((entry) => ({
+              completion_id: Number(entry.completion_id ?? 0),
+              read_id: Number(entry.read_id ?? 0),
+              title: String(entry.title ?? ""),
+              author: String(entry.author ?? ""),
+              read_at: String(entry.read_at ?? ""),
+              anniversary_date: String(entry.anniversary_date ?? ""),
+              day_offset: Number(entry.day_offset ?? 0),
+              years_ago: Number(entry.years_ago ?? 0),
+              rating:
+                typeof entry.rating === "number" && Number.isFinite(entry.rating)
+                  ? entry.rating
+                  : null,
+              review_excerpt: String(entry.review_excerpt ?? ""),
+            }))
+        : [];
+      anniversariesItems = items;
+      if (windowMode === "week") {
+        anniversariesHasWeekMatches = items.length > 0;
+      } else if (items.length > 0) {
+        anniversariesHasWeekMatches = true;
+      }
+      anniversariesState = "ready";
+    } catch {
+      if (controller.signal.aborted || seq !== anniversariesRequestSeq) return;
+      anniversariesItems = [];
+      anniversariesState = "error";
+    }
+  }
+
+  async function jumpToAnniversaryBook(readId: number) {
+    if (!filteredReadingHistory.some((entry) => entry.id === readId)) {
+      resetAllReadingHistoryFilters();
+      await tick();
+    }
+    ensureReadHistoryItemVisible(readId);
+    await tick();
+    await openReadDetails(readId);
   }
 
   function getItemCompletions(item: ReadingHistoryItem): ReadCompletion[] {
@@ -6143,6 +6252,8 @@
   onDestroy(() => {
     readingHistoryGeneration += 1;
     startedSeriesGeneration += 1;
+    anniversariesAbortController?.abort();
+    anniversariesAbortController = null;
     syncCacheSnapshot();
     detachScoreHost();
     unsubscribeCachedItems();
@@ -6760,6 +6871,14 @@
 
       resurfacedQuoteAbortController?.abort();
       resurfacedQuoteAbortController = null;
+      anniversariesAbortController?.abort();
+      anniversariesAbortController = null;
+      anniversariesRequestSeq += 1;
+      anniversariesWindow = "week";
+      anniversariesExpanded = true;
+      anniversariesItems = [];
+      anniversariesHasWeekMatches = false;
+      anniversariesState = "idle";
       resurfacedQuote = null;
       resurfacedQuoteTotal = 0;
       resurfacedQuoteDueCount = 0;
@@ -6812,6 +6931,13 @@
         untrack(() => startedSeriesState) === "idle"
       ) {
         void loadStartedSeries();
+      }
+      if (
+        isOpen &&
+        readingHistory.length > 0 &&
+        untrack(() => anniversariesState) === "idle"
+      ) {
+        void loadReadingAnniversaries("week");
       }
       const entry = getOrCreateReadingHistoryCacheEntry(activeCacheKey);
       if (
@@ -8198,6 +8324,143 @@
     data-history-books
   >
   {#if readingHistoryState === "ready"}
+    {#if anniversariesHasWeekMatches || anniversariesItems.length > 0}
+      <section
+        id="reading-history-anniversaries-card"
+        data-reading-anniversaries-card
+        aria-labelledby="reading-history-anniversaries-heading"
+        aria-busy={anniversariesState === "loading"}
+        class="card mb-4 min-w-0 bg-surface-50-950/60 p-4"
+      >
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="flex min-w-0 flex-wrap items-center gap-2">
+            <RotateCcwClock size={16} aria-hidden="true" class="shrink-0 text-primary-600-400" />
+            <h3
+              id="reading-history-anniversaries-heading"
+              class="text-sm font-semibold text-surface-950-50"
+            >
+              On this day in your reading history
+            </h3>
+            <span
+              data-reading-anniversaries-count
+              class="badge badge-sm rounded-full preset-tonal-primary tabular-nums"
+            >
+              {anniversariesItems.length}
+            </span>
+          </div>
+          <div class="flex flex-wrap items-center gap-2">
+            <div
+              role="group"
+              aria-label="Reading anniversaries time window"
+              class="inline-flex items-center gap-1"
+            >
+              <button
+                type="button"
+                data-anniversaries-window="day"
+                aria-pressed={anniversariesWindow === "day"}
+                class={`btn btn-xs btn-reflow min-h-8 rounded-full px-2.5 text-xs ${anniversariesWindow === "day" ? "preset-filled-primary-500 font-semibold" : "preset-tonal-surface"}`}
+                onclick={() => {
+                  if (anniversariesWindow !== "day") {
+                    void loadReadingAnniversaries("day");
+                  }
+                }}
+              >
+                Today
+              </button>
+              <button
+                type="button"
+                data-anniversaries-window="week"
+                aria-pressed={anniversariesWindow === "week"}
+                class={`btn btn-xs btn-reflow min-h-8 rounded-full px-2.5 text-xs ${anniversariesWindow === "week" ? "preset-filled-primary-500 font-semibold" : "preset-tonal-surface"}`}
+                onclick={() => {
+                  if (anniversariesWindow !== "week") {
+                    void loadReadingAnniversaries("week");
+                  }
+                }}
+              >
+                This week
+              </button>
+            </div>
+            <button
+              type="button"
+              data-reading-anniversaries-toggle
+              aria-expanded={anniversariesExpanded}
+              aria-controls="reading-history-anniversaries-list"
+              class="btn btn-xs btn-reflow min-h-8 preset-tonal-surface"
+              onclick={() => (anniversariesExpanded = !anniversariesExpanded)}
+            >
+              {anniversariesExpanded ? "Hide" : "Show"}
+              <ChevronDown
+                size={14}
+                aria-hidden="true"
+                class={`transition-transform motion-reduce:transition-none ${anniversariesExpanded ? "rotate-180" : ""}`}
+              />
+            </button>
+          </div>
+        </div>
+        {#if anniversariesExpanded}
+          <div id="reading-history-anniversaries-list" class="mt-3">
+            {#if anniversariesItems.length > 0}
+              <ul class="space-y-2.5">
+                {#each anniversariesItems as anniversary (`${anniversary.read_id}-${anniversary.completion_id}-${anniversary.read_at}`)}
+                  <li
+                    data-reading-anniversary-item={anniversary.read_id}
+                    class="rounded-container border border-surface-300-700/50 bg-surface-100-900/50 p-3"
+                  >
+                    <div class="flex flex-wrap items-start justify-between gap-2">
+                      <div class="min-w-0 flex-1">
+                        <p class="text-sm font-semibold text-surface-950-50 break-words">
+                          {anniversary.title}
+                        </p>
+                        {#if anniversary.author}
+                          <p class="text-xs text-surface-700-300 break-words">
+                            {anniversary.author}
+                          </p>
+                        {/if}
+                        <p class="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-surface-700-300 tabular-nums">
+                          <span class="badge badge-sm rounded-full preset-tonal-secondary">
+                            {anniversary.years_ago} {anniversary.years_ago === 1 ? "year" : "years"} ago
+                          </span>
+                          <span>Finished {formatHistoryDate(anniversary.read_at)}</span>
+                          {#if anniversary.rating !== null}
+                            <span class="inline-flex items-center gap-0.5 font-medium text-surface-900-100">
+                              <Star size={12} aria-hidden="true" class="fill-current text-warning-500" />
+                              {anniversary.rating}/5
+                            </span>
+                          {/if}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        data-reading-anniversary-open={anniversary.read_id}
+                        aria-label={`Open ${anniversary.title} in reading history`}
+                        class="btn btn-xs btn-reflow min-h-8 shrink-0 preset-tonal-surface"
+                        onclick={() => void jumpToAnniversaryBook(anniversary.read_id)}
+                      >
+                        Open book
+                      </button>
+                    </div>
+                    {#if anniversary.review_excerpt}
+                      <p class="mt-2 border-l-2 border-primary-500/50 pl-2.5 text-xs leading-5 text-surface-800-200 break-words">
+                        “{anniversary.review_excerpt}”
+                      </p>
+                    {/if}
+                  </li>
+                {/each}
+              </ul>
+            {:else if anniversariesState !== "loading"}
+              <p class="text-xs text-surface-700-300">
+                No books finished on this exact date in earlier years. Switch to <button
+                  type="button"
+                  class="underline hover:text-surface-950-50"
+                  onclick={() => void loadReadingAnniversaries("week")}
+                >This week</button> to see nearby anniversaries.
+              </p>
+            {/if}
+          </div>
+        {/if}
+      </section>
+    {/if}
     <div class="mb-3 grid grid-cols-[repeat(auto-fit,minmax(min(100%,9rem),1fr))] items-end gap-3 sm:flex sm:flex-wrap" role="group" aria-label="Filter and sort read books">
       <LabeledSelect
         id="reading-history-rating-filter"

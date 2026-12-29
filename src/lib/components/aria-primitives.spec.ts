@@ -2209,7 +2209,7 @@ describe('ThemePicker and +page.svelte ARIA wiring', () => {
 		const switchControls = pageElements.filter(
 			(el) => el.type === 'Component' && el.name === 'SwitchControl',
 		);
-		expect(switchControls).toHaveLength(9);
+		expect(switchControls).toHaveLength(10);
 
 		const digestSwitches = switchControls.filter((sw) =>
 			(getStaticAttr(sw, 'id') ?? '').startsWith('digest-'),
@@ -2219,6 +2219,7 @@ describe('ThemePicker and +page.svelte ARIA wiring', () => {
 			'digest-only-new',
 			'digest-include-quote-resurface',
 			'digest-include-deadlines',
+			'digest-include-reading-anniversaries',
 			'digest-discord',
 			'digest-email',
 			'digest-webhook',

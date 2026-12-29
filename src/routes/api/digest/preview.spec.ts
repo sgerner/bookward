@@ -59,6 +59,8 @@ describe("GET /api/digest/preview", () => {
       include_deadlines: false,
       deadline_lookahead_days: 14,
       upcoming_deadlines: [],
+      include_reading_anniversaries: false,
+      reading_anniversaries: [],
       items: [
         {
           id: 42,
@@ -165,6 +167,53 @@ describe("GET /api/digest/preview", () => {
       },
     ]);
     expect(JSON.stringify(body)).not.toContain("do-not-leak");
+  });
+
+  it("projects reading_anniversaries safely without leaking extra fields", async () => {
+    engineMock.mockResolvedValue({
+      period: "2026-W48",
+      count: 0,
+      channels: ["email"],
+      minimum_score: 80,
+      maximum_books: 5,
+      include_reading_anniversaries: true,
+      reading_anniversaries: [
+        {
+          completion_id: 4,
+          read_id: 11,
+          title: "Piranesi",
+          author: "Susanna Clarke",
+          read_at: "2023-12-01",
+          anniversary_date: "2026-12-01",
+          day_offset: 0,
+          years_ago: 3,
+          rating: 5,
+          review_excerpt: "Labyrinthine and serene.",
+          private_secret: "do-not-leak-anniv",
+        },
+      ],
+      items: [],
+    });
+
+    const res = await GET({} as never);
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.include_reading_anniversaries).toBe(true);
+    expect(body.reading_anniversaries).toEqual([
+      {
+        completion_id: 4,
+        read_id: 11,
+        title: "Piranesi",
+        author: "Susanna Clarke",
+        read_at: "2023-12-01",
+        anniversary_date: "2026-12-01",
+        day_offset: 0,
+        years_ago: 3,
+        rating: 5,
+        review_excerpt: "Labyrinthine and serene.",
+      },
+    ]);
+    expect(JSON.stringify(body)).not.toContain("do-not-leak-anniv");
   });
 
   it("forwards saved Discover view metadata and missing-preset fallback flags", async () => {

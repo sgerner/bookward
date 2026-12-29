@@ -1,3 +1,4 @@
+import calendar
 import functools
 import json
 import logging
@@ -67,7 +68,7 @@ from .personal_tags import (
     remove_personal_tag,
     replace_personal_tag,
 )
-from .read_dates import _parse_read_datetime, read_day
+from .read_dates import _parse_read_datetime, exact_read_day, read_day
 from .secret_diagnostics import decode_setting_value, diagnose_private_settings
 from .overlap_migration import (
     REVERSIBLE_OVERLAP_MIGRATION_MARKER,
@@ -3811,6 +3812,7 @@ DIGEST_SETTING_DEFAULTS = {
     "digest_include_quote_resurface": "0",
     "digest_include_deadlines": "0",
     "digest_deadline_lookahead_days": "14",
+    "digest_include_reading_anniversaries": "0",
     "digest_app_url": "http://localhost:5173",
     "digest_discord_webhook_url": "",
     "digest_email_to": "",
@@ -11308,6 +11310,178 @@ def select_resurfaced_quote(
         tag=tag,
     )
     return result["quote"], int(result["total"])
+
+
+REVIEW_EXCERPT_MAX_CHARS = 180
+
+
+def truncate_review_excerpt(
+    review: object,
+    *,
+    max_chars: int = REVIEW_EXCERPT_MAX_CHARS,
+) -> str:
+    """Normalize whitespace in a review and truncate cleanly to ``max_chars``."""
+    text = " ".join(str(review or "").split())
+    if not text:
+        return ""
+    if max_chars <= 0:
+        return ""
+    if len(text) <= max_chars:
+        return text
+    if max_chars <= 1:
+        return "…"
+    clipped = text[: max_chars - 1].rstrip()
+    last_space = clipped.rfind(" ")
+    if last_space >= max_chars // 2:
+        clipped = clipped[:last_space].rstrip()
+    return f"{clipped}…"
+
+
+def _anniversary_date_for_year(month: int, day: int, year: int) -> date:
+    """Return the calendar anniversary date in ``year`` (mapping Feb 29 -> Feb 28 in non-leap years)."""
+    if month == 2 and day == 29 and not calendar.isleap(year):
+        return date(year, 2, 28)
+    return date(year, month, day)
+
+
+def fetch_reading_anniversaries(
+    con: sqlite3.Connection,
+    *,
+    reference_date: date,
+    window: str = "week",
+    max_excerpt_chars: int = REVIEW_EXCERPT_MAX_CHARS,
+) -> list[dict[str, Any]]:
+    """Return prior-year reading completions matching ``reference_date`` within ``window``.
+
+    - ``window="day"`` matches only ``reference_date``.
+    - ``window="week"`` matches the 7-day rolling window centered on ``reference_date``
+      (``reference_date - 3 days`` through ``reference_date + 3 days``).
+    - Completions from ``reference_date.year`` (or later) and undated / partial dates
+      (year-only or year-month) are excluded.
+    - February 29 completions match on February 28 in non-leap years and February 29
+      in leap years.
+    """
+    normalized_window = str(window or "week").strip().lower()
+    if normalized_window not in {"day", "week"}:
+        raise ValueError("window must be 'day' or 'week'.")
+
+    offsets = (0,) if normalized_window == "day" else (-3, -2, -1, 0, 1, 2, 3)
+    window_days = [reference_date + timedelta(days=offset) for offset in offsets]
+    window_years = sorted({day.year for day in window_days})
+    window_day_to_offset = {
+        day: (day - reference_date).days for day in window_days
+    }
+
+    has_completions_table = _table_exists(con, "read_completions")
+    if has_completions_table:
+        rows = con.execute(
+            """
+            SELECT
+                rc.id AS completion_id,
+                r.id AS read_id,
+                r.title AS title,
+                r.author AS author,
+                rc.read_at AS read_at,
+                rc.rating AS rating,
+                rc.review AS review
+            FROM read_completions rc
+            JOIN reads r ON r.id = rc.read_id
+            WHERE rc.read_at IS NOT NULL AND TRIM(rc.read_at) != ''
+            UNION ALL
+            SELECT
+                0 AS completion_id,
+                r.id AS read_id,
+                r.title AS title,
+                r.author AS author,
+                r.read_at AS read_at,
+                r.rating AS rating,
+                COALESCE(r.review, '') AS review
+            FROM reads r
+            WHERE r.read_at IS NOT NULL
+              AND TRIM(r.read_at) != ''
+              AND NOT EXISTS (
+                  SELECT 1 FROM read_completions rc WHERE rc.read_id = r.id
+              )
+            """
+        ).fetchall()
+    else:
+        rows = con.execute(
+            """
+            SELECT
+                0 AS completion_id,
+                r.id AS read_id,
+                r.title AS title,
+                r.author AS author,
+                r.read_at AS read_at,
+                r.rating AS rating,
+                COALESCE(r.review, '') AS review
+            FROM reads r
+            WHERE r.read_at IS NOT NULL AND TRIM(r.read_at) != ''
+            """
+        ).fetchall()
+
+    matches: list[dict[str, Any]] = []
+    for entry in rows:
+        completed_on = exact_read_day(entry["read_at"])
+        if completed_on is None:
+            continue
+        if completed_on.year >= reference_date.year:
+            continue
+
+        matched_anniversary: date | None = None
+        matched_offset: int | None = None
+        for target_year in window_years:
+            if target_year <= completed_on.year:
+                continue
+            anniv_date = _anniversary_date_for_year(
+                completed_on.month,
+                completed_on.day,
+                target_year,
+            )
+            offset = window_day_to_offset.get(anniv_date)
+            if offset is not None:
+                matched_anniversary = anniv_date
+                matched_offset = offset
+                break
+
+        if matched_anniversary is None or matched_offset is None:
+            continue
+
+        years_ago = matched_anniversary.year - completed_on.year
+        if years_ago <= 0:
+            continue
+
+        raw_rating = entry["rating"]
+        rating = float(raw_rating) if raw_rating is not None else None
+        matches.append(
+            {
+                "completion_id": int(entry["completion_id"]),
+                "read_id": int(entry["read_id"]),
+                "title": str(entry["title"] or "Untitled book"),
+                "author": str(entry["author"] or ""),
+                "read_at": completed_on.isoformat(),
+                "anniversary_date": matched_anniversary.isoformat(),
+                "day_offset": matched_offset,
+                "years_ago": years_ago,
+                "rating": rating,
+                "review_excerpt": truncate_review_excerpt(
+                    entry["review"],
+                    max_chars=max_excerpt_chars,
+                ),
+            }
+        )
+
+    matches.sort(
+        key=lambda item: (
+            abs(int(item["day_offset"])),
+            int(item["day_offset"]),
+            -int(str(item["read_at"])[:4]),
+            str(item["title"]).casefold(),
+            int(item["read_id"]),
+            int(item["completion_id"]),
+        )
+    )
+    return matches
 
 
 def fetch_book_quote_tags(con: sqlite3.Connection) -> list[dict[str, Any]]:

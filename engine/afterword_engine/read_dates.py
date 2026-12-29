@@ -83,6 +83,19 @@ def read_day(value: object) -> date | None:
     return parsed.date() if parsed is not None else None
 
 
+def exact_read_day(value: object) -> date | None:
+    """Parse a read date only when it includes a valid year, month, and day."""
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped:
+            return None
+        if _YEAR_ONLY_RE.fullmatch(stripped):
+            return None
+        if _YEAR_MONTH_RE.fullmatch(stripped.replace("/", "-")):
+            return None
+    return read_day(value)
+
+
 def read_recency_key(
     item: dict[str, object],
     *,

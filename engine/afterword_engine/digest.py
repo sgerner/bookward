@@ -44,6 +44,7 @@ from .database import (
     content_warning_mode,
     content_warning_terms_list,
     fenced_async,
+    fetch_reading_anniversaries,
     followed_author_keys,
     is_book_author_muted,
     is_book_genre_muted,
@@ -193,6 +194,9 @@ def digest_config(values: dict | None = None) -> dict:
         ),
         "deadline_lookahead_days": _int(
             values.get("digest_deadline_lookahead_days"), 14, 1, 90
+        ),
+        "include_reading_anniversaries": _bool(
+            values.get("digest_include_reading_anniversaries"), False
         ),
         "filter_preset_id": str(values.get("digest_filter_preset_id") or "").strip(),
         "app_url": str(
@@ -1216,12 +1220,29 @@ def _upcoming_deadlines(
     return deadlines
 
 
+def _reading_anniversaries(
+    config: dict,
+    *,
+    today: date | None = None,
+) -> list[dict]:
+    if not config.get("include_reading_anniversaries"):
+        return []
+    reference_day = today or _digest_today(config)
+    with connect() as con:
+        return fetch_reading_anniversaries(
+            con,
+            reference_date=reference_day,
+            window="week",
+        )
+
+
 def digest_preview(values: dict | None = None) -> dict:
     config = digest_config(values)
     preset, preset_missing = resolve_digest_filter_preset(config, values=values)
     items = _candidate_rows(config, preset=preset)
     resurfaced_quote = _preview_resurfaced_quote(config)
     upcoming_deadlines = _upcoming_deadlines(config)
+    reading_anniversaries = _reading_anniversaries(config)
     return {
         "period": period_key(timezone_name=config["timezone"]),
         "items": items,
@@ -1237,6 +1258,8 @@ def digest_preview(values: dict | None = None) -> dict:
         "include_deadlines": config["include_deadlines"],
         "deadline_lookahead_days": config["deadline_lookahead_days"],
         "upcoming_deadlines": upcoming_deadlines,
+        "include_reading_anniversaries": config["include_reading_anniversaries"],
+        "reading_anniversaries": reading_anniversaries,
     }
 
 
@@ -1375,6 +1398,48 @@ def _format_deadlines_lines(
     return deadline_lines
 
 
+def _format_anniversary_line(entry: Mapping[str, object]) -> str:
+    title = str(entry.get("title") or "Untitled book")
+    author = str(entry.get("author") or "").strip()
+    raw_years = entry.get("years_ago")
+    years_ago = int(raw_years) if isinstance(raw_years, (int, float)) else 0
+    raw_rating = entry.get("rating")
+    rating = float(raw_rating) if isinstance(raw_rating, (int, float)) else None
+    excerpt = str(entry.get("review_excerpt") or "").strip()
+
+    book_label = f"{title} — {author}" if author else title
+    meta_parts: list[str] = []
+    if years_ago > 0:
+        meta_parts.append(f"{years_ago} year{'s' if years_ago != 1 else ''} ago")
+    if rating is not None:
+        meta_parts.append(f"{rating:g}/5")
+    meta = f" ({' · '.join(meta_parts)})" if meta_parts else ""
+    excerpt_suffix = f" — “{excerpt}”" if excerpt else ""
+    return f"• {book_label}{meta}{excerpt_suffix}"
+
+
+def _format_anniversaries_lines(
+    reading_anniversaries: Sequence[Mapping[str, object]],
+    *,
+    max_items: int | None = None,
+) -> list[str]:
+    if not reading_anniversaries:
+        return []
+    visible = (
+        list(reading_anniversaries[:max_items])
+        if max_items is not None
+        else list(reading_anniversaries)
+    )
+    remaining = len(reading_anniversaries) - len(visible)
+    anniversary_lines = ["On this week in your reading history"]
+    anniversary_lines.extend(_format_anniversary_line(item) for item in visible)
+    if remaining > 0:
+        anniversary_lines.append(
+            f"… and {remaining} more reading anniversar{'y' if remaining == 1 else 'ies'}"
+        )
+    return anniversary_lines
+
+
 def _lines(
     items: list[dict],
     config: dict,
@@ -1385,6 +1450,8 @@ def _lines(
     resurfaced_quote: Mapping[str, object] | None = None,
     upcoming_deadlines: Sequence[Mapping[str, object]] = (),
     max_deadlines: int | None = None,
+    reading_anniversaries: Sequence[Mapping[str, object]] = (),
+    max_anniversaries: int | None = None,
 ) -> str:
     if test:
         return (
@@ -1415,6 +1482,15 @@ def _lines(
         lines.extend(
             _format_deadlines_lines(upcoming_deadlines, max_items=max_deadlines)
         )
+    if reading_anniversaries:
+        if items or upcoming_deadlines:
+            lines.append("")
+        lines.extend(
+            _format_anniversaries_lines(
+                reading_anniversaries,
+                max_items=max_anniversaries,
+            )
+        )
     if resurfaced_quote:
         lines.extend(_format_resurfaced_quote_lines(resurfaced_quote))
     if not items and upcoming_deadlines:
@@ -1433,6 +1509,7 @@ def _email_html(
     preset_name: str | None = None,
     resurfaced_quote: Mapping[str, object] | None = None,
     upcoming_deadlines: Sequence[Mapping[str, object]] = (),
+    reading_anniversaries: Sequence[Mapping[str, object]] = (),
 ) -> str:
     if test:
         return render_digest_email(
@@ -1467,6 +1544,7 @@ def _email_html(
             books=[],
             quote=_resurfaced_quote_parts(resurfaced_quote),
             deadlines=upcoming_deadlines,
+            anniversaries=reading_anniversaries,
         )
     titles = [str(item["title"]) for item in items[:2]]
     remaining = count - len(titles)
@@ -1490,6 +1568,7 @@ def _email_html(
         ],
         quote=_resurfaced_quote_parts(resurfaced_quote),
         deadlines=upcoming_deadlines,
+        anniversaries=reading_anniversaries,
     )
 
 
@@ -1502,7 +1581,9 @@ def _discord_payload(
     preset_name: str | None = None,
     resurfaced_quote: Mapping[str, object] | None = None,
     upcoming_deadlines: Sequence[Mapping[str, object]] = (),
+    reading_anniversaries: Sequence[Mapping[str, object]] = (),
 ) -> dict:
+    max_anniversaries: int | None = None
     content = _lines(
         items,
         config,
@@ -1511,10 +1592,28 @@ def _discord_payload(
         preset_name=preset_name,
         resurfaced_quote=resurfaced_quote,
         upcoming_deadlines=upcoming_deadlines,
+        reading_anniversaries=reading_anniversaries,
     )
-    # Discord rejects content over 2,000 characters. When deadlines push the
-    # message past the budget, reduce rendered deadline rows cleanly first
-    # before falling back to the hard 1,990-character guard.
+    # Discord rejects content over 2,000 characters. When anniversaries or
+    # deadlines push the message past the budget, reduce rendered rows cleanly
+    # first before falling back to the hard 1,990-character guard.
+    if len(content) > 1990 and reading_anniversaries:
+        for cap in range(len(reading_anniversaries) - 1, -1, -1):
+            candidate_content = _lines(
+                items,
+                config,
+                key,
+                test,
+                preset_name=preset_name,
+                resurfaced_quote=resurfaced_quote,
+                upcoming_deadlines=upcoming_deadlines,
+                reading_anniversaries=reading_anniversaries,
+                max_anniversaries=cap,
+            )
+            max_anniversaries = cap
+            content = candidate_content
+            if len(content) <= 1990:
+                break
     if len(content) > 1990 and upcoming_deadlines:
         for cap in range(len(upcoming_deadlines) - 1, 0, -1):
             candidate_content = _lines(
@@ -1526,6 +1625,8 @@ def _discord_payload(
                 resurfaced_quote=resurfaced_quote,
                 upcoming_deadlines=upcoming_deadlines,
                 max_deadlines=cap,
+                reading_anniversaries=reading_anniversaries,
+                max_anniversaries=max_anniversaries,
             )
             if len(candidate_content) <= 1990:
                 content = candidate_content
@@ -1540,6 +1641,8 @@ def _discord_payload(
                 resurfaced_quote=resurfaced_quote,
                 upcoming_deadlines=upcoming_deadlines,
                 max_deadlines=0,
+                reading_anniversaries=reading_anniversaries,
+                max_anniversaries=max_anniversaries,
             )
     return {"username": "Bookward", "content": content[:1990], "allowed_mentions": {"parse": []}}
 
@@ -1674,6 +1777,7 @@ def _webhook_payload(
     preset_name: str | None = None,
     resurfaced_quote: Mapping[str, object] | None = None,
     upcoming_deadlines: Sequence[Mapping[str, object]] = (),
+    reading_anniversaries: Sequence[Mapping[str, object]] = (),
 ) -> dict:
     fmt = str(config.get("webhook_format") or "json").strip().lower()
     if fmt not in WEBHOOK_FORMATS:
@@ -1696,6 +1800,7 @@ def _webhook_payload(
                 preset_name=preset_name,
                 resurfaced_quote=resurfaced_quote,
                 upcoming_deadlines=upcoming_deadlines,
+                reading_anniversaries=reading_anniversaries,
             ),
         }
     body: dict = {
@@ -1738,6 +1843,26 @@ def _webhook_payload(
                 "hold_status": deadline.get("hold_status"),
             }
             for deadline in upcoming_deadlines
+        ]
+    if not test and reading_anniversaries:
+        body["reading_anniversaries"] = [
+            {
+                "completion_id": int(str(entry.get("completion_id") or 0)),
+                "read_id": int(str(entry.get("read_id") or 0)),
+                "title": str(entry.get("title") or ""),
+                "author": str(entry.get("author") or ""),
+                "read_at": str(entry.get("read_at") or ""),
+                "anniversary_date": str(entry.get("anniversary_date") or ""),
+                "day_offset": int(str(entry.get("day_offset") or 0)),
+                "years_ago": int(str(entry.get("years_ago") or 0)),
+                "rating": (
+                    float(entry["rating"])
+                    if isinstance(entry.get("rating"), (int, float))
+                    else None
+                ),
+                "review_excerpt": str(entry.get("review_excerpt") or ""),
+            }
+            for entry in reading_anniversaries
         ]
     if not test and isinstance(resurfaced_quote, Mapping):
         quote_text = str(resurfaced_quote.get("quote_text") or "").strip()
@@ -2194,6 +2319,7 @@ async def send_digest(
     resurfaced_quote_id = (
         int(resurfaced_quote["id"]) if resurfaced_quote is not None else None
     )
+    reading_anniversaries = _reading_anniversaries(config) if not test else []
     body = _lines(
         items,
         config,
@@ -2202,6 +2328,7 @@ async def send_digest(
         preset_name=preset_name,
         resurfaced_quote=resurfaced_quote,
         upcoming_deadlines=upcoming_deadlines,
+        reading_anniversaries=reading_anniversaries,
     )
     if test:
         subject = "Bookward weekly digest test"
@@ -2229,6 +2356,7 @@ async def send_digest(
                 preset_name=preset_name,
                 resurfaced_quote=resurfaced_quote,
                 upcoming_deadlines=upcoming_deadlines,
+                reading_anniversaries=reading_anniversaries,
             )
             recipient = "Discord webhook"
         elif channel == "webhook":
@@ -2240,6 +2368,7 @@ async def send_digest(
                 preset_name=preset_name,
                 resurfaced_quote=resurfaced_quote,
                 upcoming_deadlines=upcoming_deadlines,
+                reading_anniversaries=reading_anniversaries,
             )
             recipient = "Webhook"
         else:
@@ -2253,6 +2382,7 @@ async def send_digest(
                     preset_name=preset_name,
                     resurfaced_quote=resurfaced_quote,
                     upcoming_deadlines=upcoming_deadlines,
+                    reading_anniversaries=reading_anniversaries,
                 ),
             }
             recipient = config["email_to"]
@@ -2412,6 +2542,7 @@ def safe_digest_settings(values: dict | None = None, connection=None) -> dict:
         "include_quote_resurface": config["include_quote_resurface"],
         "include_deadlines": config["include_deadlines"],
         "deadline_lookahead_days": config["deadline_lookahead_days"],
+        "include_reading_anniversaries": config["include_reading_anniversaries"],
         "filter_preset_id": config["filter_preset_id"],
         "filter_preset_name": str(preset["name"]) if preset else None,
         "filter_preset_missing": preset_missing,
