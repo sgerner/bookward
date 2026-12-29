@@ -164,6 +164,8 @@ Verified work-level first publication year can contribute a [confidence-gated er
 
 Scoring jobs now archive the exact read/candidate inputs, vectors, and outputs behind materialized base scores. Recommendation runs keep a separate bounded snapshot of serving inputs and actual cached vectors, plus copies of cards that were served and later attributed actions. These records survive routine catalog refreshes and can contain book text and reading interactions. See [decision evidence and its retention controls](docs/recommendation-decision-evidence.md) for replay limits, incomplete-capture behavior, and privacy deletion requirements.
 
+**Changing the ranking engine?** Start with the [contributor benchmark](docs/contributing-ranking.md). A [public Goodbooks sample](benchmarks/ranking/README.md) ships with the repository so you can compare your branch with main without a private library or a GPU.
+
 To evaluate ranking changes against a private history of rated reads, run `engine/scripts/evaluate_historical_ratings.py` on a consistent read-only snapshot. Its `raw_ranking` report measures whether high scores identify 4–5-star books and low scores identify 1–2-star books, with top/bottom groups and score-decile summaries. Keep these ordering diagnostics separate from the calibrated star-error report: calibration can change score ordering. See [the historical replay protocol](docs/recommendation-historical-replay.md) for the command and limitations.
 
 All experiment findings, corrected measurements and adoption decisions are in the [central experiment record](docs/recommendation-experiments.md). It includes the complete pipeline audit, enrichment and embedding comparisons, first-eight and combination studies, fresh reader judgments, and independent-reader checks. Richer read embeddings and the proposed 75/25 score blend were not adopted; the current kernel remains at power 8. Positive retrospective point estimates are not proof of live or cross-user recommendation gains.
@@ -427,6 +429,20 @@ The frontend suite covers Svelte/type checks, Node unit tests, and real headless
 The engine suite covers imports, source validation, scoring, jobs, Librarr idempotency, digest delivery, and secret handling, and runs across CPU cores with `pytest-xdist` (`-n auto --dist worksteal`). Engine `pytest` runs offline with fast KDF fixtures by default: `engine/tests/conftest.py` disables startup background loops (`settings.enable_background_loops = False` via an autouse fixture), substitutes lightweight `Argon2id` and `PBKDF2` work factors (use `@pytest.mark.production_kdf` or the `restore_production_kdf` fixture to verify production KDF parameters and flush `_VERIFIED_TOKEN_DIGESTS`), skips Open Library rate-limit sleeps, and blocks non-loopback network sockets so unmocked external calls fail immediately while allowing loopback (`127.0.0.1`, `::1`, `localhost`), ASGI `TestClient`, and `respx` or `httpx.MockTransport` mocks. Production runs, Docker containers, and `scripts/community_smoke.py` keep `AFTERWORD_ENABLE_BACKGROUND_LOOPS=true` and full production KDF work factors by default; see [AGENTS.md](AGENTS.md) for per-test overrides. The GitHub Actions workflow also runs CodeQL, dependency review, and both Docker image builds with container startup and HTTP smoke checks on pull requests.
 
 ## Contributing
+
+### Improving recommendation ranking
+
+Compare your branch with main on the same 384 readers and the same candidate pools. From the repository root, run the following with Python 3.12 and uv.
+
+```bash
+git fetch origin main
+uv sync --project engine --extra dev --locked
+uv run --project engine --locked python engine/scripts/benchmark_ranking.py --base origin/main --markdown
+```
+
+Include the table in your PR. Report how many more highly rated books reach the first eight, how many low-rated books appear alongside them and whether unfamiliar authors benefit. The [ranking contribution guide](docs/contributing-ranking.md) covers controls, uncertainty, independent confirmation and a copyable PR checklist. A gain on this reused sample alone cannot establish a better production default.
+
+### General workflow
 
 Bookward is easier to improve when changes are small, understandable, and easy to try. A good contribution can be a bug fix, a clearer explanation, an accessible UI improvement, a new source adapter, or a better developer workflow.
 
