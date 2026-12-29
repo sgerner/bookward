@@ -16638,14 +16638,11 @@
             type="button"
             data-library-search-trigger
             class="btn min-h-11 min-w-11 shrink-0 items-center gap-2 rounded-full border border-surface-300-700/70 bg-surface-100-900/70 px-3 text-surface-800-200 transition-colors hover:border-surface-400-600 hover:bg-surface-200-800/80 hover:text-surface-950-50"
-            aria-label="Search library"
             aria-keyshortcuts="Meta+K Control+K"
             title="Search library (⌘K / Ctrl+K)"
             onclick={(event) => openLibrarySearch(event.currentTarget)}
           >
-            <Search size={17} strokeWidth={1.9} aria-hidden="true" />
-            <span class="hidden text-xs font-medium sm:inline">Search library</span>
-            <kbd
+            <Search size={17} strokeWidth={1.9} aria-hidden="true" /><span class="sr-only text-xs font-medium sm:not-sr-only sm:inline">Search library</span><kbd
               aria-hidden="true"
               class="hidden rounded border border-surface-300-700/70 bg-surface-200-800/90 px-1.5 py-0.5 font-sans text-[11px] font-medium text-surface-600-400 sm:inline"
               >⌘K</kbd
@@ -19800,7 +19797,7 @@
                         <button
                           type="submit"
                           class="btn btn-xs btn-reflow min-h-9 preset-tonal-secondary"
-                          aria-label={`Save personal note for ${book.title}`}
+                          aria-label={`Save note for ${book.title}`}
                           data-save-book-note={book.id}
                           disabled={noteUnchanged && !notePending}
                           aria-disabled={notePending}
@@ -19843,7 +19840,7 @@
                           type="button"
                           data-edit-book-note={book.id}
                           class="focus-ring inline-flex min-h-8 items-center text-xs font-medium text-primary-700-300 hover:underline"
-                          aria-label={`Edit personal note for ${book.title}`}
+                          aria-label={`Edit note for ${book.title}`}
                           onclick={() => void openBookNoteEditor(book)}
                         >Edit note</button>
                       </div>
@@ -19855,7 +19852,7 @@
                         type="button"
                         data-add-book-note={book.id}
                         class="btn btn-xs btn-reflow min-h-9 preset-tonal-surface"
-                        aria-label={`Add personal note for ${book.title}`}
+                        aria-label={`Add note for ${book.title}`}
                         onclick={() => void openBookNoteEditor(book)}
                       ><NotebookPen size={14} aria-hidden="true" /> Add note</button>
                     </div>
@@ -20410,14 +20407,14 @@
                     >{#if markReadChunkLoadingBookId === book.id}<RefreshCw size={15} class="animate-spin" />{:else}<Check size={15} class="hidden @min-[19.75rem]:block" />{/if} Mark Read</button>
                     <form in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(2, 20) }} method="POST" action="?/decide" {@attach enhance(setPending(`restore-${book.id}`, optimisticDecision))}>
                       <ProfileField profileId={data.user?.profile_id} view={activeView} />
-                      <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="recommended" /><button type="submit" data-card-action="restore" class={`btn btn-sm btn-reflow min-h-10 ${isTimedDeferral ? "preset-filled-primary-500" : "preset-tonal-surface"}`} aria-label={isTimedDeferral ? `Wake ${book.title} now` : `Return to Discover: ${book.title}`} title={returnsToShortlist ? "Return to Shortlist now" : isBookRestorable(book) ? "Return to Discover" : disabledRestoreMessage(book)} disabled={!isBookRestorable(book)} aria-disabled={isPending(`restore-${book.id}`)} aria-busy={isPending(`restore-${book.id}`)}>{#if isPending(`restore-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<ArrowRight size={15} />{/if} {isTimedDeferral ? "Wake now" : "Return"}</button>
+                      <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="recommended" /><button type="submit" data-card-action="restore" class={`btn btn-sm btn-reflow min-h-10 ${isTimedDeferral ? "preset-filled-primary-500" : "preset-tonal-surface"}`} aria-label={isTimedDeferral ? `Wake now: ${book.title}` : `Return to Discover: ${book.title}`} title={returnsToShortlist ? "Return to Shortlist now" : isBookRestorable(book) ? "Return to Discover" : disabledRestoreMessage(book)} disabled={!isBookRestorable(book)} aria-disabled={isPending(`restore-${book.id}`)} aria-busy={isPending(`restore-${book.id}`)}>{#if isPending(`restore-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<ArrowRight size={15} />{/if} {isTimedDeferral ? "Wake now" : "Return"}</button>
                     </form>
                     {#if isTimedDeferral}
                       <button
                         type="button"
                         data-card-action="reschedule"
                         class={`btn btn-sm btn-reflow min-h-10 ${openDeferBookId === book.id ? "preset-tonal-warning" : "preset-tonal-surface"}`}
-                        aria-label={`Change return date for ${book.title}`}
+                        aria-label={`Change date for ${book.title}`}
                         aria-expanded={openDeferBookId === book.id}
                         onclick={() => toggleDeferPicker(book)}
                       ><Clock size={15} aria-hidden="true" /> Change date</button>
@@ -20880,7 +20877,7 @@
                           data-add-book-tag={book.id}
                           disabled={tagsPending}
                           class="focus-ring inline-flex min-h-7 items-center gap-1 rounded-lg border border-dashed border-surface-400-600 px-2 py-0.5 text-xs font-medium text-surface-700-300 transition-colors hover:border-primary-500 hover:text-surface-950-50 disabled:opacity-50"
-                          aria-label={`Add personal tag to ${book.title}`}
+                          aria-label={`Add tag to ${book.title}`}
                           onclick={() => void openBookTagsEditor(book)}
                         >
                           <Plus size={12} aria-hidden="true" />

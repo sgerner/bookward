@@ -10556,7 +10556,7 @@
                     data-add-read-tag={item.id}
                     disabled={readTagsPending}
                     class="focus-ring inline-flex min-h-7 items-center gap-1 rounded-lg border border-dashed border-surface-400-600 px-2 py-0.5 text-xs font-medium text-surface-700-300 transition-colors hover:border-primary-500 hover:text-surface-950-50 disabled:opacity-50"
-                    aria-label={`Add personal tag to ${item.title}`}
+                    aria-label={`Add tag to ${item.title}`}
                     onclick={() => void openReadTagsEditor(item)}
                   >
                     <Plus size={12} aria-hidden="true" />

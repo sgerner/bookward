@@ -513,7 +513,9 @@
         <button
           type="submit"
           data-book-relationship-submit={`${target.kind}-${target.id}`}
-          aria-label={`Save book link for ${target.title}`}
+          aria-label={busyKey === "create"
+            ? `Saving… link for ${target.title}`
+            : `Add link for ${target.title}`}
           aria-busy={busyKey === "create"}
           aria-disabled={isBusy()}
           class="btn btn-xs min-h-9 gap-1 preset-filled-primary-500"
