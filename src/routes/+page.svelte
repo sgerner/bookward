@@ -13165,7 +13165,10 @@
     };
   }
 
-  function optimisticImport(formData: FormData): OptimisticChange | undefined {
+  function optimisticImport(
+    formData: FormData,
+    onImported?: (id: number) => void,
+  ): OptimisticChange | undefined {
     const id = Number(formData.get("id"));
     if (!Number.isInteger(id)) return undefined;
     if (allBooks.find((item) => item.id === id)?.status === "read") return undefined;
@@ -13183,9 +13186,16 @@
         if (importedByServer) {
           notifications.clearUndoForBook(id);
           undoBookSnapshots.delete(id);
+          onImported?.(id);
         }
       },
     };
+  }
+
+  function optimisticDetailsImport(formData: FormData): OptimisticChange | undefined {
+    return optimisticImport(formData, (id) => {
+      if (detailsBookId === id) closeBookDetails();
+    });
   }
 
   function optimisticShortlistBulk(formData: FormData): OptimisticChange | void {
@@ -20387,7 +20397,7 @@
                     {#if view === "saved"}
                     {#if librarrConnected}
                       {#if book.status === "saved"}
-                        <form in:fly={{ y: 8, duration: motionDuration(180) }} method="POST" action="?/importLibrar" onsubmit={() => setTimeout(closeBookDetails)} {@attach enhance(setPending(`import-${book.id}`, optimisticImport))}>
+                        <form in:fly={{ y: 8, duration: motionDuration(180) }} method="POST" action="?/importLibrar" {@attach enhance(setPending(`import-${book.id}`, optimisticDetailsImport))}>
                           <ProfileField profileId={data.user?.profile_id} view={activeView} />
                           <input type="hidden" name="id" value={book.id} />{#if getBookAttributionRunId(book.id)}<input type="hidden" name="run_id" value={getBookAttributionRunId(book.id)} />{/if}<button type="submit" data-card-action="import" class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500" aria-label={`Add ${configuredLibrarrMediaType === "ebook" ? "ebook" : "audiobook"} to waitlist: ${book.title} by ${book.author}`} aria-disabled={isPending(`import-${book.id}`)} aria-busy={isPending(`import-${book.id}`)}>{#if isPending(`import-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<Library size={15} />{/if} Add {configuredLibrarrMediaType === "ebook" ? "ebook" : "audiobook"} to waitlist</button>
                         </form>
