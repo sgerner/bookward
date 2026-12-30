@@ -404,6 +404,8 @@ from .library_search import (
     validate_search_query,
 )
 from .quote_import import (
+    MAX_QUOTE_IMPORT_BYTES,
+    MAX_QUOTE_IMPORT_FILES,
     commit_quote_import,
     preview_quote_import,
 )
@@ -26259,43 +26261,95 @@ def export_reading_calendar_ics(
     )
 
 
+async def _read_quote_upload_bytes(
+    uploads: list[UploadFile], request: Request | None = None
+) -> list[bytes] | JSONResponse:
+    if not uploads:
+        raise HTTPException(
+            400,
+            "Upload a Kindle My Clippings.txt, Readwise CSV, Kobo, Apple Books, "
+            "or KOReader highlights file.",
+        )
+    if len(uploads) > MAX_QUOTE_IMPORT_FILES:
+        raise HTTPException(
+            400,
+            "Upload at most two files at once (for example, paired Apple Books "
+            "AEAnnotation and BKLibrary SQLite files).",
+        )
+    payloads: list[bytes] = []
+    total_bytes = 0
+    for upload in uploads:
+        content = bytearray()
+        while chunk := await upload.read(1024 * 1024):
+            content.extend(chunk)
+            total_bytes += len(chunk)
+            if total_bytes > MAX_QUOTE_IMPORT_BYTES:
+                raise HTTPException(413, "Highlights file is larger than 10 MB.")
+            if await _is_request_disconnected(request):
+                return JSONResponse(
+                    {"detail": "Client disconnected"},
+                    status_code=499,
+                    headers=_DISCONNECTED_IMPORT_HEADERS,
+                )
+        if await _is_request_disconnected(request):
+            return JSONResponse(
+                {"detail": "Client disconnected"},
+                status_code=499,
+                headers=_DISCONNECTED_IMPORT_HEADERS,
+            )
+        payloads.append(bytes(content))
+    return payloads
+
+
 @fenced_async
-async def _preview_quotes_upload(file: UploadFile, request: Request | None = None):
-    payload = await _read_csv_upload_bytes(file, request)
-    if isinstance(payload, JSONResponse):
-        return payload
+async def _preview_quotes_upload(
+    uploads: list[UploadFile], request: Request | None = None
+):
+    payloads = await _read_quote_upload_bytes(uploads, request)
+    if isinstance(payloads, JSONResponse):
+        return payloads
+    worker_arg: bytes | list[bytes] = payloads[0] if len(payloads) == 1 else payloads
 
     async def _run_preview() -> dict[str, Any]:
-        return await ingestion.run_in_import_worker(preview_quote_import, payload)
+        return await ingestion.run_in_import_worker(preview_quote_import, worker_arg)
 
     return await _run_cancellable_import_task(_run_preview, request)
 
 
 @fenced_async
-async def _import_quotes_upload(file: UploadFile, request: Request | None = None):
-    payload = await _read_csv_upload_bytes(file, request)
-    if isinstance(payload, JSONResponse):
-        return payload
+async def _import_quotes_upload(
+    uploads: list[UploadFile], request: Request | None = None
+):
+    payloads = await _read_quote_upload_bytes(uploads, request)
+    if isinstance(payloads, JSONResponse):
+        return payloads
+    worker_arg: bytes | list[bytes] = payloads[0] if len(payloads) == 1 else payloads
 
     async def _run_serialized_import() -> dict[str, Any]:
         async with ingestion.serialize_profile_import():
-            return await ingestion.run_in_import_worker(commit_quote_import, payload)
+            return await ingestion.run_in_import_worker(commit_quote_import, worker_arg)
 
     return await _run_cancellable_import_task(_run_serialized_import, request)
 
 
 @app.post("/api/quotes/import/preview")
 async def preview_quotes_import_route(
-    request: Request, file: Annotated[UploadFile, File()]
+    request: Request,
+    file: Annotated[list[UploadFile] | None, File()] = None,
+    files: Annotated[list[UploadFile] | None, File()] = None,
 ):
-    return await _preview_quotes_upload(file, request)
+    uploads = [*(file or []), *(files or [])]
+    return await _preview_quotes_upload(uploads, request)
 
 
 @app.post("/api/quotes/import")
 async def commit_quotes_import_route(
-    request: Request, file: Annotated[UploadFile, File()]
+    request: Request,
+    file: Annotated[list[UploadFile] | None, File()] = None,
+    files: Annotated[list[UploadFile] | None, File()] = None,
 ):
-    return await _import_quotes_upload(file, request)
+    uploads = [*(file or []), *(files or [])]
+    return await _import_quotes_upload(uploads, request)
 
 
 @app.post("/api/import/csv/preview")

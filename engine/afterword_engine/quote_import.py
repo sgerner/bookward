@@ -1,4 +1,4 @@
-"""Bulk quote importer for Kindle, Readwise CSV, and Kobo highlight exports."""
+"""Bulk quote importer for Kindle, Readwise CSV, Kobo, Apple Books, and KOReader highlight exports."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import json
 import re
 import sqlite3
 import tempfile
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -36,6 +37,7 @@ from .identity import (
 from .reading_history_duplicates import _merge_notes, _quote_dedupe_key
 
 MAX_QUOTE_IMPORT_BYTES = 10_000_000
+MAX_QUOTE_IMPORT_FILES = 2
 MAX_PREVIEW_ITEMS = 25
 MAX_UNMATCHED_BOOKS = 50
 _SQLITE_MAGIC_HEADER = b"SQLite format 3\x00"
@@ -74,6 +76,20 @@ _KOBO_TEXT_HEADER_RE = re.compile(
     r"(?im)^[^\S\n]*(?:exported\s+from\s+kobo|kobo\s+(?:highlights|annotations|notes|export))\b"
 )
 _KOBO_TEXT_BY_AUTHOR_RE = re.compile(r"^by\s+(?P<author>.+?)\s*$", re.IGNORECASE)
+_MD_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
+_MD_HR_RE = re.compile(r"^-{3,}\s*$")
+_MD_PAGE_RE = re.compile(
+    r"(?i)(?:^|\b)(?:page|p\.?)\s*:?\s*([1-9]\d*(?:\s*[-–]\s*[1-9]\d*)?)\b"
+)
+_MD_NOTE_PREFIX_RE = re.compile(
+    r"^(?:[-*]\s+)?(?:\*{1,2}|_{1,2})?note(?:\*{1,2}|_{1,2})?\s*:\s*(?:\*{1,2}|_{1,2})?\s*(.*)$",
+    re.IGNORECASE,
+)
+_MD_AUTHOR_PREFIX_RE = re.compile(
+    r"^(?:[-*]\s+)?(?:\*{1,2}|_{1,2})?(?:author|by)(?:\*{1,2}|_{1,2})?\s*:?\s*(?:\*{1,2}|_{1,2})?\s*(.+?)\s*$",
+    re.IGNORECASE,
+)
+_MD_TIMESTAMP_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2}(?::\d{2})?)?$")
 
 
 @dataclass
@@ -138,7 +154,7 @@ def _decode_upload_text(content: bytes) -> str:
     if not content or not content.strip():
         raise ValueError(
             "Uploaded file is empty. Upload a Kindle My Clippings.txt, Readwise CSV, "
-            "or Kobo export file."
+            "Kobo, Apple Books, or KOReader export file."
         )
     if len(content) > MAX_QUOTE_IMPORT_BYTES:
         raise ValueError("File is larger than 10 MB.")
@@ -1347,18 +1363,669 @@ def _parse_kobo_text(text: str) -> ParsedImportFile | None:
     )
 
 
+def _open_sqlite_readonly(db_path: Path) -> tuple[sqlite3.Connection, dict[str, str]]:
+    """Open a SQLite file strictly read-only and return (connection, lower->actual table map)."""
+    uri = f"{db_path.as_uri()}?mode=ro&immutable=1"
+    con = sqlite3.connect(uri, uri=True)
+    try:
+        con.row_factory = sqlite3.Row
+        table_rows = con.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'"
+        ).fetchall()
+        table_names = {
+            str(row["name"]).casefold(): str(row["name"]) for row in table_rows
+        }
+        return con, table_names
+    except Exception:
+        con.close()
+        raise
+
+
+def _parse_apple_books_sqlite_connections(
+    ann_con: sqlite3.Connection,
+    ann_table: str,
+    lib_con: sqlite3.Connection,
+    lib_table: str,
+) -> ParsedImportFile:
+    """Join macOS Apple Books ZAEANNOTATION and ZBKLIBRARYASSET tables."""
+    ann_cols = {
+        str(row["name"]).casefold(): str(row["name"])
+        for row in ann_con.execute(f'PRAGMA table_info("{ann_table}")').fetchall()
+    }
+    lib_cols = {
+        str(row["name"]).casefold(): str(row["name"])
+        for row in lib_con.execute(f'PRAGMA table_info("{lib_table}")').fetchall()
+    }
+
+    if "zannotationassetid" not in ann_cols or "zannotationselectedtext" not in ann_cols:
+        raise ValueError(
+            "SQLite database is not a valid Apple Books AEAnnotation export "
+            "(ZAEANNOTATION table is missing required columns)."
+        )
+    if "zassetid" not in lib_cols or "ztitle" not in lib_cols:
+        raise ValueError(
+            "SQLite database is not a valid Apple Books BKLibrary export "
+            "(ZBKLIBRARYASSET table is missing required columns)."
+        )
+
+    a_asset_col = ann_cols["zannotationassetid"]
+    a_text_col = ann_cols["zannotationselectedtext"]
+    a_note_col = ann_cols.get("zannotationnote")
+    a_deleted_col = ann_cols.get("zannotationdeleted")
+    a_chapter_col = (
+        ann_cols.get("zfutureproofing5")
+        or ann_cols.get("zannotationchapter")
+        or ann_cols.get("zchapter")
+    )
+    a_created_col = ann_cols.get("zannotationcreationdate")
+
+    l_asset_col = lib_cols["zassetid"]
+    l_title_col = lib_cols["ztitle"]
+    l_author_col = lib_cols.get("zauthor")
+
+    lib_select = [
+        f'"{l_asset_col}" AS asset_id',
+        f'"{l_title_col}" AS title',
+        f'"{l_author_col}" AS author' if l_author_col else "NULL AS author",
+    ]
+    library_map: dict[str, dict[str, str]] = {}
+    for lrow in lib_con.execute(
+        f'SELECT {", ".join(lib_select)} FROM "{lib_table}"'
+    ).fetchall():
+        asset_id = str(lrow["asset_id"] or "").strip()
+        if not asset_id:
+            continue
+        library_map[asset_id] = {
+            "title": str(lrow["title"] or "").strip(),
+            "author": str(lrow["author"] or "").strip(),
+        }
+
+    ann_select = [
+        f'a."{a_asset_col}" AS asset_id',
+        f'a."{a_text_col}" AS quote_text',
+        f'a."{a_note_col}" AS note' if a_note_col else "NULL AS note",
+        f'a."{a_deleted_col}" AS deleted' if a_deleted_col else "0 AS deleted",
+        f'a."{a_chapter_col}" AS chapter' if a_chapter_col else "NULL AS chapter",
+    ]
+    order_clause = (
+        f'ORDER BY COALESCE(a."{a_created_col}", 0) ASC, a.rowid ASC'
+        if a_created_col
+        else "ORDER BY a.rowid ASC"
+    )
+    ann_rows = ann_con.execute(
+        f'SELECT {", ".join(ann_select)} FROM "{ann_table}" a {order_clause}'
+    ).fetchall()
+
+    candidates: list[ParsedQuoteCandidate] = []
+    skipped_bookmarks = 0
+    skipped_invalid = 0
+    total_entries = 0
+
+    for row in ann_rows:
+        deleted_raw = row["deleted"]
+        if deleted_raw is True or str(deleted_raw or "").strip().casefold() in {"1", "true"}:
+            continue
+        total_entries += 1
+
+        raw_text = normalize_quote_text(str(row["quote_text"] or ""))
+        if not raw_text:
+            skipped_bookmarks += 1
+            continue
+
+        asset_id = str(row["asset_id"] or "").strip()
+        book_meta = library_map.get(asset_id) or {}
+        book_title = book_meta.get("title", "")
+        book_author = book_meta.get("author", "")
+        if not book_title:
+            skipped_invalid += 1
+            continue
+
+        chapter_title = str(row["chapter"] or "").strip()
+        if chapter_title.casefold() == book_title.casefold():
+            chapter_title = ""
+
+        loc_type, loc_val = _resolve_kobo_location(
+            chapter=chapter_title,
+            page=None,
+            progress=None,
+        )
+        note = normalize_quote_text(str(row["note"] or ""))
+        candidates.append(
+            ParsedQuoteCandidate(
+                book_title=book_title,
+                book_author=book_author,
+                quote_text=raw_text,
+                location_type=loc_type,
+                location_value=loc_val,
+                note=note,
+            )
+        )
+
+    return ParsedImportFile(
+        source="apple_books_sqlite",
+        total_entries=total_entries,
+        candidates=candidates,
+        skipped_bookmarks=skipped_bookmarks,
+        skipped_invalid=skipped_invalid,
+    )
+
+
+def _parse_sqlite_uploads(contents: Sequence[bytes]) -> ParsedImportFile:
+    """Detect and parse Kobo or macOS Apple Books SQLite database uploads read-only."""
+    with tempfile.TemporaryDirectory(prefix="bookward-quote-sqlite-") as tmp_dir:
+        connections: list[tuple[sqlite3.Connection, dict[str, str]]] = []
+        try:
+            for idx, raw in enumerate(contents):
+                db_path = Path(tmp_dir) / f"upload_{idx}.sqlite"
+                db_path.write_bytes(raw)
+                connections.append(_open_sqlite_readonly(db_path))
+
+            if len(connections) == 1:
+                con, tables = connections[0]
+                if "bookmark" in tables and "content" in tables:
+                    # Close before delegating or parse directly from the open connection.
+                    con.close()
+                    connections.clear()
+                    return _parse_kobo_sqlite_bytes(contents[0])
+                if "zaeannotation" in tables and "zbklibraryasset" in tables:
+                    return _parse_apple_books_sqlite_connections(
+                        con,
+                        tables["zaeannotation"],
+                        con,
+                        tables["zbklibraryasset"],
+                    )
+                if "zaeannotation" in tables or "zbklibraryasset" in tables:
+                    raise ValueError(
+                        "Apple Books imports require both the AEAnnotation and BKLibrary "
+                        "SQLite files. Select both files together and try again."
+                    )
+                raise ValueError(
+                    "SQLite database is not a recognized Kobo or Apple Books export "
+                    "(missing Bookmark/content or ZAEANNOTATION/ZBKLIBRARYASSET tables)."
+                )
+
+            ann_pair: tuple[sqlite3.Connection, str] | None = None
+            lib_pair: tuple[sqlite3.Connection, str] | None = None
+            for con, tables in connections:
+                if "zaeannotation" in tables and ann_pair is None:
+                    ann_pair = (con, tables["zaeannotation"])
+                if "zbklibraryasset" in tables and lib_pair is None:
+                    lib_pair = (con, tables["zbklibraryasset"])
+
+            if ann_pair is not None and lib_pair is not None:
+                return _parse_apple_books_sqlite_connections(
+                    ann_pair[0],
+                    ann_pair[1],
+                    lib_pair[0],
+                    lib_pair[1],
+                )
+
+            if ann_pair is not None or lib_pair is not None:
+                raise ValueError(
+                    "Apple Books imports require both the AEAnnotation and BKLibrary "
+                    "SQLite files. Select one AEAnnotation SQLite file and one BKLibrary "
+                    "SQLite file together."
+                )
+
+            raise ValueError(
+                "Multi-file upload is only supported for paired macOS Apple Books "
+                "AEAnnotation and BKLibrary SQLite databases."
+            )
+        except sqlite3.Error as exc:
+            raise ValueError(
+                "Could not read SQLite database. Ensure the file is a valid, "
+                "unencrypted Kobo or Apple Books SQLite export."
+            ) from exc
+        finally:
+            for con, _ in connections:
+                con.close()
+
+
+def _clean_koreader_author(raw: Any) -> str:
+    author = str(raw or "").strip()
+    if author.casefold() in {"n/a", "unknown"}:
+        return ""
+    return author
+
+
+def _parse_koreader_json(text: str) -> ParsedImportFile | None:
+    """Detect and parse KOReader JSON highlight exports containing ``entries`` arrays."""
+    try:
+        payload = json.loads(text)
+    except (json.JSONDecodeError, RecursionError) as exc:
+        raise ValueError("JSON highlights export is malformed.") from exc
+
+    book_blocks: list[dict[str, Any]] = []
+    if isinstance(payload, dict):
+        if isinstance(payload.get("entries"), list):
+            book_blocks.append(payload)
+        elif isinstance(payload.get("documents"), list) and any(
+            isinstance(doc, dict) and isinstance(doc.get("entries"), list)
+            for doc in payload["documents"]
+        ):
+            book_blocks.extend(
+                doc
+                for doc in payload["documents"]
+                if isinstance(doc, dict) and isinstance(doc.get("entries"), list)
+            )
+        elif (
+            isinstance(payload.get("books"), list)
+            and any(
+                isinstance(book, dict) and isinstance(book.get("entries"), list)
+                for book in payload["books"]
+            )
+            and not any(
+                isinstance(book, dict)
+                and any(
+                    isinstance(book.get(k), list)
+                    for k in ("highlights", "annotations", "bookmarks", "quotes")
+                )
+                for book in payload["books"]
+            )
+        ):
+            book_blocks.extend(
+                book
+                for book in payload["books"]
+                if isinstance(book, dict) and isinstance(book.get("entries"), list)
+            )
+    elif isinstance(payload, list) and any(
+        isinstance(item, dict) and isinstance(item.get("entries"), list)
+        for item in payload
+    ):
+        book_blocks.extend(
+            item
+            for item in payload
+            if isinstance(item, dict) and isinstance(item.get("entries"), list)
+        )
+
+    if not book_blocks:
+        return None
+
+    candidates: list[ParsedQuoteCandidate] = []
+    skipped_bookmarks = 0
+    skipped_invalid = 0
+    total_entries = 0
+
+    for book in book_blocks:
+        default_title = str(
+            book.get("title") or book.get("book_title") or ""
+        ).strip()
+        default_author = _clean_koreader_author(
+            book.get("author") or book.get("book_author") or ""
+        )
+        entries = book.get("entries")
+        if not isinstance(entries, list):
+            continue
+
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            total_entries += 1
+
+            raw_text = entry.get("text") or entry.get("highlight") or ""
+            if not isinstance(raw_text, str):
+                raw_text = str(raw_text)
+            quote_text = normalize_quote_text(raw_text)
+            if not quote_text:
+                skipped_bookmarks += 1
+                continue
+
+            book_title = str(
+                entry.get("title") or entry.get("book_title") or default_title
+            ).strip()
+            book_author = _clean_koreader_author(
+                entry.get("author") or entry.get("book_author") or default_author
+            )
+            if not book_title:
+                skipped_invalid += 1
+                continue
+
+            raw_note = entry.get("note") or entry.get("comment") or ""
+            note = normalize_quote_text(str(raw_note)) if raw_note is not None else ""
+
+            chapter_raw = entry.get("chapter") or entry.get("chapter_title") or None
+            chapter = str(chapter_raw).strip() if chapter_raw is not None else None
+            if chapter and chapter.casefold() == book_title.casefold():
+                chapter = None
+            page = entry.get("page") if entry.get("page") is not None else entry.get("pageno")
+            loc_type, loc_val = _resolve_kobo_location(
+                chapter=chapter,
+                page=page,
+                progress=entry.get("percent") or entry.get("progress"),
+            )
+            candidates.append(
+                ParsedQuoteCandidate(
+                    book_title=book_title,
+                    book_author=book_author,
+                    quote_text=quote_text,
+                    location_type=loc_type,
+                    location_value=loc_val,
+                    note=note,
+                )
+            )
+
+    return ParsedImportFile(
+        source="koreader_json",
+        total_entries=total_entries,
+        candidates=candidates,
+        skipped_bookmarks=skipped_bookmarks,
+        skipped_invalid=skipped_invalid,
+    )
+
+
+def _strip_md_emphasis(value: str) -> str:
+    cleaned = value.strip()
+    if len(cleaned) >= 2 and (
+        (cleaned.startswith("**") and cleaned.endswith("**"))
+        or (cleaned.startswith("__") and cleaned.endswith("__"))
+    ):
+        return cleaned[2:-2].strip()
+    if len(cleaned) >= 2 and (
+        (cleaned.startswith("*") and cleaned.endswith("*"))
+        or (cleaned.startswith("_") and cleaned.endswith("_"))
+    ):
+        return cleaned[1:-1].strip()
+    return cleaned
+
+
+def _parse_koreader_markdown(text: str) -> ParsedImportFile | None:
+    """Detect and parse KOReader Markdown highlight exports."""
+    lines = text.split("\n")
+
+    has_h1 = False
+    has_structure = False
+    for raw_line in lines:
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        heading = _MD_HEADING_RE.match(stripped)
+        if heading:
+            level = len(heading.group(1))
+            if level == 1:
+                has_h1 = True
+            else:
+                has_structure = True
+        elif stripped.startswith(">") or _MD_HR_RE.match(stripped) or _MD_PAGE_RE.match(stripped):
+            has_structure = True
+
+    if not has_h1 or not has_structure:
+        return None
+
+    candidates: list[ParsedQuoteCandidate] = []
+    skipped_bookmarks = 0
+    skipped_invalid = 0
+    total_entries = 0
+
+    current_title = ""
+    current_author = ""
+    current_chapter = ""
+    current_page: str | None = None
+    expecting_author = False
+    has_explicit_separators = False
+
+    # Entry buffer storing tagged lines: ("plain" | "quote" | "note", text)
+    entry_lines: list[tuple[str, str]] = []
+    in_note = False
+
+    def _flush_entry() -> None:
+        nonlocal total_entries, skipped_bookmarks, skipped_invalid, current_page, in_note
+        if not entry_lines:
+            current_page = None
+            in_note = False
+            return
+
+        plain_parts: list[str] = []
+        quote_parts: list[str] = []
+        note_parts: list[str] = []
+        first_kind: str | None = None
+
+        for kind, content_line in entry_lines:
+            if kind == "note":
+                note_parts.append(content_line)
+            elif kind == "quote":
+                if first_kind is None:
+                    first_kind = "quote"
+                quote_parts.append(content_line)
+            else:
+                if first_kind is None:
+                    first_kind = "plain"
+                plain_parts.append(content_line)
+
+        entry_lines.clear()
+        in_note = False
+
+        if note_parts:
+            raw_highlight = "\n".join(quote_parts or plain_parts)
+            raw_note = "\n".join(note_parts)
+            if quote_parts and plain_parts:
+                if first_kind == "quote":
+                    raw_highlight = "\n".join(quote_parts)
+                    raw_note = "\n".join([*plain_parts, *note_parts])
+                else:
+                    raw_highlight = "\n".join(plain_parts)
+                    raw_note = "\n".join([*quote_parts, *note_parts])
+        elif quote_parts and plain_parts:
+            if first_kind == "quote":
+                raw_highlight = "\n".join(quote_parts)
+                raw_note = "\n".join(plain_parts)
+            else:
+                raw_highlight = "\n".join(plain_parts)
+                raw_note = "\n".join(quote_parts)
+        elif quote_parts:
+            raw_highlight = "\n".join(quote_parts)
+            raw_note = ""
+        else:
+            raw_highlight = "\n".join(plain_parts)
+            raw_note = ""
+
+        page_val = current_page
+        current_page = None
+
+        total_entries += 1
+        quote_text = normalize_quote_text(raw_highlight)
+        if not quote_text:
+            skipped_bookmarks += 1
+            return
+        if not current_title:
+            skipped_invalid += 1
+            return
+
+        chapter = current_chapter if current_chapter.casefold() != current_title.casefold() else ""
+        loc_type, loc_val = _resolve_kobo_location(
+            chapter=chapter or None,
+            page=page_val,
+            progress=None,
+        )
+        note = normalize_quote_text(raw_note)
+        candidates.append(
+            ParsedQuoteCandidate(
+                book_title=current_title,
+                book_author=current_author,
+                quote_text=quote_text,
+                location_type=loc_type,
+                location_value=loc_val,
+                note=note,
+            )
+        )
+
+    for raw_line in lines:
+        stripped = raw_line.strip()
+        if _MD_HR_RE.match(stripped):
+            has_explicit_separators = True
+            break
+        heading = _MD_HEADING_RE.match(stripped)
+        if heading and len(heading.group(1)) >= 3 and _MD_PAGE_RE.search(heading.group(2)):
+            has_explicit_separators = True
+            break
+
+    for raw_line in lines:
+        stripped = raw_line.strip()
+
+        if not stripped:
+            if not has_explicit_separators and entry_lines and not in_note:
+                # Keep entry open only if next line might be a Note; we flush on blank
+                # lines only when another non-note highlight starts or via explicit markers.
+                pass
+            continue
+
+        if _MD_HR_RE.match(stripped):
+            _flush_entry()
+            expecting_author = False
+            continue
+
+        heading = _MD_HEADING_RE.match(stripped)
+        if heading:
+            level = len(heading.group(1))
+            heading_text = _strip_md_emphasis(heading.group(2))
+            if level == 1:
+                _flush_entry()
+                t, a = _split_kobo_header_title_author(heading_text)
+                current_title = t or heading_text
+                current_author = _clean_koreader_author(a)
+                current_chapter = ""
+                current_page = None
+                expecting_author = True
+                continue
+
+            if level == 2:
+                _flush_entry()
+                current_chapter = heading_text
+                expecting_author = False
+                continue
+
+            # Levels 3..6: either book author (immediately after H1, no page/timestamp)
+            # or an entry page/timestamp header.
+            page_match = _MD_PAGE_RE.search(heading_text)
+            if expecting_author and not page_match and not _MD_TIMESTAMP_ONLY_RE.match(heading_text):
+                author_match = _MD_AUTHOR_PREFIX_RE.match(heading_text)
+                author_val = author_match.group(1) if author_match else heading_text
+                current_author = _clean_koreader_author(_strip_md_emphasis(author_val))
+                expecting_author = False
+                continue
+
+            _flush_entry()
+            expecting_author = False
+            if page_match:
+                current_page = page_match.group(1).strip()
+            continue
+
+        # Author metadata line directly under H1 (e.g., "*Susanna Clarke*" or "Author: Susanna Clarke")
+        if expecting_author and not stripped.startswith(">") and not _MD_PAGE_RE.match(stripped):
+            author_match = _MD_AUTHOR_PREFIX_RE.match(stripped)
+            if author_match:
+                current_author = _clean_koreader_author(_strip_md_emphasis(author_match.group(1)))
+                expecting_author = False
+                continue
+            if (
+                (stripped.startswith("*") and stripped.endswith("*"))
+                or (stripped.startswith("_") and stripped.endswith("_"))
+            ):
+                current_author = _clean_koreader_author(_strip_md_emphasis(stripped))
+                expecting_author = False
+                continue
+            expecting_author = False
+
+        # Standalone page line like "Page 19 @ 2026-01-15 20:30:12" or "*Page 19*"
+        unwrapped = _strip_md_emphasis(stripped.lstrip("-* ").strip())
+        standalone_page = _MD_PAGE_RE.match(unwrapped)
+        if standalone_page and (
+            len(unwrapped) <= 48
+            or "@" in unwrapped
+        ):
+            if entry_lines:
+                _flush_entry()
+            current_page = standalone_page.group(1).strip()
+            continue
+
+        note_match = _MD_NOTE_PREFIX_RE.match(stripped)
+        if note_match:
+            in_note = True
+            note_body = note_match.group(1).strip()
+            if note_body:
+                entry_lines.append(("note", note_body))
+            continue
+
+        if stripped.startswith(">"):
+            bq_text = stripped.lstrip(">").strip()
+            if bq_text:
+                note_in_bq = _MD_NOTE_PREFIX_RE.match(bq_text)
+                if note_in_bq:
+                    in_note = True
+                    if note_in_bq.group(1).strip():
+                        entry_lines.append(("note", note_in_bq.group(1).strip()))
+                elif not has_explicit_separators and entry_lines and entry_lines[-1][0] == "note":
+                    _flush_entry()
+                    entry_lines.append(("quote", bq_text))
+                else:
+                    entry_lines.append(("quote", bq_text))
+            continue
+
+        if in_note:
+            entry_lines.append(("note", stripped))
+        else:
+            entry_lines.append(("plain", stripped))
+
+    _flush_entry()
+
+    if not candidates and total_entries == 0:
+        return None
+
+    return ParsedImportFile(
+        source="koreader_markdown",
+        total_entries=total_entries,
+        candidates=candidates,
+        skipped_bookmarks=skipped_bookmarks,
+        skipped_invalid=skipped_invalid,
+    )
+
+
+def parse_quote_import_files(contents: Sequence[bytes]) -> ParsedImportFile:
+    """Detect format and parse single or paired highlight export file bytes."""
+    if not contents:
+        raise ValueError(
+            "Uploaded file is empty. Upload a Kindle My Clippings.txt, Readwise CSV, "
+            "Kobo, Apple Books, or KOReader export file."
+        )
+    if len(contents) > MAX_QUOTE_IMPORT_FILES:
+        raise ValueError(
+            "Upload at most two files at once (for example, paired Apple Books "
+            "AEAnnotation and BKLibrary SQLite files)."
+        )
+    total_bytes = sum(len(item) for item in contents)
+    if total_bytes == 0 or any(not item for item in contents):
+        raise ValueError(
+            "Uploaded file is empty. Upload a Kindle My Clippings.txt, Readwise CSV, "
+            "Kobo, Apple Books, or KOReader export file."
+        )
+    if total_bytes > MAX_QUOTE_IMPORT_BYTES:
+        raise ValueError("File is larger than 10 MB.")
+
+    if len(contents) == 1:
+        return parse_quote_import_bytes(contents[0])
+
+    if all(item.startswith(_SQLITE_MAGIC_HEADER) for item in contents):
+        parsed = _parse_sqlite_uploads(contents)
+        parsed.candidates = _apply_action_tags(parsed.candidates)
+        return parsed
+
+    raise ValueError(
+        "Multi-file upload is only supported for paired macOS Apple Books "
+        "AEAnnotation and BKLibrary SQLite databases."
+    )
+
+
 def parse_quote_import_bytes(content: bytes) -> ParsedImportFile:
-    """Detect format and parse Kindle, Readwise CSV, or Kobo highlight bytes."""
+    """Detect format and parse Kindle, Readwise CSV, Kobo, Apple Books, or KOReader highlight bytes."""
     if not content:
         raise ValueError(
             "Uploaded file is empty. Upload a Kindle My Clippings.txt, Readwise CSV, "
-            "or Kobo export file."
+            "Kobo, Apple Books, or KOReader export file."
         )
     if len(content) > MAX_QUOTE_IMPORT_BYTES:
         raise ValueError("File is larger than 10 MB.")
 
     if content.startswith(_SQLITE_MAGIC_HEADER):
-        parsed = _parse_kobo_sqlite_bytes(content)
+        parsed = _parse_sqlite_uploads([content])
         parsed.candidates = _apply_action_tags(parsed.candidates)
         return parsed
 
@@ -1376,6 +2043,10 @@ def parse_quote_import_bytes(content: bytes) -> ParsedImportFile:
 
     # Checked after Kindle, whose book titles may also start with "[".
     if text.lstrip().startswith(("{", "[")):
+        koreader_json = _parse_koreader_json(text)
+        if koreader_json is not None:
+            koreader_json.candidates = _apply_action_tags(koreader_json.candidates)
+            return koreader_json
         parsed = _parse_kobo_json(text)
         parsed.candidates = _apply_action_tags(parsed.candidates)
         return parsed
@@ -1385,9 +2056,15 @@ def parse_quote_import_bytes(content: bytes) -> ParsedImportFile:
         kobo_text.candidates = _apply_action_tags(kobo_text.candidates)
         return kobo_text
 
+    koreader_md = _parse_koreader_markdown(text)
+    if koreader_md is not None:
+        koreader_md.candidates = _apply_action_tags(koreader_md.candidates)
+        return koreader_md
+
     raise ValueError(
         "Unrecognized highlights file. Upload a Kindle My Clippings.txt file, a "
-        "Readwise CSV export, or a Kobo SQLite, text, or JSON export."
+        "Readwise CSV export, a Kobo export, paired Apple Books SQLite files, "
+        "or a KOReader JSON or Markdown export."
     )
 
 
@@ -1655,17 +2332,23 @@ def _plan_quote_import(
     return ops, diagnostics
 
 
-def preview_quote_import(content: bytes) -> dict[str, Any]:
-    """Parse and preview a Kindle clippings or Readwise CSV upload without writing."""
-    parsed = parse_quote_import_bytes(content)
+def _parse_quote_import_input(content: bytes | Sequence[bytes]) -> ParsedImportFile:
+    if isinstance(content, (bytes, bytearray, memoryview)):
+        return parse_quote_import_bytes(bytes(content))
+    return parse_quote_import_files(content)
+
+
+def preview_quote_import(content: bytes | Sequence[bytes]) -> dict[str, Any]:
+    """Parse and preview a highlights upload without writing."""
+    parsed = _parse_quote_import_input(content)
     with connect() as con:
         _, diagnostics = _plan_quote_import(con, parsed)
     return diagnostics
 
 
-def commit_quote_import(content: bytes) -> dict[str, Any]:
+def commit_quote_import(content: bytes | Sequence[bytes]) -> dict[str, Any]:
     """Parse, deduplicate, and commit matched quotes inside a single SQLite transaction."""
-    parsed = parse_quote_import_bytes(content)
+    parsed = _parse_quote_import_input(content)
     with transaction() as con:
         ops, diagnostics = _plan_quote_import(con, parsed)
         inserted = 0

@@ -21,6 +21,7 @@ from afterword_engine.quote_import import (
     MAX_QUOTE_IMPORT_BYTES,
     commit_quote_import,
     parse_quote_import_bytes,
+    parse_quote_import_files,
     preview_quote_import,
 )
 
@@ -971,3 +972,321 @@ def test_long_whitespace_runs_parse_in_linear_time() -> None:
     parse_quote_import_bytes(blank_lines)
     parse_quote_import_bytes(heading)
     assert time.monotonic() - started < 5
+
+
+def _build_apple_books_sqlite_pair(
+    books: list[tuple[str, str, str]],
+    annotations: list[tuple[str, str | None, str | None, int, str | None, float]],
+) -> tuple[bytes, bytes]:
+    import sqlite3
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmp:
+        ann_path = Path(tmp) / "AEAnnotation_v10312011_1727_local.sqlite"
+        lib_path = Path(tmp) / "BKLibrary-1-091020131601.sqlite"
+
+        ann_con = sqlite3.connect(ann_path)
+        try:
+            ann_con.execute(
+                """
+                CREATE TABLE ZAEANNOTATION (
+                    Z_PK INTEGER PRIMARY KEY,
+                    ZANNOTATIONASSETID TEXT,
+                    ZANNOTATIONSELECTEDTEXT TEXT,
+                    ZANNOTATIONNOTE TEXT,
+                    ZANNOTATIONDELETED INTEGER DEFAULT 0,
+                    ZFUTUREPROOFING5 TEXT,
+                    ZANNOTATIONCREATIONDATE REAL
+                )
+                """
+            )
+            ann_con.executemany(
+                "INSERT INTO ZAEANNOTATION "
+                "(ZANNOTATIONASSETID, ZANNOTATIONSELECTEDTEXT, ZANNOTATIONNOTE, "
+                "ZANNOTATIONDELETED, ZFUTUREPROOFING5, ZANNOTATIONCREATIONDATE) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                annotations,
+            )
+            ann_con.commit()
+        finally:
+            ann_con.close()
+
+        lib_con = sqlite3.connect(lib_path)
+        try:
+            lib_con.execute(
+                """
+                CREATE TABLE ZBKLIBRARYASSET (
+                    Z_PK INTEGER PRIMARY KEY,
+                    ZASSETID TEXT,
+                    ZTITLE TEXT,
+                    ZAUTHOR TEXT
+                )
+                """
+            )
+            lib_con.executemany(
+                "INSERT INTO ZBKLIBRARYASSET (ZASSETID, ZTITLE, ZAUTHOR) VALUES (?, ?, ?)",
+                books,
+            )
+            lib_con.commit()
+        finally:
+            lib_con.close()
+
+        return ann_path.read_bytes(), lib_path.read_bytes()
+
+
+def test_apple_books_sqlite_pair_preview_commit_and_dedupe(database) -> None:
+    headers = authenticated_headers()
+    piranesi_id = _insert_read("Piranesi", "Susanna Clarke")
+
+    ann_bytes, lib_bytes = _build_apple_books_sqlite_pair(
+        books=[
+            ("asset-piranesi", "Piranesi", "Susanna Clarke"),
+            ("asset-unmatched", "Unknown Title", "Unknown Author"),
+        ],
+        annotations=[
+            (
+                "asset-piranesi",
+                "The Beauty of the House is immeasurable;",
+                ".c1 .wonder Opening part.",
+                0,
+                "The First Northern Hall",
+                100.0,
+            ),
+            (
+                "asset-piranesi",
+                "its Kindness infinite.",
+                ".c2 .architecture Second part.",
+                0,
+                "The First Northern Hall",
+                101.0,
+            ),
+            (
+                "asset-piranesi",
+                "This deleted highlight must be skipped.",
+                "Deleted note",
+                1,
+                "Deleted Chapter",
+                102.0,
+            ),
+            (
+                "asset-piranesi",
+                "   ",
+                "Empty bookmark note",
+                0,
+                "The Second Hall",
+                103.0,
+            ),
+            (
+                "asset-unmatched",
+                "Unmatched Apple Books quote.",
+                "",
+                0,
+                "Chapter 1",
+                104.0,
+            ),
+        ],
+    )
+
+    # Order of files should not matter (BKLibrary first, AEAnnotation second).
+    with TestClient(app) as client:
+        preview_res = client.post(
+            "/api/quotes/import/preview",
+            headers=headers,
+            files=[
+                ("files", ("BKLibrary-1-091020131601.sqlite", lib_bytes, "application/x-sqlite3")),
+                ("files", ("AEAnnotation_v10312011_1727_local.sqlite", ann_bytes, "application/x-sqlite3")),
+            ],
+        )
+        assert preview_res.status_code == 200, preview_res.text
+        preview_body = preview_res.json()
+        assert preview_body["source"] == "apple_books_sqlite"
+        assert preview_body["matched_books"] == 1
+        assert preview_body["ready_to_import"] == 1
+        assert preview_body["skipped_bookmarks"] == 1
+        assert preview_body["unmatched_quotes"] == 1
+        assert preview_body["items"][0]["quote_text"] == (
+            "The Beauty of the House is immeasurable; its Kindness infinite."
+        )
+        assert preview_body["items"][0]["location_type"] == "chapter"
+        assert preview_body["items"][0]["location_value"] == "The First Northern Hall"
+        assert preview_body["items"][0]["tags"] == ["wonder", "architecture"]
+        assert "Opening part." in preview_body["items"][0]["note"]
+        assert "Second part." in preview_body["items"][0]["note"]
+
+        commit_res = client.post(
+            "/api/quotes/import",
+            headers=headers,
+            files=[
+                ("files", ("AEAnnotation.sqlite", ann_bytes, "application/x-sqlite3")),
+                ("files", ("BKLibrary.sqlite", lib_bytes, "application/x-sqlite3")),
+            ],
+        )
+        assert commit_res.status_code == 200, commit_res.text
+        commit_body = commit_res.json()
+        assert commit_body["source"] == "apple_books_sqlite"
+        assert commit_body["imported"] == 1
+        assert commit_body["updated_read_ids"] == [piranesi_id]
+
+    # Re-importing is idempotent.
+    second_commit = commit_quote_import([ann_bytes, lib_bytes])
+    assert second_commit["imported"] == 0
+    assert second_commit["duplicates"] == 1
+
+    with connect() as con:
+        quotes = fetch_book_quotes_map(con, [piranesi_id]).get(piranesi_id, [])
+        assert len(quotes) == 1
+        assert quotes[0]["location_type"] == "chapter"
+        assert quotes[0]["location_value"] == "The First Northern Hall"
+
+
+def test_single_apple_books_sqlite_returns_400_and_cleans_temp_dir(
+    database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    headers = authenticated_headers()
+    isolated_tmp = tmp_path / "apple-books-temp-check"
+    isolated_tmp.mkdir()
+    monkeypatch.setenv("TMPDIR", str(isolated_tmp))
+
+    ann_bytes, lib_bytes = _build_apple_books_sqlite_pair(
+        books=[("asset-1", "Piranesi", "Susanna Clarke")],
+        annotations=[("asset-1", "Quote.", "", 0, "Ch 1", 1.0)],
+    )
+
+    with TestClient(app) as client:
+        for fname, payload in (
+            ("AEAnnotation.sqlite", ann_bytes),
+            ("BKLibrary.sqlite", lib_bytes),
+        ):
+            res = client.post(
+                "/api/quotes/import/preview",
+                headers=headers,
+                files={"file": (fname, payload, "application/x-sqlite3")},
+            )
+            assert res.status_code == 400, (fname, res.text)
+            detail = res.json()["detail"]
+            assert "AEAnnotation" in detail and "BKLibrary" in detail
+
+    assert list(isolated_tmp.iterdir()) == []
+
+
+def test_multi_file_upload_limits(database) -> None:
+    headers = authenticated_headers()
+    ann_bytes, lib_bytes = _build_apple_books_sqlite_pair(
+        books=[("asset-1", "Piranesi", "Susanna Clarke")],
+        annotations=[("asset-1", "Quote.", "", 0, "Ch 1", 1.0)],
+    )
+    with TestClient(app) as client:
+        too_many = client.post(
+            "/api/quotes/import/preview",
+            headers=headers,
+            files=[
+                ("files", ("a.sqlite", ann_bytes, "application/x-sqlite3")),
+                ("files", ("b.sqlite", lib_bytes, "application/x-sqlite3")),
+                ("files", ("c.sqlite", lib_bytes, "application/x-sqlite3")),
+            ],
+        )
+        assert too_many.status_code == 400
+
+    with pytest.raises(ValueError, match="10 MB"):
+        parse_quote_import_files(
+            [b"a" * (MAX_QUOTE_IMPORT_BYTES // 2 + 1), b"b" * (MAX_QUOTE_IMPORT_BYTES // 2 + 1)]
+        )
+
+
+def test_koreader_json_import_preview_and_commit(database) -> None:
+    headers = authenticated_headers()
+    piranesi_id = _insert_read("Piranesi", "Susanna Clarke")
+    lhod_id = _insert_read("The Left Hand of Darkness", "Ursula K. Le Guin")
+
+    koreader_json = (
+        '['
+        '{"title":"Piranesi","author":"Susanna Clarke","entries":['
+        '{"chapter":"The First Northern Hall","page":19,"text":"The Beauty of the House is immeasurable.","note":".wonder Favorite opening."},'
+        '{"chapter":"The Second Hall","text":"The tides obey a calendar of their own.","note":".memory"},'
+        '{"chapter":"The Third Hall","page":55,"text":"","note":"Empty bookmark"}'
+        ']},'
+        '{"title":"The Left Hand of Darkness","author":"Ursula K. Le Guin","entries":['
+        '{"chapter":"Chapter 16","page":233,"text":"Light is the left hand of darkness.","note":".poetry Core poem."}'
+        ']}'
+        ']'
+    ).encode("utf-8")
+
+    with TestClient(app) as client:
+        preview_res = client.post(
+            "/api/quotes/import/preview",
+            headers=headers,
+            files={"file": ("koreader-highlights.json", koreader_json, "application/json")},
+        )
+        assert preview_res.status_code == 200, preview_res.text
+        preview_body = preview_res.json()
+        assert preview_body["source"] == "koreader_json"
+        assert preview_body["matched_books"] == 2
+        assert preview_body["ready_to_import"] == 3
+        assert preview_body["skipped_bookmarks"] == 1
+        assert preview_body["items"][0]["location_type"] == "page"
+        assert preview_body["items"][0]["location_value"] == "19"
+        assert preview_body["items"][0]["tags"] == ["wonder"]
+        assert preview_body["items"][0]["note"] == "Favorite opening."
+        assert preview_body["items"][1]["location_type"] == "chapter"
+        assert preview_body["items"][1]["location_value"] == "The Second Hall"
+        assert preview_body["items"][1]["tags"] == ["memory"]
+
+        commit_res = client.post(
+            "/api/quotes/import",
+            headers=headers,
+            files={"file": ("koreader-highlights.json", koreader_json, "application/json")},
+        )
+        assert commit_res.status_code == 200, commit_res.text
+        commit_body = commit_res.json()
+        assert commit_body["source"] == "koreader_json"
+        assert commit_body["imported"] == 3
+        assert commit_body["updated_read_ids"] == sorted([piranesi_id, lhod_id])
+
+
+def test_koreader_markdown_import_preview_and_commit(database) -> None:
+    headers = authenticated_headers()
+    piranesi_id = _insert_read("Piranesi", "Susanna Clarke")
+
+    koreader_md = (
+        "# Piranesi\n"
+        "##### Susanna Clarke\n\n"
+        "## The First Northern Hall\n"
+        "### Page: 19 @ 2026-01-15 20:30:12\n"
+        "The Beauty of the House is immeasurable; its Kindness infinite.\n"
+        "> .wonder Opening invocation.\n\n"
+        "---\n\n"
+        "## The Second Hall\n"
+        "> The tides obey a calendar of their own.\n"
+        "**Note:** .memory Tidal rhythm.\n"
+    ).encode("utf-8")
+
+    with TestClient(app) as client:
+        preview_res = client.post(
+            "/api/quotes/import/preview",
+            headers=headers,
+            files={"file": ("Piranesi.md", koreader_md, "text/markdown")},
+        )
+        assert preview_res.status_code == 200, preview_res.text
+        preview_body = preview_res.json()
+        assert preview_body["source"] == "koreader_markdown"
+        assert preview_body["matched_books"] == 1
+        assert preview_body["ready_to_import"] == 2
+        assert preview_body["items"][0]["location_type"] == "page"
+        assert preview_body["items"][0]["location_value"] == "19"
+        assert preview_body["items"][0]["tags"] == ["wonder"]
+        assert preview_body["items"][0]["note"] == "Opening invocation."
+        assert preview_body["items"][1]["location_type"] == "chapter"
+        assert preview_body["items"][1]["location_value"] == "The Second Hall"
+        assert preview_body["items"][1]["tags"] == ["memory"]
+        assert preview_body["items"][1]["note"] == "Tidal rhythm."
+
+        commit_res = client.post(
+            "/api/quotes/import",
+            headers=headers,
+            files={"file": ("Piranesi.md", koreader_md, "text/markdown")},
+        )
+        assert commit_res.status_code == 200, commit_res.text
+        commit_body = commit_res.json()
+        assert commit_body["source"] == "koreader_markdown"
+        assert commit_body["imported"] == 2
+        assert commit_body["updated_read_ids"] == [piranesi_id]

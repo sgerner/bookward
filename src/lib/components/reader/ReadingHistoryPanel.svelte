@@ -1119,8 +1119,9 @@
   let restoringQuoteId = $state<number | null>(null);
 
   const MAX_QUOTE_IMPORT_BYTES = 10_000_000;
+  const MAX_QUOTE_IMPORT_FILES = 2;
   let quotesImportOpen = $state(false);
-  let quotesImportFile = $state<File | null>(null);
+  let quotesImportFiles = $state<File[]>([]);
   let quotesImportFileName = $state("");
   let quotesImportState = $state<
     "idle" | "previewing" | "ready" | "committing" | "done" | "error"
@@ -2222,6 +2223,12 @@
         return "Kobo text export";
       case "kobo_json":
         return "Kobo JSON export";
+      case "apple_books_sqlite":
+        return "Apple Books SQLite";
+      case "koreader_json":
+        return "KOReader JSON";
+      case "koreader_markdown":
+        return "KOReader Markdown";
       case "kindle_clippings":
       default:
         return "Kindle My Clippings.txt";
@@ -2232,7 +2239,7 @@
     quotesImportAbortController?.abort();
     quotesImportAbortController = null;
     quotesImportRequestSeq += 1;
-    quotesImportFile = null;
+    quotesImportFiles = [];
     quotesImportFileName = "";
     quotesImportState = "idle";
     quotesImportError = "";
@@ -2306,7 +2313,19 @@
     }
   }
 
-  async function previewQuotesImport(file: File) {
+  function buildQuotesImportFormData(files: File[]): FormData {
+    const body = new FormData();
+    if (files.length === 1) {
+      body.set("file", files[0], files[0].name);
+    } else {
+      for (const file of files) {
+        body.append("files", file, file.name);
+      }
+    }
+    return body;
+  }
+
+  async function previewQuotesImport(files: File[]) {
     const seq = ++quotesImportRequestSeq;
     quotesImportAbortController?.abort();
     const controller = new AbortController();
@@ -2318,26 +2337,32 @@
       generation !== readingHistoryGeneration ||
       requestCacheKey !== activeCacheKey;
 
-    quotesImportFile = file;
-    quotesImportFileName = file.name;
+    quotesImportFiles = files;
+    quotesImportFileName = files.map((file) => file.name).join(" + ");
     quotesImportState = "previewing";
     quotesImportError = "";
     quotesImportPreview = null;
     quotesImportResult = null;
 
-    if (file.size === 0) {
+    if (files.length === 0 || files.some((file) => file.size === 0)) {
       quotesImportError = "The selected file is empty.";
       quotesImportState = "error";
       return;
     }
-    if (file.size > MAX_QUOTE_IMPORT_BYTES) {
+    if (files.length > MAX_QUOTE_IMPORT_FILES) {
+      quotesImportError =
+        "Select at most two files (for example, paired Apple Books AEAnnotation and BKLibrary SQLite files).";
+      quotesImportState = "error";
+      return;
+    }
+    const totalBytes = files.reduce((sum, file) => sum + file.size, 0);
+    if (totalBytes > MAX_QUOTE_IMPORT_BYTES) {
       quotesImportError = "Highlights file is larger than 10 MB.";
       quotesImportState = "error";
       return;
     }
 
-    const body = new FormData();
-    body.set("file", file, file.name);
+    const body = buildQuotesImportFormData(files);
 
     try {
       const response = await fetch("/api/quotes/import/preview", {
@@ -2372,17 +2397,17 @@
 
   function handleQuotesImportFileChange(event: Event) {
     const input = event.currentTarget as HTMLInputElement;
-    const file = input.files?.[0] ?? null;
-    if (!file) {
+    const files = Array.from(input.files ?? []);
+    if (files.length === 0) {
       clearQuotesImport();
       return;
     }
-    void previewQuotesImport(file);
+    void previewQuotesImport(files);
   }
 
   async function confirmQuotesImport() {
-    const file = quotesImportFile;
-    if (!file || quotesImportState === "committing") return;
+    const files = quotesImportFiles;
+    if (files.length === 0 || quotesImportState === "committing") return;
     const seq = ++quotesImportRequestSeq;
     quotesImportAbortController?.abort();
     const controller = new AbortController();
@@ -2397,8 +2422,7 @@
     quotesImportState = "committing";
     quotesImportError = "";
 
-    const body = new FormData();
-    body.set("file", file, file.name);
+    const body = buildQuotesImportFormData(files);
 
     try {
       const response = await fetch("/api/quotes/import", {
@@ -7014,7 +7038,7 @@
       quotesImportAbortController?.abort();
       quotesImportAbortController = null;
       quotesImportOpen = false;
-      quotesImportFile = null;
+      quotesImportFiles = [];
       quotesImportFileName = "";
       quotesImportState = "idle";
       quotesImportError = "";
@@ -9812,7 +9836,7 @@
       <section
         id="reading-history-quotes-import-panel"
         data-quotes-import-panel
-        aria-label="Import Kindle, Readwise CSV, or Kobo highlights"
+        aria-label="Import Kindle, Readwise CSV, Kobo, Apple Books, or KOReader highlights"
         class="card mb-5 min-w-0 bg-surface-50-950/60 p-4"
       >
         <div class="flex flex-wrap items-start justify-between gap-2">
@@ -9821,7 +9845,7 @@
               Import highlights
             </h3>
             <p class="mt-0.5 text-xs text-surface-700-300">
-              Upload a Kindle <code class="font-mono">My Clippings.txt</code> file, a Readwise CSV export, or a Kobo export (<code class="font-mono">KoboReader.sqlite</code>, <code class="font-mono">.db</code>, <code class="font-mono">.txt</code>, or <code class="font-mono">.json</code>, up to 10 MB). Inline Action Tags (<code class="font-mono">.c1</code>/<code class="font-mono">.c2</code>, <code class="font-mono">.h1</code>/<code class="font-mono">.h2</code>, <code class="font-mono">.tag</code>) are normalized automatically.
+              Upload a Kindle <code class="font-mono">My Clippings.txt</code> file, a Readwise CSV export, a Kobo export (<code class="font-mono">KoboReader.sqlite</code>, <code class="font-mono">.db</code>, <code class="font-mono">.txt</code>, or <code class="font-mono">.json</code>), macOS Apple Books SQLite files (select both <code class="font-mono">AEAnnotation*.sqlite</code> and <code class="font-mono">BKLibrary*.sqlite</code>), or a KOReader export (<code class="font-mono">.json</code> or <code class="font-mono">.md</code>), up to 10 MB total. Inline Action Tags (<code class="font-mono">.c1</code>/<code class="font-mono">.c2</code>, <code class="font-mono">.h1</code>/<code class="font-mono">.h2</code>, <code class="font-mono">.tag</code>) are normalized automatically.
             </p>
           </div>
           <button
@@ -9841,14 +9865,15 @@
             for="reading-history-quotes-import-file"
             class="sr-only"
           >
-            Choose Kindle, Readwise CSV, or Kobo highlights file
+            Choose Kindle, Readwise CSV, Kobo, Apple Books, or KOReader highlights file
           </label>
           <input
             bind:this={quotesImportInputEl}
             id="reading-history-quotes-import-file"
             data-quotes-import-file
             type="file"
-            accept=".txt,.csv,.sqlite,.db,.json,text/plain,text/csv,application/json,application/x-sqlite3,application/vnd.sqlite3"
+            multiple
+            accept=".txt,.csv,.sqlite,.db,.json,.md,text/plain,text/csv,text/markdown,application/json,application/x-sqlite3,application/vnd.sqlite3"
             disabled={quotesImportState === "previewing" || quotesImportState === "committing"}
             onchange={handleQuotesImportFileChange}
             class="input min-h-10 max-w-full flex-1 rounded-xl px-3 py-1.5 text-xs preset-tonal-surface file:mr-3 file:rounded-lg file:border-0 file:bg-primary-500/15 file:px-2.5 file:py-1 file:text-xs file:font-semibold file:text-primary-700-300"
