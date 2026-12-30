@@ -16,6 +16,7 @@ from typing import Any, Literal
 from urllib.parse import urlparse
 
 from .isbn import canonical_isbn, isbn_parts
+from .world_coverage import normalize_country
 
 
 _WORKER_YIELD_SECONDS = 0.0002
@@ -3078,6 +3079,7 @@ class ReadIdentityIndex:
     exact_title_keys: frozenset[str] = frozenset()
     unknown_author_exact_title_keys: frozenset[str] = frozenset()
     read_author_keys: frozenset[str] = frozenset()
+    read_countries: frozenset[str] = frozenset()
     _rows: tuple[object, ...] | None = field(default=None, repr=False, compare=False)
     _rows_by_match_key: dict[tuple[str, ...], tuple[int, ...]] | None = field(
         default=None, repr=False, compare=False
@@ -3116,6 +3118,7 @@ class ReadIdentityIndex:
         unknown_all_titles: set[str] = set()
         unknown_exact_titles: set[str] = set()
         read_author_keys: set[str] = set()
+        read_countries: set[str] = set()
         retained_rows: list[object] | None = [] if retain_rows else None
         by_match_key: dict[tuple[str, ...], list[int]] | None = {} if retain_rows else None
         by_exact_match_key: dict[tuple[str, ...], list[int]] | None = (
@@ -3152,6 +3155,14 @@ class ReadIdentityIndex:
                 folded_author_key = _folded_author_match_key(author_key) or author_key
                 if folded_author_key:
                     read_author_keys.add(folded_author_key)
+            raw_country = (
+                read.get("country")
+                if isinstance(read, Mapping)
+                else getattr(read, "country", None)
+            )
+            normalized_country = normalize_country(raw_country)
+            if normalized_country:
+                read_countries.add(normalized_country.casefold())
             if unknown_author_key is not None:
                 unknown_exact_titles.update(exact_titles)
                 unknown_all_titles.update(exact_titles)
@@ -3192,6 +3203,7 @@ class ReadIdentityIndex:
             exact_title_keys=frozenset(exact_title_keys),
             unknown_author_exact_title_keys=frozenset(unknown_exact_titles),
             read_author_keys=frozenset(read_author_keys),
+            read_countries=frozenset(read_countries),
             _rows=tuple(retained_rows) if retained_rows is not None else None,
             _rows_by_match_key=(
                 {key: tuple(indices) for key, indices in by_match_key.items()}

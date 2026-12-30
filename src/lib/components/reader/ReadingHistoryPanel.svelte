@@ -465,6 +465,7 @@
     onFindSimilar,
     onFindSimilarList = undefined,
     onOpenSeriesInView,
+    onDiscoverUnreadCountries = undefined,
     onOpenAuthorModal = undefined,
     onOpenContributorModal = undefined,
     mutedSeries = [],
@@ -538,6 +539,7 @@
       itemCount: number;
     }) => void;
     onOpenSeriesInView?: (view: "discover" | "saved", seriesName: string) => void;
+    onDiscoverUnreadCountries?: () => void;
     onOpenAuthorModal?: (
       author: string,
       opener: HTMLElement | null,
@@ -7999,6 +8001,18 @@
                     </div>
                   {/each}
                 </div>
+              </div>
+            {/if}
+            {#if onDiscoverUnreadCountries}
+              <div class="mt-3 flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  data-discover-unread-countries-btn
+                  class="btn btn-sm btn-reflow min-h-10 gap-1.5 preset-tonal-primary"
+                  onclick={() => onDiscoverUnreadCountries()}
+                >
+                  Discover unread countries <ArrowRight size={14} aria-hidden="true" />
+                </button>
               </div>
             {/if}
           </div>

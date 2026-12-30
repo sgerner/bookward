@@ -199,6 +199,11 @@ describe('LabeledSelect component and +page.svelte AST contract', () => {
 					'bind:value={() => viewHonorLevel, (next) => setHonorLevelForView(view, next)}',
 			},
 			{
+				label: 'Country history',
+				boundState:
+					'bind:value={() => viewCountryFamiliarity, (next) => setCountryFamiliarityForView(view, next)}',
+			},
+			{
 				label: 'Source',
 				boundState:
 					'bind:value={() => (effectiveDiscoverSourceId !== null ? String(effectiveDiscoverSourceId) : ""), (next) => selectDiscoverSource(next ? Number(next) : null)}',
