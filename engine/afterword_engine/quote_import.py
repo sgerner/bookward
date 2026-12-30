@@ -90,6 +90,10 @@ _MD_AUTHOR_PREFIX_RE = re.compile(
     re.IGNORECASE,
 )
 _MD_TIMESTAMP_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2}(?::\d{2})?)?$")
+_MD_BACKLINK_RE = re.compile(
+    r"^\[[^\]]+\]\((?:<file://[^>]+>|file://[^)\s]+)\)$",
+    re.IGNORECASE,
+)
 
 
 @dataclass
@@ -1728,6 +1732,53 @@ def _strip_md_emphasis(value: str) -> str:
     return cleaned
 
 
+def _strip_koreader_md_formatting(value: str) -> str:
+    """Remove outer KOReader Markdown exporter highlight wrappers for stable deduplication."""
+    cleaned = value.strip()
+    while cleaned:
+        unwrapped = False
+        if (
+            len(cleaned) > 7
+            and cleaned[:3].lower() == "<u>"
+            and cleaned[-4:].lower() == "</u>"
+            and "</u>" not in cleaned[3:-4].lower()
+        ):
+            cleaned = cleaned[3:-4].strip()
+            unwrapped = True
+            continue
+
+        for open_tok, close_tok in (
+            ("**_", "_**"),
+            ("_**", "**_"),
+            ("***", "***"),
+            ("___", "___"),
+            ("==", "=="),
+            ("++", "++"),
+            ("~~", "~~"),
+            ("**", "**"),
+            ("__", "__"),
+            ("*", "*"),
+            ("_", "_"),
+        ):
+            min_len = len(open_tok) + len(close_tok) + 1
+            if len(cleaned) < min_len:
+                continue
+            if not (cleaned.startswith(open_tok) and cleaned.endswith(close_tok)):
+                continue
+            if len(open_tok) == 1 and cleaned.startswith(open_tok * 2):
+                continue
+            inner = cleaned[len(open_tok) : -len(close_tok)]
+            if close_tok in inner:
+                continue
+            cleaned = inner.strip()
+            unwrapped = True
+            break
+
+        if not unwrapped:
+            break
+    return cleaned
+
+
 def _parse_koreader_markdown(text: str) -> ParsedImportFile | None:
     """Detect and parse KOReader Markdown highlight exports."""
     lines = text.split("\n")
@@ -1822,7 +1873,7 @@ def _parse_koreader_markdown(text: str) -> ParsedImportFile | None:
         current_page = None
 
         total_entries += 1
-        quote_text = normalize_quote_text(raw_highlight)
+        quote_text = normalize_quote_text(_strip_koreader_md_formatting(raw_highlight))
         if not quote_text:
             skipped_bookmarks += 1
             return
@@ -1869,7 +1920,18 @@ def _parse_koreader_markdown(text: str) -> ParsedImportFile | None:
             continue
 
         if _MD_HR_RE.match(stripped):
-            _flush_entry()
+            expecting_author = False
+            has_plain = any(kind == "plain" for kind, _ in entry_lines)
+            has_quote = any(kind == "quote" for kind, _ in entry_lines)
+            has_note = any(kind == "note" for kind, _ in entry_lines)
+            if entry_lines and not in_note and not has_note and not (has_plain and has_quote):
+                # Upstream KOReader exporter emits "\n---\n" immediately before entry.note.
+                in_note = True
+            else:
+                _flush_entry()
+            continue
+
+        if _MD_BACKLINK_RE.match(stripped):
             expecting_author = False
             continue
 
@@ -1956,6 +2018,8 @@ def _parse_koreader_markdown(text: str) -> ParsedImportFile | None:
                 elif not has_explicit_separators and entry_lines and entry_lines[-1][0] == "note":
                     _flush_entry()
                     entry_lines.append(("quote", bq_text))
+                elif in_note:
+                    entry_lines.append(("note", bq_text))
                 else:
                     entry_lines.append(("quote", bq_text))
             continue

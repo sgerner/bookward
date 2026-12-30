@@ -1290,3 +1290,127 @@ def test_koreader_markdown_import_preview_and_commit(database) -> None:
         assert commit_body["source"] == "koreader_markdown"
         assert commit_body["imported"] == 2
         assert commit_body["updated_read_ids"] == [piranesi_id]
+
+
+def test_koreader_markdown_upstream_exporter_layout_preview_commit_and_repeat(
+    database,
+) -> None:
+    """Verify upstream KOReader md.lua layout with styled text, --- note divider, and backlinks."""
+    headers = authenticated_headers()
+    piranesi_id = _insert_read("Piranesi", "Susanna Clarke")
+
+    koreader_md = (
+        "# Piranesi\n"
+        "##### Susanna Clarke\n\n"
+        "## The First Northern Hall\n"
+        "### Page 19 @ 15 January 2026 08:30:12 PM\n"
+        "==The Beauty of the House is immeasurable; its Kindness infinite.==\n\n"
+        "---\n"
+        "Opening invocation of the House.\n\n"
+        "[View in book](<file:///mnt/us/documents/Piranesi.epub?pos=/body/DocFragment[3]/body/p[4]>)\n"
+        "### Page 24 @ 15 January 2026 08:45:00 PM\n"
+        "**_The tides obey a calendar of their own._**\n\n"
+        "[View in book](<file:///mnt/us/documents/Piranesi.epub?pos=/body/DocFragment[3]/body/p[12]>)\n"
+    ).encode("utf-8")
+
+    # Variant with different exporter formatting wrappers to verify stable deduplication.
+    koreader_md_reformatted = (
+        "# Piranesi\n"
+        "##### Susanna Clarke\n\n"
+        "## The First Northern Hall\n"
+        "### Page 19 @ 15 January 2026 08:30:12 PM\n"
+        "<u>The Beauty of the House is immeasurable; its Kindness infinite.</u>\n\n"
+        "---\n"
+        "Opening invocation of the House.\n\n"
+        "[View in book](<file:///mnt/us/documents/Piranesi.epub?pos=/body/DocFragment[3]/body/p[4]>)\n"
+        "### Page 24 @ 15 January 2026 08:45:00 PM\n"
+        "~~The tides obey a calendar of their own.~~\n\n"
+        "[View in book](<file:///mnt/us/documents/Piranesi.epub?pos=/body/DocFragment[3]/body/p[12]>)\n"
+    ).encode("utf-8")
+
+    with TestClient(app) as client:
+        preview_res = client.post(
+            "/api/quotes/import/preview",
+            headers=headers,
+            files={"file": ("Piranesi.md", koreader_md, "text/markdown")},
+        )
+        assert preview_res.status_code == 200, preview_res.text
+        preview_body = preview_res.json()
+        assert preview_body["source"] == "koreader_markdown"
+        assert preview_body["total_entries"] == 2
+        assert preview_body["matched_books"] == 1
+        assert preview_body["ready_to_import"] == 2
+        assert preview_body["duplicates"] == 0
+        assert len(preview_body["items"]) == 2
+        assert preview_body["items"][0]["quote_text"] == (
+            "The Beauty of the House is immeasurable; its Kindness infinite."
+        )
+        assert preview_body["items"][0]["note"] == "Opening invocation of the House."
+        assert preview_body["items"][0]["location_type"] == "page"
+        assert preview_body["items"][0]["location_value"] == "19"
+        assert preview_body["items"][1]["quote_text"] == (
+            "The tides obey a calendar of their own."
+        )
+        assert preview_body["items"][1]["note"] == ""
+        assert preview_body["items"][1]["location_type"] == "page"
+        assert preview_body["items"][1]["location_value"] == "24"
+
+        commit_res = client.post(
+            "/api/quotes/import",
+            headers=headers,
+            files={"file": ("Piranesi.md", koreader_md, "text/markdown")},
+        )
+        assert commit_res.status_code == 200, commit_res.text
+        commit_body = commit_res.json()
+        assert commit_body["source"] == "koreader_markdown"
+        assert commit_body["imported"] == 2
+        assert commit_body["duplicates"] == 0
+        assert commit_body["updated_read_ids"] == [piranesi_id]
+
+        # Repeat import of the same export is idempotent and preserves quote count, text, and note.
+        repeat_preview_res = client.post(
+            "/api/quotes/import/preview",
+            headers=headers,
+            files={"file": ("Piranesi.md", koreader_md, "text/markdown")},
+        )
+        assert repeat_preview_res.status_code == 200, repeat_preview_res.text
+        repeat_preview = repeat_preview_res.json()
+        assert repeat_preview["ready_to_import"] == 0
+        assert repeat_preview["duplicates"] == 2
+
+        repeat_commit_res = client.post(
+            "/api/quotes/import",
+            headers=headers,
+            files={"file": ("Piranesi.md", koreader_md, "text/markdown")},
+        )
+        assert repeat_commit_res.status_code == 200, repeat_commit_res.text
+        repeat_commit = repeat_commit_res.json()
+        assert repeat_commit["imported"] == 0
+        assert repeat_commit["duplicates"] == 2
+        assert repeat_commit["updated_read_ids"] == []
+
+        # Re-importing with different KOReader exporter formatting wrappers still deduplicates stably.
+        reformatted_commit_res = client.post(
+            "/api/quotes/import",
+            headers=headers,
+            files={"file": ("Piranesi.md", koreader_md_reformatted, "text/markdown")},
+        )
+        assert reformatted_commit_res.status_code == 200, reformatted_commit_res.text
+        reformatted_commit = reformatted_commit_res.json()
+        assert reformatted_commit["imported"] == 0
+        assert reformatted_commit["duplicates"] == 2
+
+    with connect() as con:
+        quotes = fetch_book_quotes_map(con, [piranesi_id]).get(piranesi_id, [])
+        assert len(quotes) == 2
+        by_text = {q["quote_text"]: q for q in quotes}
+        assert set(by_text.keys()) == {
+            "The Beauty of the House is immeasurable; its Kindness infinite.",
+            "The tides obey a calendar of their own.",
+        }
+        assert (
+            by_text["The Beauty of the House is immeasurable; its Kindness infinite."]["note"]
+            == "Opening invocation of the House."
+        )
+        assert by_text["The tides obey a calendar of their own."]["note"] == ""
+
