@@ -1,5 +1,13 @@
 <script lang="ts">
-  import { ChevronDown, Receipt, RotateCcw, SlidersHorizontal } from "@lucide/svelte";
+  import { onDestroy, tick } from "svelte";
+  import {
+    ChevronDown,
+    Printer,
+    Receipt,
+    RotateCcw,
+    SlidersHorizontal,
+    Tag,
+  } from "@lucide/svelte";
   import { BOOK_FORMAT_OPTIONS, type BookFormat } from "#lib/book-format.js";
   import {
     computeBookSpendingAnalytics,
@@ -11,8 +19,23 @@
     resetLibrarySavingsDefaultValues,
     saveLibrarySavingsDefaultValues,
     type LibrarySavingsFormatValues,
-    type SpendingSourceItem,
   } from "#lib/book-spending.js";
+  import { createChecklistPrintController } from "#lib/printable-checklist.js";
+  import {
+    buildValuationSchedule,
+    collectActiveOwnedCopies,
+    COPY_LABEL_COLUMN_OPTIONS,
+    DEFAULT_COPY_LABEL_COLUMNS,
+    DEFAULT_COPY_LABEL_START_POSITION,
+    MAX_COPY_LABEL_START_POSITION,
+    normalizeCopyLabelColumns,
+    normalizeCopyLabelStartPosition,
+    type CopyLabelColumns,
+    type CopyLabelStyle,
+    type PrintableCopySourceItem,
+  } from "#lib/printable-copy-sheets.js";
+  import PrintableCopyLabelsSheet from "./PrintableCopyLabelsSheet.svelte";
+  import PrintableValuationSheet from "./PrintableValuationSheet.svelte";
 
   let {
     readItems = [],
@@ -21,19 +44,44 @@
     shortlistLoaded = true,
     todayIsoDate = "",
     profileId = undefined,
+    profileLabel = undefined,
   }: {
-    readItems: readonly SpendingSourceItem[];
-    shortlistBooks?: readonly SpendingSourceItem[];
+    readItems: readonly PrintableCopySourceItem[];
+    shortlistBooks?: readonly PrintableCopySourceItem[];
     shortlistCount?: number;
     shortlistLoaded?: boolean;
     todayIsoDate?: string;
     profileId?: string | null;
+    profileLabel?: string | null;
   } = $props();
 
   let sectionOpen = $state(false);
   let valuationSettingsOpen = $state(false);
+  let labelOptionsOpen = $state(false);
+  let valuationPrintActive = $state(false);
+  let labelsPrintActive = $state(false);
+  let labelStyle = $state<CopyLabelStyle>("spine");
+  let labelColumns = $state<CopyLabelColumns>(DEFAULT_COPY_LABEL_COLUMNS);
+  let labelStartPosition = $state<number>(DEFAULT_COPY_LABEL_START_POSITION);
   let defaultRetailValues = $state<LibrarySavingsFormatValues>({
     ...DEFAULT_LIBRARY_SAVINGS_VALUES,
+  });
+
+  const valuationPrintController = createChecklistPrintController({
+    setActive: (active) => {
+      valuationPrintActive = active;
+    },
+  });
+
+  const labelsPrintController = createChecklistPrintController({
+    setActive: (active) => {
+      labelsPrintActive = active;
+    },
+  });
+
+  onDestroy(() => {
+    valuationPrintController.cleanup();
+    labelsPrintController.cleanup();
   });
 
   $effect(() => {
@@ -69,6 +117,45 @@
       defaultRetailValues,
     }),
   );
+
+  const activeCopies = $derived(
+    collectActiveOwnedCopies(readItems, shortlistBooks),
+  );
+
+  const valuationSchedule = $derived(buildValuationSchedule(activeCopies));
+
+  const resolvedProfileLabel = $derived(
+    profileLabel?.trim() || "Bookward Library",
+  );
+
+  async function handlePrintValuation() {
+    if (activeCopies.length === 0) return;
+    labelsPrintController.cleanup();
+    await valuationPrintController.trigger(() => tick());
+  }
+
+  async function handlePrintLabels() {
+    if (activeCopies.length === 0) return;
+    valuationPrintController.cleanup();
+    await labelsPrintController.trigger(() => tick());
+  }
+
+  function handleLabelStyleChange(event: Event) {
+    const select = event.currentTarget as HTMLSelectElement;
+    labelStyle = select.value === "ex-libris" ? "ex-libris" : "spine";
+  }
+
+  function handleLabelColumnsChange(event: Event) {
+    const select = event.currentTarget as HTMLSelectElement;
+    labelColumns = normalizeCopyLabelColumns(select.value);
+  }
+
+  function handleLabelStartPositionInput(event: Event) {
+    const input = event.currentTarget as HTMLInputElement;
+    const raw = input.value.trim();
+    if (!raw) return;
+    labelStartPosition = normalizeCopyLabelStartPosition(raw);
+  }
 
   const summaryPill = $derived.by(() => {
     const parts: string[] = [];
@@ -338,6 +425,121 @@
               <p class="mt-0.5 text-xs text-surface-700-300">
                 No active copies with replacement or purchase value
               </p>
+            {/if}
+
+            {#if activeCopies.length > 0}
+              <div
+                data-copy-print-actions
+                class="mt-2.5 flex flex-wrap items-center gap-1.5 border-t border-surface-300-700/30 pt-2.5"
+              >
+                <button
+                  type="button"
+                  data-print-valuation-btn
+                  class="btn btn-xs btn-reflow focus-ring min-h-9 preset-tonal-surface"
+                  onclick={() => void handlePrintValuation()}
+                >
+                  <Printer size={12} aria-hidden="true" />
+                  <span>Print valuation schedule</span>
+                </button>
+                <button
+                  type="button"
+                  data-copy-labels-toggle
+                  class="btn btn-xs btn-reflow focus-ring min-h-9 preset-tonal-surface"
+                  aria-expanded={labelOptionsOpen}
+                  aria-controls="copy-labels-options"
+                  onclick={() => (labelOptionsOpen = !labelOptionsOpen)}
+                >
+                  <Tag size={12} aria-hidden="true" />
+                  <span>Print copy labels</span>
+                </button>
+              </div>
+
+              {#if labelOptionsOpen}
+                <div
+                  id="copy-labels-options"
+                  data-copy-labels-options
+                  class="mt-2 space-y-2 border-t border-surface-300-700/30 pt-2"
+                >
+                  <div class="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                    <div class="space-y-1">
+                      <label
+                        for="copy-labels-style"
+                        class="block text-xs font-medium text-surface-700-300"
+                      >
+                        Layout style
+                      </label>
+                      <select
+                        id="copy-labels-style"
+                        data-copy-labels-style
+                        value={labelStyle}
+                        onchange={handleLabelStyleChange}
+                        class="select focus-ring min-h-9 w-full px-2 py-1 text-xs"
+                      >
+                        <option value="spine">Spine labels</option>
+                        <option value="ex-libris">Ex-libris</option>
+                      </select>
+                    </div>
+                    <div class="space-y-1">
+                      <label
+                        for="copy-labels-columns"
+                        class="block text-xs font-medium text-surface-700-300"
+                      >
+                        Grid columns
+                      </label>
+                      <select
+                        id="copy-labels-columns"
+                        data-copy-labels-columns
+                        value={String(labelColumns)}
+                        onchange={handleLabelColumnsChange}
+                        class="select focus-ring min-h-9 w-full px-2 py-1 text-xs"
+                      >
+                        {#each COPY_LABEL_COLUMN_OPTIONS as cols (cols)}
+                          <option value={String(cols)}>{cols} columns</option>
+                        {/each}
+                      </select>
+                    </div>
+                    <div class="space-y-1">
+                      <label
+                        for="copy-labels-start-position"
+                        class="block text-xs font-medium text-surface-700-300"
+                      >
+                        Start position
+                      </label>
+                      <input
+                        id="copy-labels-start-position"
+                        data-copy-labels-start-position
+                        type="number"
+                        min={DEFAULT_COPY_LABEL_START_POSITION}
+                        max={MAX_COPY_LABEL_START_POSITION}
+                        step="1"
+                        value={labelStartPosition}
+                        oninput={handleLabelStartPositionInput}
+                        class="input focus-ring min-h-9 w-full px-2 py-1 text-xs tabular-nums"
+                      />
+                    </div>
+                  </div>
+                  <div class="flex flex-wrap items-center justify-between gap-2">
+                    <span class="text-xs text-surface-700-300 tabular-nums">
+                      {activeCopies.length.toLocaleString("en-US")} active
+                      {activeCopies.length === 1 ? "copy" : "copies"}
+                      {#if labelStartPosition > 1}
+                        · skipping {(labelStartPosition - 1).toLocaleString("en-US")}
+                        used
+                        {labelStartPosition - 1 === 1 ? "label" : "labels"}
+                      {/if}
+                    </span>
+                    <button
+                      type="button"
+                      data-print-copy-labels-btn
+                      class="btn btn-xs btn-reflow focus-ring min-h-9 preset-filled-primary-500"
+                      onclick={() => void handlePrintLabels()}
+                    >
+                      <Printer size={12} aria-hidden="true" />
+                      <span>Print labels</span>
+                    </button>
+                  </div>
+                </div>
+              {/if}
             {/if}
           </div>
 
@@ -813,3 +1015,21 @@
     </div>
   {/if}
 </div>
+
+<PrintableValuationSheet
+  active={valuationPrintActive}
+  schedule={valuationSchedule}
+  unloadedShortlist={analytics.backlog.unloadedShortlist}
+  unloadedShortlistCount={analytics.backlog.shortlistTotalCount}
+/>
+
+<PrintableCopyLabelsSheet
+  active={labelsPrintActive}
+  copies={activeCopies}
+  style={labelStyle}
+  columns={labelColumns}
+  startPosition={labelStartPosition}
+  profileLabel={resolvedProfileLabel}
+  unloadedShortlist={analytics.backlog.unloadedShortlist}
+  unloadedShortlistCount={analytics.backlog.shortlistTotalCount}
+/>

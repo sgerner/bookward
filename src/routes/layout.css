@@ -537,22 +537,23 @@ input.input[readonly][aria-busy='true'] {
 		display: none !important;
 	}
 
-	[data-print-checklist-sheet] {
+	[data-print-checklist-sheet],
+	[data-print-copy-sheet] {
 		display: none !important;
 	}
 
-	body:has([data-reading-wrap-up-open='true']):not(:has([data-print-checklist-active='true'])) [data-taste-summary] > :not([data-reading-wrap-up-section]),
-	body:has([data-reading-wrap-up-open='true']):not(:has([data-print-checklist-active='true'])) [data-taste-summary] ~ *,
-	body:has([data-reading-wrap-up-open='true']):not(:has([data-print-checklist-active='true'])) #main-content > :not(:has([data-reading-wrap-up-open='true'])),
-	body:has([data-reading-wrap-up-open='true']):not(:has([data-print-checklist-active='true'])) [aria-label='Read books'] > :not([data-taste-summary]) {
+	body:has([data-reading-wrap-up-open='true']):not(:has([data-print-checklist-active='true'], [data-print-copy-sheet-active='true'])) [data-taste-summary] > :not([data-reading-wrap-up-section]),
+	body:has([data-reading-wrap-up-open='true']):not(:has([data-print-checklist-active='true'], [data-print-copy-sheet-active='true'])) [data-taste-summary] ~ *,
+	body:has([data-reading-wrap-up-open='true']):not(:has([data-print-checklist-active='true'], [data-print-copy-sheet-active='true'])) #main-content > :not(:has([data-reading-wrap-up-open='true'])),
+	body:has([data-reading-wrap-up-open='true']):not(:has([data-print-checklist-active='true'], [data-print-copy-sheet-active='true'])) [aria-label='Read books'] > :not([data-taste-summary]) {
 		display: none !important;
 	}
 
-	body:has([data-print-checklist-active='true']) *:not([data-print-checklist-active='true']):not(:has([data-print-checklist-active='true'])):not([data-print-checklist-active='true'] *) {
+	body:has([data-print-checklist-active='true'], [data-print-copy-sheet-active='true']) *:not([data-print-checklist-active='true']):not([data-print-copy-sheet-active='true']):not(:has([data-print-checklist-active='true'], [data-print-copy-sheet-active='true'])):not([data-print-checklist-active='true'] *):not([data-print-copy-sheet-active='true'] *) {
 		display: none !important;
 	}
 
-	body:has([data-print-checklist-active='true']) *:has([data-print-checklist-active='true']) {
+	body:has([data-print-checklist-active='true'], [data-print-copy-sheet-active='true']) *:has([data-print-checklist-active='true'], [data-print-copy-sheet-active='true']) {
 		display: block !important;
 		height: auto !important;
 		max-height: none !important;
@@ -565,13 +566,17 @@ input.input[readonly][aria-busy='true'] {
 		box-shadow: none !important;
 	}
 
-	[data-print-checklist-sheet][data-print-checklist-active='true'] {
+	[data-print-checklist-sheet][data-print-checklist-active='true'],
+	[data-print-copy-sheet][data-print-copy-sheet-active='true'] {
 		display: block !important;
 		print-color-adjust: exact;
 		-webkit-print-color-adjust: exact;
 	}
 
-	[data-print-checklist-sheet][data-print-checklist-active='true'] [data-print-checklist-row] {
+	[data-print-checklist-sheet][data-print-checklist-active='true'] [data-print-checklist-row],
+	[data-print-copy-sheet][data-print-copy-sheet-active='true'] [data-print-valuation-row],
+	[data-print-copy-sheet][data-print-copy-sheet-active='true'] [data-print-valuation-subtotal],
+	[data-print-copy-sheet][data-print-copy-sheet-active='true'] [data-print-label-cell] {
 		break-inside: avoid;
 		page-break-inside: avoid;
 	}
