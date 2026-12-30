@@ -280,12 +280,105 @@ describe("ReadingHistoryPanel per-book quotes drawer and cross-library search in
             }
 
             if (url === '/api/quotes/import/preview' && method === 'POST') {
-              const formFile =
-                init?.body instanceof FormData ? init.body.get('file') : null;
-              const uploadedName =
-                formFile && typeof formFile === 'object' && 'name' in formFile
-                  ? String((formFile as File).name)
-                  : '';
+              const formFiles =
+                init?.body instanceof FormData
+                  ? [...init.body.getAll('file'), ...init.body.getAll('files')].filter(
+                      (entry): entry is File =>
+                        typeof entry === 'object' && entry !== null && 'name' in entry,
+                    )
+                  : [];
+              const uploadedNames = formFiles.map((f) => String(f.name));
+              const uploadedName = uploadedNames[0] ?? '';
+              if (
+                uploadedNames.length === 2 &&
+                uploadedNames.every((n) => n.endsWith('.sqlite') || n.endsWith('.db'))
+              ) {
+                return jsonResponse({
+                  source: 'apple_books_sqlite',
+                  total_entries: 1,
+                  matched_books: 1,
+                  ready_to_import: 1,
+                  duplicates: 0,
+                  notes_merged: 0,
+                  skipped_bookmarks: 0,
+                  skipped_invalid: 0,
+                  unmatched_quotes: 0,
+                  unmatched_books: [],
+                  truncated_unmatched_books: 0,
+                  items: [
+                    {
+                      read_id: 1,
+                      book_title: 'Piranesi',
+                      book_author: 'Susanna Clarke',
+                      quote_text: 'The House is alive with tides.',
+                      location_type: 'chapter',
+                      location_value: 'The First Northern Hall',
+                      note: 'Apple Books note',
+                      tags: ['wonder'],
+                      action: 'import',
+                    },
+                  ],
+                  truncated_items: 0,
+                });
+              }
+              if (uploadedName.endsWith('.md')) {
+                return jsonResponse({
+                  source: 'koreader_markdown',
+                  total_entries: 1,
+                  matched_books: 1,
+                  ready_to_import: 1,
+                  duplicates: 0,
+                  notes_merged: 0,
+                  skipped_bookmarks: 0,
+                  skipped_invalid: 0,
+                  unmatched_quotes: 0,
+                  unmatched_books: [],
+                  truncated_unmatched_books: 0,
+                  items: [
+                    {
+                      read_id: 1,
+                      book_title: 'Piranesi',
+                      book_author: 'Susanna Clarke',
+                      quote_text: 'The tides obey a calendar of their own.',
+                      location_type: 'page',
+                      location_value: '19',
+                      note: 'KOReader markdown note',
+                      tags: ['memory'],
+                      action: 'import',
+                    },
+                  ],
+                  truncated_items: 0,
+                });
+              }
+              if (uploadedName.endsWith('.json')) {
+                return jsonResponse({
+                  source: 'koreader_json',
+                  total_entries: 1,
+                  matched_books: 1,
+                  ready_to_import: 1,
+                  duplicates: 0,
+                  notes_merged: 0,
+                  skipped_bookmarks: 0,
+                  skipped_invalid: 0,
+                  unmatched_quotes: 0,
+                  unmatched_books: [],
+                  truncated_unmatched_books: 0,
+                  items: [
+                    {
+                      read_id: 2,
+                      book_title: 'The Left Hand of Darkness',
+                      book_author: 'Ursula K. Le Guin',
+                      quote_text: 'Light is the left hand of darkness.',
+                      location_type: 'page',
+                      location_value: '233',
+                      note: 'KOReader JSON note',
+                      tags: ['poetry'],
+                      action: 'import',
+                    },
+                  ],
+                  truncated_items: 0,
+                });
+              }
               if (uploadedName.endsWith('.sqlite') || uploadedName.endsWith('.db')) {
                 return jsonResponse({
                   source: 'kobo_sqlite',
@@ -1019,5 +1112,64 @@ describe("ReadingHistoryPanel per-book quotes drawer and cross-library search in
     expect(koboPreview.tags).toContain("#imagination");
     expect(koboPreview.tags).toContain("#craft");
     expect(koboPreview.sample).toContain("Ch. Chapter 1");
+  }, 60_000);
+
+  it("supports multi-file Apple Books SQLite and KOReader JSON and Markdown imports", async () => {
+    await session.evaluate(`(() => {
+      if (!document.querySelector("[data-quotes-import-panel]")) {
+        document.querySelector("[data-reading-history-quotes-import-toggle]")?.click();
+      }
+    })()`);
+    await waitForExpr(`Boolean(document.querySelector("[data-quotes-import-file]"))`);
+
+    const inputAttrs = await session.evaluate<{
+      accept: string | null;
+      multiple: boolean;
+    }>(`(() => {
+      const el = document.querySelector("[data-quotes-import-file]");
+      return {
+        accept: el?.getAttribute("accept") ?? null,
+        multiple: Boolean(el?.hasAttribute("multiple")),
+      };
+    })()`);
+    expect(inputAttrs.multiple).toBe(true);
+    expect(inputAttrs.accept).toContain(".md");
+
+    // Paired Apple Books SQLite upload
+    await session.evaluate(`(() => {
+      const input = document.querySelector("[data-quotes-import-file]");
+      const dt = new DataTransfer();
+      dt.items.add(new File(["SQLite format 3\\u0000"], "AEAnnotation.sqlite", { type: "application/x-sqlite3" }));
+      dt.items.add(new File(["SQLite format 3\\u0000"], "BKLibrary.sqlite", { type: "application/x-sqlite3" }));
+      input.files = dt.files;
+      input.dispatchEvent(new Event("change", { bubbles: true }));
+    })()`);
+    await waitForExpr(
+      `document.querySelector("[data-quotes-import-source]")?.textContent?.trim() === "Apple Books SQLite"`,
+    );
+
+    // KOReader Markdown upload
+    await session.evaluate(`(() => {
+      const input = document.querySelector("[data-quotes-import-file]");
+      const dt = new DataTransfer();
+      dt.items.add(new File(["# Piranesi\\n##### Susanna Clarke\\n## Ch 1\\nQuote"], "Piranesi.md", { type: "text/markdown" }));
+      input.files = dt.files;
+      input.dispatchEvent(new Event("change", { bubbles: true }));
+    })()`);
+    await waitForExpr(
+      `document.querySelector("[data-quotes-import-source]")?.textContent?.trim() === "KOReader Markdown"`,
+    );
+
+    // KOReader JSON upload
+    await session.evaluate(`(() => {
+      const input = document.querySelector("[data-quotes-import-file]");
+      const dt = new DataTransfer();
+      dt.items.add(new File(['{"title":"The Left Hand of Darkness","entries":[{"text":"Light"}]}'], "koreader.json", { type: "application/json" }));
+      input.files = dt.files;
+      input.dispatchEvent(new Event("change", { bubbles: true }));
+    })()`);
+    await waitForExpr(
+      `document.querySelector("[data-quotes-import-source]")?.textContent?.trim() === "KOReader JSON"`,
+    );
   }, 60_000);
 });
