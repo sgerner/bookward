@@ -8,6 +8,12 @@ import {
 describe("Multi-genre intersection filtering in Discover and Shortlist", () => {
   let session: CdpBrowserSession;
   let capturedRecommendationQueries: string[] = [];
+  let storedPresets: Array<{
+    id: string;
+    name: string;
+    view: "discover" | "saved" | "history";
+    filters: Record<string, unknown>;
+  }> = [];
 
   type FixtureBook = {
     id: number;
@@ -261,6 +267,7 @@ describe("Multi-genre intersection filtering in Discover and Shortlist", () => {
                 last_delivery: null,
               },
               api_tokens: [],
+              saved_filter_presets: [],
             },
             initialSourcesView: null,
             initialSettingsView: null,
@@ -269,7 +276,10 @@ describe("Multi-genre intersection filtering in Discover and Shortlist", () => {
           const liveData = $state({ value: buildReaderData() });
           let activeMount: Record<string, unknown> | null = null;
 
-          function mountReader(view: "discover" | "saved" = "discover") {
+          function mountReader(
+            view: "discover" | "saved" = "discover",
+            initialPresets: Array<Record<string, unknown>> = [],
+          ) {
             const mountUrl = view === "discover" ? "http://bookward.test/" : "http://bookward.test/?view=" + view;
             const target = document.getElementById("app")!;
             if (activeMount) {
@@ -277,7 +287,9 @@ describe("Multi-genre intersection filtering in Discover and Shortlist", () => {
               activeMount = null;
             }
             target.innerHTML = "";
-            liveData.value = buildReaderData();
+            const nextData = buildReaderData();
+            nextData.profile.saved_filter_presets = initialPresets;
+            liveData.value = nextData;
             window.history.replaceState({}, "", mountUrl);
             setHarnessPage({
               url: new URL(mountUrl),
@@ -300,6 +312,7 @@ describe("Multi-genre intersection filtering in Discover and Shortlist", () => {
           }
 
           Object.assign(window, {
+            __enableNetworkFormActions: true,
             __flush: flushSync,
             __mountReader: mountReader,
           });
@@ -311,6 +324,54 @@ describe("Multi-genre intersection filtering in Discover and Shortlist", () => {
       { width: 1280, height: 900 },
       {
         onRequest: async (req) => {
+          if (req.method === "POST" && req.url.search.includes("/saveFilterPreset")) {
+            const postText = req.postData ?? "";
+            const extractField = (fieldName: string): string => {
+              const match = postText.match(
+                new RegExp(
+                  `name="${fieldName}"\\r?\\n\\r?\\n([\\s\\S]*?)\\r?\\n------`,
+                ),
+              );
+              return match ? match[1].trim() : "";
+            };
+            const name = extractField("name") || "Saved view";
+            const view = (extractField("view") || "discover") as
+              | "discover"
+              | "saved"
+              | "history";
+            const filtersRaw = extractField("filters");
+            const parsedFilters = filtersRaw
+              ? (JSON.parse(filtersRaw) as Record<string, unknown>)
+              : {};
+            const id = name
+              .toLowerCase()
+              .replace(/[^a-z0-9_-]+/g, "-")
+              .replace(/^[-_]+|[-_]+$/g, "");
+            storedPresets = [
+              ...storedPresets,
+              {
+                id,
+                name,
+                view,
+                filters: parsedFilters,
+              },
+            ];
+            return {
+              status: 200,
+              body: JSON.stringify({
+                type: "success",
+                status: 200,
+                data: {
+                  message: `Saved view "${name}".`,
+                  delta: {
+                    profile: {
+                      saved_filter_presets: [...storedPresets],
+                    },
+                  },
+                },
+              }),
+            };
+          }
           if (req.url.pathname === "/api/recommendations") {
             capturedRecommendationQueries.push(req.url.search);
             const status = req.url.searchParams.get("status") ?? "recommended";
@@ -483,5 +544,262 @@ describe("Multi-genre intersection filtering in Discover and Shortlist", () => {
       "removing Science Fiction chip shows both Mystery Shortlist cards",
     );
     expect(await visibleCardIds()).toEqual([201, 203]);
+  });
+
+  it("saves and reapplies a multi-genre preset in Discover and preserves legacy single-genre presets", async () => {
+    capturedRecommendationQueries = [];
+    storedPresets = [
+      {
+        id: "legacy-fantasy-discover",
+        name: "Legacy Fantasy",
+        view: "discover",
+        filters: {
+          q: "",
+          genre: "Fantasy",
+          exclude_genres: [],
+          published_after: null,
+          published_before: null,
+          length: "",
+          series_mode: "all",
+          author_familiarity: "all",
+          release_status: "all",
+          source_id: null,
+          sort: null,
+          tag: "",
+          tags: [],
+          exclude_tags: [],
+          owned_only: false,
+          book_format: "",
+          search_mode: "literal",
+        },
+      },
+    ];
+    await session.evaluate(
+      `window.__mountReader("discover", ${JSON.stringify(storedPresets)})`,
+    );
+    await waitForCondition(
+      `document.querySelectorAll('article[data-book-card]').length === 4`,
+      "all four Discover cards rendered",
+    );
+
+    // Select Science Fiction + Mystery intersection
+    await selectDropdownByLabel("Genre", "Science Fiction");
+    await selectDropdownByLabel("Genre", "Mystery");
+    await waitForCondition(
+      `Boolean(document.querySelector('[data-included-genre-chip="Science Fiction"]')) && Boolean(document.querySelector('[data-included-genre-chip="Mystery"]')) && document.querySelectorAll('article[data-book-card]').length === 2`,
+      "both Discover genre chips active before saving preset",
+    );
+
+    // Save current multi-genre view
+    await session.evaluate(`(() => {
+      const openBtn = document.querySelector('[data-open-save-view-btn]');
+      if (!(openBtn instanceof HTMLButtonElement)) throw new Error("Missing Save view button");
+      openBtn.click();
+    })()`);
+    await waitForCondition(
+      `Boolean(document.querySelector('[data-save-view-name-input]'))`,
+      "save view name input opened",
+    );
+    await session.evaluate(`(() => {
+      const input = document.querySelector('[data-save-view-name-input]');
+      if (!(input instanceof HTMLInputElement)) throw new Error("Missing save view name input");
+      input.value = "Sci-Fi Mystery";
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      const submit = document.querySelector('[data-save-view-submit]');
+      if (!(submit instanceof HTMLButtonElement)) throw new Error("Missing Save submit button");
+      submit.click();
+    })()`);
+    await waitForCondition(
+      `Boolean(document.querySelector('[data-saved-view-chip="sci-fi-mystery"]'))`,
+      "new Discover saved view chip rendered",
+    );
+
+    // Verify saved payload contains the complete genres intersection
+    const savedDiscoverPreset = storedPresets.find((p) => p.id === "sci-fi-mystery");
+    expect(savedDiscoverPreset?.filters.genres).toEqual(["Science Fiction", "Mystery"]);
+    expect(savedDiscoverPreset?.filters.genre).toBe("Science Fiction");
+
+    // Clear all genres so all 4 Discover cards return
+    await session.evaluate(`(() => {
+      const btn = document.querySelector('[data-clear-included-genres]');
+      if (!(btn instanceof HTMLButtonElement)) throw new Error("Missing Clear genres button");
+      btn.click();
+    })()`);
+    await waitForCondition(
+      `!document.querySelector('[data-included-genres-bar]') && document.querySelectorAll('article[data-book-card]').length === 4`,
+      "genres cleared and all 4 Discover cards restored",
+    );
+
+    // Reapply the multi-genre preset and verify both genres and exact intersection restore
+    capturedRecommendationQueries = [];
+    await session.evaluate(`(() => {
+      const chip = document.querySelector('[data-saved-view-chip="sci-fi-mystery"]');
+      if (!(chip instanceof HTMLButtonElement)) throw new Error("Missing sci-fi-mystery saved view chip");
+      chip.click();
+    })()`);
+    await waitForCondition(
+      `Boolean(document.querySelector('[data-included-genre-chip="Science Fiction"]')) && Boolean(document.querySelector('[data-included-genre-chip="Mystery"]')) && document.querySelectorAll('article[data-book-card]').length === 2`,
+      "reapplying Discover preset restores both genres and narrows to 2 books",
+    );
+    expect(await visibleCardIds()).toEqual([101, 104]);
+    expect(
+      await session.evaluate<string>(
+        `document.querySelector('[data-saved-view-chip="sci-fi-mystery"]')?.getAttribute('aria-pressed') ?? ''`,
+      ),
+    ).toBe("true");
+    expect(
+      await session.evaluate<string[]>(
+        `new URL(window.location.href).searchParams.getAll("genre")`,
+      ),
+    ).toEqual(["Science Fiction", "Mystery"]);
+    const lastDiscoverQuery = capturedRecommendationQueries.at(-1) ?? "";
+    expect(new URLSearchParams(lastDiscoverQuery).getAll("genre")).toEqual([
+      "Science Fiction",
+      "Mystery",
+    ]);
+
+    // Apply legacy single-genre preset (no genres array) and verify backward compatibility
+    await session.evaluate(`(() => {
+      const chip = document.querySelector('[data-saved-view-chip="legacy-fantasy-discover"]');
+      if (!(chip instanceof HTMLButtonElement)) throw new Error("Missing legacy Discover preset chip");
+      chip.click();
+    })()`);
+    await waitForCondition(
+      `Boolean(document.querySelector('[data-included-genre-chip="Fantasy"]')) && !document.querySelector('[data-included-genre-chip="Mystery"]') && document.querySelectorAll('article[data-book-card]').length === 1`,
+      "legacy single-genre Discover preset restores Fantasy only",
+    );
+    expect(await visibleCardIds()).toEqual([102]);
+  });
+
+  it("saves and reapplies a multi-genre preset in Shortlist and preserves legacy single-genre presets", async () => {
+    storedPresets = [
+      {
+        id: "legacy-horror-saved",
+        name: "Legacy Horror",
+        view: "saved",
+        filters: {
+          q: "",
+          genre: "Horror",
+          exclude_genres: [],
+          published_after: null,
+          published_before: null,
+          length: "",
+          series_mode: "all",
+          author_familiarity: "all",
+          release_status: "all",
+          source_id: null,
+          sort: "score",
+          tag: "",
+          tags: [],
+          exclude_tags: [],
+          owned_only: false,
+          book_format: "",
+          search_mode: "literal",
+        },
+      },
+    ];
+    await session.evaluate(
+      `window.__mountReader("saved", ${JSON.stringify(storedPresets)})`,
+    );
+    await waitForCondition(
+      `document.querySelectorAll('article[data-book-card]').length === 3`,
+      "all three Shortlist cards rendered",
+    );
+
+    // Select Science Fiction + Mystery intersection
+    await selectDropdownByLabel("Genre", "Science Fiction");
+    await selectDropdownByLabel("Genre", "Mystery");
+    await waitForCondition(
+      `Boolean(document.querySelector('[data-included-genre-chip="Science Fiction"]')) && Boolean(document.querySelector('[data-included-genre-chip="Mystery"]')) && document.querySelectorAll('article[data-book-card]').length === 1`,
+      "both Shortlist genre chips active before saving preset",
+    );
+    expect(await visibleCardIds()).toEqual([201]);
+
+    // Open Shortlist Views panel and save current multi-genre Shortlist view
+    await session.evaluate(`(() => {
+      const viewsBtn = document.querySelector('[data-shortlist-panel-toggle="views"]');
+      if (!(viewsBtn instanceof HTMLButtonElement)) throw new Error("Missing Shortlist Views button");
+      viewsBtn.click();
+    })()`);
+    await waitForCondition(
+      `Boolean(document.querySelector('[data-open-save-view-btn]'))`,
+      "Shortlist Saved views bar opened",
+    );
+    await session.evaluate(`(() => {
+      const openBtn = document.querySelector('[data-open-save-view-btn]');
+      if (!(openBtn instanceof HTMLButtonElement)) throw new Error("Missing Save view button");
+      openBtn.click();
+    })()`);
+    await waitForCondition(
+      `Boolean(document.querySelector('[data-save-view-name-input]'))`,
+      "save view name input opened in Shortlist",
+    );
+    await session.evaluate(`(() => {
+      const input = document.querySelector('[data-save-view-name-input]');
+      if (!(input instanceof HTMLInputElement)) throw new Error("Missing save view name input");
+      input.value = "Shortlist Sci-Fi Mystery";
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      const submit = document.querySelector('[data-save-view-submit]');
+      if (!(submit instanceof HTMLButtonElement)) throw new Error("Missing Save submit button");
+      submit.click();
+    })()`);
+    await waitForCondition(
+      `Boolean(document.querySelector('[data-saved-view-chip="shortlist-sci-fi-mystery"]'))`,
+      "new Shortlist saved view chip rendered",
+    );
+
+    const savedShortlistPreset = storedPresets.find(
+      (p) => p.id === "shortlist-sci-fi-mystery",
+    );
+    expect(savedShortlistPreset?.filters.genres).toEqual([
+      "Science Fiction",
+      "Mystery",
+    ]);
+    expect(savedShortlistPreset?.filters.genre).toBe("Science Fiction");
+
+    // Clear genres so all 3 Shortlist cards return
+    await session.evaluate(`(() => {
+      const btn = document.querySelector('[data-clear-included-genres]');
+      if (!(btn instanceof HTMLButtonElement)) throw new Error("Missing Clear genres button");
+      btn.click();
+    })()`);
+    await waitForCondition(
+      `!document.querySelector('[data-included-genres-bar]') && document.querySelectorAll('article[data-book-card]').length === 3`,
+      "Shortlist genres cleared and all 3 cards restored",
+    );
+
+    // Reapply the saved multi-genre preset
+    await session.evaluate(`(() => {
+      const chip = document.querySelector('[data-saved-view-chip="shortlist-sci-fi-mystery"]');
+      if (!(chip instanceof HTMLButtonElement)) throw new Error("Missing shortlist-sci-fi-mystery chip");
+      chip.click();
+    })()`);
+    await waitForCondition(
+      `Boolean(document.querySelector('[data-included-genre-chip="Science Fiction"]')) && Boolean(document.querySelector('[data-included-genre-chip="Mystery"]')) && document.querySelectorAll('article[data-book-card]').length === 1`,
+      "reapplying Shortlist preset restores both genres and narrows to card 201",
+    );
+    expect(await visibleCardIds()).toEqual([201]);
+    expect(
+      await session.evaluate<string>(
+        `document.querySelector('[data-saved-view-chip="shortlist-sci-fi-mystery"]')?.getAttribute('aria-pressed') ?? ''`,
+      ),
+    ).toBe("true");
+    expect(
+      await session.evaluate<string[]>(
+        `new URL(window.location.href).searchParams.getAll("genre")`,
+      ),
+    ).toEqual(["Science Fiction", "Mystery"]);
+
+    // Apply legacy single-genre Shortlist preset and verify backward compatibility
+    await session.evaluate(`(() => {
+      const chip = document.querySelector('[data-saved-view-chip="legacy-horror-saved"]');
+      if (!(chip instanceof HTMLButtonElement)) throw new Error("Missing legacy Shortlist preset chip");
+      chip.click();
+    })()`);
+    await waitForCondition(
+      `Boolean(document.querySelector('[data-included-genre-chip="Horror"]')) && !document.querySelector('[data-included-genre-chip="Science Fiction"]') && document.querySelectorAll('article[data-book-card]').length === 1`,
+      "legacy single-genre Shortlist preset restores Horror only",
+    );
+    expect(await visibleCardIds()).toEqual([203]);
   });
 });

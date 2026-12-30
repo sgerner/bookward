@@ -30868,6 +30868,7 @@ def update_external_links(payload: ExternalLinkTemplatesUpdateIn):
 class SavedFilterPresetFiltersIn(BaseModel):
     q: str = Field(default="", max_length=200)
     genre: str = Field(default="", max_length=100)
+    genres: list[str] | None = None
     exclude_genres: list[str] = Field(default_factory=list)
     published_after: int | None = None
     published_before: int | None = None

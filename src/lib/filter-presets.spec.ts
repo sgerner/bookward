@@ -107,6 +107,7 @@ describe("filter-presets helpers", () => {
     expect(savedPreset.filters).toEqual({
       q: "chambers",
       genre: "Sci-Fi",
+      genres: ["Sci-Fi"],
       exclude_genres: ["Horror", "Romance"],
       published_after: 2018,
       published_before: 2025,
@@ -183,6 +184,64 @@ describe("filter-presets helpers", () => {
       doesPresetMatchCurrentFilters(multiTagPreset, {
         ...multiTagPreset.filters,
         exclude_tags: ["fiction"],
+      }),
+    ).toBe(false);
+
+    const multiGenreDiscoverPreset: SavedFilterPreset = {
+      id: "scifi-mystery-discover",
+      name: "Sci-Fi Mystery",
+      view: "discover",
+      filters: normalizeFilterPresetFilters("discover", {
+        genres: ["  Science Fiction ", "Mystery", "science fiction"],
+        exclude_genres: ["Horror", "mystery", "HORROR"],
+      }),
+    };
+    expect(multiGenreDiscoverPreset.filters.genres).toEqual([
+      "Science Fiction",
+      "Mystery",
+    ]);
+    expect(multiGenreDiscoverPreset.filters.genre).toBe("Science Fiction");
+    expect(multiGenreDiscoverPreset.filters.exclude_genres).toEqual(["Horror"]);
+    expect(
+      doesPresetMatchCurrentFilters(multiGenreDiscoverPreset, {
+        ...multiGenreDiscoverPreset.filters,
+        genre: "Mystery",
+        genres: ["MYSTERY", "Science Fiction"],
+        exclude_genres: ["horror"],
+      }),
+    ).toBe(true);
+    expect(
+      doesPresetMatchCurrentFilters(multiGenreDiscoverPreset, {
+        ...multiGenreDiscoverPreset.filters,
+        genre: "Science Fiction",
+        genres: ["Science Fiction"],
+      }),
+    ).toBe(false);
+
+    const legacySingleGenrePreset: SavedFilterPreset = {
+      id: "legacy-fantasy",
+      name: "Legacy Fantasy",
+      view: "saved",
+      filters: normalizeFilterPresetFilters("saved", {
+        genre: "  Fantasy ",
+        exclude_genres: ["fantasy", "Horror"],
+      }),
+    };
+    expect(legacySingleGenrePreset.filters.genre).toBe("Fantasy");
+    expect(legacySingleGenrePreset.filters.genres).toEqual(["Fantasy"]);
+    expect(legacySingleGenrePreset.filters.exclude_genres).toEqual(["Horror"]);
+    expect(
+      doesPresetMatchCurrentFilters(legacySingleGenrePreset, {
+        ...legacySingleGenrePreset.filters,
+        genre: "Fantasy",
+        genres: ["Fantasy"],
+      }),
+    ).toBe(true);
+    expect(
+      doesPresetMatchCurrentFilters(legacySingleGenrePreset, {
+        ...legacySingleGenrePreset.filters,
+        genre: "Fantasy",
+        genres: ["Fantasy", "Mystery"],
       }),
     ).toBe(false);
 

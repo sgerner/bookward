@@ -8542,6 +8542,7 @@
       return {
         q: savedSearch.trim(),
         genre: savedGenres[0] ?? "",
+        genres: [...savedGenres],
         exclude_genres: [...savedExcludedGenres],
         published_after: savedPublishedAfter,
         published_before: savedPublishedBefore,
@@ -8567,6 +8568,7 @@
     return {
       q: discoverSearch.trim(),
       genre: discoverGenres[0] ?? "",
+      genres: [...discoverGenres],
       exclude_genres: [...discoverExcludedGenres],
       published_after: discoverPublishedAfter,
       published_before: discoverPublishedBefore,
@@ -8597,8 +8599,16 @@
         savedSemanticMeta = null;
         savedSemanticError = "";
       }
-      savedGenres = f.genre ? normalizeIncludeGenres([f.genre]) : [];
-      savedExcludedGenres = [...f.exclude_genres];
+      const presetGenres = normalizeIncludeGenres(
+        Array.isArray(f.genres) ? f.genres : f.genre ? [f.genre] : [],
+      );
+      const presetIncludedGenreKeys = new Set(
+        presetGenres.map((item) => item.toLowerCase()),
+      );
+      savedGenres = presetGenres;
+      savedExcludedGenres = f.exclude_genres.filter(
+        (item) => !presetIncludedGenreKeys.has(item.toLowerCase()),
+      );
       savedPublishedAfterInput =
         f.published_after !== null ? String(f.published_after) : "";
       savedPublishedBeforeInput =
@@ -8625,7 +8635,7 @@
         searchQuery: f.q,
         searchMode: nextSearchMode,
         genres: savedGenres,
-        excludeGenres: f.exclude_genres,
+        excludeGenres: savedExcludedGenres,
         publishedAfter: f.published_after,
         publishedBefore: f.published_before,
         length: savedLength,
@@ -8663,8 +8673,16 @@
     if (nextSearchMode === "literal") {
       discoverSemanticSearch = null;
     }
-    discoverGenres = f.genre ? normalizeIncludeGenres([f.genre]) : [];
-    discoverExcludedGenres = [...f.exclude_genres];
+    const presetGenres = normalizeIncludeGenres(
+      Array.isArray(f.genres) ? f.genres : f.genre ? [f.genre] : [],
+    );
+    const presetIncludedGenreKeys = new Set(
+      presetGenres.map((item) => item.toLowerCase()),
+    );
+    discoverGenres = presetGenres;
+    discoverExcludedGenres = f.exclude_genres.filter(
+      (item) => !presetIncludedGenreKeys.has(item.toLowerCase()),
+    );
     discoverPublishedAfterInput =
       f.published_after !== null ? String(f.published_after) : "";
     discoverPublishedBeforeInput =
@@ -8694,7 +8712,7 @@
       searchQuery: f.q,
       searchMode: nextSearchMode,
       genres: discoverGenres,
-      excludeGenres: f.exclude_genres,
+      excludeGenres: discoverExcludedGenres,
       publishedAfter: f.published_after,
       publishedBefore: f.published_before,
       length: discoverLength,

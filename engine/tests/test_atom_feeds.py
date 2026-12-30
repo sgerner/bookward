@@ -776,6 +776,7 @@ def test_saved_view_query_kwargs_covers_all_preset_filter_keys_and_normalizes_aw
     expected_preset_filter_keys = {
         "q",
         "genre",
+        "genres",
         "exclude_genres",
         "published_after",
         "published_before",
@@ -807,6 +808,7 @@ def test_saved_view_query_kwargs_covers_all_preset_filter_keys_and_normalizes_aw
     assert discover_kwargs["search"] == "orbital"
     assert discover_kwargs["search_mode"] == "literal"
     assert discover_kwargs["genre"] == "Science Fiction"
+    assert discover_kwargs["genres"] == ["Science Fiction"]
     assert discover_kwargs["exclude_genres"] == ["Horror"]
     assert discover_kwargs["published_after"] == 2010
     assert discover_kwargs["published_before"] == 2026

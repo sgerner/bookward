@@ -386,7 +386,15 @@ export function formatDigestPresetSummary(preset: SavedFilterPreset): string {
     parts.push("Followed authors");
   if (f.series_mode === "standalone") parts.push("Standalone");
   else if (f.series_mode === "started_series") parts.push("Started series");
-  if (f.genre) parts.push(genreLabel(f.genre));
+  const includedGenres =
+    Array.isArray(f.genres) && f.genres.length > 0
+      ? f.genres
+      : f.genre
+        ? [f.genre]
+        : [];
+  if (includedGenres.length === 1) parts.push(genreLabel(includedGenres[0]));
+  else if (includedGenres.length > 1)
+    parts.push(includedGenres.map((g) => genreLabel(g)).join(" + "));
   if (f.exclude_genres.length === 1) parts.push(`Excludes ${genreLabel(f.exclude_genres[0])}`);
   else if (f.exclude_genres.length > 1)
     parts.push(`Excludes ${f.exclude_genres.length} genres`);
