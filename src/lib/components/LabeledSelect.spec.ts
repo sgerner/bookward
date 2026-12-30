@@ -125,7 +125,7 @@ describe('LabeledSelect component and +page.svelte AST contract', () => {
 		);
 		const pageSource = `${pageOnlySource}\n${historyPanelMarkup}`;
 		const selects = collectLabeledSelects(parse(pageSource, { modern: true }).fragment);
-		expect(selects).toHaveLength(23);
+		expect(selects).toHaveLength(24);
 
 		const wiredBindings = selects.map((select) => {
 			expect(
@@ -161,6 +161,11 @@ describe('LabeledSelect component and +page.svelte AST contract', () => {
 		});
 
 		expect(wiredBindings).toEqual([
+			{
+				label: 'Genre',
+				boundState:
+					'bind:value={() => includeGenreSelectValue(view), (next) => addGenreForView(view, next)}',
+			},
 			{
 				label: 'Genre',
 				boundState: 'bind:value={() => viewGenre, (next) => setGenreForView(view, next)}',
@@ -738,6 +743,7 @@ describe('+page.svelte interactive client DOM wiring across views', () => {
 			afterConflictSelect: string[];
 			chipsAfterConflict: number;
 			rawSelection: string[];
+			chipsAfterClear: number;
 			afterClear: string;
 		}>(`
 			(async () => {
@@ -763,24 +769,28 @@ describe('+page.svelte interactive client DOM wiring across views', () => {
 				const chipsAfterConflict = document.querySelectorAll('[data-excluded-genre-chip]').length;
 
 				// Reset genre back to all genres for subsequent steps.
-				genreSelect.value = '';
-				genreSelect.dispatchEvent(new Event('change', { bubbles: true }));
+				document.querySelector('[data-clear-included-genres]')?.click();
 				window.__flush();
 
 				// A card chip sets a raw subject, which the curated list does not offer:
-				// it must still show as selected and be clearable.
+				// it must still show as an active included genre chip and be clearable.
 				await openDetails(document.querySelector('[data-book-card]').dataset.bookCard);
 				document.querySelector('article button[aria-label="Fantasy filter"], article button[aria-label="Science Fiction filter"]').click();
 				window.__flush();
 				document.querySelector('[data-book-details-close]')?.click();
-				const rawSelection = [genreSelect.value, genreSelect.selectedOptions[0].textContent.trim()];
-				genreSelect.value = '';
-				genreSelect.dispatchEvent(new Event('change', { bubbles: true }));
+				const rawChip = document.querySelector('[data-included-genre-chip]');
+				const rawSelection = [
+					rawChip?.getAttribute('data-included-genre-chip') ?? '',
+					rawChip?.textContent?.trim() ?? '',
+				];
+				document.querySelector('[data-clear-included-genres]')?.click();
 				window.__flush();
+				const chipsAfterClear = document.querySelectorAll('[data-included-genre-chip]').length;
 				const afterClear = genreSelect.value;
 
 				return {
 					rawSelection,
+					chipsAfterClear,
 					afterClear,
 					afterExclude,
 					chipText,
@@ -795,6 +805,7 @@ describe('+page.svelte interactive client DOM wiring across views', () => {
 		expect(shortlistExclusion.chipsAfterConflict).toBe(0);
 		expect(shortlistExclusion.rawSelection[0]).toMatch(/^(Fantasy|Science Fiction)$/);
 		expect(shortlistExclusion.rawSelection[1]).toBe(shortlistExclusion.rawSelection[0]);
+		expect(shortlistExclusion.chipsAfterClear).toBe(0);
 		expect(shortlistExclusion.afterClear).toBe('');
 
 		// 3. Reading History view: Rating & Sort LabeledSelects filter and re-order read books

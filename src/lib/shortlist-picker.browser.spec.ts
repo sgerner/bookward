@@ -424,8 +424,7 @@ describe("Shortlist saved_at sort and filtered next-read picker in +page.svelte"
           searchInput.value = '';
           searchInput.dispatchEvent(new Event('input', { bubbles: true }));
         }
-        genreSelect.value = '';
-        genreSelect.dispatchEvent(new Event('change', { bubbles: true }));
+        document.querySelector('[data-clear-included-genres]')?.click();
         sortSelect.value = 'custom';
         sortSelect.dispatchEvent(new Event('change', { bubbles: true }));
         window.__flush();
@@ -612,12 +611,7 @@ describe("Shortlist saved_at sort and filtered next-read picker in +page.svelte"
           );
 
         // Clear genre filter from previous test so all 4 ranked books are visible in Custom order
-        const selects = Array.from(document.querySelectorAll('main select'));
-        const labelTextFor = (select) =>
-          document.querySelector('label[for="' + select.id + '"]')?.textContent?.trim() ?? '';
-        const genreSelect = selects.find((select) => labelTextFor(select).startsWith('Genre'));
-        genreSelect.value = '';
-        genreSelect.dispatchEvent(new Event('change', { bubbles: true }));
+        document.querySelector('[data-clear-included-genres]')?.click();
         window.__flush();
 
         // Current order after previous test: 203 (#1), 202 (#2), 201 (#3), 204 (#4)

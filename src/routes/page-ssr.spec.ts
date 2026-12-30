@@ -4766,6 +4766,7 @@ describe("+page.svelte URL state & Read history initial render", () => {
           combinedHasBook: boolean;
           combinedFetches: number;
           combinedGenreValue: string;
+          combinedIncludedGenres: string[];
           combinedGenreOptions: string[];
           combinedExcludeGenreOptions: string[];
           emptyCatalogFetches: number;
@@ -4799,6 +4800,9 @@ describe("+page.svelte URL state & Read history initial render", () => {
               labelText(el).includes('exclude genre'),
             );
             const combinedGenreValue = genreSelect ? genreSelect.value : '';
+            const combinedIncludedGenres = Array.from(
+              document.querySelectorAll('[data-included-genre-chip]'),
+            ).map((el) => el.getAttribute('data-included-genre-chip') || '');
             const combinedGenreOptions = genreSelect
               ? Array.from(genreSelect.options).map((o) => o.value).filter(Boolean)
               : [];
@@ -4819,6 +4823,7 @@ describe("+page.svelte URL state & Read history initial render", () => {
               combinedHasBook,
               combinedFetches,
               combinedGenreValue,
+              combinedIncludedGenres,
               combinedGenreOptions,
               combinedExcludeGenreOptions,
               emptyCatalogFetches,
@@ -4833,8 +4838,11 @@ describe("+page.svelte URL state & Read history initial render", () => {
         expect(result.releaseFetches).toBe(0);
         expect(result.combinedHasBook).toBe(true);
         expect(result.combinedFetches).toBe(0);
-        expect(result.combinedGenreValue).toBe("Fantasy");
-        expect(result.combinedGenreOptions).toEqual(workspaceGenres);
+        expect(result.combinedGenreValue).toBe("");
+        expect(result.combinedIncludedGenres).toEqual(["Fantasy"]);
+        expect(result.combinedGenreOptions).toEqual(
+          workspaceGenres.filter((genre) => genre !== "Fantasy"),
+        );
         expect(result.combinedExcludeGenreOptions).toEqual(workspaceGenres);
         expect(result.emptyCatalogFetches).toBe(0);
         expect(result.emptyCatalogGenreParam).toBe("Fantasy");
