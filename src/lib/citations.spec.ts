@@ -206,6 +206,7 @@ describe("citations formatting", () => {
     expect(ris).toContain("AU  - Graeber, David\r\n");
     expect(ris).toContain("AU  - Wengrow, David\r\n");
     expect(ris).toContain("A2  - Doe, Jane\r\n");
+    expect(ris).toContain("DP  - Bookward\r\n");
     expect(ris).toContain("PY  - 2021\r\n");
     expect(ris).toContain("SN  - 9780374157357\r\n");
     expect(ris).toContain("N1  - Book club pick\r\n");

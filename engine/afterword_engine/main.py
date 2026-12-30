@@ -12022,6 +12022,8 @@ _SHELF_SOURCE_LABELS: dict[str, str] = {
     "custom_csv": "Custom CSV",
     "epub_metadata": "EPUB / OPF",
     "libby_timeline": "Libby",
+    "bibtex": "BibTeX",
+    "ris": "RIS",
     "legacy": "Goodreads",
 }
 
@@ -26085,8 +26087,13 @@ async def _preview_csv_upload(file: UploadFile, request: Request | None = None):
     payload = await _read_csv_upload_bytes(file, request)
     if isinstance(payload, JSONResponse):
         return payload
+    upload_filename = file.filename
 
     async def _run_preview() -> dict[str, Any]:
+        if preview_csv is ingestion.preview_csv:
+            return await ingestion.run_in_import_worker(
+                preview_csv, payload, filename=upload_filename
+            )
         return await ingestion.run_in_import_worker(preview_csv, payload)
 
     return await _run_cancellable_import_task(_run_preview, request)
@@ -26107,18 +26114,24 @@ async def _import_csv_upload(
     payload = await _read_csv_upload_bytes(file, request)
     if isinstance(payload, JSONResponse):
         return payload
+    upload_filename = file.filename
 
     async def _run_serialized_import() -> dict[str, Any]:
         async with ingestion.serialize_profile_import():
             return await ingestion.run_in_import_worker(
-                _import_csv_and_enqueue_jobs, payload, normalized_mode
+                _import_csv_and_enqueue_jobs,
+                payload,
+                normalized_mode,
+                upload_filename,
             )
 
     return await _run_cancellable_import_task(_run_serialized_import, request)
 
 
 def _import_csv_and_enqueue_jobs(
-    content: bytes, invalid_rating_mode: str = "fail"
+    content: bytes,
+    invalid_rating_mode: str = "fail",
+    filename: str | None = None,
 ) -> dict[str, Any]:
     ingestion._check_import_worker_abort()
     queued_job_id: str | None = None
@@ -26135,6 +26148,7 @@ def _import_csv_and_enqueue_jobs(
             include_diagnostics=True,
             invalid_rating_mode=invalid_rating_mode,
             before_commit=_enqueue_in_import_transaction,
+            filename=filename,
         )
     else:
         result = import_csv(content, include_shelves=True)
