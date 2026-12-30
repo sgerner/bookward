@@ -125,7 +125,7 @@ describe('LabeledSelect component and +page.svelte AST contract', () => {
 		);
 		const pageSource = `${pageOnlySource}\n${historyPanelMarkup}`;
 		const selects = collectLabeledSelects(parse(pageSource, { modern: true }).fragment);
-		expect(selects).toHaveLength(23);
+		expect(selects).toHaveLength(24);
 
 		const wiredBindings = selects.map((select) => {
 			expect(
@@ -192,6 +192,11 @@ describe('LabeledSelect component and +page.svelte AST contract', () => {
 				label: 'Honor',
 				boundState:
 					'bind:value={() => viewHonorLevel, (next) => setHonorLevelForView(view, next)}',
+			},
+			{
+				label: 'Country history',
+				boundState:
+					'bind:value={() => viewCountryFamiliarity, (next) => setCountryFamiliarityForView(view, next)}',
 			},
 			{
 				label: 'Source',

@@ -5343,6 +5343,141 @@ describe("genre exclusion URL state and query serialization", () => {
     expect(state.savedAuthorFamiliarity).toBe("new_authors");
   });
 
+  it("round-trips country_familiarity query param for Discover and Shortlist and omits default all", () => {
+    const newCountriesDiscover = buildViewUrl(new URL("http://bookward.test/"), {
+      view: "discover",
+      countryFamiliarity: "new_countries",
+    });
+    expect(newCountriesDiscover.pathname + newCountriesDiscover.search).toBe(
+      "/?country_familiarity=new_countries",
+    );
+    expect(readUrlViewState(newCountriesDiscover)).toEqual({
+      view: "discover",
+      decisionFilter: "all",
+      digestMode: false,
+      discoverSourceId: null,
+      similarToRead: null,
+      similarToCandidate: null,
+      similarToList: null,
+      countryFamiliarity: "new_countries",
+    });
+
+    const readCountriesShortlist = buildViewUrl(new URL("http://bookward.test/"), {
+      view: "saved",
+      countryFamiliarity: "read_countries",
+    });
+    expect(readCountriesShortlist.pathname + readCountriesShortlist.search).toBe(
+      "/?view=saved&country_familiarity=read_countries",
+    );
+    expect(readUrlViewState(readCountriesShortlist)).toEqual({
+      view: "saved",
+      decisionFilter: "all",
+      digestMode: false,
+      discoverSourceId: null,
+      similarToRead: null,
+      similarToCandidate: null,
+      similarToList: null,
+      countryFamiliarity: "read_countries",
+    });
+
+    const resetAll = buildViewUrl(newCountriesDiscover, {
+      view: "discover",
+      countryFamiliarity: "all",
+    });
+    expect(resetAll.pathname + resetAll.search).toBe("/");
+    expect(readUrlViewState(resetAll).countryFamiliarity).toBeUndefined();
+
+    expect(
+      readUrlViewState(
+        new URL(
+          "http://bookward.test/?view=discover&digest=1&country_familiarity=new_countries",
+        ),
+      ).countryFamiliarity,
+    ).toBeUndefined();
+    expect(
+      readUrlViewState(
+        new URL("http://bookward.test/?country_familiarity=other"),
+      ).countryFamiliarity,
+    ).toBeUndefined();
+    const decisionsUrl = buildViewUrl(readCountriesShortlist, {
+      view: "decisions",
+      decisionFilter: "rejected",
+      countryFamiliarity: "new_countries",
+    });
+    expect(decisionsUrl.pathname + decisionsUrl.search).toBe(
+      "/?view=decisions&filter=rejected",
+    );
+  });
+
+  it("serializes country_familiarity in buildRecommendationsSearchParams only when non-default", () => {
+    const newParams = buildRecommendationsSearchParams({
+      status: "recommended",
+      limit: 24,
+      offset: 0,
+      countryFamiliarity: "new_countries",
+    });
+    expect(newParams.get("country_familiarity")).toBe("new_countries");
+
+    const readParams = buildRecommendationsSearchParams({
+      status: "saved",
+      limit: 24,
+      offset: 0,
+      countryFamiliarity: "read_countries",
+    });
+    expect(readParams.get("country_familiarity")).toBe("read_countries");
+
+    const defaultParams = buildRecommendationsSearchParams({
+      status: "recommended",
+      limit: 24,
+      offset: 0,
+      countryFamiliarity: "all",
+    });
+    expect(defaultParams.has("country_familiarity")).toBe(false);
+  });
+
+  it("preserves per-view countryFamiliarity across Discover and Shortlist navigation and clears Discover countryFamiliarity on goHome", () => {
+    let currentUrl = new URL(
+      "http://bookward.test/?country_familiarity=new_countries",
+    );
+    let state: UrlViewState = {
+      view: "discover",
+      decisionFilter: "all",
+      digestMode: false,
+      discoverSourceId: null,
+      similarToRead: null,
+      similarToCandidate: null,
+      discoverCountryFamiliarity: "new_countries",
+      savedCountryFamiliarity: "read_countries",
+    };
+
+    const controller = createUrlNavigationController({
+      getState: () => ({ ...state }),
+      setState: (patch) => {
+        state = { ...state, ...patch };
+      },
+      getDigestReviewRequested: () => false,
+      getCurrentLocationUrl: () => new URL(currentUrl.href),
+      pushUrl: (nextUrl) => {
+        currentUrl = new URL(nextUrl.href);
+      },
+    });
+
+    controller.go("saved");
+    expect(currentUrl.pathname + currentUrl.search).toBe(
+      "/?view=saved&country_familiarity=read_countries",
+    );
+
+    controller.go("discover");
+    expect(currentUrl.pathname + currentUrl.search).toBe(
+      "/?country_familiarity=new_countries",
+    );
+
+    controller.goHome();
+    expect(currentUrl.pathname + currentUrl.search).toBe("/");
+    expect(state.discoverCountryFamiliarity).toBe("all");
+    expect(state.savedCountryFamiliarity).toBe("read_countries");
+  });
+
   it("round-trips length query param for Discover and Shortlist and drops invalid or out-of-scope values", () => {
     const shortDiscover = buildViewUrl(new URL("http://bookward.test/"), {
       view: "discover",

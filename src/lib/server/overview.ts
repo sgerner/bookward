@@ -23,6 +23,7 @@ export type OverviewHistoryItem = {
   isbn?: string | null;
   rating: number | null;
   read_at: string | null;
+  country?: string | null;
   source?: string;
   created_at?: string;
 };
@@ -56,6 +57,7 @@ export type EngineOverviewSlicePayload = {
   decisions_has_more?: boolean;
   decision_genres?: string[];
   history: OverviewHistoryItem[];
+  read_countries?: string[];
 };
 
 export type MappedOverviewSlicePayload = {
@@ -67,6 +69,7 @@ export type MappedOverviewSlicePayload = {
   decisions_has_more: boolean;
   decision_genres: string[];
   history: OverviewHistoryItem[];
+  read_countries: string[];
   readCount: number;
   shortlistCount: number;
   candidateCount: number;
@@ -216,6 +219,9 @@ export function mapOverviewSlicePayload(
       ? overview.counts.decision_candidates
       : fallbackDecisionCount;
   const history = Array.isArray(overview.history) ? overview.history : [];
+  const readCountries = Array.isArray(overview.read_countries)
+    ? overview.read_countries.filter((item): item is string => typeof item === "string" && item.trim() !== "")
+    : [];
   const readCount = overview.counts?.reads ?? history.length;
   const preparationScanning = Boolean(overview.preparation?.scanning);
   const preparationScoring = Boolean(overview.preparation?.scoring);
@@ -237,6 +243,7 @@ export function mapOverviewSlicePayload(
     decisions_has_more: overview.decisions_has_more === true,
     decision_genres: decisionGenres,
     history,
+    read_countries: readCountries,
     readCount,
     shortlistCount,
     candidateCount,
