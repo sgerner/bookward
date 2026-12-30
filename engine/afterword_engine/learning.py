@@ -105,6 +105,8 @@ HISTORICAL_READ_SOURCES = frozenset(
         "calibre_db",
         "epub_metadata",
         "libby_timeline",
+        "bibtex",
+        "ris",
     }
 )
 INACTIVE_CANDIDATE_STATUSES = frozenset({"rejected", "maybe_later", "dnf", "hidden", "checked"})

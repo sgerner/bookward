@@ -3,12 +3,13 @@ import {
   type ClassificationSourceItem,
 } from "./call-numbers.js";
 
-export type DiscoverSort = "score" | "release_asc" | "contrast";
+export type DiscoverSort = "score" | "release_asc" | "contrast" | "neutral";
 
 export const VALID_DISCOVER_SORTS: readonly DiscoverSort[] = [
   "score",
   "release_asc",
   "contrast",
+  "neutral",
 ] as const;
 
 const VALID_DISCOVER_SORT_SET = new Set<string>(VALID_DISCOVER_SORTS);

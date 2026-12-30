@@ -110,6 +110,7 @@ import {
   readDiscoverSort,
   readDiscoverSourceId,
   readExcludeGenres,
+  readIncludeGenres,
   readReleaseStatus,
   readSeriesMode,
   readView,
@@ -712,12 +713,10 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
     url.searchParams.get("search_mode")?.trim().toLowerCase() === "semantic"
       ? "semantic"
       : "literal";
-  const requestedDiscoverGenre = isDiscoverFilterEligible
-    ? (url.searchParams.get("genre")?.trim() ?? "").slice(
-        0,
-        MAX_EXCLUDE_GENRE_LENGTH,
-      )
-    : "";
+  const requestedDiscoverGenres = isDiscoverFilterEligible
+    ? readIncludeGenres(url.searchParams)
+    : [];
+  const requestedDiscoverGenre = requestedDiscoverGenres[0] ?? "";
   const requestedDiscoverSourceId = isDiscoverFilterEligible
     ? readDiscoverSourceId(url.searchParams.get("source"))
     : null;
@@ -864,8 +863,8 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
             params.set("search_mode", "semantic");
           }
         }
-        if (requestedDiscoverGenre) {
-          params.set("genre", requestedDiscoverGenre);
+        for (const genre of requestedDiscoverGenres) {
+          params.append("genre", genre);
         }
         if (requestedDiscoverSourceId !== null && hasRequestedSimilarFilter) {
           params.set("source_id", String(requestedDiscoverSourceId));
@@ -1201,6 +1200,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
     source_id: number;
     q: string;
     genre: string;
+    genres?: string[];
     exclude_genres: string[];
     length: BookLengthBucket;
     published_after: number | null;
@@ -1245,6 +1245,9 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
             source_id: requestedDiscoverSourceId,
             q: requestedDiscoverSearch,
             genre: requestedDiscoverGenre,
+            ...(requestedDiscoverGenres.length > 0
+              ? { genres: requestedDiscoverGenres }
+              : {}),
             exclude_genres: requestedDiscoverExcludeGenres,
             length: requestedDiscoverLength,
             published_after: requestedDiscoverPublishedAfter,
@@ -1290,6 +1293,9 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
             source_id: requestedDiscoverSourceId,
             q: requestedDiscoverSearch,
             genre: requestedDiscoverGenre,
+            ...(requestedDiscoverGenres.length > 0
+              ? { genres: requestedDiscoverGenres }
+              : {}),
             exclude_genres: requestedDiscoverExcludeGenres,
             length: requestedDiscoverLength,
             published_after: requestedDiscoverPublishedAfter,
@@ -1342,6 +1348,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
     source_id: number | null;
     q: string;
     genre: string;
+    genres?: string[];
     exclude_genres: string[];
     length: BookLengthBucket;
     published_after: number | null;
@@ -1390,6 +1397,9 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
       source_id: discoverSourceNotice ? null : requestedDiscoverSourceId,
       q: requestedDiscoverSearch,
       genre: requestedDiscoverGenre,
+      ...(requestedDiscoverGenres.length > 0
+        ? { genres: requestedDiscoverGenres }
+        : {}),
       exclude_genres: requestedDiscoverExcludeGenres,
       length: requestedDiscoverLength,
       published_after: requestedDiscoverPublishedAfter,
@@ -1421,6 +1431,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
     search_mode?: "literal" | "semantic";
     semantic_search?: import("#lib/server/recommendations.js").SemanticSearchMeta | null;
     genre: string;
+    genres?: string[];
     exclude_genres: string[];
     length: BookLengthBucket;
     published_after: number | null;
@@ -1464,6 +1475,9 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
         ? { semantic_search: mappedFilteredSlice.semantic_search }
         : {}),
       genre: requestedDiscoverGenre,
+      ...(requestedDiscoverGenres.length > 0
+        ? { genres: requestedDiscoverGenres }
+        : {}),
       exclude_genres: requestedDiscoverExcludeGenres,
       length: requestedDiscoverLength,
       published_after: requestedDiscoverPublishedAfter,
@@ -1493,6 +1507,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
   const discoverExcludeSlice = null as {
     q?: string;
     genre?: string;
+    genres?: string[];
     exclude_genres: string[];
     length?: BookLengthBucket;
     published_after?: number | null;

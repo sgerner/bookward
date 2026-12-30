@@ -404,6 +404,8 @@ from .library_search import (
     validate_search_query,
 )
 from .quote_import import (
+    MAX_QUOTE_IMPORT_BYTES,
+    MAX_QUOTE_IMPORT_FILES,
     commit_quote_import,
     preview_quote_import,
 )
@@ -709,6 +711,8 @@ from .recommendation_filters import (
     _parse_release_date_sort_parts,
     hydrate_recommendation_series_labels as _shared_hydrate_recommendation_series_labels,
     load_candidate_provenance_series_tags as _load_candidate_provenance_series_tags,
+    neutral_recommendation_sort_key,
+    rank_neutral_recommendations,
     release_date_sort_key,
 )
 from .interaction_personalization import (
@@ -7829,6 +7833,8 @@ def _overview_recommendation_genres(
     return _distinct_genres(eligible_rows)
 
 
+MAX_INCLUDE_GENRES = 20
+MAX_INCLUDE_GENRE_LENGTH = 100
 MAX_EXCLUDE_GENRES = 20
 MAX_EXCLUDE_GENRE_LENGTH = 100
 _PUBLICATION_YEAR_EXACT_RE = re.compile(r"^\d{4}$")
@@ -7897,6 +7903,51 @@ def _validate_publication_year_bounds(
             detail="published_after must be less than or equal to published_before.",
         )
     return after_year, before_year
+
+
+def _normalize_include_genres(
+    genres: Sequence[str] | None = None,
+    *,
+    legacy_genre: str | None = None,
+) -> tuple[str, ...]:
+    raw_values: list[str] = []
+    if legacy_genre is not None:
+        raw_values.append(legacy_genre)
+    if genres:
+        raw_values.extend(genres)
+    if not raw_values:
+        return ()
+    seen: set[str] = set()
+    cleaned: list[str] = []
+    for raw in raw_values:
+        value = str(raw or "").strip()
+        if not value:
+            continue
+        key = value.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        cleaned.append(value)
+    return tuple(cleaned)
+
+
+def _validate_include_genres_query(
+    genres: Sequence[str] | None,
+) -> tuple[str, ...]:
+    if not genres:
+        return ()
+    if len(genres) > MAX_INCLUDE_GENRES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"At most {MAX_INCLUDE_GENRES} genres are allowed.",
+        )
+    for raw in genres:
+        if len(str(raw or "").strip()) > MAX_INCLUDE_GENRE_LENGTH:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Genres must be at most {MAX_INCLUDE_GENRE_LENGTH} characters.",
+            )
+    return _normalize_include_genres(genres)
 
 
 def _normalize_exclude_genres(
@@ -8011,7 +8062,7 @@ def _validate_release_status_query(release_status: str | None) -> str | None:
     return normalized
 
 
-_VALID_RECOMMENDATION_SORTS = frozenset({"score", "release_asc", "contrast"})
+_VALID_RECOMMENDATION_SORTS = frozenset({"score", "release_asc", "contrast", "neutral"})
 
 
 def _validate_sort_query(sort: str | None) -> str:
@@ -8023,7 +8074,7 @@ def _validate_sort_query(sort: str | None) -> str:
     if normalized not in _VALID_RECOMMENDATION_SORTS:
         raise HTTPException(
             status_code=400,
-            detail="Invalid sort order. Choose score, release_asc, or contrast.",
+            detail="Invalid sort order. Choose score, release_asc, contrast, or neutral.",
         )
     return normalized
 
@@ -9015,6 +9066,7 @@ def _prepare_tracked_recommendations(
     semantic_query_vector: Any | None = None,
     semantic_target_fence: EmbeddingTargetFence | None = None,
     genre: str | None = None,
+    genres: Sequence[str] | None = None,
     exclude_genres: Sequence[str] | None = None,
     source_id: int | None = None,
     length: str | None = None,
@@ -9110,6 +9162,7 @@ def _prepare_tracked_recommendations(
     ranking_at = datetime.now(UTC)
     if decision_index is None and status not in {"decisions", "rejected", "maybe_later", "dnf", "saved", "imported"}:
         decision_index = active_decision_identity_index(connection)
+    clean_genres = _normalize_include_genres(genres, legacy_genre=genre)
     clean_exclude_genres = _normalize_exclude_genres(exclude_genres)
     clean_published_after, clean_published_before = _validate_publication_year_bounds(
         published_after, published_before
@@ -9152,7 +9205,7 @@ def _prepare_tracked_recommendations(
     )
     is_filtered = bool(
         (search and search.strip())
-        or (genre and genre.strip())
+        or clean_genres
         or clean_exclude_genres
         or source_id is not None
         or clean_length is not None
@@ -9234,6 +9287,7 @@ def _prepare_tracked_recommendations(
         status in (None, "", "all", "recommended")
         and not has_similarity_anchor
         and not has_active_semantic_search
+        and clean_sort != "neutral"
     )
     fallback_triggered = False
     candidate_match_keys: dict[
@@ -9600,7 +9654,7 @@ def _prepare_tracked_recommendations(
             search_mode=search_mode,
             semantic_query_vector=semantic_query_vector,
             semantic_target_fence=semantic_target_fence,
-            genre=genre,
+            genres=clean_genres,
             exclude_genres=clean_exclude_genres,
             source_id=source_id,
             length=clean_length,
@@ -9674,7 +9728,8 @@ def _prepare_tracked_recommendations(
         "limit": limit,
         "offset": offset,
         "search": search,
-        "genre": genre,
+        "genre": clean_genres[0] if clean_genres else None,
+        "genres": clean_genres,
         "exclude_genres": clean_exclude_genres,
         "source_id": source_id,
         "published_after": clean_published_after,
@@ -9777,6 +9832,7 @@ def _complete_tracked_recommendations(
     offset = prepared["offset"]
     search = prepared["search"]
     genre = prepared["genre"]
+    genres = prepared.get("genres") or _normalize_include_genres(legacy_genre=genre)
     exclude_genres = prepared.get("exclude_genres") or ()
     source_id = prepared.get("source_id")
     published_after = prepared.get("published_after")
@@ -9841,8 +9897,9 @@ def _complete_tracked_recommendations(
     final_pool = None
 
     if not can_personalize:
-        # Non-ranking requests (shortlist, history, decisions) never create a
-        # recommendation run or explore the tail.
+        # Non-personalized requests (shortlist, history, decisions, similarity,
+        # semantic search, and neutral sort) are already ordered by
+        # recommendation_list and never create a recommendation run or explore the tail.
         return _result(recommendations, "", prepared["has_more"])
 
     started_series = _resolve_started_series(
@@ -9889,16 +9946,16 @@ def _complete_tracked_recommendations(
                     for item in fallback_recommended
                     if _matches_recommendation_filter(item, source_id=source_id)
                 ]
-            if genre and genre.strip():
+            if genres:
                 fallback_recommended = [
                     item
                     for item in fallback_recommended
-                    if _matches_recommendation_filter(item, genre=genre)
+                    if _matches_recommendation_filter(item, genres=genres)
                 ]
                 fallback_other = [
                     item
                     for item in fallback_other
-                    if _matches_recommendation_filter(item, genre=genre)
+                    if _matches_recommendation_filter(item, genres=genres)
                 ]
             if exclude_genres:
                 fallback_recommended = [
@@ -10306,16 +10363,16 @@ def _complete_tracked_recommendations(
                         for item in recommended
                         if _matches_recommendation_filter(item, source_id=source_id)
                     ]
-                if genre and genre.strip():
+                if genres:
                     recommended = [
                         item
                         for item in recommended
-                        if _matches_recommendation_filter(item, genre=genre)
+                        if _matches_recommendation_filter(item, genres=genres)
                     ]
                     non_recommended = [
                         item
                         for item in non_recommended
-                        if _matches_recommendation_filter(item, genre=genre)
+                        if _matches_recommendation_filter(item, genres=genres)
                     ]
                 if exclude_genres:
                     recommended = [
@@ -10993,6 +11050,7 @@ def tracked_recommendations_page(
     semantic_query_vector: Any | None = None,
     semantic_target_fence: EmbeddingTargetFence | None = None,
     genre: str | None = None,
+    genres: Sequence[str] | None = None,
     exclude_genres: Sequence[str] | None = None,
     source_id: int | None = None,
     length: str | None = None,
@@ -11049,6 +11107,7 @@ def tracked_recommendations_page(
         semantic_query_vector=semantic_query_vector,
         semantic_target_fence=semantic_target_fence,
         genre=genre,
+        genres=genres,
         exclude_genres=exclude_genres,
         source_id=source_id,
         length=length,
@@ -11110,6 +11169,7 @@ def tracked_recommendations(
     semantic_query_vector: Any | None = None,
     semantic_target_fence: EmbeddingTargetFence | None = None,
     genre: str | None = None,
+    genres: Sequence[str] | None = None,
     exclude_genres: Sequence[str] | None = None,
     source_id: int | None = None,
     length: str | None = None,
@@ -11169,6 +11229,7 @@ def tracked_recommendations(
             semantic_query_vector=semantic_query_vector,
             semantic_target_fence=semantic_target_fence,
             genre=genre,
+            genres=genres,
             exclude_genres=exclude_genres,
             source_id=source_id,
             length=length,
@@ -11234,6 +11295,7 @@ def tracked_recommendations(
             semantic_query_vector=semantic_query_vector,
             semantic_target_fence=semantic_target_fence,
             genre=genre,
+            genres=genres,
             exclude_genres=exclude_genres,
             source_id=source_id,
             length=length,
@@ -12020,6 +12082,8 @@ _SHELF_SOURCE_LABELS: dict[str, str] = {
     "custom_csv": "Custom CSV",
     "epub_metadata": "EPUB / OPF",
     "libby_timeline": "Libby",
+    "bibtex": "BibTeX",
+    "ris": "RIS",
     "legacy": "Goodreads",
 }
 
@@ -18613,6 +18677,7 @@ def _apply_similarity_filter_in_connection(
         int, tuple[set[tuple[str, ...]], set[tuple[str, ...]]]
     ]
     | None = None,
+    neutral: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     pos_reads, pos_candidates, neg_reads, neg_candidates = _validate_similarity_anchor_params(
         similar_to_read=similar_to_read,
@@ -19087,7 +19152,7 @@ def _apply_similarity_filter_in_connection(
             negative_seeds=negative_seeds, catalog=configured_open_catalog(),
         )
     if local_words:
-        similarities = adjust_for_fit(lexical, scored_items)
+        similarities = lexical if neutral else adjust_for_fit(lexical, scored_items)
     else:
         candidate_matrix = normalized_vector_matrix(scored_vectors, dimensions=anchor_dims)
         similarities = candidate_matrix @ anchor_unit
@@ -19096,15 +19161,27 @@ def _apply_similarity_filter_in_connection(
             similarities = hybrid_similarities(similarities, typical_similarity(candidate_matrix), lexical)
     # A zero score here means no positive local evidence after any exclusions.
     # Semantic cosines have no equivalent universal threshold.
-    order = sorted(
-        (i for i, similarity in enumerate(similarities) if not local_words or similarity > 0),
-        key=lambda idx: (
-            float(similarities[idx]),
-            float(scored_items[idx].get("score") or 0.0),
-            int(scored_items[idx].get("id") or 0),
-        ),
-        reverse=True,
+    qualifying = (
+        i for i, similarity in enumerate(similarities) if not local_words or similarity > 0
     )
+    if neutral:
+        order = sorted(
+            qualifying,
+            key=lambda idx: (
+                -float(similarities[idx]),
+                *neutral_recommendation_sort_key(scored_items[idx]),
+            ),
+        )
+    else:
+        order = sorted(
+            qualifying,
+            key=lambda idx: (
+                float(similarities[idx]),
+                float(scored_items[idx].get("score") or 0.0),
+                int(scored_items[idx].get("id") or 0),
+            ),
+            reverse=True,
+        )
     return [scored_items[idx] for idx in order], anchor_meta
 
 
@@ -19121,6 +19198,7 @@ def _apply_similarity_filter(
         int, tuple[set[tuple[str, ...]], set[tuple[str, ...]]]
     ]
     | None = None,
+    neutral: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     if connection is not None:
         return _apply_similarity_filter_in_connection(
@@ -19132,6 +19210,7 @@ def _apply_similarity_filter(
             not_similar_to_read=not_similar_to_read,
             not_similar_to_candidate=not_similar_to_candidate,
             candidate_match_keys=candidate_match_keys,
+            neutral=neutral,
         )
     with connect() as read_con:
         return _apply_similarity_filter_in_connection(
@@ -19143,6 +19222,7 @@ def _apply_similarity_filter(
             not_similar_to_read=not_similar_to_read,
             not_similar_to_candidate=not_similar_to_candidate,
             candidate_match_keys=candidate_match_keys,
+            neutral=neutral,
         )
 
 
@@ -19404,6 +19484,7 @@ def _apply_semantic_search_in_connection(
     query_unit: np.ndarray,
     target_fence: EmbeddingTargetFence | None = None,
     min_similarity: float = SEMANTIC_SEARCH_MIN_SIMILARITY,
+    neutral: bool = False,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Return cosine matches and, separately, books that still need a text search."""
     if not items:
@@ -19441,15 +19522,24 @@ def _apply_semantic_search_in_connection(
         for idx in range(len(scored_items))
         if float(similarities[idx]) >= float(min_similarity)
     ]
-    order = sorted(
-        qualifying,
-        key=lambda idx: (
-            float(similarities[idx]),
-            float(scored_items[idx].get("score") or 0.0),
-            int(scored_items[idx].get("id") or 0),
-        ),
-        reverse=True,
-    )
+    if neutral:
+        order = sorted(
+            qualifying,
+            key=lambda idx: (
+                -float(similarities[idx]),
+                *neutral_recommendation_sort_key(scored_items[idx]),
+            ),
+        )
+    else:
+        order = sorted(
+            qualifying,
+            key=lambda idx: (
+                float(similarities[idx]),
+                float(scored_items[idx].get("score") or 0.0),
+                int(scored_items[idx].get("id") or 0),
+            ),
+            reverse=True,
+        )
     return [scored_items[idx] for idx in order], pending
 
 
@@ -19460,6 +19550,7 @@ def _apply_semantic_search(
     query_unit: np.ndarray,
     target_fence: EmbeddingTargetFence | None = None,
     min_similarity: float = SEMANTIC_SEARCH_MIN_SIMILARITY,
+    neutral: bool = False,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     if connection is not None:
         return _apply_semantic_search_in_connection(
@@ -19468,6 +19559,7 @@ def _apply_semantic_search(
             query_unit=query_unit,
             target_fence=target_fence,
             min_similarity=min_similarity,
+            neutral=neutral,
         )
     with connect() as read_con:
         return _apply_semantic_search_in_connection(
@@ -19476,6 +19568,7 @@ def _apply_semantic_search(
             query_unit=query_unit,
             target_fence=target_fence,
             min_similarity=min_similarity,
+            neutral=neutral,
         )
 
 
@@ -20050,6 +20143,7 @@ def _recommendation_rows(
     semantic_query_vector: Any | None = None,
     semantic_target_fence: EmbeddingTargetFence | None = None,
     genre: str | None = None,
+    genres: Sequence[str] | None = None,
     exclude_genres: Sequence[str] | None = None,
     source_id: int | None = None,
     length: str | None = None,
@@ -20137,6 +20231,7 @@ def _recommendation_rows(
     is_decision_archive = bool(eligibility_context["is_decision_archive"])
     is_shortlist_only = bool(eligibility_context["is_shortlist_only"])
 
+    clean_genres = _normalize_include_genres(genres, legacy_genre=genre)
     clean_exclude_genres = _normalize_exclude_genres(exclude_genres)
     clean_published_after, clean_published_before = _validate_publication_year_bounds(
         published_after, published_before
@@ -20196,7 +20291,7 @@ def _recommendation_rows(
     )
     has_filters = bool(
         (search and search.strip())
-        or (genre and genre.strip())
+        or clean_genres
         or clean_exclude_genres
         or source_id is not None
         or clean_published_after is not None
@@ -20252,7 +20347,7 @@ def _recommendation_rows(
                     and str(search_mode or "literal").strip().casefold() == "semantic"
                     else "literal"
                 ),
-                genre=genre,
+                genres=clean_genres,
                 exclude_genres=clean_exclude_genres,
                 source_id=(
                     None
@@ -20306,6 +20401,7 @@ def _recommendation_rows(
             not_similar_to_read=not_similar_to_read,
             not_similar_to_candidate=not_similar_to_candidate,
             candidate_match_keys=candidate_match_keys,
+            neutral=clean_sort == "neutral",
         )
         if page_summary is not None:
             page_summary["similar_anchor"] = anchor_meta
@@ -20318,14 +20414,22 @@ def _recommendation_rows(
             visible,
             query_unit=semantic_query_vector,
             target_fence=semantic_target_fence,
+            neutral=clean_sort == "neutral",
         )
         if pending:
             # Keep cosine order for indexed books. No comparable similarity
-            # exists for the rest, so append their literal hits in input order.
-            semantic_visible.extend(
+            # exists for the rest, so append their literal hits in input order
+            # (or neutral catalog order when neutral sort is active).
+            pending_matches = [
                 item for item in pending
                 if _matches_recommendation_filter(item, search=search, search_mode="literal")
-            )
+            ]
+            if clean_sort == "neutral":
+                pending_matches = rank_neutral_recommendations(
+                    pending_matches,
+                    search=search,
+                )
+            semantic_visible.extend(pending_matches)
             if page_summary is not None and len(pending) == len(visible):
                 prior_meta = page_summary.get("semantic_search")
                 fallback_backend = (
@@ -20383,6 +20487,49 @@ def _recommendation_rows(
             contrast_reads = _load_contrast_read_rows(connection)
             rec_items = rank_contrast_recommendations(rec_items, contrast_reads)
         visible = [*rec_items, *other_items]
+    elif clean_sort == "neutral":
+        has_similarity_or_semantic = _has_any_similarity_anchor(
+            similar_to_read=similar_to_read,
+            similar_to_candidate=similar_to_candidate,
+            similar_to_list=similar_to_list,
+            not_similar_to_read=not_similar_to_read,
+            not_similar_to_candidate=not_similar_to_candidate,
+        ) or (
+            semantic_query_vector is not None
+            and str(search_mode or "literal").strip().casefold() == "semantic"
+        )
+        if has_similarity_or_semantic:
+            if soft_mood_ranking_active:
+                visible = rank_items_by_mood_pace_length(
+                    visible,
+                    selected_moods=clean_moods,
+                    selected_pace=clean_pace,
+                    selected_length=clean_length,
+                    strictness=effective_mood_strictness,
+                    preserve_order=True,
+                )
+        else:
+            rec_items = [item for item in visible if item.get("status") == "recommended"]
+            other_items = [item for item in visible if item.get("status") != "recommended"]
+            rec_items = rank_neutral_recommendations(
+                rec_items,
+                search=search,
+                selected_moods=clean_moods,
+                selected_pace=clean_pace,
+                selected_length=clean_length,
+                mood_strictness=effective_mood_strictness,
+                soft_mood_ranking_active=soft_mood_ranking_active,
+            )
+            other_items = rank_neutral_recommendations(
+                other_items,
+                search=search,
+                selected_moods=clean_moods,
+                selected_pace=clean_pace,
+                selected_length=clean_length,
+                mood_strictness=effective_mood_strictness,
+                soft_mood_ranking_active=soft_mood_ranking_active,
+            )
+            visible = [*rec_items, *other_items]
     elif soft_mood_ranking_active:
         visible = rank_items_by_mood_pace_length(
             visible,
@@ -20554,6 +20701,7 @@ def recommendation_list(
     semantic_query_vector: Any | None = None,
     semantic_target_fence: EmbeddingTargetFence | None = None,
     genre: str | None = None,
+    genres: Sequence[str] | None = None,
     exclude_genres: Sequence[str] | None = None,
     source_id: int | None = None,
     length: str | None = None,
@@ -20625,6 +20773,7 @@ def recommendation_list(
             semantic_query_vector=semantic_query_vector,
             semantic_target_fence=semantic_target_fence,
             genre=genre,
+            genres=genres,
             exclude_genres=exclude_genres,
             source_id=source_id,
             length=length,
@@ -20673,6 +20822,7 @@ def recommendation_list(
                 limit=None,
                 search=search,
                 genre=genre,
+                genres=genres,
                 exclude_genres=exclude_genres,
                 source_id=source_id,
                 published_after=published_after,
@@ -20730,6 +20880,7 @@ def recommendation_list(
             semantic_query_vector=semantic_query_vector,
             semantic_target_fence=semantic_target_fence,
             genre=genre,
+            genres=genres,
             exclude_genres=exclude_genres,
             source_id=source_id,
             length=length,
@@ -20860,7 +21011,7 @@ def recommendations(
     offset: Annotated[int, Query(ge=0, le=1_000_000)] = 0,
     search: Annotated[str | None, Query(max_length=200)] = None,
     search_mode: Annotated[Literal["literal", "semantic"], Query()] = "literal",
-    genre: Annotated[str | None, Query(max_length=100)] = None,
+    genre: Annotated[list[str] | None, Query()] = None,
     exclude_genre: Annotated[list[str] | None, Query()] = None,
     source_id: Annotated[int | None, Query(ge=1)] = None,
     length: Annotated[str | None, Query(max_length=20)] = None,
@@ -20923,6 +21074,7 @@ def recommendations(
             status_code=400,
             detail="Choose either semantic search or similar-book filtering, not both.",
         )
+    clean_genres = _validate_include_genres_query(genre)
     clean_exclude_genres = _validate_exclude_genres_query(exclude_genre)
     clean_published_after, clean_published_before = _validate_publication_year_bounds(
         published_after, published_before
@@ -20971,7 +21123,7 @@ def recommendations(
             search_mode=effective_search_mode,
             semantic_query_vector=semantic_query_vector,
             semantic_target_fence=semantic_target_fence,
-            genre=genre,
+            genres=clean_genres,
             exclude_genres=clean_exclude_genres,
             source_id=source_id,
             length=clean_length,
@@ -26083,8 +26235,13 @@ async def _preview_csv_upload(file: UploadFile, request: Request | None = None):
     payload = await _read_csv_upload_bytes(file, request)
     if isinstance(payload, JSONResponse):
         return payload
+    upload_filename = file.filename
 
     async def _run_preview() -> dict[str, Any]:
+        if preview_csv is ingestion.preview_csv:
+            return await ingestion.run_in_import_worker(
+                preview_csv, payload, filename=upload_filename
+            )
         return await ingestion.run_in_import_worker(preview_csv, payload)
 
     return await _run_cancellable_import_task(_run_preview, request)
@@ -26105,18 +26262,24 @@ async def _import_csv_upload(
     payload = await _read_csv_upload_bytes(file, request)
     if isinstance(payload, JSONResponse):
         return payload
+    upload_filename = file.filename
 
     async def _run_serialized_import() -> dict[str, Any]:
         async with ingestion.serialize_profile_import():
             return await ingestion.run_in_import_worker(
-                _import_csv_and_enqueue_jobs, payload, normalized_mode
+                _import_csv_and_enqueue_jobs,
+                payload,
+                normalized_mode,
+                upload_filename,
             )
 
     return await _run_cancellable_import_task(_run_serialized_import, request)
 
 
 def _import_csv_and_enqueue_jobs(
-    content: bytes, invalid_rating_mode: str = "fail"
+    content: bytes,
+    invalid_rating_mode: str = "fail",
+    filename: str | None = None,
 ) -> dict[str, Any]:
     ingestion._check_import_worker_abort()
     queued_job_id: str | None = None
@@ -26133,6 +26296,7 @@ def _import_csv_and_enqueue_jobs(
             include_diagnostics=True,
             invalid_rating_mode=invalid_rating_mode,
             before_commit=_enqueue_in_import_transaction,
+            filename=filename,
         )
     else:
         result = import_csv(content, include_shelves=True)
@@ -26355,43 +26519,95 @@ def export_reading_calendar_ics(
     )
 
 
+async def _read_quote_upload_bytes(
+    uploads: list[UploadFile], request: Request | None = None
+) -> list[bytes] | JSONResponse:
+    if not uploads:
+        raise HTTPException(
+            400,
+            "Upload a Kindle My Clippings.txt, Readwise CSV, Kobo, Apple Books, "
+            "or KOReader highlights file.",
+        )
+    if len(uploads) > MAX_QUOTE_IMPORT_FILES:
+        raise HTTPException(
+            400,
+            "Upload at most two files at once (for example, paired Apple Books "
+            "AEAnnotation and BKLibrary SQLite files).",
+        )
+    payloads: list[bytes] = []
+    total_bytes = 0
+    for upload in uploads:
+        content = bytearray()
+        while chunk := await upload.read(1024 * 1024):
+            content.extend(chunk)
+            total_bytes += len(chunk)
+            if total_bytes > MAX_QUOTE_IMPORT_BYTES:
+                raise HTTPException(413, "Highlights file is larger than 10 MB.")
+            if await _is_request_disconnected(request):
+                return JSONResponse(
+                    {"detail": "Client disconnected"},
+                    status_code=499,
+                    headers=_DISCONNECTED_IMPORT_HEADERS,
+                )
+        if await _is_request_disconnected(request):
+            return JSONResponse(
+                {"detail": "Client disconnected"},
+                status_code=499,
+                headers=_DISCONNECTED_IMPORT_HEADERS,
+            )
+        payloads.append(bytes(content))
+    return payloads
+
+
 @fenced_async
-async def _preview_quotes_upload(file: UploadFile, request: Request | None = None):
-    payload = await _read_csv_upload_bytes(file, request)
-    if isinstance(payload, JSONResponse):
-        return payload
+async def _preview_quotes_upload(
+    uploads: list[UploadFile], request: Request | None = None
+):
+    payloads = await _read_quote_upload_bytes(uploads, request)
+    if isinstance(payloads, JSONResponse):
+        return payloads
+    worker_arg: bytes | list[bytes] = payloads[0] if len(payloads) == 1 else payloads
 
     async def _run_preview() -> dict[str, Any]:
-        return await ingestion.run_in_import_worker(preview_quote_import, payload)
+        return await ingestion.run_in_import_worker(preview_quote_import, worker_arg)
 
     return await _run_cancellable_import_task(_run_preview, request)
 
 
 @fenced_async
-async def _import_quotes_upload(file: UploadFile, request: Request | None = None):
-    payload = await _read_csv_upload_bytes(file, request)
-    if isinstance(payload, JSONResponse):
-        return payload
+async def _import_quotes_upload(
+    uploads: list[UploadFile], request: Request | None = None
+):
+    payloads = await _read_quote_upload_bytes(uploads, request)
+    if isinstance(payloads, JSONResponse):
+        return payloads
+    worker_arg: bytes | list[bytes] = payloads[0] if len(payloads) == 1 else payloads
 
     async def _run_serialized_import() -> dict[str, Any]:
         async with ingestion.serialize_profile_import():
-            return await ingestion.run_in_import_worker(commit_quote_import, payload)
+            return await ingestion.run_in_import_worker(commit_quote_import, worker_arg)
 
     return await _run_cancellable_import_task(_run_serialized_import, request)
 
 
 @app.post("/api/quotes/import/preview")
 async def preview_quotes_import_route(
-    request: Request, file: Annotated[UploadFile, File()]
+    request: Request,
+    file: Annotated[list[UploadFile] | None, File()] = None,
+    files: Annotated[list[UploadFile] | None, File()] = None,
 ):
-    return await _preview_quotes_upload(file, request)
+    uploads = [*(file or []), *(files or [])]
+    return await _preview_quotes_upload(uploads, request)
 
 
 @app.post("/api/quotes/import")
 async def commit_quotes_import_route(
-    request: Request, file: Annotated[UploadFile, File()]
+    request: Request,
+    file: Annotated[list[UploadFile] | None, File()] = None,
+    files: Annotated[list[UploadFile] | None, File()] = None,
 ):
-    return await _import_quotes_upload(file, request)
+    uploads = [*(file or []), *(files or [])]
+    return await _import_quotes_upload(uploads, request)
 
 
 @app.post("/api/import/csv/preview")
@@ -30901,6 +31117,7 @@ def update_external_links(payload: ExternalLinkTemplatesUpdateIn):
 class SavedFilterPresetFiltersIn(BaseModel):
     q: str = Field(default="", max_length=200)
     genre: str = Field(default="", max_length=100)
+    genres: list[str] | None = None
     exclude_genres: list[str] = Field(default_factory=list)
     published_after: int | None = None
     published_before: int | None = None
@@ -31699,7 +31916,7 @@ def api_recommendations(
     offset: Annotated[int, Query(ge=0, le=1_000_000)] = 0,
     search: Annotated[str | None, Query(max_length=200)] = None,
     search_mode: Annotated[Literal["literal", "semantic"], Query()] = "literal",
-    genre: Annotated[str | None, Query(max_length=100)] = None,
+    genre: Annotated[list[str] | None, Query()] = None,
     exclude_genre: Annotated[list[str] | None, Query()] = None,
     source_id: Annotated[int | None, Query(ge=1)] = None,
     length: Annotated[str | None, Query(max_length=20)] = None,

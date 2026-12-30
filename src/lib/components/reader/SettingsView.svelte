@@ -3610,7 +3610,7 @@
       </div>
     </div>
     <p class="mt-1 text-sm leading-6 text-surface-700-300">
-      Import completed books, ratings, and read dates from 9 built-in trackers, a Calibre <code>metadata.db</code> catalog, local <code>.epub</code> or <code>.opf</code> files, or any custom CSV/TSV with <code>Title</code> and <code>Author</code> columns. Bookward detects built-in formats automatically (including plain-text <code>.txt</code> TSV exports and Libby <code>.json</code> timeline exports), syncs <code>to-read</code> and <code>currently-reading</code> shelf priors, and extracts <code>.epub</code>/<code>.opf</code> metadata locally in your browser without uploading full ebook binaries. A Libby Timeline CSV or JSON export syncs active loans and holds and closes returned loans; it does not add finished reads.
+      Import completed books, ratings, and read dates from 9 built-in trackers, a Calibre <code>metadata.db</code> catalog, BibTeX (<code>.bib</code>) or RIS (<code>.ris</code>) reference exports, local <code>.epub</code> or <code>.opf</code> files, or any custom CSV/TSV with <code>Title</code> and <code>Author</code> columns. Bookward detects built-in formats automatically (including plain-text <code>.txt</code> TSV exports, Libby <code>.json</code> timeline exports, and BibTeX/RIS bibliographies), syncs <code>to-read</code> and <code>currently-reading</code> shelf priors, and extracts <code>.epub</code>/<code>.opf</code> metadata locally in your browser without uploading full ebook binaries. A Libby Timeline CSV or JSON export syncs active loans and holds and closes returned loans; it does not add finished reads.
     </p>
     <div
       class="mt-3.5 flex flex-wrap items-center gap-1.5 rounded-container bg-surface-500/10 px-3 py-2"
@@ -3629,7 +3629,7 @@
     <div class="mt-4 min-w-0">
       <label
         class="block text-sm font-medium text-surface-800-200"
-        for="csv-import-file">CSV, TSV, or JSON export</label
+        for="csv-import-file">CSV, TSV, JSON, BibTeX, or RIS export</label
       >
       <div class="mt-2 flex flex-col gap-2.5 sm:flex-row sm:items-center">
         <input
@@ -3638,7 +3638,7 @@
           class="input min-w-0 flex-1"
           name="file"
           type="file"
-          accept=".csv,.tsv,.txt,.json,.db,text/csv,text/tab-separated-values,text/plain,application/json,application/x-sqlite3,application/vnd.sqlite3"
+          accept=".csv,.tsv,.txt,.json,.db,.bib,.ris,text/csv,text/tab-separated-values,text/plain,application/json,application/x-sqlite3,application/vnd.sqlite3,application/x-bibtex,application/x-research-info-systems"
           onchange={handleCsvFileChange}
           required={selectedEpubOpfCount === 0}
         />

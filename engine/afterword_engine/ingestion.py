@@ -67,6 +67,11 @@ from .book_format import (
     parse_csv_owned_flag,
 )
 from .book_link_transfers import transfer_book_links_in_connection
+from .bibliographic_import import (
+    BIBTEX_SOURCE,
+    RIS_SOURCE,
+    try_load_bibliographic_rows,
+)
 from .book_loans import BookLoanTransferConflictError
 from .call_numbers import (
     extract_openlibrary_ddc,
@@ -2066,9 +2071,9 @@ def metadata_url(value, fallback=""):
     return ""
 
 SUPPORTED_IMPORT_FORMATS_ERROR = (
-    "CSV, TSV, or JSON must match Goodreads, The StoryGraph, BookWyrm, Calibre, "
-    "Open Library, OpenReads, LibraryThing, Hardcover, Fable, or Libby Timeline export format, "
-    "or include Title and Author columns"
+    "CSV, TSV, JSON, BibTeX, or RIS must match Goodreads, The StoryGraph, BookWyrm, Calibre, "
+    "Open Library, OpenReads, LibraryThing, Hardcover, Fable, Libby Timeline, BibTeX (.bib), "
+    "or RIS (.ris) export format, or include Title and Author columns"
 )
 STORYGRAPH_IDENTIFYING_HEADERS = frozenset(
     {"read status", "isbn/uid", "star rating", "last date read", "dates read"}
@@ -3160,6 +3165,10 @@ def _merge_csv_read_entry(existing: dict, incoming: dict) -> None:
     )
     if incoming.get("additional_authors"):
         existing["additional_authors"] = incoming["additional_authors"]
+    if not existing.get("publication_year") and incoming.get("publication_year"):
+        existing["publication_year"] = incoming["publication_year"]
+    if not existing.get("publisher") and incoming.get("publisher"):
+        existing["publisher"] = incoming["publisher"]
     if incoming.get("allow_isbn_update") and incoming.get("isbn"):
         existing["isbn"] = incoming["isbn"]
         existing["allow_isbn_update"] = True
@@ -4067,6 +4076,7 @@ def _parse_csv_import(
     *,
     invalid_rating_mode: str = "fail",
     preview_mode: bool = False,
+    filename: str | None = None,
 ) -> dict[str, Any]:
     mode = _normalize_invalid_rating_mode(invalid_rating_mode)
     if len(content) > 10_000_000:
@@ -4090,21 +4100,30 @@ def _parse_csv_import(
             if libby_parsed is not None:
                 return libby_parsed
             text = _decode_tabular_bytes(content)
-            try:
-                normalized_headers, source, row_iter = _open_tabular_rows(text)
-            except csv.Error as exc:
-                raise ValueError("CSV is malformed") from exc
-            if source == LIBBY_TIMELINE_SOURCE:
+            bib_loaded = try_load_bibliographic_rows(
+                text,
+                filename=filename,
+                batch_yield=_import_worker_batch_yield,
+            )
+            if bib_loaded is not None:
+                source, normalized_headers, bib_rows, pre_skipped = bib_loaded
+                row_iter = bib_rows
+            else:
                 try:
-                    return parse_libby_timeline_csv_rows(
-                        normalized_headers,
-                        row_iter,
-                        batch_yield=_import_worker_batch_yield,
-                    )
+                    normalized_headers, source, row_iter = _open_tabular_rows(text)
                 except csv.Error as exc:
                     raise ValueError("CSV is malformed") from exc
+                if source == LIBBY_TIMELINE_SOURCE:
+                    try:
+                        return parse_libby_timeline_csv_rows(
+                            normalized_headers,
+                            row_iter,
+                            batch_yield=_import_worker_batch_yield,
+                        )
+                    except csv.Error as exc:
+                        raise ValueError("CSV is malformed") from exc
     header_set = {header for header in normalized_headers if header}
-    has_shelf_column = bool(header_set & SHELF_CAPABLE_HEADERS_BY_SOURCE[source])
+    has_shelf_column = bool(header_set & SHELF_CAPABLE_HEADERS_BY_SOURCE.get(source, frozenset()))
     is_bookward_export_csv = (
         source == "custom_csv"
         and "status" in header_set
@@ -4180,6 +4199,8 @@ def _parse_csv_import(
             raw_tag_values: tuple[str | None, ...] = ()
             extracted_narrator: str | None = None
             extracted_translator: str | None = None
+            publication_year: int | None = None
+            publisher: str | None = None
             if source == "storygraph_csv":
                 (
                     author,
@@ -4365,6 +4386,21 @@ def _parse_csv_import(
                     else:
                         shelf = tag_shelf
                 raw_tag_values = (tags_raw,)
+            elif source in {BIBTEX_SOURCE, RIS_SOURCE}:
+                author = row_map.get("author", "")[:300]
+                additional_authors = row_map.get("additional_authors", "")[:500]
+                isbn = _extract_canonical_isbn(row_map.get("isbn"))
+                rating_raw = ""
+                read_at = None
+                shelf = "read"
+                private_notes_raw = row_map.get("notes", "")
+                raw_tag_values = (row_map.get("tags"),)
+                raw_pub_year = row_map.get("publication_year", "").strip()
+                if raw_pub_year.isdigit():
+                    parsed_year = int(raw_pub_year)
+                    if 1000 <= parsed_year <= 2100:
+                        publication_year = parsed_year
+                publisher = row_map.get("publisher", "").strip()[:300] or None
             elif source == "epub_metadata":
                 creators = list(structured_creators)
                 if not creators:
@@ -4980,6 +5016,8 @@ def _parse_csv_import(
                 "translator": translator,
                 "original_language": original_language,
                 "country": country,
+                **({"publication_year": publication_year} if publication_year is not None else {}),
+                **({"publisher": publisher} if publisher else {}),
                 "shelf_location": shelf_location,
                 "acquisition_source": acquisition_source,
                 "acquired_at": acquired_at,
@@ -5063,77 +5101,95 @@ def _parse_csv_import(
     }
 
 
-def preview_csv(content: bytes) -> dict[str, Any]:
-    parsed = _parse_csv_import(content, invalid_rating_mode="fail", preview_mode=True)
+def preview_csv(content: bytes, *, filename: str | None = None) -> dict[str, Any]:
+    parsed = _parse_csv_import(
+        content,
+        invalid_rating_mode="fail",
+        preview_mode=True,
+        filename=filename,
+    )
     parsed_reads: dict[tuple[str, ...], dict] = parsed["parsed_reads"]
-    items = [
-        {
-            "title": entry["title"],
-            "author": entry["author"],
-            "rating": entry["rating"],
-            "read_at": entry["read_at"],
-            **({"isbn": entry["isbn"]} if entry.get("isbn") else {}),
-            **({"tags": list(entry["tags"])} if entry.get("tags") else {}),
-            **({"owned": True} if entry.get("owned") else {}),
-            **(
-                {"book_format": entry["book_format"]}
-                if entry.get("book_format")
-                else {}
-            ),
-            **({"narrator": entry["narrator"]} if entry.get("narrator") else {}),
-            **({"translator": entry["translator"]} if entry.get("translator") else {}),
-            **(
-                {"original_language": entry["original_language"]}
-                if entry.get("original_language")
-                else {}
-            ),
-            **({"country": entry["country"]} if entry.get("country") else {}),
-            **({"moods": list(entry["moods"])} if entry.get("moods") else {}),
-            **({"pace": entry["pace"]} if entry.get("pace") else {}),
-            **(
-                {"shelf_location": entry["shelf_location"]}
-                if entry.get("shelf_location")
-                else {}
-            ),
-            **(
-                {"acquisition_source": entry["acquisition_source"]}
-                if entry.get("acquisition_source")
-                else {}
-            ),
-            **(
-                {"acquired_at": entry["acquired_at"]}
-                if entry.get("acquired_at")
-                else {}
-            ),
-            **(
-                {"purchase_price": entry["purchase_price"]}
-                if entry.get("purchase_price")
-                else {}
-            ),
-            **(
-                {"recommended_by": entry["recommended_by"]}
-                if entry.get("recommended_by")
-                else {}
-            ),
-            **(
-                {"copy_condition": entry["copy_condition"]}
-                if entry.get("copy_condition")
-                else {}
-            ),
-            **(
-                {"inventory_status": entry["inventory_status"]}
-                if entry.get("inventory_status")
-                else {}
-            ),
-            **(
-                {"last_verified_at": entry["last_verified_at"]}
-                if entry.get("last_verified_at")
-                else {}
-            ),
-            **({"awards": list(entry["awards"])} if entry.get("awards") else {}),
-        }
-        for entry in list(parsed_reads.values())[:MAX_CSV_PREVIEW_ITEMS]
-    ]
+    preview_only_fields: set[str] = set()
+    for entry in parsed_reads.values():
+        if entry.get("publication_year") is not None:
+            preview_only_fields.add("publication_year")
+        if entry.get("publisher"):
+            preview_only_fields.add("publisher")
+    items: list[dict[str, Any]] = []
+    for entry in list(parsed_reads.values())[:MAX_CSV_PREVIEW_ITEMS]:
+        preview_only: dict[str, Any] = {}
+        if entry.get("publication_year") is not None:
+            preview_only["publication_year"] = entry["publication_year"]
+        if entry.get("publisher"):
+            preview_only["publisher"] = entry["publisher"]
+        items.append(
+            {
+                "title": entry["title"],
+                "author": entry["author"],
+                "rating": entry["rating"],
+                "read_at": entry["read_at"],
+                **({"isbn": entry["isbn"]} if entry.get("isbn") else {}),
+                **({"tags": list(entry["tags"])} if entry.get("tags") else {}),
+                **({"owned": True} if entry.get("owned") else {}),
+                **(
+                    {"book_format": entry["book_format"]}
+                    if entry.get("book_format")
+                    else {}
+                ),
+                **({"narrator": entry["narrator"]} if entry.get("narrator") else {}),
+                **({"translator": entry["translator"]} if entry.get("translator") else {}),
+                **(
+                    {"original_language": entry["original_language"]}
+                    if entry.get("original_language")
+                    else {}
+                ),
+                **({"country": entry["country"]} if entry.get("country") else {}),
+                **({"moods": list(entry["moods"])} if entry.get("moods") else {}),
+                **({"pace": entry["pace"]} if entry.get("pace") else {}),
+                **(
+                    {"shelf_location": entry["shelf_location"]}
+                    if entry.get("shelf_location")
+                    else {}
+                ),
+                **(
+                    {"acquisition_source": entry["acquisition_source"]}
+                    if entry.get("acquisition_source")
+                    else {}
+                ),
+                **(
+                    {"acquired_at": entry["acquired_at"]}
+                    if entry.get("acquired_at")
+                    else {}
+                ),
+                **(
+                    {"purchase_price": entry["purchase_price"]}
+                    if entry.get("purchase_price")
+                    else {}
+                ),
+                **(
+                    {"recommended_by": entry["recommended_by"]}
+                    if entry.get("recommended_by")
+                    else {}
+                ),
+                **(
+                    {"copy_condition": entry["copy_condition"]}
+                    if entry.get("copy_condition")
+                    else {}
+                ),
+                **(
+                    {"inventory_status": entry["inventory_status"]}
+                    if entry.get("inventory_status")
+                    else {}
+                ),
+                **(
+                    {"last_verified_at": entry["last_verified_at"]}
+                    if entry.get("last_verified_at")
+                    else {}
+                ),
+                **({"awards": list(entry["awards"])} if entry.get("awards") else {}),
+                **({"preview_only": preview_only} if preview_only else {}),
+            }
+        )
     shelves = parsed["shelf_counts"]
     return {
         "source": parsed["source"],
@@ -5151,6 +5207,11 @@ def preview_csv(content: bytes) -> dict[str, Any]:
         "tagged_books": parsed["tagged_books"],
         "items": items,
         "truncated_items": parsed["ready_to_import"] > len(items),
+        **(
+            {"preview_only_fields": sorted(preview_only_fields)}
+            if preview_only_fields
+            else {}
+        ),
         "skip_reasons": parsed["skip_reasons"],
         "truncated_skips": parsed["truncated_skips"],
         "invalid_rating_rows": parsed["invalid_rating_rows"],
@@ -5168,11 +5229,13 @@ def import_csv(
     include_diagnostics: bool = False,
     invalid_rating_mode: str = "fail",
     before_commit: Callable[[object], None] | None = None,
+    filename: str | None = None,
 ) -> dict[str, Any]:
     parsed = _parse_csv_import(
         content,
         invalid_rating_mode=invalid_rating_mode,
         preview_mode=False,
+        filename=filename,
     )
     parsed_reads = parsed["parsed_reads"]
     shelf_rows = parsed["shelf_rows"]

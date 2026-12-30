@@ -9061,6 +9061,7 @@ MAX_FILTER_PRESET_ID_LENGTH = 64
 MAX_FILTER_PRESET_SEARCH_LENGTH = 200
 MAX_FILTER_PRESET_GENRE_LENGTH = 100
 MAX_FILTER_PRESET_TAG_LENGTH = 40
+MAX_FILTER_PRESET_INCLUDE_GENRES = 20
 MAX_FILTER_PRESET_EXCLUDE_GENRES = 20
 MAX_FILTER_PRESET_TEXT_LENGTH = 120
 MAX_FILTER_PRESET_AUTHOR_LENGTH = 200
@@ -9081,7 +9082,7 @@ VALID_FILTER_PRESET_AUTHOR_FAMILIARITIES = (
 VALID_FILTER_PRESET_RELEASE_STATUSES = ("all", "published", "upcoming")
 VALID_FILTER_PRESET_BOOK_FORMATS = ("", "print", "ebook", "audiobook")
 VALID_FILTER_PRESET_SEARCH_MODES = ("literal", "semantic")
-VALID_FILTER_PRESET_DISCOVER_SORTS = ("score", "release_asc", "contrast")
+VALID_FILTER_PRESET_DISCOVER_SORTS = ("score", "release_asc", "contrast", "neutral")
 VALID_FILTER_PRESET_SHORTLIST_SORTS = (
     "score",
     "custom",
@@ -9261,11 +9262,28 @@ def validate_saved_filter_preset(
     if len(q) > MAX_FILTER_PRESET_SEARCH_LENGTH:
         q = q[:MAX_FILTER_PRESET_SEARCH_LENGTH]
 
+    genres_raw = filters_map.get("genres")
     genre_raw = filters_map.get("genre")
-    genre = str(genre_raw).strip() if isinstance(genre_raw, str) else ""
-    if len(genre) > MAX_FILTER_PRESET_GENRE_LENGTH:
-        genre = genre[:MAX_FILTER_PRESET_GENRE_LENGTH]
-    genre_lower = genre.lower()
+    genres: list[str] = []
+    seen_included: set[str] = set()
+    if isinstance(genres_raw, list):
+        for item in genres_raw:
+            if len(genres) >= MAX_FILTER_PRESET_INCLUDE_GENRES:
+                break
+            if not isinstance(item, str):
+                continue
+            cleaned = item.strip()[:MAX_FILTER_PRESET_GENRE_LENGTH]
+            lowered = cleaned.lower()
+            if not cleaned or lowered in seen_included:
+                continue
+            seen_included.add(lowered)
+            genres.append(cleaned)
+    elif isinstance(genre_raw, str):
+        cleaned_single = genre_raw.strip()[:MAX_FILTER_PRESET_GENRE_LENGTH]
+        if cleaned_single:
+            seen_included.add(cleaned_single.lower())
+            genres.append(cleaned_single)
+    genre = genres[0] if genres else ""
 
     exclude_raw = filters_map.get("exclude_genres")
     exclude_genres: list[str] = []
@@ -9278,7 +9296,7 @@ def validate_saved_filter_preset(
                 continue
             cleaned = item.strip()[:MAX_FILTER_PRESET_GENRE_LENGTH]
             lowered = cleaned.lower()
-            if not cleaned or lowered == genre_lower or lowered in seen_excluded:
+            if not cleaned or lowered in seen_included or lowered in seen_excluded:
                 continue
             seen_excluded.add(lowered)
             exclude_genres.append(cleaned)
@@ -9436,7 +9454,7 @@ def validate_saved_filter_preset(
         sort_raw = filters_map.get("sort")
         if isinstance(sort_raw, str):
             sort_clean = sort_raw.strip().lower()
-            if sort_clean in ("release_asc", "contrast"):
+            if sort_clean in ("release_asc", "contrast", "neutral"):
                 sort = sort_clean
     elif view == "saved":
         sort_raw = filters_map.get("sort")
@@ -9464,6 +9482,7 @@ def validate_saved_filter_preset(
     normalized_filters: dict[str, object] = {
         "q": q,
         "genre": genre,
+        "genres": genres,
         "exclude_genres": exclude_genres,
         "published_after": published_after,
         "published_before": published_before,

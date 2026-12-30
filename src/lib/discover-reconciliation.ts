@@ -963,7 +963,8 @@ export type DiscoverSessionContext = {
   activeFilterKey: string;
   search: string;
   searchMode?: SearchMode;
-  genre: string;
+  genre?: string;
+  genres?: readonly string[];
   length?: BookLengthBucket;
   excludeGenres?: readonly string[];
   sourceId?: number | null;
@@ -1088,7 +1089,7 @@ export type DiscoverSessionController<T extends ReconcilableBook> = {
   fetchInitialFiltered: (
     key: string,
     searchQuery: string,
-    selectedGenre: string,
+    selectedGenre: string | readonly string[],
     selectedSourceId?: number | null,
     selectedSimilarToRead?: number | null,
     selectedSimilarToCandidate?: number | null,
@@ -1714,7 +1715,7 @@ export function createDiscoverSessionController<
   async function fetchInitialFiltered(
     key: string,
     searchQuery: string,
-    selectedGenre: string,
+    selectedGenre: string | readonly string[],
     selectedSourceId: number | null = null,
     selectedSimilarToRead: number | null = null,
     selectedSimilarToCandidate: number | null = null,
@@ -1780,6 +1781,12 @@ export function createDiscoverSessionController<
     inFlightFilterKey = key;
 
     try {
+      const normalizedSelectedGenres =
+        typeof selectedGenre === "string"
+          ? selectedGenre.trim()
+            ? [selectedGenre.trim()]
+            : []
+          : selectedGenre;
       return await runPagedRecommendationsRequest<T>({
         query: {
           status: "recommended",
@@ -1788,7 +1795,9 @@ export function createDiscoverSessionController<
           ...(seedRunId ? { seedRunId } : {}),
           search: searchQuery,
           ...(isSemanticSearch ? { searchMode: "semantic" as const } : {}),
-          genre: selectedGenre,
+          ...(normalizedSelectedGenres.length > 0
+            ? { genres: normalizedSelectedGenres }
+            : {}),
           ...(normalizeBookLength(selectedLength)
             ? { length: normalizeBookLength(selectedLength) }
             : {}),
@@ -2010,7 +2019,9 @@ export function createDiscoverSessionController<
     return fetchInitialFiltered(
       ctx.activeFilterKey,
       ctx.search.trim(),
-      ctx.genre.trim(),
+      ctx.genres !== undefined
+        ? [...ctx.genres]
+        : (ctx.genre ?? "").trim(),
       ctx.sourceId ?? null,
       ctx.similarToRead ?? null,
       ctx.similarToCandidate ?? null,
@@ -2129,7 +2140,13 @@ export function createDiscoverSessionController<
           ? {
               search: ctx.search.trim(),
               ...(isSemanticSearch ? { searchMode: "semantic" as const } : {}),
-              genre: ctx.genre.trim(),
+              ...(ctx.genres !== undefined
+                ? ctx.genres.length > 0
+                  ? { genres: ctx.genres }
+                  : {}
+                : (ctx.genre ?? "").trim()
+                  ? { genre: (ctx.genre ?? "").trim() }
+                  : {}),
               ...(normalizeBookLength(ctx.length)
                 ? { length: normalizeBookLength(ctx.length) }
                 : {}),

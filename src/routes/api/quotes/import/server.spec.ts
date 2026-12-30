@@ -181,4 +181,86 @@ describe("/api/quotes/import proxy routes", () => {
       ready_to_import: 1,
     });
   });
+
+  it("forwards paired Apple Books SQLite uploads and enforces multi-file count and combined size limits", async () => {
+    mockedEngine.mockReset();
+
+    const makeMultiEvent = <T = Parameters<typeof previewPost>[0]>(
+      urlStr: string,
+      files: File[],
+    ): T => {
+      const formData = new FormData();
+      for (const f of files) {
+        formData.append("files", f, f.name);
+      }
+      const request = {
+        signal: new AbortController().signal,
+        formData: async () => formData,
+      } as unknown as Request;
+      return { url: new URL(urlStr), request } as unknown as T;
+    };
+
+    const sqliteHeader = new TextEncoder().encode("SQLite format 3\0");
+    const annFile = new File([sqliteHeader], "AEAnnotation.sqlite", {
+      type: "application/x-sqlite3",
+    });
+    const libFile = new File([sqliteHeader], "BKLibrary.sqlite", {
+      type: "application/x-sqlite3",
+    });
+
+    // Rejects > 2 files
+    const tooMany = await previewPost(
+      makeMultiEvent("http://bookward.test/api/quotes/import/preview", [
+        annFile,
+        libFile,
+        new File([sqliteHeader], "extra.sqlite", { type: "application/x-sqlite3" }),
+      ]),
+    );
+    expect(tooMany.status).toBe(400);
+
+    // Rejects combined size > 10 MB
+    const halfPlusOneA = new File(["a"], "AEAnnotation.sqlite");
+    const halfPlusOneB = new File(["b"], "BKLibrary.sqlite");
+    Object.defineProperty(halfPlusOneA, "size", { value: 5_000_001 });
+    Object.defineProperty(halfPlusOneB, "size", { value: 5_000_001 });
+    const tooBig = await previewPost(
+      makeMultiEvent("http://bookward.test/api/quotes/import/preview", [
+        halfPlusOneA,
+        halfPlusOneB,
+      ]),
+    );
+    expect(tooBig.status).toBe(413);
+    expect(mockedEngine).not.toHaveBeenCalled();
+
+    // Forwards valid paired upload
+    mockedEngine.mockResolvedValueOnce({
+      source: "apple_books_sqlite",
+      total_entries: 1,
+      matched_books: 1,
+      ready_to_import: 1,
+      duplicates: 0,
+      notes_merged: 0,
+      skipped_bookmarks: 0,
+      skipped_invalid: 0,
+      unmatched_quotes: 0,
+      unmatched_books: [],
+      truncated_unmatched_books: 0,
+      items: [],
+      truncated_items: 0,
+    });
+
+    const previewRes = await previewPost(
+      makeMultiEvent("http://bookward.test/api/quotes/import/preview", [
+        annFile,
+        libFile,
+      ]),
+    );
+    expect(previewRes.status).toBe(200);
+    expect(await previewRes.json()).toMatchObject({
+      source: "apple_books_sqlite",
+      ready_to_import: 1,
+    });
+    const sentBody = mockedEngine.mock.calls[0]?.[1]?.body as FormData;
+    expect(sentBody.getAll("files")).toHaveLength(2);
+  });
 });

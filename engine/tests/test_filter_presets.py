@@ -71,6 +71,7 @@ def test_filter_presets_add_get_and_delete_round_trip():
         assert discover_preset["filters"] == {
             "q": "space",
             "genre": "Sci-Fi",
+            "genres": ["Sci-Fi"],
             "exclude_genres": ["Horror", "Romance"],
             "published_after": 2018,
             "published_before": 2026,
@@ -102,6 +103,7 @@ def test_filter_presets_add_get_and_delete_round_trip():
         assert saved_preset["filters"] == {
             "q": "chambers",
             "genre": "Sci-Fi",
+            "genres": ["Sci-Fi"],
             "exclude_genres": ["Horror"],
             "published_after": 2018,
             "published_before": None,
@@ -192,6 +194,76 @@ def test_filter_presets_multi_tag_and_exclude_tags_round_trip():
         assert legacy_filters["tag"] == "classics"
         assert legacy_filters["tags"] == ["classics"]
         assert legacy_filters["exclude_tags"] == []
+
+
+def test_filter_presets_multi_genre_intersection_round_trip():
+    with TestClient(main.app) as client:
+        headers = authenticated_headers()
+        discover_added = client.post(
+            "/api/settings/filter-presets",
+            headers=headers,
+            json={
+                "operation": "add",
+                "name": "Sci-Fi Mystery",
+                "view": "discover",
+                "filters": {
+                    "genres": ["  Science Fiction ", "Mystery", "science fiction"],
+                    "exclude_genres": ["Horror", "mystery", "HORROR"],
+                },
+            },
+        )
+        assert discover_added.status_code == 200
+        discover_filters = discover_added.json()["preset"]["filters"]
+        assert discover_filters["genres"] == ["Science Fiction", "Mystery"]
+        assert discover_filters["genre"] == "Science Fiction"
+        assert discover_filters["exclude_genres"] == ["Horror"]
+
+        shortlist_added = client.post(
+            "/api/settings/filter-presets",
+            headers=headers,
+            json={
+                "operation": "add",
+                "name": "Shortlist Sci-Fi Mystery",
+                "view": "saved",
+                "filters": {
+                    "genres": ["Science Fiction", "Mystery"],
+                    "exclude_genres": ["Romance", "Science Fiction"],
+                },
+            },
+        )
+        assert shortlist_added.status_code == 200
+        shortlist_filters = shortlist_added.json()["preset"]["filters"]
+        assert shortlist_filters["genres"] == ["Science Fiction", "Mystery"]
+        assert shortlist_filters["genre"] == "Science Fiction"
+        assert shortlist_filters["exclude_genres"] == ["Romance"]
+
+        # Legacy single-genre payload still normalizes into genres=[genre]
+        legacy_added = client.post(
+            "/api/settings/filter-presets",
+            headers=headers,
+            json={
+                "operation": "add",
+                "name": "Legacy Single Genre",
+                "view": "discover",
+                "filters": {
+                    "genre": "  Fantasy ",
+                    "exclude_genres": ["fantasy", "Horror"],
+                },
+            },
+        )
+        assert legacy_added.status_code == 200
+        legacy_filters = legacy_added.json()["preset"]["filters"]
+        assert legacy_filters["genre"] == "Fantasy"
+        assert legacy_filters["genres"] == ["Fantasy"]
+        assert legacy_filters["exclude_genres"] == ["Horror"]
+
+        reloaded = client.get("/api/settings", headers=headers)
+        assert reloaded.status_code == 200
+        by_name = {p["name"]: p["filters"] for p in reloaded.json()["saved_filter_presets"]}
+        assert by_name["Sci-Fi Mystery"]["genres"] == ["Science Fiction", "Mystery"]
+        assert by_name["Shortlist Sci-Fi Mystery"]["genres"] == ["Science Fiction", "Mystery"]
+        assert by_name["Legacy Single Genre"]["genres"] == ["Fantasy"]
+        assert by_name["Legacy Single Genre"]["genre"] == "Fantasy"
 
 
 def test_filter_presets_validation_rejects_empty_long_duplicate_and_invalid_filters():
@@ -631,6 +703,7 @@ def test_filter_presets_history_view_round_trip_and_validation():
         assert preset["filters"] == {
             "q": "le guin",
             "genre": "Sci-Fi",
+            "genres": ["Sci-Fi"],
             "exclude_genres": [],
             "published_after": None,
             "published_before": None,

@@ -6224,6 +6224,50 @@ describe("genre exclusion URL state and query serialization", () => {
     expect(apiParams.get("sort")).toBe("contrast");
   });
 
+  it("parses, serializes, and forwards Discover sort=neutral while ignoring it on Shortlist", () => {
+    const parsedNeutral = readUrlViewState(
+      new URL("http://bookward.test/?q=gift&sort=neutral"),
+    );
+    expect(parsedNeutral.view).toBe("discover");
+    expect(parsedNeutral.searchQuery).toBe("gift");
+    expect(parsedNeutral.discoverSort).toBe("neutral");
+
+    const parsedShortlistNeutral = readUrlViewState(
+      new URL("http://bookward.test/?view=saved&sort=neutral"),
+    );
+    expect(parsedShortlistNeutral.shortlistSort).toBeUndefined();
+
+    const builtNeutral = buildViewUrl(new URL("http://bookward.test/"), {
+      view: "discover",
+      decisionFilter: "all",
+      digestMode: false,
+      searchQuery: "gift",
+      discoverSort: "neutral",
+    });
+    expect(builtNeutral.searchParams.get("q")).toBe("gift");
+    expect(builtNeutral.searchParams.get("sort")).toBe("neutral");
+
+    const apiParams = buildRecommendationsSearchParams({
+      status: "recommended",
+      limit: 24,
+      offset: 0,
+      search: "gift",
+      sort: "neutral",
+    });
+    expect(apiParams.get("search")).toBe("gift");
+    expect(apiParams.get("sort")).toBe("neutral");
+
+    const neutralFilterKey = buildDiscoverFilterKey({
+      search: "gift",
+      sortKey: "neutral",
+    });
+    const defaultFilterKey = buildDiscoverFilterKey({
+      search: "gift",
+      sortKey: "",
+    });
+    expect(neutralFilterKey).not.toBe(defaultFilterKey);
+  });
+
   it("preserves both searchMode=semantic and sort=release_asc across Discover filter keys, URLs, and paginated query params", () => {
     const literalReleaseKey = buildDiscoverFilterKey({
       search: "cozy space",
@@ -6987,5 +7031,67 @@ describe("mood, pace, and strictness URL persistence and navigation", () => {
         challenge: "none",
       }).toString(),
     ).toBe("status=saved&limit=24&offset=0&challenge=none");
+  });
+
+  it("round-trips single and repeated genre params in URLs, filter keys, and recommendations queries", () => {
+    const singleUrl = buildViewUrl(new URL("http://bookward.test/"), {
+      view: "discover",
+      genres: ["group:Fantasy"],
+    });
+    expect(singleUrl.searchParams.getAll("genre")).toEqual(["group:Fantasy"]);
+    const singleState = readUrlViewState(singleUrl);
+    expect(singleState.genre).toBe("group:Fantasy");
+    expect(singleState.genres).toEqual(["group:Fantasy"]);
+
+    const multiDiscoverUrl = buildViewUrl(new URL("http://bookward.test/"), {
+      view: "discover",
+      genres: ["group:Fantasy", "group:Mystery & thriller", "group:fantasy"],
+    });
+    expect(multiDiscoverUrl.searchParams.getAll("genre")).toEqual([
+      "group:Fantasy",
+      "group:Mystery & thriller",
+    ]);
+    const multiDiscoverState = readUrlViewState(multiDiscoverUrl);
+    expect(multiDiscoverState.genre).toBe("group:Fantasy");
+    expect(multiDiscoverState.genres).toEqual([
+      "group:Fantasy",
+      "group:Mystery & thriller",
+    ]);
+
+    const multiSavedUrl = buildViewUrl(new URL("http://bookward.test/"), {
+      view: "saved",
+      genres: ["group:Science fiction", "group:Horror"],
+    });
+    expect(multiSavedUrl.searchParams.getAll("genre")).toEqual([
+      "group:Science fiction",
+      "group:Horror",
+    ]);
+    expect(readUrlViewState(multiSavedUrl).genres).toEqual([
+      "group:Science fiction",
+      "group:Horror",
+    ]);
+
+    // Filter keys are order-independent and case-insensitive for included genres
+    expect(
+      buildDiscoverFilterKey({
+        genres: ["group:Mystery & thriller", "group:Fantasy"],
+      }),
+    ).toBe(
+      buildDiscoverFilterKey({
+        genres: ["group:fantasy", "group:mystery & thriller"],
+      }),
+    );
+
+    // Recommendations API search params forward each genre as a repeated query parameter
+    const apiParams = buildRecommendationsSearchParams({
+      status: "recommended",
+      limit: 24,
+      offset: 0,
+      genres: ["group:Fantasy", "group:Mystery & thriller", "group:fantasy"],
+    });
+    expect(apiParams.getAll("genre")).toEqual([
+      "group:Fantasy",
+      "group:Mystery & thriller",
+    ]);
   });
 });

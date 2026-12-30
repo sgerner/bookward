@@ -478,7 +478,10 @@ export type QuoteImportSource =
   | "readwise_csv"
   | "kobo_sqlite"
   | "kobo_text"
-  | "kobo_json";
+  | "kobo_json"
+  | "apple_books_sqlite"
+  | "koreader_json"
+  | "koreader_markdown";
 
 export type QuoteImportUnmatchedBook = {
   title: string;
