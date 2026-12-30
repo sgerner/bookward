@@ -1413,4 +1413,3 @@ def test_koreader_markdown_upstream_exporter_layout_preview_commit_and_repeat(
             == "Opening invocation of the House."
         )
         assert by_text["The tides obey a calendar of their own."]["note"] == ""
-

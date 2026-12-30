@@ -238,4 +238,3 @@ def test_recommendations_api_multi_genre_intersection_and_validation():
             f"/api/recommendations?status=recommended&genre={'x' * 101}"
         )
         assert too_long_resp.status_code == 400
-
