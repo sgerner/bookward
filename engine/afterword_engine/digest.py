@@ -1022,6 +1022,16 @@ def _candidate_rows(
                 if isinstance(raw_before, int) and not isinstance(raw_before, bool)
                 else None
             )
+            raw_included = preset_filters.get("genres")
+            if isinstance(raw_included, list):
+                preset_included = [
+                    str(g).strip()
+                    for g in raw_included
+                    if isinstance(g, str) and str(g).strip()
+                ]
+            else:
+                legacy_genre = str(preset_filters.get("genre") or "").strip()
+                preset_included = [legacy_genre] if legacy_genre else []
             raw_excluded = preset_filters.get("exclude_genres")
             preset_excluded = (
                 [str(g) for g in raw_excluded if isinstance(g, str)]
@@ -1031,7 +1041,7 @@ def _candidate_rows(
             if not _matches_recommendation_filter(
                 item,
                 search=str(preset_filters.get("q") or "") or None,
-                genre=str(preset_filters.get("genre") or "") or None,
+                genres=preset_included or None,
                 exclude_genres=preset_excluded,
                 source_id=preset_source_id,
                 published_after=preset_after,

@@ -1,8 +1,10 @@
 import {
   MAX_EXCLUDE_GENRES,
   MAX_EXCLUDE_GENRE_LENGTH,
+  MAX_INCLUDE_GENRES,
   normalizeBookLength,
   normalizeExcludeGenres,
+  normalizeIncludeGenres,
   normalizePublicationYearBounds,
   readAuthorFamiliarity,
   readReleaseStatus,
@@ -68,6 +70,7 @@ export type FilterPresetLengthValue = BookLengthBucket | "unknown";
 export type SavedFilterPresetFilters = {
   q: string;
   genre: string;
+  genres?: string[];
   exclude_genres: string[];
   published_after: number | null;
   published_before: number | null;
@@ -260,13 +263,19 @@ export function normalizeFilterPresetFilters(
   const input =
     raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
   const q = cleanString(input.q).slice(0, MAX_FILTER_PRESET_SEARCH_LENGTH);
-  const genre = cleanString(input.genre).slice(0, MAX_FILTER_PRESET_GENRE_LENGTH);
-  const genreLower = genre.toLowerCase();
+  const rawGenres = Array.isArray(input.genres)
+    ? input.genres.filter((item): item is string => typeof item === "string")
+    : typeof input.genre === "string" && cleanString(input.genre)
+      ? [input.genre]
+      : [];
+  const genres = normalizeIncludeGenres(rawGenres).slice(0, MAX_INCLUDE_GENRES);
+  const genre = genres[0] ?? "";
+  const includedGenreLowers = new Set(genres.map((item) => item.toLowerCase()));
   const rawExcluded = Array.isArray(input.exclude_genres)
     ? input.exclude_genres.filter((item): item is string => typeof item === "string")
     : [];
   const exclude_genres = normalizeExcludeGenres(rawExcluded)
-    .filter((item) => item.toLowerCase() !== genreLower)
+    .filter((item) => !includedGenreLowers.has(item.toLowerCase()))
     .slice(0, MAX_EXCLUDE_GENRES);
   const { publishedAfter, publishedBefore } = normalizePublicationYearBounds(
     input.published_after as number | string | null | undefined,
@@ -338,6 +347,7 @@ export function normalizeFilterPresetFilters(
   const base: SavedFilterPresetFilters = {
     q,
     genre,
+    genres,
     exclude_genres,
     published_after: publishedAfter,
     published_before: publishedBefore,
@@ -579,7 +589,7 @@ export function doesPresetMatchCurrentFilters(
   options?: { fallbackSourceId?: number | null },
 ): boolean {
   const a = normalizeFilterPresetFilters(preset.view, preset.filters);
-  const currentForNormalize =
+  const currentTagAdjusted =
     preset.view === "saved" &&
     Array.isArray(current.tags) &&
     current.tags.length === 1 &&
@@ -593,9 +603,33 @@ export function doesPresetMatchCurrentFilters(
             : [],
         }
       : current;
+  const currentForNormalize =
+    Array.isArray(currentTagAdjusted.genres) &&
+    currentTagAdjusted.genres.length === 1 &&
+    typeof currentTagAdjusted.genre === "string" &&
+    cleanString(currentTagAdjusted.genre).toLowerCase() !==
+      cleanString(currentTagAdjusted.genres[0] ?? "").toLowerCase()
+      ? {
+          ...currentTagAdjusted,
+          genres: cleanString(currentTagAdjusted.genre)
+            ? [cleanString(currentTagAdjusted.genre)]
+            : [],
+        }
+      : currentTagAdjusted;
   const b = normalizeFilterPresetFilters(preset.view, currentForNormalize);
   if (a.q.toLowerCase() !== b.q.toLowerCase()) return false;
-  if (a.genre.toLowerCase() !== b.genre.toLowerCase()) return false;
+  const aGenres = (a.genres ?? (a.genre ? [a.genre] : []))
+    .map((g) => g.toLowerCase())
+    .sort();
+  const bGenres = (b.genres ?? (b.genre ? [b.genre] : []))
+    .map((g) => g.toLowerCase())
+    .sort();
+  if (
+    aGenres.length !== bGenres.length ||
+    !aGenres.every((g, idx) => g === bGenres[idx])
+  ) {
+    return false;
+  }
   if (a.length !== b.length) return false;
   const aTags = (a.tags ?? []).map((t) => t.toLowerCase()).sort();
   const bTags = (b.tags ?? []).map((t) => t.toLowerCase()).sort();

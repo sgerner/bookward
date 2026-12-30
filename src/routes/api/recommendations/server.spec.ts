@@ -643,4 +643,62 @@ describe("GET /api/recommendations proxy", () => {
       expect(mockedEngineWithHeaders).not.toHaveBeenCalled();
     }
   });
+
+  it("forwards single and repeated genre values while trimming empties and deduplicating case-insensitively", async () => {
+    mockedEngineWithHeaders.mockReset();
+    mockedEngineWithHeaders.mockResolvedValueOnce({
+      data: [],
+      headers: new Headers({ "X-Bookward-Has-More": "false" }),
+    });
+
+    const singleResponse = await GET(
+      makeEvent(
+        "http://bookward.test/api/recommendations?status=recommended&genre=Fantasy",
+      ),
+    );
+    expect(singleResponse.status).toBe(200);
+    const [singlePath] = mockedEngineWithHeaders.mock.calls[0];
+    const singleForwarded = new URL(`http://engine.local${singlePath}`);
+    expect(singleForwarded.searchParams.getAll("genre")).toEqual(["Fantasy"]);
+
+    mockedEngineWithHeaders.mockReset();
+    mockedEngineWithHeaders.mockResolvedValueOnce({
+      data: [],
+      headers: new Headers({ "X-Bookward-Has-More": "false" }),
+    });
+
+    const multiResponse = await GET(
+      makeEvent(
+        "http://bookward.test/api/recommendations?status=recommended&genre=Fantasy&genre=%20%20&genre=Mystery&genre=fantasy",
+      ),
+    );
+    expect(multiResponse.status).toBe(200);
+    const [multiPath] = mockedEngineWithHeaders.mock.calls[0];
+    const multiForwarded = new URL(`http://engine.local${multiPath}`);
+    expect(multiForwarded.searchParams.getAll("genre")).toEqual([
+      "Fantasy",
+      "Mystery",
+    ]);
+  });
+
+  it("rejects more than 20 genre values or values longer than 100 characters with HTTP 400", async () => {
+    mockedEngineWithHeaders.mockReset();
+    const params = new URLSearchParams({ status: "recommended" });
+    for (let idx = 0; idx < 21; idx += 1) {
+      params.append("genre", `Genre ${idx}`);
+    }
+    const tooManyResponse = await GET(
+      makeEvent(`http://bookward.test/api/recommendations?${params.toString()}`),
+    );
+    expect(tooManyResponse.status).toBe(400);
+    expect(mockedEngineWithHeaders).not.toHaveBeenCalled();
+
+    const tooLongResponse = await GET(
+      makeEvent(
+        `http://bookward.test/api/recommendations?status=recommended&genre=${"x".repeat(101)}`,
+      ),
+    );
+    expect(tooLongResponse.status).toBe(400);
+    expect(mockedEngineWithHeaders).not.toHaveBeenCalled();
+  });
 });

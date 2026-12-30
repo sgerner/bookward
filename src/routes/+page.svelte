@@ -475,10 +475,12 @@
     matchesBookLength,
     matchesBookReleaseStatus,
     MAX_EXCLUDE_GENRES,
+    MAX_INCLUDE_GENRES,
     MAX_PUBLICATION_YEAR,
     MIN_PUBLICATION_YEAR,
     normalizeBookLength,
     normalizeExcludeGenres,
+    normalizeIncludeGenres,
     normalizeHydratedSlices,
     parseBookPublicationYear,
     readAuthorFamiliarity,
@@ -1123,11 +1125,14 @@
     ),
   );
   let decisionsSearch = $state("");
-  let discoverGenre = $state(
+  let discoverGenres = $state<string[]>(
     untrack(() =>
       initialUrlState.view === "discover" && !initialUrlState.digestMode
-        ? (initialUrlState.genre ?? "")
-        : "",
+        ? normalizeIncludeGenres(
+            initialUrlState.genres ??
+              (initialUrlState.genre ? [initialUrlState.genre] : []),
+          )
+        : [],
     ),
   );
   let discoverLength = $state<BookLengthBucket>(
@@ -1264,9 +1269,14 @@
   let similarAddHistoryAbortController: AbortController | null = null;
   let similarAddAbortController: AbortController | null = null;
   let similarAddDebounceTimer: ReturnType<typeof setTimeout> | null = null;
-  let savedGenre = $state(
+  let savedGenres = $state<string[]>(
     untrack(() =>
-      initialUrlState.view === "saved" ? (initialUrlState.genre ?? "") : "",
+      initialUrlState.view === "saved"
+        ? normalizeIncludeGenres(
+            initialUrlState.genres ??
+              (initialUrlState.genre ? [initialUrlState.genre] : []),
+          )
+        : [],
     ),
   );
   const initialSavedTagFilters = untrack(() =>
@@ -1648,10 +1658,14 @@
     initialUrlState.view === "discover" && !initialUrlState.digestMode
       ? (initialUrlState.searchQuery ?? "")
       : "";
-  const initialDiscoverGenre =
+  const initialDiscoverGenres =
     initialUrlState.view === "discover" && !initialUrlState.digestMode
-      ? (initialUrlState.genre ?? "")
-      : "";
+      ? normalizeIncludeGenres(
+          initialUrlState.genres ??
+            (initialUrlState.genre ? [initialUrlState.genre] : []),
+        )
+      : [];
+  const initialDiscoverGenre = initialDiscoverGenres[0] ?? "";
   const initialDiscoverSeriesMode: SeriesMode =
     initialUrlState.view === "discover" && !initialUrlState.digestMode
       ? readSeriesMode(initialUrlState.seriesMode)
@@ -1730,6 +1744,7 @@
     q?: string | null;
     search_mode?: SearchMode | null;
     genre?: string | null;
+    genres?: readonly string[] | null;
     source_id?: number | null;
     similar_to_read?: number | null;
     similar_to_candidate?: number | null;
@@ -1770,6 +1785,7 @@
       search: slice.q ?? "",
       searchMode: readSearchMode(slice.search_mode ?? undefined),
       genre: slice.genre ?? "",
+      genres: slice.genres ?? undefined,
       sourceId: slice.source_id ?? null,
       similarToRead: slice.similar_to_read ?? null,
       similarToCandidate: slice.similar_to_candidate ?? null,
@@ -1802,7 +1818,7 @@
     ? buildDiscoverFilterKey({
         search: initialDiscoverSearch,
         searchMode: readSearchMode(initialUrlState.searchMode),
-        genre: initialDiscoverGenre,
+        genres: initialDiscoverGenres,
         sourceId: initialDiscoverSourceId,
         similarToRead: initialSimilarToRead,
         similarToCandidate: initialSimilarToCandidate,
@@ -1834,7 +1850,7 @@
     if (!slice || initialSimilarFilterKey === "") return null;
     const expectedKey = buildDiscoverFilterKey({
       search: initialDiscoverSearch,
-      genre: initialDiscoverGenre,
+      genres: initialDiscoverGenres,
       sourceId:
         data.discover_source_notice !== null ? null : initialDiscoverSourceId,
       similarToRead: initialSimilarToRead,
@@ -2961,9 +2977,19 @@
     syncViewFilterUrl("discover", { discoverSort: nextSort });
   }
   function genreForView(view: FilterableView) {
-    if (view === "saved") return savedGenre;
+    if (view === "saved") return savedGenres[0] ?? "";
     if (view === "decisions") return decisionsGenre;
-    return discoverGenre;
+    return discoverGenres[0] ?? "";
+  }
+  function includedGenresForView(view: FilterableView): string[] {
+    if (view === "saved") return savedGenres;
+    if (view === "decisions") return decisionsGenre.trim() ? [decisionsGenre.trim()] : [];
+    return discoverGenres;
+  }
+  function includeGenreSelectValue(view: FilterableView): string {
+    // Track reactive inclusions so Svelte resets the select back to its placeholder after each pick.
+    void includedGenresForView(view).length;
+    return "";
   }
   function lengthForView(view: FilterableView): BookLengthBucket {
     if (view === "saved") return savedLength;
@@ -3087,6 +3113,7 @@
       searchQuery?: string;
       searchMode?: SearchMode;
       genre?: string;
+      genres?: readonly string[];
       discoverSort?: DiscoverSort;
       shortlistSort?: ShortlistSort;
       discoverSourceId?: number | null;
@@ -3131,12 +3158,14 @@
         : targetView === "saved"
           ? savedSearchMode
           : discoverSearchMode;
-    const nextGenre =
-      overrides && "genre" in overrides && overrides.genre !== undefined
-        ? overrides.genre
-        : targetView === "saved"
-          ? savedGenre
-          : discoverGenre;
+    const nextGenres =
+      overrides && "genres" in overrides && overrides.genres !== undefined
+        ? normalizeIncludeGenres(overrides.genres)
+        : overrides && "genre" in overrides && overrides.genre !== undefined
+          ? normalizeIncludeGenres(overrides.genre ? [overrides.genre] : [])
+          : targetView === "saved"
+            ? savedGenres
+            : discoverGenres;
     const nextDiscoverSort =
       overrides &&
       "discoverSort" in overrides &&
@@ -3294,7 +3323,7 @@
         targetView === "discover" ? notSimilarToCandidates : [],
       searchQuery: nextSearchQuery,
       searchMode: nextSearchMode,
-      genre: nextGenre,
+      genres: nextGenres,
       discoverSort: targetView === "discover" ? nextDiscoverSort : "score",
       shortlistSort: targetView === "saved" ? nextShortlistSort : "score",
       excludeGenres: nextExcludedGenres,
@@ -3664,9 +3693,10 @@
   }
   function setGenreForView(view: FilterableView, value: string) {
     recommendationsImmediate = false;
-    const targetNorm = value.trim().toLowerCase();
+    const cleaned = value.trim();
+    const targetNorm = cleaned.toLowerCase();
     if (view === "saved") {
-      savedGenre = value;
+      savedGenres = cleaned ? normalizeIncludeGenres([cleaned]) : [];
       let nextExcluded = savedExcludedGenres;
       if (
         targetNorm &&
@@ -3677,12 +3707,12 @@
         );
         savedExcludedGenres = nextExcluded;
       }
-      syncViewFilterUrl("saved", { genre: value, excludeGenres: nextExcluded });
+      syncViewFilterUrl("saved", { genres: savedGenres, excludeGenres: nextExcluded });
     } else if (view === "decisions") {
       decisionsLoadError = "";
       decisionsGenre = value;
     } else {
-      discoverGenre = value;
+      discoverGenres = cleaned ? normalizeIncludeGenres([cleaned]) : [];
       let nextExcluded = discoverExcludedGenres;
       if (
         targetNorm &&
@@ -3693,8 +3723,88 @@
         );
         discoverExcludedGenres = nextExcluded;
       }
-      syncViewFilterUrl("discover", { genre: value, excludeGenres: nextExcluded });
+      syncViewFilterUrl("discover", { genres: discoverGenres, excludeGenres: nextExcluded });
     }
+  }
+  function addGenreForView(view: FilterableView, rawGenre: string) {
+    if (view === "decisions") {
+      setGenreForView(view, rawGenre);
+      return;
+    }
+    const cleaned = canonicalGenreForView(view, rawGenre).trim();
+    if (!cleaned) return;
+    const targetNorm = cleaned.toLowerCase();
+    recommendationsImmediate = false;
+    if (view === "saved") {
+      if (
+        savedGenres.length >= MAX_INCLUDE_GENRES ||
+        savedGenres.some((item) => item.trim().toLowerCase() === targetNorm)
+      ) {
+        return;
+      }
+      savedGenres = normalizeIncludeGenres([...savedGenres, cleaned]);
+      let nextExcluded = savedExcludedGenres;
+      if (
+        savedExcludedGenres.some((item) => item.trim().toLowerCase() === targetNorm)
+      ) {
+        nextExcluded = savedExcludedGenres.filter(
+          (item) => item.trim().toLowerCase() !== targetNorm,
+        );
+        savedExcludedGenres = nextExcluded;
+      }
+      syncViewFilterUrl("saved", { genres: savedGenres, excludeGenres: nextExcluded });
+      return;
+    }
+    if (
+      discoverGenres.length >= MAX_INCLUDE_GENRES ||
+      discoverGenres.some((item) => item.trim().toLowerCase() === targetNorm)
+    ) {
+      return;
+    }
+    discoverGenres = normalizeIncludeGenres([...discoverGenres, cleaned]);
+    let nextExcluded = discoverExcludedGenres;
+    if (
+      discoverExcludedGenres.some((item) => item.trim().toLowerCase() === targetNorm)
+    ) {
+      nextExcluded = discoverExcludedGenres.filter(
+        (item) => item.trim().toLowerCase() !== targetNorm,
+      );
+      discoverExcludedGenres = nextExcluded;
+    }
+    syncViewFilterUrl("discover", { genres: discoverGenres, excludeGenres: nextExcluded });
+  }
+  function removeGenreForView(view: FilterableView, targetGenre: string) {
+    if (view === "decisions") {
+      setGenreForView(view, "");
+      return;
+    }
+    const targetNorm = targetGenre.trim().toLowerCase();
+    if (!targetNorm) return;
+    recommendationsImmediate = false;
+    if (view === "saved") {
+      savedGenres = savedGenres.filter(
+        (item) => item.trim().toLowerCase() !== targetNorm,
+      );
+      syncViewFilterUrl("saved", { genres: savedGenres });
+      return;
+    }
+    discoverGenres = discoverGenres.filter(
+      (item) => item.trim().toLowerCase() !== targetNorm,
+    );
+    syncViewFilterUrl("discover", { genres: discoverGenres });
+  }
+  function clearGenresForView(view: FilterableView) {
+    if (view !== "discover" && view !== "saved") return;
+    recommendationsImmediate = false;
+    if (view === "saved") {
+      if (savedGenres.length === 0) return;
+      savedGenres = [];
+      syncViewFilterUrl("saved", { genres: savedGenres });
+      return;
+    }
+    if (discoverGenres.length === 0) return;
+    discoverGenres = [];
+    syncViewFilterUrl("discover", { genres: discoverGenres });
   }
   function addExcludedGenreForView(view: FilterableView, rawGenre: string) {
     if (view !== "discover" && view !== "saved") return;
@@ -3710,10 +3820,15 @@
         return;
       }
       savedExcludedGenres = normalizeExcludeGenres([...savedExcludedGenres, cleaned]);
-      if (savedGenre.trim().toLowerCase() === targetNorm) {
-        savedGenre = "";
+      if (savedGenres.some((item) => item.trim().toLowerCase() === targetNorm)) {
+        savedGenres = savedGenres.filter(
+          (item) => item.trim().toLowerCase() !== targetNorm,
+        );
       }
-      syncExcludedGenresUrl("saved", savedExcludedGenres);
+      syncViewFilterUrl("saved", {
+        genres: savedGenres,
+        excludeGenres: savedExcludedGenres,
+      });
       return;
     }
     if (
@@ -3726,10 +3841,15 @@
       ...discoverExcludedGenres,
       cleaned,
     ]);
-    if (discoverGenre.trim().toLowerCase() === targetNorm) {
-      discoverGenre = "";
+    if (discoverGenres.some((item) => item.trim().toLowerCase() === targetNorm)) {
+      discoverGenres = discoverGenres.filter(
+        (item) => item.trim().toLowerCase() !== targetNorm,
+      );
     }
-    syncExcludedGenresUrl("discover", discoverExcludedGenres);
+    syncViewFilterUrl("discover", {
+      genres: discoverGenres,
+      excludeGenres: discoverExcludedGenres,
+    });
   }
   function removeExcludedGenreForView(view: FilterableView, targetGenre: string) {
     if (view !== "discover" && view !== "saved") return;
@@ -3786,7 +3906,7 @@
   function matchesBookFilter(
     book: PageBook,
     searchQuery: string,
-    selectedGenre: string,
+    selectedGenres: readonly string[] | string,
     selectedSourceId: number | null = null,
     excludedGenres: readonly string[] = [],
     publishedAfter: number | null = null,
@@ -3807,7 +3927,15 @@
     excludedTags: readonly string[] = [],
   ) {
     const query = searchQuery.trim().toLowerCase();
-    const genre = selectedGenre.trim().toLowerCase();
+    const includedGenres = (
+      Array.isArray(selectedGenres)
+        ? selectedGenres
+        : typeof selectedGenres === "string" && selectedGenres.trim()
+          ? [selectedGenres]
+          : []
+    )
+      .map((item) => item.trim().toLowerCase())
+      .filter(Boolean);
     const bookGenres = bookGenreValues(book).map((item) =>
       item.trim().toLowerCase(),
     );
@@ -3868,7 +3996,8 @@
         `${book.title} ${book.author} ${book.narrator ?? ""} ${book.translator ?? ""} ${book.original_language ?? ""} ${book.country ?? ""} ${(book.setting_places ?? []).join(" ")} ${(book.setting_periods ?? []).join(" ")} ${book.recommended_by ?? ""} ${book.series_label ?? ""} ${book.series_name ?? ""} ${book.genres.join(" ")} ${tags.join(" ")} ${book.synopsis} ${book.note ?? ""} ${book.shelf_location ?? ""} ${book.acquisition_source ?? ""}`
           .toLowerCase()
           .includes(query)) &&
-      (!genre || bookGenres.includes(genre)) &&
+      (includedGenres.length === 0 ||
+        includedGenres.every((genre) => bookGenres.includes(genre))) &&
       matchesPersonalTagFilters(tags, {
         tags: selectedTags,
         excludeTags: excludedTags,
@@ -5547,7 +5676,7 @@
     !digestVisible &&
       Boolean(
         discoverSearch.trim() ||
-          discoverGenre.trim() ||
+          discoverGenres.length > 0 ||
           discoverLength !== "" ||
           discoverExcludedGenres.length > 0 ||
           discoverSeriesMode !== "all" ||
@@ -5574,7 +5703,7 @@
     buildDiscoverFilterKey({
       search: discoverSearch,
       searchMode: discoverSearchMode,
-      genre: discoverGenre,
+      genres: discoverGenres,
       sourceId: effectiveDiscoverSourceId,
       similarKey: activeDiscoverSimilarKey,
       excludeGenres: discoverExcludedGenres,
@@ -5644,7 +5773,7 @@
             matchesBookFilter(
               book,
               discoverSearch,
-              discoverGenre,
+              discoverGenres,
               effectiveDiscoverSourceId,
               discoverExcludedGenres,
               discoverPublishedAfter,
@@ -5730,7 +5859,7 @@
               matchesBookFilter(
                 book,
                 discoverSearchMode === "semantic" ? "" : discoverSearch,
-                discoverGenre,
+                discoverGenres,
                 effectiveDiscoverSourceId,
                 discoverExcludedGenres,
                 discoverPublishedAfter,
@@ -5754,7 +5883,7 @@
           matchesBookFilter(
             book,
             discoverSearch,
-            discoverGenre,
+            discoverGenres,
             effectiveDiscoverSourceId,
             discoverExcludedGenres,
             discoverPublishedAfter,
@@ -5777,12 +5906,12 @@
     digestVisible
       ? digestRequested
         ? activeDigestReviewBooks.filter((book) =>
-            matchesBookFilter(book, discoverSearch, discoverGenre),
+            matchesBookFilter(book, discoverSearch, discoverGenres),
           )
         : discoverBooks
             .filter((book) => book.score >= digestSettings.minimum_score)
             .filter((book) =>
-              matchesBookFilter(book, discoverSearch, discoverGenre),
+              matchesBookFilter(book, discoverSearch, discoverGenres),
             )
       : discoverBooks,
   );
@@ -5823,7 +5952,7 @@
     return buildDiscoverFilterKey({
       search: query,
       searchMode: "semantic",
-      genre: savedGenre,
+      genres: savedGenres,
       excludeGenres: savedExcludedGenres,
       yearKey: `${savedPublishedAfter ?? ""}:${savedPublishedBefore ?? ""}`,
       lengthKey: savedLength,
@@ -6026,7 +6155,7 @@
             matchesBookFilter(
               book,
               savedSearch,
-              savedGenre,
+              savedGenres,
               null,
               savedExcludedGenres,
               savedPublishedAfter,
@@ -6152,7 +6281,7 @@
     formatShortlistFilterSummary({
       sort: shortlistSort,
       search: savedSearch,
-      genre: savedGenre,
+      genre: savedGenres.map((item) => genreLabel(item)).join(" + "),
       excludedGenres: savedExcludedGenres,
       tag: savedSelectedTags[0] ?? "",
       tags: savedSelectedTags,
@@ -7713,7 +7842,7 @@
               unfilteredDecisionsHasMore
         : unfilteredDecisionsHasMore,
   );
-  const discoverGenres = $derived(
+  const discoverAvailableGenres = $derived(
     digestRequested
       ? mergeGenres(...activeDigestReviewBooks.map((book) => book.genre_groups ?? []))
       : mergeGenres(
@@ -7722,7 +7851,7 @@
           ...filteredDiscoverBooks.map((book) => book.genre_groups ?? []),
         ),
   );
-  const savedGenres = $derived(
+  const savedAvailableGenres = $derived(
     mergeGenres(...savedBooks.map((book) => book.genre_groups ?? [])),
   );
   const savedTags = $derived(collectUniqueTags(savedBooks));
@@ -7754,9 +7883,9 @@
         ),
   );
   function genresForView(view: FilterableView) {
-    if (view === "saved") return savedGenres;
+    if (view === "saved") return savedAvailableGenres;
     if (view === "decisions") return decisionGenres;
-    return discoverGenres;
+    return discoverAvailableGenres;
   }
   function canonicalGenreForView(view: FilterableView, rawGenre: string) {
     const target = rawGenre.trim().toLowerCase();
@@ -8503,7 +8632,8 @@
     if (targetView === "saved") {
       return {
         q: savedSearch.trim(),
-        genre: savedGenre.trim(),
+        genre: savedGenres[0] ?? "",
+        genres: [...savedGenres],
         exclude_genres: [...savedExcludedGenres],
         published_after: savedPublishedAfter,
         published_before: savedPublishedBefore,
@@ -8528,7 +8658,8 @@
     }
     return {
       q: discoverSearch.trim(),
-      genre: discoverGenre.trim(),
+      genre: discoverGenres[0] ?? "",
+      genres: [...discoverGenres],
       exclude_genres: [...discoverExcludedGenres],
       published_after: discoverPublishedAfter,
       published_before: discoverPublishedBefore,
@@ -8559,8 +8690,16 @@
         savedSemanticMeta = null;
         savedSemanticError = "";
       }
-      savedGenre = f.genre;
-      savedExcludedGenres = [...f.exclude_genres];
+      const presetGenres = normalizeIncludeGenres(
+        Array.isArray(f.genres) ? f.genres : f.genre ? [f.genre] : [],
+      );
+      const presetIncludedGenreKeys = new Set(
+        presetGenres.map((item) => item.toLowerCase()),
+      );
+      savedGenres = presetGenres;
+      savedExcludedGenres = f.exclude_genres.filter(
+        (item) => !presetIncludedGenreKeys.has(item.toLowerCase()),
+      );
       savedPublishedAfterInput =
         f.published_after !== null ? String(f.published_after) : "";
       savedPublishedBeforeInput =
@@ -8586,8 +8725,8 @@
       syncViewFilterUrl("saved", {
         searchQuery: f.q,
         searchMode: nextSearchMode,
-        genre: f.genre,
-        excludeGenres: f.exclude_genres,
+        genres: savedGenres,
+        excludeGenres: savedExcludedGenres,
         publishedAfter: f.published_after,
         publishedBefore: f.published_before,
         length: savedLength,
@@ -8625,8 +8764,16 @@
     if (nextSearchMode === "literal") {
       discoverSemanticSearch = null;
     }
-    discoverGenre = f.genre;
-    discoverExcludedGenres = [...f.exclude_genres];
+    const presetGenres = normalizeIncludeGenres(
+      Array.isArray(f.genres) ? f.genres : f.genre ? [f.genre] : [],
+    );
+    const presetIncludedGenreKeys = new Set(
+      presetGenres.map((item) => item.toLowerCase()),
+    );
+    discoverGenres = presetGenres;
+    discoverExcludedGenres = f.exclude_genres.filter(
+      (item) => !presetIncludedGenreKeys.has(item.toLowerCase()),
+    );
     discoverPublishedAfterInput =
       f.published_after !== null ? String(f.published_after) : "";
     discoverPublishedBeforeInput =
@@ -8655,8 +8802,8 @@
     syncViewFilterUrl("discover", {
       searchQuery: f.q,
       searchMode: nextSearchMode,
-      genre: f.genre,
-      excludeGenres: f.exclude_genres,
+      genres: discoverGenres,
+      excludeGenres: discoverExcludedGenres,
       publishedAfter: f.published_after,
       publishedBefore: f.published_before,
       length: discoverLength,
@@ -8703,7 +8850,7 @@
     }
     discoverSession.abortFiltered();
     discoverSearch = "";
-    discoverGenre = "";
+    discoverGenres = [];
     discoverLength = "";
     discoverExcludedGenres = [];
     discoverPublishedAfterInput = "";
@@ -8846,7 +8993,7 @@
     if (view === "saved") {
       const hadSavedUrlFilters =
         Boolean(savedSearch.trim()) ||
-        Boolean(savedGenre.trim()) ||
+        savedGenres.length > 0 ||
         savedExcludedGenres.length > 0 ||
         Boolean(savedPublishedAfterInput || savedPublishedBeforeInput) ||
         savedSeriesMode !== "all" ||
@@ -8872,7 +9019,7 @@
         savedSettingPlace !== "" ||
         savedSettingPeriod !== "";
       savedSearch = "";
-      savedGenre = "";
+      savedGenres = [];
       savedLength = "";
       savedExcludedGenres = [];
       savedPublishedAfterInput = "";
@@ -8910,7 +9057,7 @@
       if (hadSavedUrlFilters) {
         syncViewFilterUrl("saved", {
           searchQuery: "",
-          genre: "",
+          genres: [],
           excludeGenres: [],
           publishedAfter: null,
           publishedBefore: null,
@@ -8945,9 +9092,9 @@
       return;
     }
     const hadSearch = Boolean(discoverSearch.trim());
-    const hadGenre = Boolean(discoverGenre.trim());
+    const hadGenre = discoverGenres.length > 0;
     discoverSearch = "";
-    discoverGenre = "";
+    discoverGenres = [];
     const hadWorld =
       discoverTranslatedOnly ||
       discoverOriginalLanguage !== "" ||
@@ -9026,7 +9173,7 @@
     ) {
       syncViewFilterUrl("discover", {
         searchQuery: "",
-        genre: "",
+        genres: [],
         excludeGenres: [],
         publishedAfter: null,
         publishedBefore: null,
@@ -9369,7 +9516,7 @@
       notSimilarToReads,
       notSimilarToCandidates,
       searchQuery: activeView === "saved" ? savedSearch : discoverSearch,
-      genre: activeView === "saved" ? savedGenre : discoverGenre,
+      genres: activeView === "saved" ? savedGenres : discoverGenres,
       discoverSort: activeView === "discover" ? discoverSort : "score",
       shortlistSort,
       excludeGenres:
@@ -9789,9 +9936,15 @@
         discoverSearch,
         savedSearch,
         searchQuery: activeView === "saved" ? savedSearch : discoverSearch,
-        discoverGenre,
-        savedGenre,
-        genre: activeView === "saved" ? savedGenre : discoverGenre,
+        discoverGenre: discoverGenres[0] ?? "",
+        discoverGenres,
+        savedGenre: savedGenres[0] ?? "",
+        savedGenres,
+        genre:
+          activeView === "saved"
+            ? (savedGenres[0] ?? "")
+            : (discoverGenres[0] ?? ""),
+        genres: activeView === "saved" ? savedGenres : discoverGenres,
         discoverSort,
         shortlistSort,
         discoverExcludedGenres,
@@ -9920,11 +10073,19 @@
       if (patch.savedSearch !== undefined) {
         savedSearch = patch.savedSearch;
       }
-      if (patch.discoverGenre !== undefined) {
-        discoverGenre = patch.discoverGenre;
+      if (patch.discoverGenres !== undefined) {
+        discoverGenres = normalizeIncludeGenres(patch.discoverGenres);
+      } else if (patch.discoverGenre !== undefined) {
+        discoverGenres = patch.discoverGenre
+          ? normalizeIncludeGenres([patch.discoverGenre])
+          : [];
       }
-      if (patch.savedGenre !== undefined) {
-        savedGenre = patch.savedGenre;
+      if (patch.savedGenres !== undefined) {
+        savedGenres = normalizeIncludeGenres(patch.savedGenres);
+      } else if (patch.savedGenre !== undefined) {
+        savedGenres = patch.savedGenre
+          ? normalizeIncludeGenres([patch.savedGenre])
+          : [];
       }
       if (
         patch.savedTags !== undefined ||
@@ -11429,7 +11590,7 @@
           matchesBookFilter(
             book,
             discoverSearch,
-            discoverGenre,
+            discoverGenres,
             effectiveDiscoverSourceId,
             discoverExcludedGenres,
             discoverPublishedAfter,
@@ -11649,7 +11810,7 @@
           matchesBookFilter(
             candidate,
             discoverSearch,
-            discoverGenre,
+            discoverGenres,
             effectiveDiscoverSourceId,
             discoverExcludedGenres,
             discoverPublishedAfter,
@@ -14601,7 +14762,8 @@
       activeFilterKey: activeDiscoverFilterKey,
       search: discoverSearch,
       searchMode: discoverSearchMode,
-      genre: discoverGenre,
+      genre: discoverGenres[0] ?? "",
+      genres: discoverGenres,
       length: discoverLength,
       excludeGenres: discoverExcludedGenres,
       sourceId: effectiveDiscoverSourceId,
@@ -14663,7 +14825,7 @@
         matchesBookFilter(
           candidate,
           discoverSearchMode === "semantic" ? "" : discoverSearch,
-          discoverGenre,
+          discoverGenres,
           effectiveDiscoverSourceId,
           discoverExcludedGenres,
           discoverPublishedAfter,
@@ -14763,7 +14925,7 @@
   async function fetchInitialFilteredDiscover(
     key: string,
     searchQuery: string,
-    selectedGenre: string,
+    selectedGenre: string | readonly string[],
     selectedSourceId: number | null = null,
     selectedSimilarToRead: number | null = null,
     selectedSimilarToCandidate: number | null = null,
@@ -15153,7 +15315,7 @@
   type SavedSemanticSnapshot = {
     key: string;
     searchQuery: string;
-    genre: string;
+    genres: string[];
     excludeGenres: string[];
     publishedAfter: number | null;
     publishedBefore: number | null;
@@ -15180,7 +15342,7 @@
     return {
       key,
       searchQuery: savedSearch.trim(),
-      genre: savedGenre.trim(),
+      genres: [...savedGenres],
       excludeGenres: [...savedExcludedGenres],
       publishedAfter: savedPublishedAfter,
       publishedBefore: savedPublishedBefore,
@@ -15215,7 +15377,7 @@
       offset,
       search: snapshot.searchQuery,
       searchMode: "semantic",
-      genre: snapshot.genre,
+      ...(snapshot.genres.length > 0 ? { genres: snapshot.genres } : {}),
       ...(normalizedLength ? { length: normalizedLength } : {}),
       ...(snapshot.excludeGenres.length > 0
         ? { excludeGenres: snapshot.excludeGenres }
@@ -15454,7 +15616,7 @@
         decisionFilter,
         digestMode: false,
         searchQuery: activeView === "saved" ? savedSearch : discoverSearch,
-        genre: activeView === "saved" ? savedGenre : discoverGenre,
+        genres: activeView === "saved" ? savedGenres : discoverGenres,
         discoverSort: activeView === "discover" ? discoverSort : "score",
         shortlistSort: activeView === "saved" ? shortlistSort : "score",
         excludeGenres:
@@ -16645,7 +16807,7 @@
     const loadedKey = untrack(() => filteredDiscoverLoadedKey);
     const searchQuery = discoverSearch.trim();
     const selectedSearchMode = discoverSearchMode;
-    const selectedGenre = discoverGenre.trim();
+    const selectedGenres = [...discoverGenres];
     const selectedLength = discoverLength;
     const selectedExcludeGenres = [...discoverExcludedGenres];
     const selectedExcludeKey = discoverExcludeKey;
@@ -16831,7 +16993,7 @@
       moodStrictnessChanged ||
       (loadedKey === "" &&
         !searchQuery &&
-        !selectedGenre &&
+        selectedGenres.length === 0 &&
         !originalLanguageChanged &&
         !countryChanged &&
         (selectedSourceId !== null ||
@@ -16860,7 +17022,7 @@
       void fetchInitialFilteredDiscover(
         key,
         searchQuery,
-        selectedGenre,
+        selectedGenres,
         selectedSourceId,
         selectedSimilarToRead,
         selectedSimilarToCandidate,
@@ -16897,7 +17059,7 @@
       void fetchInitialFilteredDiscover(
         key,
         searchQuery,
-        selectedGenre,
+        selectedGenres,
         selectedSourceId,
         selectedSimilarToRead,
         selectedSimilarToCandidate,
@@ -17097,7 +17259,7 @@
           notSimilarToReads,
           notSimilarToCandidates,
           searchQuery: discoverSearch,
-          genre: discoverGenre,
+          genres: discoverGenres,
           excludeGenres: discoverExcludedGenres,
           publishedAfter: discoverPublishedAfter,
           publishedBefore: discoverPublishedBefore,
@@ -17414,7 +17576,7 @@
           : false;
     return Boolean(
       searchForView(view).trim() ||
-        genreForView(view).trim() ||
+        includedGenresForView(view).length > 0 ||
         (view === "saved" &&
           (savedSelectedTags.length > 0 ||
             savedExcludedTags.length > 0 ||
@@ -18081,6 +18243,17 @@
           viewPublicationYearRange.publishedAfter,
           viewPublicationYearRange.publishedBefore,
         ))}
+        {const viewIncludedGenres = $derived(viewSupportsGenreExclusion
+          ? includedGenresForView(view)
+          : [])}
+        {const viewAvailableIncludeGenres = $derived(viewSupportsGenreExclusion
+          ? viewGenres.filter(
+              (genre) =>
+                !viewIncludedGenres.some(
+                  (included) => included.trim().toLowerCase() === genre.toLowerCase(),
+                ),
+            )
+          : [])}
         {const viewExcludedGenres = $derived(viewSupportsGenreExclusion
           ? excludedGenresForView(view)
           : [])}
@@ -18280,7 +18453,19 @@
               </div>
         {/snippet}
         {#snippet genreFilter()}
-              {#if viewGenreOptions.length && !(view === "decisions" && decisionFilter === "read")}
+              {#if viewSupportsGenreExclusion && viewGenres.length}
+                <LabeledSelect
+                  class="block min-w-0 text-xs font-medium text-surface-700-300 sm:w-44"
+                  selectClass="select mt-1 min-h-11 w-full preset-tonal-surface"
+                  label="Genre"
+                  srLabel={view === "saved" ? "for shortlist" : "for books"}
+                  disabled={viewAvailableIncludeGenres.length === 0 || viewIncludedGenres.length >= MAX_INCLUDE_GENRES}
+                  bind:value={() => includeGenreSelectValue(view), (next) => addGenreForView(view, next)}
+                >
+                  <option value="">{viewAvailableIncludeGenres.length === 0 ? "All genres selected" : viewIncludedGenres.length >= MAX_INCLUDE_GENRES ? "Genre limit reached" : viewIncludedGenres.length > 0 ? "Add another genre…" : "All genres"}</option>
+                  {#each viewAvailableIncludeGenres as genre (genre)}<option value={genre}>{genreLabel(genre)}</option>{/each}
+                </LabeledSelect>
+              {:else if viewGenreOptions.length && !(view === "decisions" && decisionFilter === "read")}
                 <LabeledSelect
                   class="block min-w-0 text-xs font-medium text-surface-700-300 sm:w-44"
                   selectClass="select mt-1 min-h-11 w-full preset-tonal-surface"
@@ -19897,6 +20082,37 @@
             />
           {/if}
         {/if}
+        {#if viewSupportsGenreExclusion && viewIncludedGenres.length > 0}
+          <section
+            aria-label="Included genres"
+            data-included-genres-bar
+            class="mb-6 flex flex-wrap items-center justify-between gap-3 rounded-container bg-surface-500/10 px-4 py-2"
+          >
+            <div class="flex min-w-0 flex-wrap items-center gap-2">
+              <span class="text-xs font-medium text-surface-700-300">Genres (matching all):</span>
+              {#each viewIncludedGenres as includedGenre (includedGenre)}
+                <button
+                  type="button"
+                  data-included-genre-chip={includedGenre}
+                  aria-label={`Remove genre ${genreLabel(includedGenre)}`}
+                  class="focus-ring inline-flex min-h-11 items-center gap-1.5 rounded-full preset-tonal-primary px-3.5 py-1.5 text-xs font-medium transition-opacity hover:opacity-85"
+                  onclick={() => removeGenreForView(view, includedGenre)}
+                >
+                  <span class="text-reflow">{genreLabel(includedGenre)}</span>
+                  <X size={14} aria-hidden="true" />
+                </button>
+              {/each}
+            </div>
+            <button
+              type="button"
+              data-clear-included-genres
+              class="focus-ring inline-flex min-h-11 shrink-0 items-center px-2 text-xs font-medium text-surface-700-300 underline decoration-surface-500/50 underline-offset-4 hover:text-surface-950-50"
+              onclick={() => clearGenresForView(view)}
+            >
+              Clear genres
+            </button>
+          </section>
+        {/if}
         {#if viewSupportsGenreExclusion && viewExcludedGenres.length > 0}
           <section
             aria-label="Excluded genres"
@@ -19948,15 +20164,18 @@
             </button>
           </div>
         {/if}
-        {#if view === "discover" && !digestVisible && discoverGenre && isGenreMuted(discoverGenre, mutedGenreKeys)}
-          {const activeMutedGenreKey = $derived(canonicalGenreKey(discoverGenre))}
+        {const activeMutedDiscoverGenre = $derived(view === "discover" && !digestVisible
+          ? (discoverGenres.find((genre) => isGenreMuted(genre, mutedGenreKeys)) ?? "")
+          : "")}
+        {#if activeMutedDiscoverGenre}
+          {const activeMutedGenreKey = $derived(canonicalGenreKey(activeMutedDiscoverGenre))}
           {const activeMutedGenreEntry = $derived((workspaceProfile.muted_genres ?? []).find((entry) => entry.key === activeMutedGenreKey))}
           <InlineAlert
             tone="warning"
             class="mb-6 flex flex-wrap items-center justify-between gap-3"
           >
             <p class="min-w-0 flex-1 leading-6" data-muted-genre-filter-notice>
-              <strong>{activeMutedGenreEntry?.name ?? discoverGenre}</strong> is currently muted in Settings, so matching Discover books are hidden.
+              <strong>{activeMutedGenreEntry?.name ?? activeMutedDiscoverGenre}</strong> is currently muted in Settings, so matching Discover books are hidden.
             </p>
             <div class="flex shrink-0 flex-wrap items-center gap-2">
               <form
@@ -19969,7 +20188,7 @@
               >
                 <ProfileField profileId={data.user?.profile_id} view={activeView} />
                 <input type="hidden" name="key" value={activeMutedGenreKey} />
-                <input type="hidden" name="name" value={activeMutedGenreEntry?.name ?? discoverGenre} />
+                <input type="hidden" name="name" value={activeMutedGenreEntry?.name ?? activeMutedDiscoverGenre} />
                 <button
                   type="submit"
                   data-unmute-genre-notice
@@ -20524,7 +20743,7 @@
             <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
               <span class="inline-flex items-center gap-1.5 text-xs font-semibold text-primary-700-300">
                 <Sparkles size={14} aria-hidden="true" />
-                Picked from {shortlistBooks.length} {savedGenre ? `${genreLabel(savedGenre)} ` : ""}{shortlistBooks.length === 1 ? "book" : "books"}{savedSearch.trim() ? " matching your search" : ""}
+                Picked from {shortlistBooks.length} {savedGenres.length > 0 ? `${savedGenres.map((item) => genreLabel(item)).join(" + ")} ` : ""}{shortlistBooks.length === 1 ? "book" : "books"}{savedSearch.trim() ? " matching your search" : ""}
               </span>
               <button
                 type="button"
@@ -20803,7 +21022,7 @@
                       title={`Search for ${seriesSearchTerm}`}
                       onclick={() => leaveBookDetails(() => setSearchForView(view, seriesSearchTerm))}
                     >{book.series_label}</button>{/if}
-                  {#each book.genres.slice(0, 2) as genre (genre)}{const genrePressed = $derived(viewGenre.trim().toLowerCase() === genre.trim().toLowerCase())}<ChipToggle pressed={genrePressed} label={genre} ariaLabel={`${genre} filter`} onToggle={(next) => leaveBookDetails(() => setGenreForView(view, next ? canonicalGenreForView(view, genre) : ""))} />{/each}
+                  {#each book.genres.slice(0, 2) as genre (genre)}{const genrePressed = $derived(viewSupportsGenreExclusion ? viewIncludedGenres.some((item) => item.trim().toLowerCase() === genre.trim().toLowerCase()) : viewGenre.trim().toLowerCase() === genre.trim().toLowerCase())}<ChipToggle pressed={genrePressed} label={genre} ariaLabel={`${genre} filter`} onToggle={(next) => leaveBookDetails(() => { if (viewSupportsGenreExclusion) { if (next) { addGenreForView(view, canonicalGenreForView(view, genre)); } else { removeGenreForView(view, genre); } } else { setGenreForView(view, next ? canonicalGenreForView(view, genre) : ""); } })} />{/each}
                   {#if savedWaitLabel && !(view === "saved" && shortlistSort === "custom")}<span data-saved-age class="text-xs text-surface-700-300" title={book.saved_at ?? undefined}>{savedWaitLabel}</span>{/if}
                   {#if typeof book.metadata_confidence === "number" && book.metadata_confidence < 0.65}<span class="badge badge-sm preset-tonal-warning" title="Sparse catalog details reduced this recommendation's score">Limited metadata</span>{/if}
                   {#if view === "discover" && !digestVisible && book.source_id != null && book.source_name && discoverSources.some((source) => source.id === book.source_id)}
@@ -22918,7 +23137,7 @@
                         Manage in Settings
                       </button>
                     {/if}
-                    {#if view === "discover" && !digestVisible && activeDiscoverSource && (Boolean(viewSearch.trim()) || Boolean(viewGenre.trim()))}
+                    {#if view === "discover" && !digestVisible && activeDiscoverSource && (Boolean(viewSearch.trim()) || viewIncludedGenres.length > 0)}
                       <button
                         type="button"
                         data-show-all-sources

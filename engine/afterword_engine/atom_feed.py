@@ -594,10 +594,27 @@ def saved_view_query_kwargs(
     filters = raw_filters if isinstance(raw_filters, Mapping) else {}
 
     search_raw = str(filters.get("q") or "").strip()
+    genres_raw = filters.get("genres")
     genre_raw = str(filters.get("genre") or "").strip()
+    included_genres: list[str] = []
+    seen_included_genres: set[str] = set()
+    if isinstance(genres_raw, Sequence) and not isinstance(genres_raw, (str, bytes)):
+        for item in genres_raw:
+            cleaned = str(item).strip()
+            lowered = cleaned.lower()
+            if cleaned and lowered not in seen_included_genres:
+                seen_included_genres.add(lowered)
+                included_genres.append(cleaned)
+    elif genre_raw:
+        seen_included_genres.add(genre_raw.lower())
+        included_genres.append(genre_raw)
     exclude_genres_raw = filters.get("exclude_genres")
     exclude_genres = (
-        [str(g).strip() for g in exclude_genres_raw if str(g).strip()]
+        [
+            str(g).strip()
+            for g in exclude_genres_raw
+            if str(g).strip() and str(g).strip().lower() not in seen_included_genres
+        ]
         if isinstance(exclude_genres_raw, Sequence)
         and not isinstance(exclude_genres_raw, (str, bytes))
         else None
@@ -668,7 +685,8 @@ def saved_view_query_kwargs(
         "offset": 0,
         "search": search_raw or None,
         "search_mode": "literal",
-        "genre": genre_raw or None,
+        "genre": included_genres[0] if included_genres else None,
+        "genres": included_genres or None,
         "exclude_genres": exclude_genres or None,
         "source_id": source_id,
         "length": length_raw if length_raw and length_raw != "all" else None,
