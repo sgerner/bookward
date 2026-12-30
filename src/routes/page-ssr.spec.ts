@@ -1518,7 +1518,7 @@ describe("+page.svelte URL state & Read history initial render", () => {
     expect(settingsRender.body).toContain('id="csv-import-settings"');
     expect(settingsRender.body).toContain('action="?/importCsv"');
     expect(settingsRender.body).toContain(
-      'accept=".csv,.tsv,.txt,.json,.db,text/csv,text/tab-separated-values,text/plain,application/json,application/x-sqlite3,application/vnd.sqlite3"',
+      'accept=".csv,.tsv,.txt,.json,.db,.bib,.ris,text/csv,text/tab-separated-values,text/plain,application/json,application/x-sqlite3,application/vnd.sqlite3,application/x-bibtex,application/x-research-info-systems"',
     );
     expect(settingsRender.body).not.toContain('id="epub-import-file"');
     expect(settingsRender.body).not.toContain("application/epub+zip");
