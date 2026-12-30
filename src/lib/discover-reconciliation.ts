@@ -34,6 +34,7 @@ import {
   type BookStatusDelta,
   type PagedRecommendationsOutcome,
   type AuthorFamiliarity,
+  type CountryFamiliarity,
   type DiscoverSort,
   type ReleaseStatus,
   type SearchMode,
@@ -983,6 +984,7 @@ export type DiscoverSessionContext = {
   translatedOnly?: boolean;
   originalLanguage?: string;
   country?: string;
+  countryFamiliarity?: CountryFamiliarity;
   settingPlace?: string;
   settingPeriod?: string;
   moods?: readonly BookMood[];
@@ -1105,6 +1107,7 @@ export type DiscoverSessionController<T extends ReconcilableBook> = {
     selectedTranslatedOnly?: boolean,
     selectedOriginalLanguage?: string,
     selectedCountry?: string,
+    selectedCountryFamiliarity?: CountryFamiliarity,
     selectedSettingPlace?: string,
     selectedSettingPeriod?: string,
     selectedMoods?: readonly BookMood[],
@@ -1730,6 +1733,7 @@ export function createDiscoverSessionController<
     selectedTranslatedOnly = false,
     selectedOriginalLanguage = "",
     selectedCountry = "",
+    selectedCountryFamiliarity: CountryFamiliarity = "all",
     selectedSettingPlace = "",
     selectedSettingPeriod = "",
     selectedMoods: readonly BookMood[] = [],
@@ -1831,6 +1835,9 @@ export function createDiscoverSessionController<
             ? { originalLanguage: selectedOriginalLanguage.trim() }
             : {}),
           ...(selectedCountry.trim() ? { country: selectedCountry.trim() } : {}),
+          ...(selectedCountryFamiliarity && selectedCountryFamiliarity !== "all"
+            ? { countryFamiliarity: selectedCountryFamiliarity }
+            : {}),
           ...(selectedSettingPlace.trim()
             ? { settingPlace: selectedSettingPlace.trim() }
             : {}),
@@ -2022,6 +2029,7 @@ export function createDiscoverSessionController<
       ctx.translatedOnly ?? false,
       ctx.originalLanguage ?? "",
       ctx.country ?? "",
+      ctx.countryFamiliarity ?? "all",
       ctx.settingPlace ?? "",
       ctx.settingPeriod ?? "",
       ctx.moods ?? [],
@@ -2170,6 +2178,9 @@ export function createDiscoverSessionController<
                 ? { originalLanguage: ctx.originalLanguage.trim() }
                 : {}),
               ...(ctx.country?.trim() ? { country: ctx.country.trim() } : {}),
+              ...(ctx.countryFamiliarity && ctx.countryFamiliarity !== "all"
+                ? { countryFamiliarity: ctx.countryFamiliarity }
+                : {}),
               ...(ctx.settingPlace?.trim()
                 ? { settingPlace: ctx.settingPlace.trim() }
                 : {}),

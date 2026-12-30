@@ -105,6 +105,7 @@ import {
   normalizePublicationYearBounds,
   readAuthorFamiliarity,
   readBookCheckQuery,
+  readCountryFamiliarity,
   readDecisionFilter,
   readDiscoverSort,
   readDiscoverSourceId,
@@ -115,6 +116,7 @@ import {
   type AuthorFamiliarity,
   type BookLengthBucket,
   type CandidateEligibilityPatch,
+  type CountryFamiliarity,
   type DiscoverSort,
   type HydratedOverviewSlices,
   type ReleaseStatus,
@@ -780,6 +782,10 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
   const requestedDiscoverCountry = isDiscoverFilterEligible
     ? (url.searchParams.get("country")?.trim() ?? "").slice(0, MAX_COUNTRY_LENGTH)
     : "";
+  const requestedDiscoverCountryFamiliarity: CountryFamiliarity =
+    isDiscoverFilterEligible
+      ? readCountryFamiliarity(url.searchParams.get("country_familiarity"))
+      : "all";
   const requestedDiscoverSettingPlace = isDiscoverFilterEligible
     ? (url.searchParams.get("setting_place")?.trim() ?? "").slice(0, MAX_SETTING_FACET_LENGTH)
     : "";
@@ -827,6 +833,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
     requestedDiscoverTranslatedOnly ||
     requestedDiscoverOriginalLanguage !== "" ||
     requestedDiscoverCountry !== "" ||
+    requestedDiscoverCountryFamiliarity !== "all" ||
     requestedDiscoverSettingPlace !== "" ||
     requestedDiscoverSettingPeriod !== "" ||
     requestedDiscoverMoods.length > 0 ||
@@ -917,6 +924,12 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
         }
         if (requestedDiscoverCountry) {
           params.set("country", requestedDiscoverCountry);
+        }
+        if (requestedDiscoverCountryFamiliarity !== "all") {
+          params.set(
+            "country_familiarity",
+            requestedDiscoverCountryFamiliarity,
+          );
         }
         if (requestedDiscoverSettingPlace) {
           params.set("setting_place", requestedDiscoverSettingPlace);
@@ -1055,6 +1068,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
         discover_exclude_slice: null,
         initialBookCheckSearch: null as InitialBookCheckSearchPayload | null,
         history: [],
+        read_countries: [] as string[],
         readCount: 0,
         shortlistCount: 0,
         overviewJobs: IDLE_OVERVIEW_JOBS,
@@ -1199,6 +1213,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
     translated_only: boolean;
     original_language: string;
     country: string;
+    country_familiarity: CountryFamiliarity;
     setting_place: string;
     setting_period: string;
     moods: BookMood[];
@@ -1242,6 +1257,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
             translated_only: requestedDiscoverTranslatedOnly,
             original_language: requestedDiscoverOriginalLanguage,
             country: requestedDiscoverCountry,
+            country_familiarity: requestedDiscoverCountryFamiliarity,
             setting_place: requestedDiscoverSettingPlace,
             setting_period: requestedDiscoverSettingPeriod,
             moods: requestedDiscoverMoods,
@@ -1286,6 +1302,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
             translated_only: requestedDiscoverTranslatedOnly,
             original_language: requestedDiscoverOriginalLanguage,
             country: requestedDiscoverCountry,
+            country_familiarity: requestedDiscoverCountryFamiliarity,
             setting_place: requestedDiscoverSettingPlace,
             setting_period: requestedDiscoverSettingPeriod,
             moods: requestedDiscoverMoods,
@@ -1337,6 +1354,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
     translated_only: boolean;
     original_language: string;
     country: string;
+    country_familiarity: CountryFamiliarity;
     setting_place: string;
     setting_period: string;
     moods: BookMood[];
@@ -1384,6 +1402,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
       translated_only: requestedDiscoverTranslatedOnly,
       original_language: requestedDiscoverOriginalLanguage,
       country: requestedDiscoverCountry,
+      country_familiarity: requestedDiscoverCountryFamiliarity,
       setting_place: requestedDiscoverSettingPlace,
       setting_period: requestedDiscoverSettingPeriod,
       moods: requestedDiscoverMoods,
@@ -1414,6 +1433,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
     translated_only: boolean;
     original_language: string;
     country: string;
+    country_familiarity: CountryFamiliarity;
     setting_place: string;
     setting_period: string;
     moods: BookMood[];
@@ -1456,6 +1476,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
       translated_only: requestedDiscoverTranslatedOnly,
       original_language: requestedDiscoverOriginalLanguage,
       country: requestedDiscoverCountry,
+      country_familiarity: requestedDiscoverCountryFamiliarity,
       setting_place: requestedDiscoverSettingPlace,
       setting_period: requestedDiscoverSettingPeriod,
       moods: requestedDiscoverMoods,
@@ -1484,6 +1505,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
     translated_only?: boolean;
     original_language?: string;
     country?: string;
+    country_familiarity?: CountryFamiliarity;
     setting_place?: string;
     setting_period?: string;
     moods?: BookMood[];
@@ -1564,6 +1586,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
     discover_exclude_slice: discoverExcludeSlice,
     initialBookCheckSearch,
     history: mappedOverview.history,
+    read_countries: mappedOverview.read_countries,
     readCount: mappedOverview.readCount,
     shortlistCount: mappedOverview.shortlistCount,
     candidateCount: mappedOverview.candidateCount,

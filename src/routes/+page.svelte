@@ -482,6 +482,7 @@
     normalizeHydratedSlices,
     parseBookPublicationYear,
     readAuthorFamiliarity,
+    readCountryFamiliarity,
     readPublicationYear,
     readReleaseStatus,
     readSearchMode,
@@ -500,6 +501,7 @@
     type AuthorFamiliarity,
     type BookLengthBucket,
     type BookStatusDelta,
+    type CountryFamiliarity,
     type DecisionFilter,
     type HydratedOverviewSlices,
     type HydrationTarget,
@@ -1348,6 +1350,9 @@
     initialWorldFilters("discover")?.originalLanguage ?? "",
   );
   let discoverCountry = $state(initialWorldFilters("discover")?.country ?? "");
+  let discoverCountryFamiliarity = $state<CountryFamiliarity>(
+    readCountryFamiliarity(initialWorldFilters("discover")?.countryFamiliarity),
+  );
   let discoverSettingPlace = $state(
     initialWorldFilters("discover")?.settingPlace ?? "",
   );
@@ -1361,6 +1366,25 @@
     initialWorldFilters("saved")?.originalLanguage ?? "",
   );
   let savedCountry = $state(initialWorldFilters("saved")?.country ?? "");
+  let savedCountryFamiliarity = $state<CountryFamiliarity>(
+    readCountryFamiliarity(initialWorldFilters("saved")?.countryFamiliarity),
+  );
+  const readCountriesForFilter = $derived.by(() => {
+    const countries = new Set<string>();
+    for (const rawCountry of data.read_countries ?? []) {
+      const normalized = normalizeCountry(rawCountry);
+      if (normalized) {
+        countries.add(normalized.toLowerCase());
+      }
+    }
+    for (const item of workspaceHistory) {
+      const normalized = normalizeCountry(item.country);
+      if (normalized) {
+        countries.add(normalized.toLowerCase());
+      }
+    }
+    return countries;
+  });
   let savedSettingPlace = $state(
     initialWorldFilters("saved")?.settingPlace ?? "",
   );
@@ -1447,7 +1471,10 @@
       release: savedReleaseStatus !== "all",
       awards: savedAward !== "" || savedHonorLevel !== "",
       origin:
-        savedTranslatedOnly || savedOriginalLanguage !== "" || savedCountry !== "",
+        savedTranslatedOnly ||
+        savedOriginalLanguage !== "" ||
+        savedCountry !== "" ||
+        savedCountryFamiliarity !== "all",
       setting: savedSettingPlace !== "" || savedSettingPeriod !== "",
       pace: savedPace !== "",
       moods: savedMoods.length > 0,
@@ -1639,6 +1666,14 @@
     initialDiscoverAuthorFamiliarity !== "all"
       ? initialDiscoverAuthorFamiliarity
       : "";
+  const initialDiscoverCountryFamiliarity: CountryFamiliarity =
+    initialUrlState.view === "discover" && !initialUrlState.digestMode
+      ? readCountryFamiliarity(initialUrlState.countryFamiliarity)
+      : "all";
+  const initialDiscoverCountryFamiliarityKey =
+    initialDiscoverCountryFamiliarity !== "all"
+      ? initialDiscoverCountryFamiliarity
+      : "";
   const initialDiscoverReleaseStatus: ReleaseStatus =
     initialUrlState.view === "discover" && !initialUrlState.digestMode
       ? readReleaseStatus(initialUrlState.releaseStatus)
@@ -1684,6 +1719,7 @@
     initialDiscoverLength !== "" ||
     initialDiscoverSeriesKey !== "" ||
     initialDiscoverAuthorFamiliarityKey !== "" ||
+    initialDiscoverCountryFamiliarityKey !== "" ||
     initialDiscoverReleaseStatusKey !== "" ||
     Boolean(initialUrlState.award || initialUrlState.honorLevel) ||
     initialDiscoverMoods.length > 0 ||
@@ -1714,6 +1750,7 @@
     translated_only?: boolean | null;
     original_language?: string | null;
     country?: string | null;
+    country_familiarity?: CountryFamiliarity | null;
     moods?: readonly BookMood[] | null;
     pace?: BookPaceFilter | null;
     mood_strictness?: MoodStrictness | null;
@@ -1723,6 +1760,9 @@
     const seriesMode = readSeriesMode(slice.series_mode ?? undefined);
     const authorFamiliarity = readAuthorFamiliarity(
       slice.author_familiarity ?? undefined,
+    );
+    const countryFamiliarity = readCountryFamiliarity(
+      slice.country_familiarity ?? undefined,
     );
     const releaseStatus = readReleaseStatus(slice.release_status ?? undefined);
     const sort = normalizeDiscoverSort(slice.sort ?? undefined);
@@ -1750,6 +1790,8 @@
       translatedOnly: slice.translated_only ?? false,
       originalLanguage: slice.original_language ?? "",
       country: slice.country ?? "",
+      countryFamiliarity:
+        countryFamiliarity !== "all" ? countryFamiliarity : "",
       moods: slice.moods ?? [],
       pace: slice.pace ?? "",
       moodStrictness: slice.mood_strictness ?? undefined,
@@ -1780,6 +1822,7 @@
         translatedOnly: initialUrlState.translatedOnly ?? false,
         originalLanguage: initialUrlState.originalLanguage ?? "",
         country: initialUrlState.country ?? "",
+        countryFamiliarity: initialDiscoverCountryFamiliarityKey,
         moods: initialDiscoverMoods,
         pace: initialDiscoverPace,
         moodStrictness: initialDiscoverEffectiveMoodStrictness,
@@ -1812,6 +1855,7 @@
       translatedOnly: initialUrlState.translatedOnly ?? false,
       originalLanguage: initialUrlState.originalLanguage ?? "",
       country: initialUrlState.country ?? "",
+      countryFamiliarity: initialDiscoverCountryFamiliarityKey,
       moods: initialDiscoverMoods,
       pace: initialDiscoverPace,
       moodStrictness: initialDiscoverEffectiveMoodStrictness,
@@ -1981,6 +2025,9 @@
     discoverOriginalLanguage.trim(),
   );
   let previousDiscoverFilterCountry = untrack(() => discoverCountry.trim());
+  let previousDiscoverFilterCountryFamiliarity: CountryFamiliarity = untrack(
+    () => discoverCountryFamiliarity,
+  );
   let previousDiscoverFilterSettingPlace = untrack(() =>
     discoverSettingPlace.trim(),
   );
@@ -2951,6 +2998,11 @@
     if (view === "discover") return discoverAuthorFamiliarity;
     return "all";
   }
+  function countryFamiliarityForView(view: FilterableView): CountryFamiliarity {
+    if (view === "saved") return savedCountryFamiliarity;
+    if (view === "discover") return discoverCountryFamiliarity;
+    return "all";
+  }
   function releaseStatusForView(view: FilterableView): ReleaseStatus {
     if (view === "saved") return savedReleaseStatus;
     if (view === "discover") return discoverReleaseStatus;
@@ -3058,6 +3110,8 @@
       moods?: readonly BookMood[];
       pace?: BookPaceFilter;
       moodStrictness?: MoodStrictness;
+      country?: string;
+      countryFamiliarity?: CountryFamiliarity;
     },
   ) {
     if (typeof window === "undefined") return;
@@ -3267,7 +3321,20 @@
         targetView === "saved" ? savedTranslatedOnly : discoverTranslatedOnly,
       originalLanguage:
         targetView === "saved" ? savedOriginalLanguage : discoverOriginalLanguage,
-      country: targetView === "saved" ? savedCountry : discoverCountry,
+      country:
+        overrides && "country" in overrides && overrides.country !== undefined
+          ? overrides.country
+          : targetView === "saved"
+            ? savedCountry
+            : discoverCountry,
+      countryFamiliarity:
+        overrides &&
+        "countryFamiliarity" in overrides &&
+        overrides.countryFamiliarity !== undefined
+          ? readCountryFamiliarity(overrides.countryFamiliarity)
+          : targetView === "saved"
+            ? savedCountryFamiliarity
+            : discoverCountryFamiliarity,
       settingPlace:
         targetView === "saved" ? savedSettingPlace : discoverSettingPlace,
       settingPeriod:
@@ -3361,6 +3428,20 @@
     if (discoverAuthorFamiliarity === nextFamiliarity) return;
     discoverAuthorFamiliarity = nextFamiliarity;
     syncViewFilterUrl("discover", { authorFamiliarity: nextFamiliarity });
+  }
+  function setCountryFamiliarityForView(view: FilterableView, value: string) {
+    if (view !== "discover" && view !== "saved") return;
+    const nextFamiliarity = readCountryFamiliarity(value);
+    recommendationsImmediate = false;
+    if (view === "saved") {
+      if (savedCountryFamiliarity === nextFamiliarity) return;
+      savedCountryFamiliarity = nextFamiliarity;
+      syncViewFilterUrl("saved", { countryFamiliarity: nextFamiliarity });
+      return;
+    }
+    if (discoverCountryFamiliarity === nextFamiliarity) return;
+    discoverCountryFamiliarity = nextFamiliarity;
+    syncViewFilterUrl("discover", { countryFamiliarity: nextFamiliarity });
   }
   let upcomingCalendarExporting = $state(false);
   let upcomingCalendarExportError = $state("");
@@ -5482,6 +5563,7 @@
           discoverTranslatedOnly ||
           discoverOriginalLanguage.trim() !== "" ||
           discoverCountry.trim() !== "" ||
+          discoverCountryFamiliarity !== "all" ||
           discoverSettingPlace.trim() !== "" ||
           discoverSettingPeriod.trim() !== "" ||
           discoverMoods.length > 0 ||
@@ -5508,6 +5590,8 @@
       translatedOnly: discoverTranslatedOnly,
       originalLanguage: discoverOriginalLanguage,
       country: discoverCountry,
+      countryFamiliarity:
+        discoverCountryFamiliarity !== "all" ? discoverCountryFamiliarity : "",
       settingPlace: discoverSettingPlace,
       settingPeriod: discoverSettingPeriod,
       moods: discoverMoods,
@@ -5758,6 +5842,8 @@
       translatedOnly: savedTranslatedOnly,
       originalLanguage: savedOriginalLanguage,
       country: savedCountry,
+      countryFamiliarity:
+        savedCountryFamiliarity !== "all" ? savedCountryFamiliarity : "",
       settingPlace: savedSettingPlace,
       settingPeriod: savedSettingPeriod,
     });
@@ -5920,6 +6006,8 @@
             translatedOnly: savedTranslatedOnly,
             originalLanguage: savedOriginalLanguage,
             country: savedCountry,
+            countryFamiliarity: savedCountryFamiliarity,
+            readCountries: readCountriesForFilter,
           }) &&
           matchesSettingPlaceFilter(book.setting_places, savedSettingPlace) &&
           matchesSettingPeriodFilter(book.setting_periods, savedSettingPeriod),
@@ -5977,6 +6065,8 @@
               translatedOnly: savedTranslatedOnly,
               originalLanguage: savedOriginalLanguage,
               country: savedCountry,
+              countryFamiliarity: savedCountryFamiliarity,
+              readCountries: readCountriesForFilter,
             }) &&
             matchesSettingPlaceFilter(book.setting_places, savedSettingPlace) &&
             matchesSettingPeriodFilter(book.setting_periods, savedSettingPeriod),
@@ -6093,6 +6183,7 @@
         savedTranslatedOnly ||
         savedOriginalLanguage.trim() !== "" ||
         savedCountry.trim() !== "" ||
+        savedCountryFamiliarity !== "all" ||
         savedSettingPlace.trim() !== "" ||
         savedSettingPeriod.trim() !== "" ||
         savedChallengeFilter !== "",
@@ -8625,6 +8716,7 @@
     discoverTranslatedOnly = false;
     discoverOriginalLanguage = "";
     discoverCountry = "";
+    discoverCountryFamiliarity = "all";
     discoverSettingPlace = "";
     discoverSettingPeriod = "";
     discoverMoods = [];
@@ -8719,6 +8811,7 @@
         savedTranslatedOnly = false;
         savedOriginalLanguage = "";
         savedCountry = "";
+        savedCountryFamiliarity = "all";
       },
       setting: () => {
         savedSettingPlace = "";
@@ -8775,6 +8868,7 @@
         savedTranslatedOnly ||
         savedOriginalLanguage !== "" ||
         savedCountry !== "" ||
+        savedCountryFamiliarity !== "all" ||
         savedSettingPlace !== "" ||
         savedSettingPeriod !== "";
       savedSearch = "";
@@ -8808,6 +8902,7 @@
       savedTranslatedOnly = false;
       savedOriginalLanguage = "";
       savedCountry = "";
+      savedCountryFamiliarity = "all";
       savedMissingMetadata = "";
       savedSettingPlace = "";
       savedSettingPeriod = "";
@@ -8834,6 +8929,8 @@
           moods: [],
           pace: "",
           moodStrictness: DEFAULT_MOOD_STRICTNESS,
+          country: "",
+          countryFamiliarity: "all",
         });
       }
       return;
@@ -8855,11 +8952,13 @@
       discoverTranslatedOnly ||
       discoverOriginalLanguage !== "" ||
       discoverCountry !== "" ||
+      discoverCountryFamiliarity !== "all" ||
       discoverSettingPlace !== "" ||
       discoverSettingPeriod !== "";
     discoverTranslatedOnly = false;
     discoverOriginalLanguage = "";
     discoverCountry = "";
+    discoverCountryFamiliarity = "all";
     discoverSettingPlace = "";
     discoverSettingPeriod = "";
     const hadMoods = discoverMoods.length > 0;
@@ -8940,6 +9039,8 @@
         moods: [],
         pace: "",
         moodStrictness: DEFAULT_MOOD_STRICTNESS,
+        country: "",
+        countryFamiliarity: "all",
       });
     }
   }
@@ -9305,6 +9406,10 @@
       originalLanguage:
         activeView === "saved" ? savedOriginalLanguage : discoverOriginalLanguage,
       country: activeView === "saved" ? savedCountry : discoverCountry,
+      countryFamiliarity:
+        activeView === "saved"
+          ? savedCountryFamiliarity
+          : discoverCountryFamiliarity,
       settingPlace:
         activeView === "saved" ? savedSettingPlace : discoverSettingPlace,
       settingPeriod:
@@ -9753,6 +9858,12 @@
         savedOriginalLanguage,
         discoverCountry,
         savedCountry,
+        discoverCountryFamiliarity,
+        savedCountryFamiliarity,
+        countryFamiliarity:
+          activeView === "saved"
+            ? savedCountryFamiliarity
+            : discoverCountryFamiliarity,
         discoverSettingPlace,
         savedSettingPlace,
         discoverSettingPeriod,
@@ -9907,6 +10018,16 @@
         discoverCountry = patch.discoverCountry;
       }
       if (patch.savedCountry !== undefined) savedCountry = patch.savedCountry;
+      if (patch.discoverCountryFamiliarity !== undefined) {
+        discoverCountryFamiliarity = readCountryFamiliarity(
+          patch.discoverCountryFamiliarity,
+        );
+      }
+      if (patch.savedCountryFamiliarity !== undefined) {
+        savedCountryFamiliarity = readCountryFamiliarity(
+          patch.savedCountryFamiliarity,
+        );
+      }
       if (patch.discoverSettingPlace !== undefined) {
         discoverSettingPlace = patch.discoverSettingPlace;
       }
@@ -10737,6 +10858,17 @@
     clearFiltersForView(targetView);
     go(targetView);
     setSearchForView(targetView, cleaned);
+  }
+  function openUnreadCountriesInDiscover() {
+    recommendationsImmediate = false;
+    digestMode = false;
+    discoverCountry = "";
+    discoverCountryFamiliarity = "new_countries";
+    go("discover");
+    syncViewFilterUrl("discover", {
+      country: "",
+      countryFamiliarity: "new_countries",
+    });
   }
   function handleChallengePromptSearch(
     targetView: "discover" | "saved",
@@ -14490,6 +14622,7 @@
       translatedOnly: discoverTranslatedOnly,
       originalLanguage: discoverOriginalLanguage,
       country: discoverCountry,
+      countryFamiliarity: discoverCountryFamiliarity,
       settingPlace: discoverSettingPlace,
       settingPeriod: discoverSettingPeriod,
       moods: discoverMoods,
@@ -14551,6 +14684,8 @@
           translatedOnly: discoverTranslatedOnly,
           originalLanguage: discoverOriginalLanguage,
           country: discoverCountry,
+          countryFamiliarity: discoverCountryFamiliarity,
+          readCountries: readCountriesForFilter,
         }) &&
         matchesSettingPlaceFilter(
           candidate.setting_places,
@@ -14647,6 +14782,7 @@
     selectedTranslatedOnly = false,
     selectedOriginalLanguage = "",
     selectedCountry = "",
+    selectedCountryFamiliarity: CountryFamiliarity = "all",
     selectedSettingPlace = "",
     selectedSettingPeriod = "",
     selectedMoods: readonly BookMood[] = [],
@@ -14679,6 +14815,7 @@
       selectedTranslatedOnly,
       selectedOriginalLanguage,
       selectedCountry,
+      selectedCountryFamiliarity,
       selectedSettingPlace,
       selectedSettingPeriod,
       selectedMoods,
@@ -15034,6 +15171,7 @@
     translatedOnly: boolean;
     originalLanguage: string;
     country: string;
+    countryFamiliarity: CountryFamiliarity;
     settingPlace: string;
     settingPeriod: string;
   };
@@ -15060,6 +15198,7 @@
       translatedOnly: savedTranslatedOnly,
       originalLanguage: savedOriginalLanguage.trim(),
       country: savedCountry.trim(),
+      countryFamiliarity: savedCountryFamiliarity,
       settingPlace: savedSettingPlace.trim(),
       settingPeriod: savedSettingPeriod.trim(),
     };
@@ -15108,6 +15247,9 @@
         ? { originalLanguage: snapshot.originalLanguage }
         : {}),
       ...(snapshot.country ? { country: snapshot.country } : {}),
+      ...(snapshot.countryFamiliarity !== "all"
+        ? { countryFamiliarity: snapshot.countryFamiliarity }
+        : {}),
       ...(snapshot.settingPlace ? { settingPlace: snapshot.settingPlace } : {}),
       ...(snapshot.settingPeriod ? { settingPeriod: snapshot.settingPeriod } : {}),
     };
@@ -16516,6 +16658,7 @@
     const selectedTranslatedOnly = discoverTranslatedOnly;
     const selectedOriginalLanguage = discoverOriginalLanguage.trim();
     const selectedCountry = discoverCountry.trim();
+    const selectedCountryFamiliarity = discoverCountryFamiliarity;
     const selectedSettingPlace = discoverSettingPlace.trim();
     const selectedSettingPeriod = discoverSettingPeriod.trim();
     const selectedMoods = [...discoverMoods];
@@ -16563,6 +16706,7 @@
       previousDiscoverFilterTranslatedOnly = selectedTranslatedOnly;
       previousDiscoverFilterOriginalLanguage = selectedOriginalLanguage;
       previousDiscoverFilterCountry = selectedCountry;
+      previousDiscoverFilterCountryFamiliarity = selectedCountryFamiliarity;
       previousDiscoverFilterSettingPlace = selectedSettingPlace;
       previousDiscoverFilterSettingPeriod = selectedSettingPeriod;
       previousDiscoverFilterMoodsKey = selectedMoodsKey;
@@ -16634,6 +16778,8 @@
     const originalLanguageChanged =
       previousDiscoverFilterOriginalLanguage !== selectedOriginalLanguage;
     const countryChanged = previousDiscoverFilterCountry !== selectedCountry;
+    const countryFamiliarityChanged =
+      previousDiscoverFilterCountryFamiliarity !== selectedCountryFamiliarity;
     const settingPlaceChanged =
       previousDiscoverFilterSettingPlace !== selectedSettingPlace;
     const settingPeriodChanged =
@@ -16653,6 +16799,7 @@
     previousDiscoverFilterTranslatedOnly = selectedTranslatedOnly;
     previousDiscoverFilterOriginalLanguage = selectedOriginalLanguage;
     previousDiscoverFilterCountry = selectedCountry;
+    previousDiscoverFilterCountryFamiliarity = selectedCountryFamiliarity;
     previousDiscoverFilterSettingPlace = selectedSettingPlace;
     previousDiscoverFilterSettingPeriod = selectedSettingPeriod;
     previousDiscoverFilterMoodsKey = selectedMoodsKey;
@@ -16676,6 +16823,7 @@
       searchModeChanged ||
       sortChanged ||
       translatedOnlyChanged ||
+      countryFamiliarityChanged ||
       settingPlaceChanged ||
       settingPeriodChanged ||
       moodsChanged ||
@@ -16698,6 +16846,7 @@
           selectedTranslatedOnly ||
           selectedOriginalLanguage !== "" ||
           selectedCountry !== "" ||
+          selectedCountryFamiliarity !== "all" ||
           selectedSettingPlace !== "" ||
           selectedSettingPeriod !== "" ||
           selectedMoodsKey !== "" ||
@@ -16730,6 +16879,7 @@
         selectedTranslatedOnly,
         selectedOriginalLanguage,
         selectedCountry,
+        selectedCountryFamiliarity,
         selectedSettingPlace,
         selectedSettingPeriod,
         selectedMoods,
@@ -16766,6 +16916,7 @@
         selectedTranslatedOnly,
         selectedOriginalLanguage,
         selectedCountry,
+        selectedCountryFamiliarity,
         selectedSettingPlace,
         selectedSettingPeriod,
         selectedMoods,
@@ -16957,6 +17108,7 @@
           discoverSort,
           seriesMode: discoverSeriesMode,
           authorFamiliarity: discoverAuthorFamiliarity,
+          countryFamiliarity: discoverCountryFamiliarity,
           moods: discoverMoods,
           pace: discoverPace,
           moodStrictness: discoverMoodStrictness,
@@ -17284,6 +17436,7 @@
             savedTranslatedOnly ||
             savedOriginalLanguage.trim() !== "" ||
             savedCountry.trim() !== "" ||
+            savedCountryFamiliarity !== "all" ||
             savedMissingMetadata !== "" ||
             savedSettingPlace.trim() !== "" ||
             savedSettingPeriod.trim() !== "")) ||
@@ -17305,6 +17458,7 @@
             discoverTranslatedOnly ||
             discoverOriginalLanguage.trim() !== "" ||
             discoverCountry.trim() !== "" ||
+            discoverCountryFamiliarity !== "all" ||
             discoverSettingPlace.trim() !== "" ||
             discoverSettingPeriod.trim() !== "" ||
             discoverMoods.length > 0 ||
@@ -17949,6 +18103,9 @@
         {const viewAuthorFamiliarity = $derived(viewSupportsSeriesFilter
           ? authorFamiliarityForView(view)
           : "all")}
+        {const viewCountryFamiliarity = $derived(viewSupportsSeriesFilter
+          ? countryFamiliarityForView(view)
+          : "all")}
         {const viewSupportsReleaseFilter =
           $derived((view === "discover" && !digestVisible) || view === "saved")}
         {const viewReleaseStatus = $derived(viewSupportsReleaseFilter
@@ -18376,6 +18533,17 @@
                     }`}
                   />
                 </label>
+                <LabeledSelect
+                  class="block min-w-0 text-xs font-medium text-surface-700-300 sm:w-44"
+                  selectClass={`select mt-1 min-h-11 w-full ${viewCountryFamiliarity !== "all" ? "preset-tonal-primary ring-1 ring-primary-500/60" : "preset-tonal-surface"}`}
+                  label="Country history"
+                  srLabel={view === "saved" ? "for shortlist" : "for books"}
+                  bind:value={() => viewCountryFamiliarity, (next) => setCountryFamiliarityForView(view, next)}
+                >
+                  <option value="all">All countries</option>
+                  <option value="new_countries">New countries</option>
+                  <option value="read_countries">Read countries</option>
+                </LabeledSelect>
               {/if}
         {/snippet}
         {#snippet settingFilters()}
@@ -22963,6 +23131,7 @@
                 title: list.name,
               })}
             onOpenSeriesInView={openStartedSeriesInView}
+            onDiscoverUnreadCountries={openUnreadCountriesInDiscover}
             onOpenAuthorModal={openAuthorBacklistModal}
             onOpenContributorModal={openContributorProfile}
             mutedSeries={workspaceProfile.muted_series ?? []}

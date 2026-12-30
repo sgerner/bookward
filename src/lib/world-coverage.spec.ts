@@ -166,4 +166,51 @@ describe("world filters in the view URL", () => {
       ),
     ).toBe(false);
   });
+
+  it("filters books by countryFamiliarity and excludes missing or ignored countries", () => {
+    const readCountries = new Set(["japan", "united states"]);
+
+    expect(
+      matchesWorldCoverageFilter(
+        { country: "Nigeria" },
+        { countryFamiliarity: "new_countries", readCountries },
+      ),
+    ).toBe(true);
+    expect(
+      matchesWorldCoverageFilter(
+        { country: "USA" },
+        { countryFamiliarity: "new_countries", readCountries },
+      ),
+    ).toBe(false);
+    expect(
+      matchesWorldCoverageFilter(
+        { country: "USA" },
+        { countryFamiliarity: "read_countries", readCountries },
+      ),
+    ).toBe(true);
+    expect(
+      matchesWorldCoverageFilter(
+        { country: "Nigeria" },
+        { countryFamiliarity: "read_countries", readCountries },
+      ),
+    ).toBe(false);
+    expect(
+      matchesWorldCoverageFilter(
+        { country: null },
+        { countryFamiliarity: "new_countries", readCountries },
+      ),
+    ).toBe(false);
+    expect(
+      matchesWorldCoverageFilter(
+        { country: "unknown" },
+        { countryFamiliarity: "read_countries", readCountries },
+      ),
+    ).toBe(false);
+    expect(
+      matchesWorldCoverageFilter(
+        { country: null },
+        { countryFamiliarity: "all", readCountries },
+      ),
+    ).toBe(true);
+  });
 });

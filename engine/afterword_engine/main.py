@@ -701,6 +701,7 @@ from .recommendation_filters import (
     _classify_release_status as _classify_release_status,
     _matches_recommendation_filter,
     _normalize_author_familiarity,
+    _normalize_country_familiarity,
     _normalize_first_publication_year,
     _normalize_series_mode,
     _parse_json_list,
@@ -9034,6 +9035,7 @@ def _prepare_tracked_recommendations(
     translated_only: bool = False,
     original_language: str | None = None,
     country: str | None = None,
+    country_familiarity: str | None = None,
     setting_place: str | None = None,
     setting_period: str | None = None,
     on_loan_only: bool = False,
@@ -9125,6 +9127,7 @@ def _prepare_tracked_recommendations(
     clean_length = _validate_length_query(length)
     clean_series_mode = _normalize_series_mode(series_mode)
     clean_author_familiarity = _normalize_author_familiarity(author_familiarity)
+    clean_country_familiarity = _normalize_country_familiarity(country_familiarity)
     clean_owned_only = bool(owned_only)
     clean_book_format = _validate_book_format_query(book_format)
     clean_narrator = normalize_contributor_credit(narrator)
@@ -9166,6 +9169,7 @@ def _prepare_tracked_recommendations(
         or clean_translated_only
         or clean_original_language is not None
         or clean_country is not None
+        or clean_country_familiarity is not None
         or clean_setting_place is not None
         or clean_setting_period is not None
         or clean_on_loan_only
@@ -9617,6 +9621,7 @@ def _prepare_tracked_recommendations(
             translated_only=clean_translated_only,
             original_language=clean_original_language,
             country=clean_country,
+            country_familiarity=clean_country_familiarity,
             setting_place=clean_setting_place,
             setting_period=clean_setting_period,
             on_loan_only=clean_on_loan_only,
@@ -9686,6 +9691,7 @@ def _prepare_tracked_recommendations(
         "translated_only": clean_translated_only,
         "original_language": clean_original_language,
         "country": clean_country,
+        "country_familiarity": clean_country_familiarity,
         "setting_place": clean_setting_place,
         "setting_period": clean_setting_period,
         "on_loan_only": clean_on_loan_only,
@@ -9787,6 +9793,7 @@ def _complete_tracked_recommendations(
     translated_only = bool(prepared.get("translated_only"))
     original_language = prepared.get("original_language")
     country = prepared.get("country")
+    country_familiarity = prepared.get("country_familiarity")
     setting_place = prepared.get("setting_place")
     setting_period = prepared.get("setting_period")
     on_loan_only = bool(prepared.get("on_loan_only"))
@@ -9844,6 +9851,10 @@ def _complete_tracked_recommendations(
         exclude_muted=_status_applies_muted_series(status),
     )
     read_author_keys = _resolve_read_author_keys(
+        identity_context=identity_context,
+        connection=connection,
+    )
+    read_countries = _resolve_read_countries(
         identity_context=identity_context,
         connection=connection,
     )
@@ -10016,6 +10027,25 @@ def _complete_tracked_recommendations(
                         author_familiarity=author_familiarity,
                         read_author_keys=read_author_keys,
                         followed_author_keys=followed_keys,
+                    )
+                ]
+            if country_familiarity:
+                fallback_recommended = [
+                    item
+                    for item in fallback_recommended
+                    if _matches_recommendation_filter(
+                        item,
+                        country_familiarity=country_familiarity,
+                        read_countries=read_countries,
+                    )
+                ]
+                fallback_other = [
+                    item
+                    for item in fallback_other
+                    if _matches_recommendation_filter(
+                        item,
+                        country_familiarity=country_familiarity,
+                        read_countries=read_countries,
                     )
                 ]
             if search and search.strip():
@@ -10418,6 +10448,25 @@ def _complete_tracked_recommendations(
                             author_familiarity=author_familiarity,
                             read_author_keys=read_author_keys,
                             followed_author_keys=followed_keys,
+                        )
+                    ]
+                if country_familiarity:
+                    recommended = [
+                        item
+                        for item in recommended
+                        if _matches_recommendation_filter(
+                            item,
+                            country_familiarity=country_familiarity,
+                            read_countries=read_countries,
+                        )
+                    ]
+                    non_recommended = [
+                        item
+                        for item in non_recommended
+                        if _matches_recommendation_filter(
+                            item,
+                            country_familiarity=country_familiarity,
+                            read_countries=read_countries,
                         )
                     ]
                 if search and search.strip():
@@ -10964,6 +11013,7 @@ def tracked_recommendations_page(
     translated_only: bool = False,
     original_language: str | None = None,
     country: str | None = None,
+    country_familiarity: str | None = None,
     setting_place: str | None = None,
     setting_period: str | None = None,
     on_loan_only: bool = False,
@@ -11019,6 +11069,7 @@ def tracked_recommendations_page(
         translated_only=translated_only,
         original_language=original_language,
         country=country,
+        country_familiarity=country_familiarity,
         setting_place=setting_place,
         setting_period=setting_period,
         on_loan_only=on_loan_only,
@@ -11079,6 +11130,7 @@ def tracked_recommendations(
     translated_only: bool = False,
     original_language: str | None = None,
     country: str | None = None,
+    country_familiarity: str | None = None,
     setting_place: str | None = None,
     setting_period: str | None = None,
     on_loan_only: bool = False,
@@ -11137,6 +11189,7 @@ def tracked_recommendations(
             translated_only=translated_only,
             original_language=original_language,
             country=country,
+            country_familiarity=country_familiarity,
             setting_place=setting_place,
             setting_period=setting_period,
             on_loan_only=on_loan_only,
@@ -11201,6 +11254,7 @@ def tracked_recommendations(
             translated_only=translated_only,
             original_language=original_language,
             country=country,
+            country_familiarity=country_familiarity,
             setting_place=setting_place,
             setting_period=setting_period,
             on_loan_only=on_loan_only,
@@ -11779,6 +11833,15 @@ def overview_payload(
                 private=private,
                 unreadable_secrets=unreadable_secrets,
             )
+        read_countries_list = sorted(
+            {
+                normalized
+                for (raw_country,) in connection.execute(
+                    "SELECT DISTINCT country FROM reads WHERE country IS NOT NULL AND TRIM(country) != ''"
+                ).fetchall()
+                if (normalized := normalize_country(raw_country))
+            }
+        )
 
     if deferred_prepared is not None:
         recommendations, run_id, recommendations_has_more = _complete_tracked_recommendations(
@@ -11851,6 +11914,7 @@ def overview_payload(
         "decision_genres": decision_genres,
         "recommendation_run_id": effective_run_id,
         "history": history_list,
+        "read_countries": read_countries_list,
     }
     if not slice_only:
         payload["sources"] = sources_list
@@ -18000,6 +18064,24 @@ def _resolve_read_author_keys(
     return frozenset()
 
 
+def _resolve_read_countries(
+    *,
+    identity_context=None,
+    connection=None,
+) -> frozenset[str]:
+    if identity_context is not None:
+        read_index = identity_context[0]
+        cached = getattr(read_index, "read_countries", None)
+        if cached is not None:
+            return cached
+    try:
+        read_index, _ = _load_recommendation_read_context(connection)
+        return read_index.read_countries
+    except sqlite3.OperationalError:
+        pass
+    return frozenset()
+
+
 def _recommendation_identity_context(connection=None, *, read_index=None):
     if read_index is None:
         read_index, _ = _load_recommendation_read_context(connection)
@@ -19988,6 +20070,7 @@ def _recommendation_rows(
     translated_only: bool = False,
     original_language: str | None = None,
     country: str | None = None,
+    country_familiarity: str | None = None,
     setting_place: str | None = None,
     setting_period: str | None = None,
     on_loan_only: bool = False,
@@ -20071,6 +20154,7 @@ def _recommendation_rows(
     clean_length = _validate_length_query(length)
     clean_series_mode = _normalize_series_mode(series_mode)
     clean_author_familiarity = _normalize_author_familiarity(author_familiarity)
+    clean_country_familiarity = _normalize_country_familiarity(country_familiarity)
     clean_owned_only = bool(owned_only)
     clean_book_format = _validate_book_format_query(book_format)
     clean_narrator = normalize_contributor_credit(narrator)
@@ -20102,6 +20186,9 @@ def _recommendation_rows(
     read_author_keys = (
         getattr(read_identity_index, "read_author_keys", None) or frozenset()
     )
+    read_countries = (
+        getattr(read_identity_index, "read_countries", None) or frozenset()
+    )
     followed_keys = (
         followed_author_keys(connection=connection)
         if clean_author_familiarity == "followed_authors"
@@ -20125,6 +20212,7 @@ def _recommendation_rows(
         or clean_translated_only
         or clean_original_language is not None
         or clean_country is not None
+        or clean_country_familiarity is not None
         or clean_setting_place is not None
         or clean_setting_period is not None
         or clean_on_loan_only
@@ -20189,6 +20277,8 @@ def _recommendation_rows(
                 translated_only=clean_translated_only,
                 original_language=clean_original_language,
                 country=clean_country,
+                country_familiarity=clean_country_familiarity,
+                read_countries=read_countries,
                 setting_place=clean_setting_place,
                 setting_period=clean_setting_period,
                 on_loan_only=clean_on_loan_only,
@@ -20484,6 +20574,7 @@ def recommendation_list(
     translated_only: bool = False,
     original_language: str | None = None,
     country: str | None = None,
+    country_familiarity: str | None = None,
     setting_place: str | None = None,
     setting_period: str | None = None,
     on_loan_only: bool = False,
@@ -20554,6 +20645,7 @@ def recommendation_list(
             translated_only=translated_only,
             original_language=original_language,
             country=country,
+            country_familiarity=country_familiarity,
             setting_place=setting_place,
             setting_period=setting_period,
             on_loan_only=on_loan_only,
@@ -20597,6 +20689,7 @@ def recommendation_list(
                 translated_only=translated_only,
                 original_language=original_language,
                 country=country,
+                country_familiarity=country_familiarity,
                 setting_place=setting_place,
                 setting_period=setting_period,
                 on_loan_only=on_loan_only,
@@ -20657,6 +20750,7 @@ def recommendation_list(
             translated_only=translated_only,
             original_language=original_language,
             country=country,
+            country_familiarity=country_familiarity,
             setting_place=setting_place,
             setting_period=setting_period,
             on_loan_only=on_loan_only,
@@ -20787,6 +20881,7 @@ def recommendations(
     translated_only: Annotated[bool, Query()] = False,
     original_language: Annotated[str | None, Query(max_length=100)] = None,
     country: Annotated[str | None, Query(max_length=100)] = None,
+    country_familiarity: Annotated[Literal["all", "new_countries", "read_countries"] | None, Query()] = None,
     setting_place: Annotated[str | None, Query(max_length=80)] = None,
     setting_period: Annotated[str | None, Query(max_length=80)] = None,
     on_loan_only: Annotated[bool, Query()] = False,
@@ -20897,6 +20992,7 @@ def recommendations(
             translated_only=translated_only,
             original_language=clean_original_language,
             country=clean_country,
+            country_familiarity=country_familiarity,
             setting_place=clean_setting_place,
             setting_period=clean_setting_period,
             on_loan_only=on_loan_only,
@@ -31624,6 +31720,7 @@ def api_recommendations(
     translated_only: Annotated[bool, Query()] = False,
     original_language: Annotated[str | None, Query(max_length=100)] = None,
     country: Annotated[str | None, Query(max_length=100)] = None,
+    country_familiarity: Annotated[Literal["all", "new_countries", "read_countries"] | None, Query()] = None,
     setting_place: Annotated[str | None, Query(max_length=80)] = None,
     setting_period: Annotated[str | None, Query(max_length=80)] = None,
     on_loan_only: Annotated[bool, Query()] = False,
@@ -31668,6 +31765,7 @@ def api_recommendations(
         translated_only=translated_only,
         original_language=original_language,
         country=country,
+        country_familiarity=country_familiarity,
         setting_place=setting_place,
         setting_period=setting_period,
         on_loan_only=on_loan_only,

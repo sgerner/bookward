@@ -942,3 +942,121 @@ describe('ReadingHistoryPanel genre ratings and interactive mood/pace cards in C
 		expect(afterFilters.titlesAfterClear).toHaveLength(3);
 	});
 });
+
+describe('ReadingHistoryPanel World & translation coverage unread countries jump', () => {
+	let session: CdpBrowserSession;
+
+	beforeAll(async () => {
+		const bundle = await compileSvelteClientBundle({
+			entryFile: 'src/lib/components/reader/__virtual_unread_countries_entry.ts',
+			files: {
+				'src/lib/components/reader/__virtual_UnreadCountriesHost.svelte': `
+					<script lang="ts">
+						import ReadingHistoryPanel from './ReadingHistoryPanel.svelte';
+
+						const cacheKey = {};
+						const sessionKey = {};
+						let jumpCount = $state(0);
+					</script>
+
+					<main>
+						<div data-jump-count={jumpCount}></div>
+						<ReadingHistoryPanel
+							{cacheKey}
+							{sessionKey}
+							isOpen={true}
+							serverHistory={[]}
+							decisionsSearch=""
+							browserTimeZone="UTC"
+							profileHeaders={{}}
+							announceActionSuccess={() => {}}
+							announceActionError={() => {}}
+							onDiscoverUnreadCountries={() => {
+								jumpCount += 1;
+							}}
+						/>
+					</main>
+				`,
+				'src/lib/components/reader/__virtual_unread_countries_entry.ts': `
+					import { mount } from 'svelte';
+					import Host from './__virtual_UnreadCountriesHost.svelte';
+
+					const items = [
+						{
+							id: 1,
+							title: 'The Memory Police',
+							author: 'Yoko Ogawa',
+							additional_authors: '',
+							rating: 5,
+							read_at: '2026-02-14',
+							country: 'Japan',
+							original_language: 'Japanese',
+							translator: 'Stephen Snyder',
+							source: 'manual',
+							created_at: '2026-02-14T12:00:00Z',
+							rank_score: null,
+							algorithm_score: 96,
+							algorithm_explanation: [],
+							metadata_confidence: 1,
+						},
+					];
+
+					window.fetch = async (input) => {
+						const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+						if (url.includes('/api/reading-history/scores')) {
+							return new Response(JSON.stringify({ scores: [] }), {
+								status: 200,
+								headers: { 'content-type': 'application/json' },
+							});
+						}
+						if (url.includes('/api/reading-history')) {
+							return new Response(JSON.stringify({ items }), {
+								status: 200,
+								headers: { 'content-type': 'application/json' },
+							});
+						}
+						return new Response(JSON.stringify({ ok: true }), {
+							status: 200,
+							headers: { 'content-type': 'application/json' },
+						});
+					};
+
+					mount(Host, { target: document.getElementById('app')! });
+				`,
+			},
+		});
+
+		session = await CdpBrowserSession.launch();
+		await session.loadBundle(bundle);
+	}, 60_000);
+
+	afterAll(async () => {
+		await session?.close();
+	});
+
+	it('renders Discover unread countries inside World & translation coverage and triggers onDiscoverUnreadCountries on click', async () => {
+		const result = await session.evaluate<{
+			buttonText: string;
+			jumpCountBefore: string | null;
+			jumpCountAfter: string | null;
+		}>(`(async () => {
+			for (let i = 0; i < 40 && !document.querySelector('[data-taste-world-coverage] [data-discover-unread-countries-btn]'); i++) {
+				await new Promise((r) => setTimeout(r, 25));
+			}
+			const btn = document.querySelector('[data-taste-world-coverage] [data-discover-unread-countries-btn]');
+			const jumpCountBefore = document.querySelector('[data-jump-count]')?.getAttribute('data-jump-count') ?? null;
+			btn?.click();
+			await new Promise((r) => setTimeout(r, 30));
+			const jumpCountAfter = document.querySelector('[data-jump-count]')?.getAttribute('data-jump-count') ?? null;
+			return {
+				buttonText: btn?.textContent?.trim() ?? '',
+				jumpCountBefore,
+				jumpCountAfter,
+			};
+		})()`);
+
+		expect(result.buttonText).toBe('Discover unread countries');
+		expect(result.jumpCountBefore).toBe('0');
+		expect(result.jumpCountAfter).toBe('1');
+	});
+});
