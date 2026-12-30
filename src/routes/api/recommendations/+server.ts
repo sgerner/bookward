@@ -296,8 +296,9 @@ const querySchema = z
           ? value.trim().toLowerCase() || undefined
           : value,
       z
-        .enum(["score", "release_asc", "contrast"], {
-          message: "Invalid sort order. Choose score, release_asc, or contrast.",
+        .enum(["score", "release_asc", "contrast", "neutral"], {
+          message:
+            "Invalid sort order. Choose score, release_asc, contrast, or neutral.",
         })
         .optional(),
     ),

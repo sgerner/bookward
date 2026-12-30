@@ -18577,6 +18577,7 @@
                   <option value="score">Best match</option>
                   <option value="release_asc">Soonest release</option>
                   <option value="contrast">Outside your comfort zone</option>
+                  <option value="neutral">Neutral (ignore taste)</option>
                 </LabeledSelect>
                 {const activeDiscoverMoodPaceCount =
                   $derived(discoverMoods.length + (discoverPace !== "" ? 1 : 0))}

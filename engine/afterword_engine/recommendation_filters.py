@@ -27,7 +27,13 @@ from .identity import (
     is_series_starter_volume,
 )
 from .ingestion import parse_page_count
-from .mood_pace import matches_moods_and_pace_filter, normalize_moods, normalize_pace
+from .mood_pace import (
+    DEFAULT_MOOD_STRICTNESS,
+    matches_moods_and_pace_filter,
+    normalize_moods,
+    normalize_pace,
+    score_mood_pace_length,
+)
 from .ranking import normalize_subjects
 from .covers import (
     METADATA_SETTING_PERIOD_LIMIT,
@@ -295,6 +301,181 @@ def release_date_sort_key(
     if month is not None:
         return (0, year, month, 1, 0, -score, title_norm, title, candidate_id)
     return (0, year, 13, 2, 0, -score, title_norm, title, candidate_id)
+
+
+def _literal_query_relevance_tier(
+    item: Mapping[str, Any],
+    search_norm: str,
+) -> float:
+    """Return a non-personalized literal query match strength tier for ``item``."""
+    if not search_norm:
+        return 0.0
+    title_norm = str(item.get("title") or "").strip().casefold()
+    if title_norm == search_norm:
+        return 5.0
+    if title_norm.startswith(search_norm):
+        return 4.5
+    if search_norm in title_norm:
+        return 4.0
+    author_norm = str(item.get("author") or "").strip().casefold()
+    series_label = str(item.get("series_label") or "").strip().casefold()
+    series_name = str(item.get("series_name") or "").strip().casefold()
+    if author_norm == search_norm or (series_name and series_name == search_norm):
+        return 3.5
+    if (
+        search_norm in author_norm
+        or (series_label and search_norm in series_label)
+        or (series_name and search_norm in series_name)
+    ):
+        return 3.0
+    raw_genres = _parse_json_list(item.get("genres"))
+    genres_text = " ".join(
+        str(entry).strip().casefold() for entry in raw_genres if str(entry).strip()
+    )
+    meta_haystack = " ".join(
+        (
+            genres_text,
+            str(item.get("narrator") or "").casefold(),
+            str(item.get("translator") or "").casefold(),
+            str(item.get("original_language") or "").casefold(),
+            str(item.get("country") or "").casefold(),
+            " ".join(
+                str(entry).casefold()
+                for entry in _parse_json_list(item.get("setting_places"))
+            ),
+            " ".join(
+                str(entry).casefold()
+                for entry in _parse_json_list(item.get("setting_periods"))
+            ),
+        )
+    )
+    if search_norm in meta_haystack:
+        return 2.0
+    description_haystack = (
+        f"{item.get('description') or ''} {item.get('note') or ''}"
+    ).casefold()
+    if search_norm in description_haystack:
+        return 1.0
+    return 0.0
+
+
+def neutral_recommendation_sort_key(
+    item: Mapping[str, Any],
+    *,
+    search: str | None = None,
+    soft_filter_score: float = 0.0,
+) -> tuple[float, float, int, int, int, int, float, str, str, int]:
+    """Return a deterministic, taste-free sort key for neutral Discover browsing.
+
+    Ordering (never consults personal taste ``score``):
+    1. Active soft mood/pace/length filter relevance descending (0.0 when inactive).
+    2. Literal search query match tier descending (title > author/series > metadata > description).
+    3. Catalog recency: dated releases before undated, newest release date descending.
+    4. Catalog metadata confidence descending.
+    5. Deterministic tie-breakers: title ascending (case-insensitive, then exact), candidate id ascending.
+    """
+    search_norm = (search or "").strip().casefold()
+    query_tier = _literal_query_relevance_tier(item, search_norm) if search_norm else 0.0
+
+    parts = _parse_release_date_sort_parts(
+        item.get("release_date"),
+        item.get("date_kind"),
+    )
+    if parts is not None:
+        year, month, day = parts
+        has_date_rank = 0
+        neg_year = -year
+        neg_month = -(month if month is not None else 0)
+        neg_day = -(day if day is not None else 0)
+    else:
+        raw_first_year = item.get("first_publication_year")
+        try:
+            first_year = int(raw_first_year) if raw_first_year is not None else None
+        except (TypeError, ValueError):
+            first_year = None
+        if first_year is not None and MIN_PUBLICATION_YEAR <= first_year <= MAX_PUBLICATION_YEAR:
+            has_date_rank = 0
+            neg_year = -first_year
+            neg_month = 0
+            neg_day = 0
+        else:
+            has_date_rank = 1
+            neg_year = 0
+            neg_month = 0
+            neg_day = 0
+
+    raw_confidence = item.get("metadata_confidence")
+    try:
+        confidence = float(raw_confidence) if raw_confidence is not None else 0.0
+    except (TypeError, ValueError):
+        confidence = 0.0
+
+    title = str(item.get("title") or "")
+    title_norm = title.casefold()
+    raw_id = item.get("id")
+    try:
+        candidate_id = int(raw_id) if raw_id is not None else 0
+    except (TypeError, ValueError):
+        candidate_id = 0
+
+    return (
+        -float(soft_filter_score),
+        -query_tier,
+        has_date_rank,
+        neg_year,
+        neg_month,
+        neg_day,
+        -confidence,
+        title_norm,
+        title,
+        candidate_id,
+    )
+
+
+def rank_neutral_recommendations(
+    items: list[dict[str, Any]],
+    *,
+    search: str | None = None,
+    selected_moods: Sequence[str] | None = None,
+    selected_pace: str | None = None,
+    selected_length: str | None = None,
+    mood_strictness: str = DEFAULT_MOOD_STRICTNESS,
+    soft_mood_ranking_active: bool = False,
+) -> list[dict[str, Any]]:
+    """Filter (when soft mood/pace/length filters are active) and order items neutrally."""
+    if not items:
+        return []
+    clean_moods = normalize_moods(list(selected_moods or ()))
+    clean_pace = normalize_pace(selected_pace)
+    scored: list[tuple[dict[str, Any], float]] = []
+    if soft_mood_ranking_active and (
+        clean_moods or clean_pace is not None or selected_length is not None
+    ):
+        for item in items:
+            soft = score_mood_pace_length(
+                item,
+                selected_moods=clean_moods,
+                selected_pace=clean_pace,
+                selected_length=selected_length,
+            )
+            if mood_strictness == "exact":
+                if not soft.exact_match:
+                    continue
+            elif mood_strictness == "balanced":
+                if not soft.passes_balanced:
+                    continue
+            scored.append((item, soft.score))
+    else:
+        scored = [(item, 0.0) for item in items]
+
+    scored.sort(
+        key=lambda entry: neutral_recommendation_sort_key(
+            entry[0],
+            search=search,
+            soft_filter_score=entry[1],
+        )
+    )
+    return [item for item, _ in scored]
 
 
 def _normalize_series_mode(series_mode: str | None) -> str | None:

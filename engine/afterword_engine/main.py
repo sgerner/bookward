@@ -708,6 +708,7 @@ from .recommendation_filters import (
     _parse_release_date_sort_parts,
     hydrate_recommendation_series_labels as _shared_hydrate_recommendation_series_labels,
     load_candidate_provenance_series_tags as _load_candidate_provenance_series_tags,
+    rank_neutral_recommendations,
     release_date_sort_key,
 )
 from .interaction_personalization import (
@@ -8010,7 +8011,7 @@ def _validate_release_status_query(release_status: str | None) -> str | None:
     return normalized
 
 
-_VALID_RECOMMENDATION_SORTS = frozenset({"score", "release_asc", "contrast"})
+_VALID_RECOMMENDATION_SORTS = frozenset({"score", "release_asc", "contrast", "neutral"})
 
 
 def _validate_sort_query(sort: str | None) -> str:
@@ -8022,7 +8023,7 @@ def _validate_sort_query(sort: str | None) -> str:
     if normalized not in _VALID_RECOMMENDATION_SORTS:
         raise HTTPException(
             status_code=400,
-            detail="Invalid sort order. Choose score, release_asc, or contrast.",
+            detail="Invalid sort order. Choose score, release_asc, contrast, or neutral.",
         )
     return normalized
 
@@ -9230,6 +9231,7 @@ def _prepare_tracked_recommendations(
         status in (None, "", "all", "recommended")
         and not has_similarity_anchor
         and not has_active_semantic_search
+        and clean_sort != "neutral"
     )
     fallback_triggered = False
     candidate_match_keys: dict[
@@ -10071,6 +10073,25 @@ def _complete_tracked_recommendations(
                     contrast_reads,
                     cached_vectors=None,
                 )
+        elif sort == "neutral":
+            fallback_recommended = rank_neutral_recommendations(
+                fallback_recommended,
+                search=search,
+                selected_moods=moods,
+                selected_pace=pace,
+                selected_length=length,
+                mood_strictness=mood_strictness,
+                soft_mood_ranking_active=soft_mood_ranking_active,
+            )
+            fallback_other = rank_neutral_recommendations(
+                fallback_other,
+                search=search,
+                selected_moods=moods,
+                selected_pace=pace,
+                selected_length=length,
+                mood_strictness=mood_strictness,
+                soft_mood_ranking_active=soft_mood_ranking_active,
+            )
         elif soft_mood_ranking_active:
             fallback_recommended = rank_items_by_mood_pace_length(
                 fallback_recommended,
@@ -10482,6 +10503,28 @@ def _complete_tracked_recommendations(
                     )
                 discovery_metadata = empty_discovery_slate_diagnostics(
                     "contrast_sort" if recommended else "no_recommended_candidates"
+                )
+            elif sort == "neutral":
+                recommended = rank_neutral_recommendations(
+                    recommended,
+                    search=search,
+                    selected_moods=moods,
+                    selected_pace=pace,
+                    selected_length=length,
+                    mood_strictness=mood_strictness,
+                    soft_mood_ranking_active=soft_mood_ranking_active,
+                )
+                non_recommended = rank_neutral_recommendations(
+                    non_recommended,
+                    search=search,
+                    selected_moods=moods,
+                    selected_pace=pace,
+                    selected_length=length,
+                    mood_strictness=mood_strictness,
+                    soft_mood_ranking_active=soft_mood_ranking_active,
+                )
+                discovery_metadata = empty_discovery_slate_diagnostics(
+                    "neutral_sort" if recommended else "no_recommended_candidates"
                 )
             elif soft_mood_ranking_active:
                 recommended = rank_items_by_mood_pace_length(
@@ -20293,6 +20336,49 @@ def _recommendation_rows(
             contrast_reads = _load_contrast_read_rows(connection)
             rec_items = rank_contrast_recommendations(rec_items, contrast_reads)
         visible = [*rec_items, *other_items]
+    elif clean_sort == "neutral":
+        has_similarity_or_semantic = _has_any_similarity_anchor(
+            similar_to_read=similar_to_read,
+            similar_to_candidate=similar_to_candidate,
+            similar_to_list=similar_to_list,
+            not_similar_to_read=not_similar_to_read,
+            not_similar_to_candidate=not_similar_to_candidate,
+        ) or (
+            semantic_query_vector is not None
+            and str(search_mode or "literal").strip().casefold() == "semantic"
+        )
+        if has_similarity_or_semantic:
+            if soft_mood_ranking_active:
+                visible = rank_items_by_mood_pace_length(
+                    visible,
+                    selected_moods=clean_moods,
+                    selected_pace=clean_pace,
+                    selected_length=clean_length,
+                    strictness=effective_mood_strictness,
+                    preserve_order=True,
+                )
+        else:
+            rec_items = [item for item in visible if item.get("status") == "recommended"]
+            other_items = [item for item in visible if item.get("status") != "recommended"]
+            rec_items = rank_neutral_recommendations(
+                rec_items,
+                search=search,
+                selected_moods=clean_moods,
+                selected_pace=clean_pace,
+                selected_length=clean_length,
+                mood_strictness=effective_mood_strictness,
+                soft_mood_ranking_active=soft_mood_ranking_active,
+            )
+            other_items = rank_neutral_recommendations(
+                other_items,
+                search=search,
+                selected_moods=clean_moods,
+                selected_pace=clean_pace,
+                selected_length=clean_length,
+                mood_strictness=effective_mood_strictness,
+                soft_mood_ranking_active=soft_mood_ranking_active,
+            )
+            visible = [*rec_items, *other_items]
     elif soft_mood_ranking_active:
         visible = rank_items_by_mood_pace_length(
             visible,

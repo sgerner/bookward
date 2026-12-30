@@ -6089,6 +6089,50 @@ describe("genre exclusion URL state and query serialization", () => {
     expect(apiParams.get("sort")).toBe("contrast");
   });
 
+  it("parses, serializes, and forwards Discover sort=neutral while ignoring it on Shortlist", () => {
+    const parsedNeutral = readUrlViewState(
+      new URL("http://bookward.test/?q=gift&sort=neutral"),
+    );
+    expect(parsedNeutral.view).toBe("discover");
+    expect(parsedNeutral.searchQuery).toBe("gift");
+    expect(parsedNeutral.discoverSort).toBe("neutral");
+
+    const parsedShortlistNeutral = readUrlViewState(
+      new URL("http://bookward.test/?view=saved&sort=neutral"),
+    );
+    expect(parsedShortlistNeutral.shortlistSort).toBeUndefined();
+
+    const builtNeutral = buildViewUrl(new URL("http://bookward.test/"), {
+      view: "discover",
+      decisionFilter: "all",
+      digestMode: false,
+      searchQuery: "gift",
+      discoverSort: "neutral",
+    });
+    expect(builtNeutral.searchParams.get("q")).toBe("gift");
+    expect(builtNeutral.searchParams.get("sort")).toBe("neutral");
+
+    const apiParams = buildRecommendationsSearchParams({
+      status: "recommended",
+      limit: 24,
+      offset: 0,
+      search: "gift",
+      sort: "neutral",
+    });
+    expect(apiParams.get("search")).toBe("gift");
+    expect(apiParams.get("sort")).toBe("neutral");
+
+    const neutralFilterKey = buildDiscoverFilterKey({
+      search: "gift",
+      sortKey: "neutral",
+    });
+    const defaultFilterKey = buildDiscoverFilterKey({
+      search: "gift",
+      sortKey: "",
+    });
+    expect(neutralFilterKey).not.toBe(defaultFilterKey);
+  });
+
   it("preserves both searchMode=semantic and sort=release_asc across Discover filter keys, URLs, and paginated query params", () => {
     const literalReleaseKey = buildDiscoverFilterKey({
       search: "cozy space",
