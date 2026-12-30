@@ -203,16 +203,25 @@ describe("PrintableValuationSheet and PrintableCopyLabelsSheet print isolation i
       valuationDisplay: string;
       labelsDisplay: string;
       spendingDisplay: string;
+      valuationText: string;
+      labelsText: string;
+      printHeadingCount: number;
     }>(`(() => ({
       wrapUpDisplay: getComputedStyle(document.querySelector('[data-reading-wrap-up-body]')).display,
       valuationDisplay: getComputedStyle(document.querySelector('[data-print-valuation-sheet]')).display,
       labelsDisplay: getComputedStyle(document.querySelector('[data-print-copy-labels-sheet]')).display,
       spendingDisplay: getComputedStyle(document.querySelector('[data-book-spending-section]')).display,
+      valuationText: document.querySelector('[data-print-valuation-sheet]')?.textContent?.trim() ?? '',
+      labelsText: document.querySelector('[data-print-copy-labels-sheet]')?.textContent?.trim() ?? '',
+      printHeadingCount: document.querySelectorAll('[data-print-copy-sheet] h2').length,
     }))()`);
     expect(inactivePrint.wrapUpDisplay).not.toBe("none");
     expect(inactivePrint.valuationDisplay).toBe("none");
     expect(inactivePrint.labelsDisplay).toBe("none");
     expect(inactivePrint.spendingDisplay).toBe("none");
+    expect(inactivePrint.valuationText).toBe("");
+    expect(inactivePrint.labelsText).toBe("");
+    expect(inactivePrint.printHeadingCount).toBe(0);
     await session.send("Emulation.setEmulatedMedia", { media: "screen" });
 
     // 2. Open BookSpendingSection and read Active replacement value card totals
@@ -310,6 +319,7 @@ describe("PrintableValuationSheet and PrintableCopyLabelsSheet print isolation i
 
   it("shows unloaded shortlist header note on valuation schedule when shortlist is not loaded", async () => {
     await session.evaluate(`window.__setCopySheetShortlistState(false, 5)`);
+    await session.evaluate(`document.querySelector('[data-print-valuation-btn]').click()`);
     await waitForExpr(`Boolean(document.querySelector('[data-print-valuation-unloaded-note]'))`);
 
     const noteText = await session.evaluate<string>(
@@ -318,9 +328,13 @@ describe("PrintableValuationSheet and PrintableCopyLabelsSheet print isolation i
     expect(noteText).toContain("5 saved books are not loaded yet");
     expect(noteText).toContain("Open Shortlist");
 
-    // Restore loaded shortlist state
+    // Restore loaded shortlist state and close print mode
     await session.evaluate(`window.__setCopySheetShortlistState(true, 1)`);
     await waitForExpr(`!document.querySelector('[data-print-valuation-unloaded-note]')`);
+    await session.evaluate(`window.dispatchEvent(new Event('afterprint'))`);
+    await waitForExpr(
+      `document.querySelector('[data-print-valuation-sheet]')?.getAttribute('data-print-copy-sheet-active') === 'false'`,
+    );
   });
 
   it("renders spine and ex-libris copy labels with configurable columns, start-position offset blanks, and print isolation", async () => {
@@ -340,11 +354,10 @@ describe("PrintableValuationSheet and PrintableCopyLabelsSheet print isolation i
         start.dispatchEvent(new Event('input', { bubbles: true }));
       }
     })()`);
-    await waitForExpr(`document.querySelectorAll('[data-print-label-cell="blank"]').length === 3`);
 
     await session.evaluate(`document.querySelector('[data-print-copy-labels-btn]').click()`);
     await waitForExpr(
-      `document.querySelector('[data-print-copy-labels-sheet]')?.getAttribute('data-print-copy-sheet-active') === 'true'`,
+      `document.querySelector('[data-print-copy-labels-sheet]')?.getAttribute('data-print-copy-sheet-active') === 'true' && document.querySelectorAll('[data-print-label-cell="blank"]').length === 3`,
     );
 
     await session.send("Emulation.setEmulatedMedia", { media: "print" });
@@ -404,8 +417,9 @@ describe("PrintableValuationSheet and PrintableCopyLabelsSheet print isolation i
         start.dispatchEvent(new Event('input', { bubbles: true }));
       }
     })()`);
+    await session.evaluate(`document.querySelector('[data-print-copy-labels-btn]').click()`);
     await waitForExpr(
-      `document.querySelectorAll('[data-print-label-cell="ex-libris"]').length === 3 && document.querySelectorAll('[data-print-label-cell="blank"]').length === 1`,
+      `document.querySelector('[data-print-copy-labels-sheet]')?.getAttribute('data-print-copy-sheet-active') === 'true' && document.querySelectorAll('[data-print-label-cell="ex-libris"]').length === 3 && document.querySelectorAll('[data-print-label-cell="blank"]').length === 1`,
     );
 
     const exLibris = await session.evaluate<{
@@ -422,5 +436,10 @@ describe("PrintableValuationSheet and PrintableCopyLabelsSheet print isolation i
     expect(exLibris.sheetText).toContain("Living Room");
     expect(exLibris.sheetText).toContain("Piranesi");
     expect(exLibris.sheetText).not.toContain("Secret Borrower");
+
+    await session.evaluate(`window.dispatchEvent(new Event('afterprint'))`);
+    await waitForExpr(
+      `document.querySelector('[data-print-copy-labels-sheet]')?.getAttribute('data-print-copy-sheet-active') === 'false'`,
+    );
   });
 });

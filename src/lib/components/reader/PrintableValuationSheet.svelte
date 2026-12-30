@@ -32,6 +32,7 @@
   aria-label={`${heading} printable valuation schedule`}
   class="hidden text-neutral-950"
 >
+  {#if active}
   <header data-print-valuation-header>
     <div class="valuation-header-row">
       <h2 data-print-valuation-heading class="valuation-heading">
@@ -191,6 +192,7 @@
         {/if}
       </div>
     </footer>
+  {/if}
   {/if}
 </section>
 

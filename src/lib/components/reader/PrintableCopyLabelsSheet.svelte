@@ -44,7 +44,9 @@
   const resolvedProfileLabel = $derived(
     profileLabel.trim() || "Bookward Library",
   );
-  const cells = $derived(buildCopyLabelCells(copies, resolvedStartPosition));
+  const cells = $derived(
+    active ? buildCopyLabelCells(copies, resolvedStartPosition) : [],
+  );
   const modeHeading = $derived(
     style === "ex-libris" ? "Ex-Libris Bookplates" : "Call-Number Spine Labels",
   );
@@ -60,6 +62,7 @@
   aria-label={`${modeHeading} printable sheet`}
   class="hidden text-neutral-950"
 >
+  {#if active}
   <header data-print-labels-header class="labels-header">
     <div class="labels-header-row">
       <h2 data-print-labels-heading class="labels-heading">{modeHeading}</h2>
@@ -149,6 +152,7 @@
         {/if}
       {/each}
     </div>
+  {/if}
   {/if}
 </section>
 
