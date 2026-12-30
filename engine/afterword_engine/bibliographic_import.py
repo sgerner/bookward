@@ -10,6 +10,9 @@ from typing import Any
 BIBTEX_SOURCE = "bibtex"
 RIS_SOURCE = "ris"
 MAX_BIBLIOGRAPHIC_ENTRIES = 20_000
+MAX_BIBTEX_VALUE_CHARS = 65_536
+MAX_BIBTEX_EXPANDED_CHARS = 20_000_000
+MAX_BIBTEX_STRING_DIRECTIVES = MAX_BIBLIOGRAPHIC_ENTRIES
 
 BIBLIOGRAPHIC_IMPORT_HEADERS: list[str] = [
     "title",
@@ -64,7 +67,7 @@ _BIBTEX_KNOWN_ENTRY_TYPES = frozenset(
 _RIS_TAG_LINE_RE = re.compile(r"^([A-Z0-9]{2})  -(?: (.*)|(.*))$")
 _RIS_TY_LINE_RE = re.compile(r"^[ \t]*TY  -", re.MULTILINE)
 _RIS_SECONDARY_TAG_RE = re.compile(
-    r"^[ \t]*(?:ER|TI|T1|ST|AU|A1|A2|PY|Y1|DA|PB|LA|SN|N1|AB|KW)  -",
+    r"^[ \t]*(?:ER|TI|T1|ST|AU|A1|A2|PY|Y1|DA|PB|LA|SN|N1|AB|KW|DP|DB)  -",
     re.MULTILINE,
 )
 _BIBTEX_ENTRY_HEADER_RE = re.compile(
@@ -366,11 +369,46 @@ def _skip_ws_and_comments(text: str, pos: int) -> int:
     return pos
 
 
-def _read_braced_value(text: str, pos: int) -> tuple[str, int]:
-    """Read a {...} value starting at the opening '{', returning (inner_text, next_pos)."""
+class _BibtexExpansionBudget:
+    """Shared per-value and aggregate output budget for BibTeX macro/field expansion."""
+
+    __slots__ = ("max_value_chars", "max_expanded_chars", "used_chars")
+
+    def __init__(self, *, max_value_chars: int, max_expanded_chars: int) -> None:
+        if max_value_chars < 1:
+            raise ValueError("max_value_chars must be positive")
+        if max_expanded_chars < 1:
+            raise ValueError("max_expanded_chars must be positive")
+        self.max_value_chars = max_value_chars
+        self.max_expanded_chars = max_expanded_chars
+        self.used_chars = 0
+
+    def reserve(self, current_value_len: int, addition_len: int) -> int:
+        next_value_len = current_value_len + addition_len
+        if next_value_len > self.max_value_chars:
+            raise ValueError(
+                f"BibTeX value exceeds the {self.max_value_chars:,}-character expansion limit"
+            )
+        next_total = self.used_chars + addition_len
+        if next_total > self.max_expanded_chars:
+            raise ValueError(
+                f"BibTeX expansion exceeds the {self.max_expanded_chars:,}-character total budget"
+            )
+        self.used_chars = next_total
+        return next_value_len
+
+
+def _read_braced_value(
+    text: str,
+    pos: int,
+    *,
+    budget: _BibtexExpansionBudget,
+    current_value_len: int,
+) -> tuple[str, int, int]:
+    """Read a {...} value starting at the opening '{', checking budget before slicing."""
     n = len(text)
     if pos >= n or text[pos] != "{":
-        return "", pos
+        return "", pos, current_value_len
     pos += 1
     start = pos
     depth = 1
@@ -386,16 +424,24 @@ def _read_braced_value(text: str, pos: int) -> tuple[str, int]:
         elif ch == "}":
             depth -= 1
             if depth == 0:
-                return text[start:pos], pos + 1
+                next_len = budget.reserve(current_value_len, pos - start)
+                return text[start:pos], pos + 1, next_len
         pos += 1
-    return text[start:pos], pos
+    next_len = budget.reserve(current_value_len, pos - start)
+    return text[start:pos], pos, next_len
 
 
-def _read_quoted_value(text: str, pos: int) -> tuple[str, int]:
-    """Read a "..." value starting at the opening '"', respecting nested braces and escapes."""
+def _read_quoted_value(
+    text: str,
+    pos: int,
+    *,
+    budget: _BibtexExpansionBudget,
+    current_value_len: int,
+) -> tuple[str, int, int]:
+    """Read a \"...\" value starting at the opening '\"', checking budget before slicing."""
     n = len(text)
     if pos >= n or text[pos] != '"':
-        return "", pos
+        return "", pos, current_value_len
     pos += 1
     start = pos
     depth = 0
@@ -411,40 +457,71 @@ def _read_quoted_value(text: str, pos: int) -> tuple[str, int]:
         elif ch == "}":
             depth = max(0, depth - 1)
         elif ch == '"' and depth == 0:
-            return text[start:pos], pos + 1
+            next_len = budget.reserve(current_value_len, pos - start)
+            return text[start:pos], pos + 1, next_len
         pos += 1
-    return text[start:pos], pos
+    next_len = budget.reserve(current_value_len, pos - start)
+    return text[start:pos], pos, next_len
 
 
 def _read_bibtex_value_expr(
-    text: str, pos: int, close_delim: str, macros: dict[str, str]
+    text: str,
+    pos: int,
+    close_delim: str,
+    macros: dict[str, str],
+    budget: _BibtexExpansionBudget,
+    *,
+    max_macro_key_len: int = 0,
 ) -> tuple[str, int]:
-    """Read a BibTeX field value expression, including '#' string concatenations."""
+    """Read a BibTeX field value expression, enforcing expansion budgets before joining."""
     n = len(text)
     chunks: list[str] = []
+    value_len = 0
     while True:
         pos = _skip_ws_and_comments(text, pos)
         if pos >= n or text[pos] in (",", close_delim):
             break
         ch = text[pos]
         if ch == "{":
-            chunk, pos = _read_braced_value(text, pos)
+            chunk, pos, value_len = _read_braced_value(
+                text, pos, budget=budget, current_value_len=value_len
+            )
             chunks.append(chunk)
         elif ch == '"':
-            chunk, pos = _read_quoted_value(text, pos)
+            chunk, pos, value_len = _read_quoted_value(
+                text, pos, budget=budget, current_value_len=value_len
+            )
             chunks.append(chunk)
         else:
             start = pos
             while pos < n and not text[pos].isspace() and text[pos] not in (",", "#", close_delim):
                 pos += 1
-            token = text[start:pos].strip()
-            if token:
-                chunks.append(macros.get(token.lower(), token))
+            tok_start = start
+            tok_end = pos
+            while tok_start < tok_end and text[tok_start].isspace():
+                tok_start += 1
+            while tok_end > tok_start and text[tok_end - 1].isspace():
+                tok_end -= 1
+            token_len = tok_end - tok_start
+            if token_len > 0:
+                expanded: str | None = None
+                if macros and token_len <= max_macro_key_len:
+                    expanded = macros.get(text[tok_start:tok_end].lower())
+                if expanded is not None:
+                    value_len = budget.reserve(value_len, len(expanded))
+                    chunks.append(expanded)
+                else:
+                    value_len = budget.reserve(value_len, token_len)
+                    chunks.append(text[tok_start:tok_end])
         pos = _skip_ws_and_comments(text, pos)
         if pos < n and text[pos] == "#":
             pos += 1
             continue
         break
+    if not chunks:
+        return "", pos
+    if len(chunks) == 1:
+        return chunks[0], pos
     return "".join(chunks), pos
 
 
@@ -477,6 +554,9 @@ def parse_bibtex_rows(
     text: str,
     *,
     max_entries: int = MAX_BIBLIOGRAPHIC_ENTRIES,
+    max_value_chars: int | None = None,
+    max_expanded_chars: int | None = None,
+    max_string_directives: int | None = None,
     batch_yield: Callable[[], None] | None = None,
 ) -> tuple[list[str], list[list[str]], list[dict[str, Any]]]:
     """Parse BibTeX entries into normalized import rows and pre-skipped diagnostics."""
@@ -484,6 +564,23 @@ def parse_bibtex_rows(
     n = len(cleaned)
     pos = 0
     macros: dict[str, str] = {}
+    max_macro_key_len = 0
+    budget = _BibtexExpansionBudget(
+        max_value_chars=(
+            MAX_BIBTEX_VALUE_CHARS if max_value_chars is None else max_value_chars
+        ),
+        max_expanded_chars=(
+            MAX_BIBTEX_EXPANDED_CHARS
+            if max_expanded_chars is None
+            else max_expanded_chars
+        ),
+    )
+    string_limit = (
+        MAX_BIBTEX_STRING_DIRECTIVES
+        if max_string_directives is None
+        else max_string_directives
+    )
+    string_directive_count = 0
     rows: list[list[str]] = []
     pre_skipped: list[dict[str, Any]] = []
     entry_index = 0
@@ -511,6 +608,13 @@ def parse_bibtex_rows(
             continue
 
         if entry_type == "string":
+            string_directive_count += 1
+            if string_directive_count > string_limit:
+                raise ValueError(
+                    f"BibTeX exceeds the {string_limit:,} @string directive limit"
+                )
+            if batch_yield is not None and string_directive_count % 25 == 0:
+                batch_yield()
             pos += 1
             pos = _skip_ws_and_comments(cleaned, pos)
             key_start = pos
@@ -520,9 +624,18 @@ def parse_bibtex_rows(
             pos = _skip_ws_and_comments(cleaned, pos)
             if pos < n and cleaned[pos] == "=":
                 pos += 1
-                macro_val, pos = _read_bibtex_value_expr(cleaned, pos, close_delim, macros)
+                macro_val, pos = _read_bibtex_value_expr(
+                    cleaned,
+                    pos,
+                    close_delim,
+                    macros,
+                    budget,
+                    max_macro_key_len=max_macro_key_len,
+                )
                 if macro_key:
                     macros[macro_key] = macro_val
+                    if len(macro_key) > max_macro_key_len:
+                        max_macro_key_len = len(macro_key)
             while pos < n and cleaned[pos] != close_delim:
                 pos += 1
             if pos < n and cleaned[pos] == close_delim:
@@ -588,7 +701,14 @@ def parse_bibtex_rows(
                     pos += 1
                 continue
             pos += 1  # consume '='
-            raw_val, pos = _read_bibtex_value_expr(cleaned, pos, close_delim, macros)
+            raw_val, pos = _read_bibtex_value_expr(
+                cleaned,
+                pos,
+                close_delim,
+                macros,
+                budget,
+                max_macro_key_len=max_macro_key_len,
+            )
             if field_name and field_name not in fields:
                 fields[field_name] = raw_val
             pos = _skip_ws_and_comments(cleaned, pos)
@@ -665,6 +785,15 @@ def _dedupe_people(raw_values: list[str]) -> list[str]:
     return people
 
 
+def _is_bookward_ris_record(record: dict[str, list[str]]) -> bool:
+    """Return True when a RIS record declares Bookward export provenance."""
+    for tag in ("DP", "DB"):
+        for val in record.get(tag) or ():
+            if _collapse_whitespace(val).casefold() == "bookward":
+                return True
+    return False
+
+
 def parse_ris_rows(
     text: str,
     *,
@@ -700,7 +829,11 @@ def parse_ris_rows(
         primary_author = author_list[0] if author_list else ""
         additional_authors = ", ".join(author_list[1:])[:500]
 
-        translator_list = _dedupe_people(record.get("A2") or [])
+        translator_list = (
+            _dedupe_people(record.get("A2") or [])
+            if _is_bookward_ris_record(record)
+            else []
+        )
         translator = ", ".join(translator_list)[:500]
 
         isbn_values = [_collapse_whitespace(v) for v in (record.get("SN") or ()) if v.strip()]
@@ -803,13 +936,21 @@ def try_load_bibliographic_rows(
     *,
     filename: str | None = None,
     max_entries: int = MAX_BIBLIOGRAPHIC_ENTRIES,
+    max_value_chars: int | None = None,
+    max_expanded_chars: int | None = None,
+    max_string_directives: int | None = None,
     batch_yield: Callable[[], None] | None = None,
 ) -> tuple[str, list[str], list[list[str]], list[dict[str, Any]]] | None:
     """Detect and parse BibTeX or RIS text into normalized import rows."""
     detected = detect_bibliographic_format(text, filename=filename)
     if detected == BIBTEX_SOURCE:
         headers, rows, pre_skipped = parse_bibtex_rows(
-            text, max_entries=max_entries, batch_yield=batch_yield
+            text,
+            max_entries=max_entries,
+            max_value_chars=max_value_chars,
+            max_expanded_chars=max_expanded_chars,
+            max_string_directives=max_string_directives,
+            batch_yield=batch_yield,
         )
         if rows or pre_skipped:
             return BIBTEX_SOURCE, headers, rows, pre_skipped

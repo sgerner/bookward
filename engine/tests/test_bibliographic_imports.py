@@ -9,7 +9,7 @@ from auth_helpers import authenticated_headers
 from fastapi.testclient import TestClient
 import pytest
 
-from afterword_engine import evaluation, learning
+from afterword_engine import bibliographic_import, evaluation, learning
 from afterword_engine.bibliographic_import import (
     BIBTEX_SOURCE,
     RIS_SOURCE,
@@ -98,26 +98,34 @@ def test_bibtex_parser_handles_entry_types_braces_quotes_multiline_comments_and_
     assert preview["tagged_books"] == 1
     assert preview["unique_tags"] == 3
 
+    assert preview["preview_only_fields"] == ["publication_year", "publisher"]
+
     items_by_title = {item["title"]: item for item in preview["items"]}
     piranesi = items_by_title["Piranesi"]
     assert piranesi["author"] == "Susanna Clarke"
     assert piranesi["isbn"] == "9781635575637"
-    assert piranesi["publication_year"] == 2020
-    assert piranesi["publisher"] == "Bloomsbury Publishing"
+    assert "publication_year" not in piranesi
+    assert "publisher" not in piranesi
+    assert piranesi["preview_only"] == {
+        "publication_year": 2020,
+        "publisher": "Bloomsbury Publishing",
+    }
     assert piranesi["original_language"] == "English"
     assert piranesi["tags"] == ["fantasy", "labyrinth", "speculative fiction"]
 
     good_omens = items_by_title["The Good Omens of London"]
     assert good_omens["author"] == "Terry Pratchett"
     assert good_omens["translator"] == "Emily Wilson, Emily St. John Mandel"
-    assert good_omens["publication_year"] == 1990
-    assert good_omens["publisher"] == "Workman Publishing"
+    assert good_omens["preview_only"] == {
+        "publication_year": 1990,
+        "publisher": "Workman Publishing",
+    }
     assert good_omens["original_language"] == "English"
 
     babel = items_by_title["The Library of Babel"]
     assert babel["author"] == "Jorge Luis Borges"
     assert babel["original_language"] == "Spanish"
-    assert babel["publication_year"] == 1941
+    assert babel["preview_only"] == {"publication_year": 1941}
 
 
 def test_ris_parser_handles_repeated_tags_aliases_multiline_and_crlf():
@@ -155,20 +163,29 @@ def test_ris_parser_handles_repeated_tags_aliases_multiline_and_crlf():
     assert preview["tagged_books"] == 1
     assert preview["unique_tags"] == 2
 
+    assert preview["preview_only_fields"] == ["publication_year", "publisher"]
+
     items_by_title = {item["title"]: item for item in preview["items"]}
     cities = items_by_title["Invisible Cities"]
     assert cities["author"] == "Italo Calvino"
-    assert cities["translator"] == "William Weaver"
+    # Third-party RIS A2 secondary creators are not unconditionally credited as translators.
+    assert "translator" not in cities
     assert cities["isbn"] == "9780156453806"
-    assert cities["publication_year"] == 1972
-    assert cities["publisher"] == "Giulio Einaudi Editore"
+    assert "publication_year" not in cities
+    assert "publisher" not in cities
+    assert cities["preview_only"] == {
+        "publication_year": 1972,
+        "publisher": "Giulio Einaudi Editore",
+    }
     assert cities["original_language"] == "Italian"
     assert cities["tags"] == ["surrealism", "urban fiction"]
 
     dispossessed = items_by_title["The Dispossessed"]
     assert dispossessed["author"] == "Ursula K. Le Guin"
-    assert dispossessed["publication_year"] == 1974
-    assert dispossessed["publisher"] == "Harper & Row"
+    assert dispossessed["preview_only"] == {
+        "publication_year": 1974,
+        "publisher": "Harper & Row",
+    }
     assert dispossessed["isbn"] == "9780061054884"
 
 
@@ -197,6 +214,7 @@ def test_round_trip_bookward_bibtex_and_ris_exports(database: Path):
         "TI  - Invisible Cities\r\n"
         "AU  - Calvino, Italo\r\n"
         "A2  - Weaver, William\r\n"
+        "DP  - Bookward\r\n"
         "PY  - 1972\r\n"
         "SN  - 9780156453806\r\n"
         "N1  - Remarkable prose.\r\n"
@@ -278,8 +296,13 @@ def test_api_preview_and_commit_bibtex_and_ris_with_duplicates_and_skips(databas
         assert preview_body["unique_tags"] == 3
         assert preview_body["tagged_books"] == 1
         assert preview_body["items"][0]["isbn"] == "9780441172719"
-        assert preview_body["items"][0]["publication_year"] == 1965
-        assert preview_body["items"][0]["publisher"] == "Chilton Books"
+        assert "publication_year" not in preview_body["items"][0]
+        assert "publisher" not in preview_body["items"][0]
+        assert preview_body["items"][0]["preview_only"] == {
+            "publication_year": 1965,
+            "publisher": "Chilton Books",
+        }
+        assert preview_body["preview_only_fields"] == ["publication_year", "publisher"]
         # Preview must be stateless
         assert row("SELECT COUNT(*) count FROM reads")["count"] == before
 
@@ -304,6 +327,198 @@ def test_api_preview_and_commit_bibtex_and_ris_with_duplicates_and_skips(databas
     assert set(json.loads(saved["tags"])) == {"sci-fi", "desert", "classic"}
     assert saved["review"] == "Classic science fiction."
     assert saved["source"] == BIBTEX_SOURCE
+
+    # Verify readback via persisted reads table matches only supported persisted columns
+    assert "publication_year" not in saved.keys()
+    assert "publisher" not in saved.keys()
+
+
+def test_ris_a2_preserves_bookward_translator_without_crediting_third_party_secondary_creators(
+    database: Path,
+):
+    ris_payload = (
+        "TY  - BOOK\r\n"
+        "TI  - Invisible Cities\r\n"
+        "AU  - Calvino, Italo\r\n"
+        "A2  - Weaver, William\r\n"
+        "DP  - Bookward\r\n"
+        "PY  - 1972\r\n"
+        "SN  - 9780156453806\r\n"
+        "ER  - \r\n"
+        "\r\n"
+        "TY  - BOOK\r\n"
+        "TI  - Collected Essays\r\n"
+        "AU  - Baldwin, James\r\n"
+        "A2  - Morrison, Toni\r\n"
+        "DP  - Zotero\r\n"
+        "PY  - 1998\r\n"
+        "PB  - Library of America\r\n"
+        "ER  - \r\n"
+        "\r\n"
+        "TY  - BOOK\r\n"
+        "TI  - Unattributed Catalog Record\r\n"
+        "AU  - Woolf, Virginia\r\n"
+        "A2  - Bell, Anne Olivier\r\n"
+        "PY  - 1977\r\n"
+        "ER  - \r\n"
+    ).encode("utf-8")
+
+    preview = preview_csv(ris_payload, filename="mixed.ris")
+    assert preview["source"] == RIS_SOURCE
+    assert preview["ready_to_import"] == 3
+    by_title = {item["title"]: item for item in preview["items"]}
+    assert by_title["Invisible Cities"]["translator"] == "William Weaver"
+    assert "translator" not in by_title["Collected Essays"]
+    assert "translator" not in by_title["Unattributed Catalog Record"]
+
+    res = import_csv(ris_payload, include_diagnostics=True, filename="mixed.ris")
+    assert res["imported"] == 3
+    persisted = {
+        r["title"]: r
+        for r in rows("SELECT title, author, translator, source FROM reads")
+    }
+    assert persisted["Invisible Cities"]["translator"] == "William Weaver"
+    assert persisted["Collected Essays"]["translator"] is None
+    assert persisted["Unattributed Catalog Record"]["translator"] is None
+
+
+def test_bibtex_expansion_budget_rejects_concatenated_macros_consistently(
+    database: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(bibliographic_import, "MAX_BIBTEX_VALUE_CHARS", 64)
+    monkeypatch.setattr(bibliographic_import, "MAX_BIBTEX_EXPANDED_CHARS", 200)
+
+    # Exponential / concatenated @string macro exceeds per-value limit before joining
+    concat_macro_bib = (
+        '@string{a = "01234567890123456789"}\n'
+        "@string{b = a # a # a # a}\n"
+        "@book{k1, author = {Clarke, Susanna}, title = b}\n"
+    ).encode("utf-8")
+
+    with pytest.raises(ValueError, match="BibTeX value exceeds"):
+        preview_csv(concat_macro_bib, filename="bomb.bib")
+    with pytest.raises(ValueError, match="BibTeX value exceeds"):
+        import_csv(concat_macro_bib, filename="bomb.bib")
+
+    # Shared budget across @string directives and entry fields exceeds aggregate limit
+    shared_budget_bib = (
+        '@string{m1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}\n'
+        '@string{m2 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}\n'
+        '@string{m3 = "cccccccccccccccccccccccccccccccccccccccc"}\n'
+        "@book{k1,\n"
+        "  author = m1,\n"
+        "  title = m2,\n"
+        "  publisher = m3,\n"
+        "  note = m1\n"
+        "}\n"
+    ).encode("utf-8")
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        before = row("SELECT COUNT(*) count FROM reads")["count"]
+        preview_res = client.post(
+            "/api/import/csv/preview",
+            files={"file": ("shared_budget.bib", shared_budget_bib, "application/x-bibtex")},
+        )
+        assert preview_res.status_code == 400
+        assert "BibTeX expansion exceeds" in preview_res.json()["detail"]
+
+        commit_res = client.post(
+            "/api/import/csv",
+            files={"file": ("shared_budget.bib", shared_budget_bib, "application/x-bibtex")},
+        )
+        assert commit_res.status_code == 400
+        assert "BibTeX expansion exceeds" in commit_res.json()["detail"]
+        assert row("SELECT COUNT(*) count FROM reads")["count"] == before
+
+
+def test_bibtex_expansion_budget_rejects_repeated_fields_and_excess_directives(
+    database: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(bibliographic_import, "MAX_BIBTEX_VALUE_CHARS", 64)
+    monkeypatch.setattr(bibliographic_import, "MAX_BIBTEX_EXPANDED_CHARS", 180)
+
+    # Repeated fields inside one entry must still draw from the shared expansion budget
+    repeated_fields_bib = (
+        '@string{pad = "012345678901234567890123456789"}\n'
+        "@book{k1,\n"
+        "  author = {Herbert, Frank},\n"
+        "  title = {Dune},\n"
+        "  note = pad,\n"
+        "  note = pad,\n"
+        "  note = pad,\n"
+        "  note = pad,\n"
+        "  note = pad,\n"
+        "  note = pad\n"
+        "}\n"
+    ).encode("utf-8")
+
+    with pytest.raises(ValueError, match="BibTeX expansion exceeds"):
+        preview_csv(repeated_fields_bib, filename="repeated.bib")
+    with pytest.raises(ValueError, match="BibTeX expansion exceeds"):
+        import_csv(repeated_fields_bib, filename="repeated.bib")
+
+    # Excess @string directives (even empty ones) are rejected outside book count limit
+    monkeypatch.setattr(bibliographic_import, "MAX_BIBTEX_STRING_DIRECTIVES", 3)
+    many_strings_bib = (
+        '@string{s1 = ""}\n'
+        '@string{s2 = ""}\n'
+        '@string{s3 = ""}\n'
+        '@string{s4 = ""}\n'
+        "@book{k1, author = {Herbert, Frank}, title = {Dune}}\n"
+    ).encode("utf-8")
+
+    with pytest.raises(ValueError, match="@string directive limit"):
+        preview_csv(many_strings_bib, filename="directives.bib")
+    with pytest.raises(ValueError, match="@string directive limit"):
+        import_csv(many_strings_bib, filename="directives.bib")
+
+
+def test_bibtex_small_budget_accepts_ordinary_zotero_records(
+    database: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(bibliographic_import, "MAX_BIBTEX_VALUE_CHARS", 512)
+    monkeypatch.setattr(bibliographic_import, "MAX_BIBTEX_EXPANDED_CHARS", 2048)
+
+    zotero_bib = (
+        '@string{pub_fsg = "Farrar, Straus and Giroux"}\n'
+        '@string{pub_tor = "Tor Books"}\n\n'
+        "@book{gaiman_coraline_2002,\n"
+        "  title = {Coraline},\n"
+        "  author = {Gaiman, Neil},\n"
+        "  year = {2002},\n"
+        "  publisher = pub_fsg,\n"
+        "  isbn = {9780380807345},\n"
+        "  keywords = {dark fantasy, middle grade},\n"
+        "  abstract = {A young girl discovers a secret door in her new home.}\n"
+        "}\n\n"
+        "@book{jemisin_fifth_2015,\n"
+        "  title = {The Fifth Season},\n"
+        "  author = {Jemisin, N. K.},\n"
+        "  year = {2015},\n"
+        "  publisher = pub_tor,\n"
+        "  isbn = {9780316229296},\n"
+        "  language = {en},\n"
+        "  keywords = {fantasy, hugo winner}\n"
+        "}\n"
+    ).encode("utf-8")
+
+    preview = preview_csv(zotero_bib, filename="zotero.bib")
+    assert preview["source"] == BIBTEX_SOURCE
+    assert preview["ready_to_import"] == 2
+    assert preview["preview_only_fields"] == ["publication_year", "publisher"]
+
+    res = import_csv(zotero_bib, include_diagnostics=True, filename="zotero.bib")
+    assert res["imported"] == 2
+    saved = {
+        r["title"]: r
+        for r in rows("SELECT title, author, isbn, original_language, tags, review FROM reads")
+    }
+    assert saved["Coraline"]["author"] == "Neil Gaiman"
+    assert saved["Coraline"]["isbn"] == "9780380807345"
+    assert set(json.loads(saved["Coraline"]["tags"])) == {"dark fantasy", "middle grade"}
+    assert saved["Coraline"]["review"] == "A young girl discovers a secret door in her new home."
+    assert saved["The Fifth Season"]["author"] == "N. K. Jemisin"
+    assert saved["The Fifth Season"]["original_language"] == "English"
 
 
 def test_content_detection_without_extension_and_csv_regression_safety():

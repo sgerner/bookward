@@ -5109,84 +5109,87 @@ def preview_csv(content: bytes, *, filename: str | None = None) -> dict[str, Any
         filename=filename,
     )
     parsed_reads: dict[tuple[str, ...], dict] = parsed["parsed_reads"]
-    items = [
-        {
-            "title": entry["title"],
-            "author": entry["author"],
-            "rating": entry["rating"],
-            "read_at": entry["read_at"],
-            **({"isbn": entry["isbn"]} if entry.get("isbn") else {}),
-            **({"tags": list(entry["tags"])} if entry.get("tags") else {}),
-            **({"owned": True} if entry.get("owned") else {}),
-            **(
-                {"book_format": entry["book_format"]}
-                if entry.get("book_format")
-                else {}
-            ),
-            **({"narrator": entry["narrator"]} if entry.get("narrator") else {}),
-            **({"translator": entry["translator"]} if entry.get("translator") else {}),
-            **(
-                {"original_language": entry["original_language"]}
-                if entry.get("original_language")
-                else {}
-            ),
-            **(
-                {"publication_year": entry["publication_year"]}
-                if entry.get("publication_year") is not None
-                else {}
-            ),
-            **(
-                {"publisher": entry["publisher"]}
-                if entry.get("publisher")
-                else {}
-            ),
-            **({"country": entry["country"]} if entry.get("country") else {}),
-            **({"moods": list(entry["moods"])} if entry.get("moods") else {}),
-            **({"pace": entry["pace"]} if entry.get("pace") else {}),
-            **(
-                {"shelf_location": entry["shelf_location"]}
-                if entry.get("shelf_location")
-                else {}
-            ),
-            **(
-                {"acquisition_source": entry["acquisition_source"]}
-                if entry.get("acquisition_source")
-                else {}
-            ),
-            **(
-                {"acquired_at": entry["acquired_at"]}
-                if entry.get("acquired_at")
-                else {}
-            ),
-            **(
-                {"purchase_price": entry["purchase_price"]}
-                if entry.get("purchase_price")
-                else {}
-            ),
-            **(
-                {"recommended_by": entry["recommended_by"]}
-                if entry.get("recommended_by")
-                else {}
-            ),
-            **(
-                {"copy_condition": entry["copy_condition"]}
-                if entry.get("copy_condition")
-                else {}
-            ),
-            **(
-                {"inventory_status": entry["inventory_status"]}
-                if entry.get("inventory_status")
-                else {}
-            ),
-            **(
-                {"last_verified_at": entry["last_verified_at"]}
-                if entry.get("last_verified_at")
-                else {}
-            ),
-            **({"awards": list(entry["awards"])} if entry.get("awards") else {}),
-        }
-        for entry in list(parsed_reads.values())[:MAX_CSV_PREVIEW_ITEMS]
-    ]
+    preview_only_fields: set[str] = set()
+    for entry in parsed_reads.values():
+        if entry.get("publication_year") is not None:
+            preview_only_fields.add("publication_year")
+        if entry.get("publisher"):
+            preview_only_fields.add("publisher")
+    items: list[dict[str, Any]] = []
+    for entry in list(parsed_reads.values())[:MAX_CSV_PREVIEW_ITEMS]:
+        preview_only: dict[str, Any] = {}
+        if entry.get("publication_year") is not None:
+            preview_only["publication_year"] = entry["publication_year"]
+        if entry.get("publisher"):
+            preview_only["publisher"] = entry["publisher"]
+        items.append(
+            {
+                "title": entry["title"],
+                "author": entry["author"],
+                "rating": entry["rating"],
+                "read_at": entry["read_at"],
+                **({"isbn": entry["isbn"]} if entry.get("isbn") else {}),
+                **({"tags": list(entry["tags"])} if entry.get("tags") else {}),
+                **({"owned": True} if entry.get("owned") else {}),
+                **(
+                    {"book_format": entry["book_format"]}
+                    if entry.get("book_format")
+                    else {}
+                ),
+                **({"narrator": entry["narrator"]} if entry.get("narrator") else {}),
+                **({"translator": entry["translator"]} if entry.get("translator") else {}),
+                **(
+                    {"original_language": entry["original_language"]}
+                    if entry.get("original_language")
+                    else {}
+                ),
+                **({"country": entry["country"]} if entry.get("country") else {}),
+                **({"moods": list(entry["moods"])} if entry.get("moods") else {}),
+                **({"pace": entry["pace"]} if entry.get("pace") else {}),
+                **(
+                    {"shelf_location": entry["shelf_location"]}
+                    if entry.get("shelf_location")
+                    else {}
+                ),
+                **(
+                    {"acquisition_source": entry["acquisition_source"]}
+                    if entry.get("acquisition_source")
+                    else {}
+                ),
+                **(
+                    {"acquired_at": entry["acquired_at"]}
+                    if entry.get("acquired_at")
+                    else {}
+                ),
+                **(
+                    {"purchase_price": entry["purchase_price"]}
+                    if entry.get("purchase_price")
+                    else {}
+                ),
+                **(
+                    {"recommended_by": entry["recommended_by"]}
+                    if entry.get("recommended_by")
+                    else {}
+                ),
+                **(
+                    {"copy_condition": entry["copy_condition"]}
+                    if entry.get("copy_condition")
+                    else {}
+                ),
+                **(
+                    {"inventory_status": entry["inventory_status"]}
+                    if entry.get("inventory_status")
+                    else {}
+                ),
+                **(
+                    {"last_verified_at": entry["last_verified_at"]}
+                    if entry.get("last_verified_at")
+                    else {}
+                ),
+                **({"awards": list(entry["awards"])} if entry.get("awards") else {}),
+                **({"preview_only": preview_only} if preview_only else {}),
+            }
+        )
     shelves = parsed["shelf_counts"]
     return {
         "source": parsed["source"],
@@ -5204,6 +5207,11 @@ def preview_csv(content: bytes, *, filename: str | None = None) -> dict[str, Any
         "tagged_books": parsed["tagged_books"],
         "items": items,
         "truncated_items": parsed["ready_to_import"] > len(items),
+        **(
+            {"preview_only_fields": sorted(preview_only_fields)}
+            if preview_only_fields
+            else {}
+        ),
         "skip_reasons": parsed["skip_reasons"],
         "truncated_skips": parsed["truncated_skips"],
         "invalid_rating_rows": parsed["invalid_rating_rows"],

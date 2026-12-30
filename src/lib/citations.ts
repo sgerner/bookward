@@ -470,6 +470,7 @@ export function formatRisEntry(book: CitationBookInput): string {
   }
   if (translator) {
     lines.push(`A2  - ${formatAuthorInverted(parseAuthorName(translator))}`);
+    lines.push("DP  - Bookward");
   }
   if (year) {
     lines.push(`PY  - ${year}`);
