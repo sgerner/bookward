@@ -623,6 +623,8 @@ export function matchesWorldCoverageFilter(
     translatedOnly?: boolean;
     originalLanguage?: string | null;
     country?: string | null;
+    countryFamiliarity?: "all" | "new_countries" | "read_countries" | string | null;
+    readCountries?: Iterable<string> | null;
   },
 ): boolean {
   if (options.translatedOnly && !isTranslatedBook(book)) {
@@ -639,6 +641,32 @@ export function matchesWorldCoverageFilter(
   if (countryFilter) {
     const itemCountry = normalizeCountry(book.country);
     if (!itemCountry || itemCountry.toLowerCase() !== countryFilter.toLowerCase()) {
+      return false;
+    }
+  }
+  const familiarity =
+    typeof options.countryFamiliarity === "string"
+      ? options.countryFamiliarity.trim().toLowerCase()
+      : "all";
+  if (familiarity === "new_countries" || familiarity === "read_countries") {
+    const itemCountry = normalizeCountry(book.country);
+    if (!itemCountry) {
+      return false;
+    }
+    const normalizedReadCountries = new Set<string>();
+    if (options.readCountries) {
+      for (const rawCountry of options.readCountries) {
+        const normalized = normalizeCountry(rawCountry);
+        if (normalized) {
+          normalizedReadCountries.add(normalized.toLowerCase());
+        }
+      }
+    }
+    const isReadCountry = normalizedReadCountries.has(itemCountry.toLowerCase());
+    if (familiarity === "new_countries" && isReadCountry) {
+      return false;
+    }
+    if (familiarity === "read_countries" && !isReadCountry) {
       return false;
     }
   }

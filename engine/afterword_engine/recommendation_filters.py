@@ -318,6 +318,13 @@ def _normalize_author_familiarity(author_familiarity: str | None) -> str | None:
     return None
 
 
+def _normalize_country_familiarity(country_familiarity: str | None) -> str | None:
+    cleaned = str(country_familiarity or "").strip().casefold()
+    if cleaned in {"new_countries", "read_countries"}:
+        return cleaned
+    return None
+
+
 def _matches_book_awards(
     raw_awards: Any,
     *,
@@ -391,6 +398,8 @@ def _matches_recommendation_filter(
     translated_only: bool = False,
     original_language: str | None = None,
     country: str | None = None,
+    country_familiarity: str | None = None,
+    read_countries: Collection[str] | None = None,
     setting_place: str | None = None,
     setting_period: str | None = None,
     on_loan_only: bool = False,
@@ -413,6 +422,7 @@ def _matches_recommendation_filter(
     clean_release_status = _normalize_release_status(release_status)
     clean_series_mode = _normalize_series_mode(series_mode)
     clean_author_familiarity = _normalize_author_familiarity(author_familiarity)
+    clean_country_familiarity = _normalize_country_familiarity(country_familiarity)
     clean_book_format = _normalize_book_format_filter(book_format)
     narrator_norm = (normalize_contributor_credit(narrator) or "").casefold()
     translator_norm = (normalize_contributor_credit(translator) or "").casefold()
@@ -450,6 +460,7 @@ def _matches_recommendation_filter(
         and not translated_only
         and not original_language_norm
         and not country_norm
+        and clean_country_familiarity is None
         and not setting_place_norm
         and not setting_period_norm
         and not on_loan_only
@@ -533,6 +544,21 @@ def _matches_recommendation_filter(
     if country_norm:
         item_country = (normalize_country(item.get("country")) or "").casefold()
         if item_country != country_norm:
+            return False
+    if clean_country_familiarity is not None:
+        item_country = (normalize_country(item.get("country")) or "").casefold()
+        if not item_country:
+            return False
+        read_country_keys = {
+            (normalize_country(value) or "").casefold()
+            for value in (read_countries or ())
+            if value
+        }
+        read_country_keys.discard("")
+        is_read_country = item_country in read_country_keys
+        if clean_country_familiarity == "read_countries" and not is_read_country:
+            return False
+        if clean_country_familiarity == "new_countries" and is_read_country:
             return False
     setting_places = normalize_setting_facets(
         item.get("setting_places"), limit=METADATA_SETTING_PLACE_LIMIT

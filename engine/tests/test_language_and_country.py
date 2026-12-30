@@ -502,3 +502,171 @@ def test_delete_read_carries_language_and_country_to_candidate(
 
 def test_csv_edition_language_column_is_not_the_original_language():
     assert parse_csv_original_language({"Language": "fre"}) is None
+
+
+def test_matches_recommendation_filter_country_familiarity():
+    japan_item = {"title": "Snow Country", "author": "Yasunari Kawabata", "country": "JP"}
+    poland_item = {"title": "Flights", "author": "Olga Tokarczuk", "country": "Poland"}
+    missing_country_item = {"title": "No Country", "author": "Author A", "country": None}
+    unknown_country_item = {"title": "Unknown Country", "author": "Author B", "country": "Unknown"}
+
+    assert not _matches_recommendation_filter(
+        japan_item,
+        country_familiarity="new_countries",
+        read_countries={"Japan"},
+    )
+    assert _matches_recommendation_filter(
+        poland_item,
+        country_familiarity="new_countries",
+        read_countries={"Japan"},
+    )
+    assert _matches_recommendation_filter(
+        japan_item,
+        country_familiarity="read_countries",
+        read_countries={"jp"},
+    )
+    assert not _matches_recommendation_filter(
+        poland_item,
+        country_familiarity="read_countries",
+        read_countries={"Japan"},
+    )
+    # Candidates without a valid normalized country are excluded for both modes
+    for mode in ("new_countries", "read_countries"):
+        assert not _matches_recommendation_filter(
+            missing_country_item,
+            country_familiarity=mode,
+            read_countries={"Japan"},
+        )
+        assert not _matches_recommendation_filter(
+            unknown_country_item,
+            country_familiarity=mode,
+            read_countries={"Japan"},
+        )
+    # Empty read history: every candidate with a valid country matches new_countries
+    assert _matches_recommendation_filter(
+        japan_item,
+        country_familiarity="new_countries",
+        read_countries=set(),
+    )
+    assert not _matches_recommendation_filter(
+        japan_item,
+        country_familiarity="read_countries",
+        read_countries=set(),
+    )
+    # "all" allows everything including missing country
+    assert _matches_recommendation_filter(
+        missing_country_item,
+        country_familiarity="all",
+        read_countries={"Japan"},
+    )
+
+
+def test_recommendations_endpoint_country_familiarity_filters_and_validates(isolated_db):
+    with connect() as con:
+        # Read from Japan (normalized from ISO code) and an excluded read from Italy
+        con.execute(
+            "INSERT INTO reads (title, author, rating, source, country) "
+            "VALUES ('Kokoro', 'Natsume Soseki', 5, 'manual', 'JP')"
+        )
+        con.execute(
+            "INSERT INTO reads (title, author, rating, source, country, exclude_from_recommendations) "
+            "VALUES ('Invisible Cities', 'Italo Calvino', 5, 'manual', 'Italy', 1)"
+        )
+        _insert_candidate(
+            con,
+            title="The Memory Police",
+            author="Yoko Ogawa",
+            translator="Stephen Snyder",
+            original_language="Japanese",
+            country="Japan",
+        )
+        _insert_candidate(
+            con,
+            title="My Brilliant Friend",
+            author="Elena Ferrante",
+            translator="Ann Goldstein",
+            original_language="Italian",
+            country="IT",
+        )
+        _insert_candidate(
+            con,
+            title="Drive Your Plow",
+            author="Olga Tokarczuk",
+            translator="Antonia Lloyd-Jones",
+            original_language="Polish",
+            country="Poland",
+        )
+        _insert_candidate(
+            con,
+            title="Untagged Book",
+            author="Mystery Author",
+            translator=None,
+            original_language="English",
+            country=None,
+        )
+        _insert_candidate(
+            con,
+            title="Shortlist Senegal Book",
+            author="Mariama Ba",
+            status="saved",
+            translator="Modupe Bode-Thomas",
+            original_language="French",
+            country="Senegal",
+        )
+
+    client = TestClient(app)
+    headers = authenticated_headers()
+
+    new_res = client.get(
+        "/api/recommendations",
+        params={"status": "recommended", "country_familiarity": "new_countries"},
+        headers=headers,
+    )
+    assert new_res.status_code == 200
+    assert {item["title"] for item in new_res.json()} == {"Drive Your Plow"}
+
+    read_res = client.get(
+        "/api/recommendations",
+        params={"status": "recommended", "country_familiarity": "read_countries"},
+        headers=headers,
+    )
+    assert read_res.status_code == 200
+    assert {item["title"] for item in read_res.json()} == {
+        "The Memory Police",
+        "My Brilliant Friend",
+    }
+
+    all_res = client.get(
+        "/api/recommendations",
+        params={"status": "recommended", "country_familiarity": "all"},
+        headers=headers,
+    )
+    assert all_res.status_code == 200
+    assert {item["title"] for item in all_res.json()} == {
+        "The Memory Police",
+        "My Brilliant Friend",
+        "Drive Your Plow",
+        "Untagged Book",
+    }
+
+    # Shortlist (saved) respects country_familiarity and combined translated_only
+    saved_res = client.get(
+        "/api/recommendations",
+        params={
+            "status": "saved",
+            "country_familiarity": "new_countries",
+            "translated_only": "true",
+        },
+        headers=headers,
+    )
+    assert saved_res.status_code == 200
+    assert {item["title"] for item in saved_res.json()} == {"Shortlist Senegal Book"}
+
+    # Invalid country_familiarity fails validation cleanly
+    invalid_res = client.get(
+        "/api/recommendations",
+        params={"status": "recommended", "country_familiarity": "favorites"},
+        headers=headers,
+    )
+    assert invalid_res.status_code == 422
+

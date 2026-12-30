@@ -1069,6 +1069,60 @@ describe("recommendations endpoint", () => {
     expect(invalidRes.status).toBe(400);
     expect(engineWithHeadersMock).not.toHaveBeenCalled();
   });
+
+  it("forwards valid country_familiarity filters, omits default all, and rejects invalid values with 400", async () => {
+    engineWithHeadersMock.mockResolvedValue({
+      data: [
+        {
+          ...recommendation(73),
+          status: "recommended",
+          title: "The Memory Police",
+          author: "Yoko Ogawa",
+          country: "Japan",
+        },
+      ],
+      headers: new Headers({ "x-bookward-has-more": "false" }),
+    });
+
+    const newRes = await GET({
+      url: new URL(
+        "http://bookward.test/api/recommendations?status=recommended&limit=8&offset=0&country_familiarity=new_countries",
+      ),
+    } as never);
+    expect(newRes.status).toBe(200);
+    expect(engineWithHeadersMock).toHaveBeenLastCalledWith(
+      "/api/recommendations?status=recommended&limit=8&offset=0&country_familiarity=new_countries",
+    );
+
+    const readRes = await GET({
+      url: new URL(
+        "http://bookward.test/api/recommendations?status=saved&limit=8&offset=0&country_familiarity=read_countries",
+      ),
+    } as never);
+    expect(readRes.status).toBe(200);
+    expect(engineWithHeadersMock).toHaveBeenLastCalledWith(
+      "/api/recommendations?status=saved&limit=8&offset=0&country_familiarity=read_countries",
+    );
+
+    const allRes = await GET({
+      url: new URL(
+        "http://bookward.test/api/recommendations?status=recommended&limit=8&offset=0&country_familiarity=all",
+      ),
+    } as never);
+    expect(allRes.status).toBe(200);
+    expect(engineWithHeadersMock).toHaveBeenLastCalledWith(
+      "/api/recommendations?status=recommended&limit=8&offset=0",
+    );
+
+    engineWithHeadersMock.mockClear();
+    const invalidRes = await GET({
+      url: new URL(
+        "http://bookward.test/api/recommendations?status=recommended&country_familiarity=unknown_mode",
+      ),
+    } as never);
+    expect(invalidRes.status).toBe(400);
+    expect(engineWithHeadersMock).not.toHaveBeenCalled();
+  });
   it("forwards valid release_status filters, omits default all, and rejects invalid values with 400", async () => {
     engineWithHeadersMock.mockResolvedValue({
       data: [

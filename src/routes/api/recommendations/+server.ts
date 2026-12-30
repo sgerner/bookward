@@ -254,6 +254,12 @@ const querySchema = z
     ),
     original_language: z.string().trim().max(100).optional(),
     country: z.string().trim().max(100).optional(),
+    country_familiarity: z
+      .enum(["all", "new_countries", "read_countries"], {
+        message:
+          "Invalid country_familiarity filter. Choose all, new_countries, or read_countries.",
+      })
+      .optional(),
     setting_place: z.string().trim().max(MAX_SETTING_FACET_LENGTH).optional(),
     setting_period: z.string().trim().max(MAX_SETTING_FACET_LENGTH).optional(),
     on_loan_only: z.preprocess(
@@ -374,6 +380,7 @@ export const GET: RequestHandler = async ({ url }) => {
         issue.path[0] === "owned_only" ||
         issue.path[0] === "book_format" ||
         issue.path[0] === "translated_only" ||
+        issue.path[0] === "country_familiarity" ||
         issue.path[0] === "on_loan_only" ||
         issue.path[0] === "on_hold_only" ||
         issue.path[0] === "award" ||
@@ -483,6 +490,12 @@ export const GET: RequestHandler = async ({ url }) => {
   }
   if (parsed.data.country) {
     params.set("country", parsed.data.country);
+  }
+  if (
+    parsed.data.country_familiarity &&
+    parsed.data.country_familiarity !== "all"
+  ) {
+    params.set("country_familiarity", parsed.data.country_familiarity);
   }
   if (parsed.data.setting_place) {
     params.set("setting_place", parsed.data.setting_place);
