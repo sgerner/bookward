@@ -6853,4 +6853,66 @@ describe("mood, pace, and strictness URL persistence and navigation", () => {
       }).toString(),
     ).toBe("status=saved&limit=24&offset=0&challenge=none");
   });
+
+  it("round-trips single and repeated genre params in URLs, filter keys, and recommendations queries", () => {
+    const singleUrl = buildViewUrl(new URL("http://bookward.test/"), {
+      view: "discover",
+      genres: ["group:Fantasy"],
+    });
+    expect(singleUrl.searchParams.getAll("genre")).toEqual(["group:Fantasy"]);
+    const singleState = readUrlViewState(singleUrl);
+    expect(singleState.genre).toBe("group:Fantasy");
+    expect(singleState.genres).toEqual(["group:Fantasy"]);
+
+    const multiDiscoverUrl = buildViewUrl(new URL("http://bookward.test/"), {
+      view: "discover",
+      genres: ["group:Fantasy", "group:Mystery & thriller", "group:fantasy"],
+    });
+    expect(multiDiscoverUrl.searchParams.getAll("genre")).toEqual([
+      "group:Fantasy",
+      "group:Mystery & thriller",
+    ]);
+    const multiDiscoverState = readUrlViewState(multiDiscoverUrl);
+    expect(multiDiscoverState.genre).toBe("group:Fantasy");
+    expect(multiDiscoverState.genres).toEqual([
+      "group:Fantasy",
+      "group:Mystery & thriller",
+    ]);
+
+    const multiSavedUrl = buildViewUrl(new URL("http://bookward.test/"), {
+      view: "saved",
+      genres: ["group:Science fiction", "group:Horror"],
+    });
+    expect(multiSavedUrl.searchParams.getAll("genre")).toEqual([
+      "group:Science fiction",
+      "group:Horror",
+    ]);
+    expect(readUrlViewState(multiSavedUrl).genres).toEqual([
+      "group:Science fiction",
+      "group:Horror",
+    ]);
+
+    // Filter keys are order-independent and case-insensitive for included genres
+    expect(
+      buildDiscoverFilterKey({
+        genres: ["group:Mystery & thriller", "group:Fantasy"],
+      }),
+    ).toBe(
+      buildDiscoverFilterKey({
+        genres: ["group:fantasy", "group:mystery & thriller"],
+      }),
+    );
+
+    // Recommendations API search params forward each genre as a repeated query parameter
+    const apiParams = buildRecommendationsSearchParams({
+      status: "recommended",
+      limit: 24,
+      offset: 0,
+      genres: ["group:Fantasy", "group:Mystery & thriller", "group:fantasy"],
+    });
+    expect(apiParams.getAll("genre")).toEqual([
+      "group:Fantasy",
+      "group:Mystery & thriller",
+    ]);
+  });
 });

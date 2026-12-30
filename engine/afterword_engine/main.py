@@ -7828,6 +7828,8 @@ def _overview_recommendation_genres(
     return _distinct_genres(eligible_rows)
 
 
+MAX_INCLUDE_GENRES = 20
+MAX_INCLUDE_GENRE_LENGTH = 100
 MAX_EXCLUDE_GENRES = 20
 MAX_EXCLUDE_GENRE_LENGTH = 100
 _PUBLICATION_YEAR_EXACT_RE = re.compile(r"^\d{4}$")
@@ -7896,6 +7898,51 @@ def _validate_publication_year_bounds(
             detail="published_after must be less than or equal to published_before.",
         )
     return after_year, before_year
+
+
+def _normalize_include_genres(
+    genres: Sequence[str] | None = None,
+    *,
+    legacy_genre: str | None = None,
+) -> tuple[str, ...]:
+    raw_values: list[str] = []
+    if legacy_genre is not None:
+        raw_values.append(legacy_genre)
+    if genres:
+        raw_values.extend(genres)
+    if not raw_values:
+        return ()
+    seen: set[str] = set()
+    cleaned: list[str] = []
+    for raw in raw_values:
+        value = str(raw or "").strip()
+        if not value:
+            continue
+        key = value.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        cleaned.append(value)
+    return tuple(cleaned)
+
+
+def _validate_include_genres_query(
+    genres: Sequence[str] | None,
+) -> tuple[str, ...]:
+    if not genres:
+        return ()
+    if len(genres) > MAX_INCLUDE_GENRES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"At most {MAX_INCLUDE_GENRES} genres are allowed.",
+        )
+    for raw in genres:
+        if len(str(raw or "").strip()) > MAX_INCLUDE_GENRE_LENGTH:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Genres must be at most {MAX_INCLUDE_GENRE_LENGTH} characters.",
+            )
+    return _normalize_include_genres(genres)
 
 
 def _normalize_exclude_genres(
@@ -9014,6 +9061,7 @@ def _prepare_tracked_recommendations(
     semantic_query_vector: Any | None = None,
     semantic_target_fence: EmbeddingTargetFence | None = None,
     genre: str | None = None,
+    genres: Sequence[str] | None = None,
     exclude_genres: Sequence[str] | None = None,
     source_id: int | None = None,
     length: str | None = None,
@@ -9108,6 +9156,7 @@ def _prepare_tracked_recommendations(
     ranking_at = datetime.now(UTC)
     if decision_index is None and status not in {"decisions", "rejected", "maybe_later", "dnf", "saved", "imported"}:
         decision_index = active_decision_identity_index(connection)
+    clean_genres = _normalize_include_genres(genres, legacy_genre=genre)
     clean_exclude_genres = _normalize_exclude_genres(exclude_genres)
     clean_published_after, clean_published_before = _validate_publication_year_bounds(
         published_after, published_before
@@ -9149,7 +9198,7 @@ def _prepare_tracked_recommendations(
     )
     is_filtered = bool(
         (search and search.strip())
-        or (genre and genre.strip())
+        or clean_genres
         or clean_exclude_genres
         or source_id is not None
         or clean_length is not None
@@ -9596,7 +9645,7 @@ def _prepare_tracked_recommendations(
             search_mode=search_mode,
             semantic_query_vector=semantic_query_vector,
             semantic_target_fence=semantic_target_fence,
-            genre=genre,
+            genres=clean_genres,
             exclude_genres=clean_exclude_genres,
             source_id=source_id,
             length=clean_length,
@@ -9669,7 +9718,8 @@ def _prepare_tracked_recommendations(
         "limit": limit,
         "offset": offset,
         "search": search,
-        "genre": genre,
+        "genre": clean_genres[0] if clean_genres else None,
+        "genres": clean_genres,
         "exclude_genres": clean_exclude_genres,
         "source_id": source_id,
         "published_after": clean_published_after,
@@ -9771,6 +9821,7 @@ def _complete_tracked_recommendations(
     offset = prepared["offset"]
     search = prepared["search"]
     genre = prepared["genre"]
+    genres = prepared.get("genres") or _normalize_include_genres(legacy_genre=genre)
     exclude_genres = prepared.get("exclude_genres") or ()
     source_id = prepared.get("source_id")
     published_after = prepared.get("published_after")
@@ -9878,16 +9929,16 @@ def _complete_tracked_recommendations(
                     for item in fallback_recommended
                     if _matches_recommendation_filter(item, source_id=source_id)
                 ]
-            if genre and genre.strip():
+            if genres:
                 fallback_recommended = [
                     item
                     for item in fallback_recommended
-                    if _matches_recommendation_filter(item, genre=genre)
+                    if _matches_recommendation_filter(item, genres=genres)
                 ]
                 fallback_other = [
                     item
                     for item in fallback_other
-                    if _matches_recommendation_filter(item, genre=genre)
+                    if _matches_recommendation_filter(item, genres=genres)
                 ]
             if exclude_genres:
                 fallback_recommended = [
@@ -10276,16 +10327,16 @@ def _complete_tracked_recommendations(
                         for item in recommended
                         if _matches_recommendation_filter(item, source_id=source_id)
                     ]
-                if genre and genre.strip():
+                if genres:
                     recommended = [
                         item
                         for item in recommended
-                        if _matches_recommendation_filter(item, genre=genre)
+                        if _matches_recommendation_filter(item, genres=genres)
                     ]
                     non_recommended = [
                         item
                         for item in non_recommended
-                        if _matches_recommendation_filter(item, genre=genre)
+                        if _matches_recommendation_filter(item, genres=genres)
                     ]
                 if exclude_genres:
                     recommended = [
@@ -10944,6 +10995,7 @@ def tracked_recommendations_page(
     semantic_query_vector: Any | None = None,
     semantic_target_fence: EmbeddingTargetFence | None = None,
     genre: str | None = None,
+    genres: Sequence[str] | None = None,
     exclude_genres: Sequence[str] | None = None,
     source_id: int | None = None,
     length: str | None = None,
@@ -10999,6 +11051,7 @@ def tracked_recommendations_page(
         semantic_query_vector=semantic_query_vector,
         semantic_target_fence=semantic_target_fence,
         genre=genre,
+        genres=genres,
         exclude_genres=exclude_genres,
         source_id=source_id,
         length=length,
@@ -11059,6 +11112,7 @@ def tracked_recommendations(
     semantic_query_vector: Any | None = None,
     semantic_target_fence: EmbeddingTargetFence | None = None,
     genre: str | None = None,
+    genres: Sequence[str] | None = None,
     exclude_genres: Sequence[str] | None = None,
     source_id: int | None = None,
     length: str | None = None,
@@ -11117,6 +11171,7 @@ def tracked_recommendations(
             semantic_query_vector=semantic_query_vector,
             semantic_target_fence=semantic_target_fence,
             genre=genre,
+            genres=genres,
             exclude_genres=exclude_genres,
             source_id=source_id,
             length=length,
@@ -11181,6 +11236,7 @@ def tracked_recommendations(
             semantic_query_vector=semantic_query_vector,
             semantic_target_fence=semantic_target_fence,
             genre=genre,
+            genres=genres,
             exclude_genres=exclude_genres,
             source_id=source_id,
             length=length,
@@ -19968,6 +20024,7 @@ def _recommendation_rows(
     semantic_query_vector: Any | None = None,
     semantic_target_fence: EmbeddingTargetFence | None = None,
     genre: str | None = None,
+    genres: Sequence[str] | None = None,
     exclude_genres: Sequence[str] | None = None,
     source_id: int | None = None,
     length: str | None = None,
@@ -20054,6 +20111,7 @@ def _recommendation_rows(
     is_decision_archive = bool(eligibility_context["is_decision_archive"])
     is_shortlist_only = bool(eligibility_context["is_shortlist_only"])
 
+    clean_genres = _normalize_include_genres(genres, legacy_genre=genre)
     clean_exclude_genres = _normalize_exclude_genres(exclude_genres)
     clean_published_after, clean_published_before = _validate_publication_year_bounds(
         published_after, published_before
@@ -20109,7 +20167,7 @@ def _recommendation_rows(
     )
     has_filters = bool(
         (search and search.strip())
-        or (genre and genre.strip())
+        or clean_genres
         or clean_exclude_genres
         or source_id is not None
         or clean_published_after is not None
@@ -20164,7 +20222,7 @@ def _recommendation_rows(
                     and str(search_mode or "literal").strip().casefold() == "semantic"
                     else "literal"
                 ),
-                genre=genre,
+                genres=clean_genres,
                 exclude_genres=clean_exclude_genres,
                 source_id=(
                     None
@@ -20464,6 +20522,7 @@ def recommendation_list(
     semantic_query_vector: Any | None = None,
     semantic_target_fence: EmbeddingTargetFence | None = None,
     genre: str | None = None,
+    genres: Sequence[str] | None = None,
     exclude_genres: Sequence[str] | None = None,
     source_id: int | None = None,
     length: str | None = None,
@@ -20534,6 +20593,7 @@ def recommendation_list(
             semantic_query_vector=semantic_query_vector,
             semantic_target_fence=semantic_target_fence,
             genre=genre,
+            genres=genres,
             exclude_genres=exclude_genres,
             source_id=source_id,
             length=length,
@@ -20581,6 +20641,7 @@ def recommendation_list(
                 limit=None,
                 search=search,
                 genre=genre,
+                genres=genres,
                 exclude_genres=exclude_genres,
                 source_id=source_id,
                 published_after=published_after,
@@ -20637,6 +20698,7 @@ def recommendation_list(
             semantic_query_vector=semantic_query_vector,
             semantic_target_fence=semantic_target_fence,
             genre=genre,
+            genres=genres,
             exclude_genres=exclude_genres,
             source_id=source_id,
             length=length,
@@ -20766,7 +20828,7 @@ def recommendations(
     offset: Annotated[int, Query(ge=0, le=1_000_000)] = 0,
     search: Annotated[str | None, Query(max_length=200)] = None,
     search_mode: Annotated[Literal["literal", "semantic"], Query()] = "literal",
-    genre: Annotated[str | None, Query(max_length=100)] = None,
+    genre: Annotated[list[str] | None, Query()] = None,
     exclude_genre: Annotated[list[str] | None, Query()] = None,
     source_id: Annotated[int | None, Query(ge=1)] = None,
     length: Annotated[str | None, Query(max_length=20)] = None,
@@ -20828,6 +20890,7 @@ def recommendations(
             status_code=400,
             detail="Choose either semantic search or similar-book filtering, not both.",
         )
+    clean_genres = _validate_include_genres_query(genre)
     clean_exclude_genres = _validate_exclude_genres_query(exclude_genre)
     clean_published_after, clean_published_before = _validate_publication_year_bounds(
         published_after, published_before
@@ -20876,7 +20939,7 @@ def recommendations(
             search_mode=effective_search_mode,
             semantic_query_vector=semantic_query_vector,
             semantic_target_fence=semantic_target_fence,
-            genre=genre,
+            genres=clean_genres,
             exclude_genres=clean_exclude_genres,
             source_id=source_id,
             length=clean_length,
@@ -31603,7 +31666,7 @@ def api_recommendations(
     offset: Annotated[int, Query(ge=0, le=1_000_000)] = 0,
     search: Annotated[str | None, Query(max_length=200)] = None,
     search_mode: Annotated[Literal["literal", "semantic"], Query()] = "literal",
-    genre: Annotated[str | None, Query(max_length=100)] = None,
+    genre: Annotated[list[str] | None, Query()] = None,
     exclude_genre: Annotated[list[str] | None, Query()] = None,
     source_id: Annotated[int | None, Query(ge=1)] = None,
     length: Annotated[str | None, Query(max_length=20)] = None,

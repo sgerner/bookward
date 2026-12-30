@@ -373,6 +373,7 @@ def _matches_recommendation_filter(
     search: str | None = None,
     search_mode: str = "literal",
     genre: str | None = None,
+    genres: Sequence[str] | None = None,
     exclude_genres: Sequence[str] | None = None,
     source_id: int | None = None,
     published_after: int | None = None,
@@ -408,7 +409,13 @@ def _matches_recommendation_filter(
         if clean_search_mode == "semantic"
         else (search or "").strip().casefold()
     )
-    genre_norm = (genre or "").strip().casefold()
+    included_norms = {
+        value.strip().casefold()
+        for value in (genres or ())
+        if value and value.strip()
+    }
+    if genre and genre.strip():
+        included_norms.add(genre.strip().casefold())
     length_norm = (length or "").strip().lower()
     clean_release_status = _normalize_release_status(release_status)
     clean_series_mode = _normalize_series_mode(series_mode)
@@ -434,7 +441,7 @@ def _matches_recommendation_filter(
     }
     if (
         not search_norm
-        and not genre_norm
+        and not included_norms
         and not excluded_norms
         and source_id is None
         and published_after is None
@@ -580,8 +587,8 @@ def _matches_recommendation_filter(
     ):
         return False
     raw_genres = _parse_json_list(item.get("genres"))
-    genres = normalize_subjects(raw_genres, limit=8)
-    if genre_norm or excluded_norms:
+    item_genres = normalize_subjects(raw_genres, limit=8)
+    if included_norms or excluded_norms:
         # A filter value is a raw subject or a curated "group:" genre.
         groups = item.get("genre_groups")
         if groups is None:
@@ -589,8 +596,8 @@ def _matches_recommendation_filter(
             groups = genre_groups(
                 raw_subjects if isinstance(raw_subjects, list) else raw_genres
             )
-        labels = {value.casefold() for value in (*genres, *groups)}
-        if genre_norm and genre_norm not in labels:
+        labels = {value.casefold() for value in (*item_genres, *groups)}
+        if included_norms and not included_norms.issubset(labels):
             return False
         if not excluded_norms.isdisjoint(labels):
             return False
@@ -672,7 +679,7 @@ def _matches_recommendation_filter(
             f"{item.get('original_language') or ''} {item.get('country') or ''} "
             f"{' '.join(setting_places)} {' '.join(setting_periods)} "
             f"{series_label} {series_name} "
-            f"{' '.join(genres)} {item.get('description', '')} {item.get('note', '')}"
+            f"{' '.join(item_genres)} {item.get('description', '')} {item.get('note', '')}"
         ).casefold()
         if search_norm not in haystack:
             return False

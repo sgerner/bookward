@@ -35,6 +35,8 @@ const similarSeedIdListSchema = z
   .transform((values) => Array.from(new Set(values)))
   .default([]);
 
+const MAX_INCLUDE_GENRES = 20;
+const MAX_INCLUDE_GENRE_LENGTH = 100;
 const MAX_EXCLUDE_GENRES = 20;
 const MAX_EXCLUDE_GENRE_LENGTH = 100;
 const MIN_PUBLICATION_YEAR = 1000;
@@ -110,7 +112,22 @@ const querySchema = z
           : value,
       z.enum(["literal", "semantic"]).optional(),
     ),
-    genre: z.string().trim().max(100).optional(),
+    genre: z
+      .array(z.string().trim().max(MAX_INCLUDE_GENRE_LENGTH))
+      .max(MAX_INCLUDE_GENRES)
+      .transform((values) => {
+        const seen = new Set<string>();
+        const cleaned: string[] = [];
+        for (const value of values) {
+          if (!value) continue;
+          const key = value.toLowerCase();
+          if (seen.has(key)) continue;
+          seen.add(key);
+          cleaned.push(value);
+        }
+        return cleaned;
+      })
+      .default([]),
     exclude_genre: z
       .array(z.string().trim().max(MAX_EXCLUDE_GENRE_LENGTH))
       .max(MAX_EXCLUDE_GENRES)
@@ -358,6 +375,7 @@ const errorMessage = (error: unknown) => error instanceof Error ? error.message 
 export const GET: RequestHandler = async ({ url }) => {
   const parsed = querySchema.safeParse({
     ...Object.fromEntries(url.searchParams),
+    genre: url.searchParams.getAll("genre"),
     exclude_genre: url.searchParams.getAll("exclude_genre"),
     mood: url.searchParams.getAll("mood"),
     similar_to_read: url.searchParams.getAll("similar_to_read"),
@@ -402,7 +420,9 @@ export const GET: RequestHandler = async ({ url }) => {
   if (parsed.data.search_mode === "semantic") {
     params.set("search_mode", "semantic");
   }
-  if (parsed.data.genre) params.set("genre", parsed.data.genre);
+  for (const genre of parsed.data.genre) {
+    params.append("genre", genre);
+  }
   for (const excluded of parsed.data.exclude_genre) {
     params.append("exclude_genre", excluded);
   }
