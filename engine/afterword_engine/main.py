@@ -711,6 +711,8 @@ from .recommendation_filters import (
     _parse_release_date_sort_parts,
     hydrate_recommendation_series_labels as _shared_hydrate_recommendation_series_labels,
     load_candidate_provenance_series_tags as _load_candidate_provenance_series_tags,
+    neutral_recommendation_sort_key,
+    rank_neutral_recommendations,
     release_date_sort_key,
 )
 from .interaction_personalization import (
@@ -8013,7 +8015,7 @@ def _validate_release_status_query(release_status: str | None) -> str | None:
     return normalized
 
 
-_VALID_RECOMMENDATION_SORTS = frozenset({"score", "release_asc", "contrast"})
+_VALID_RECOMMENDATION_SORTS = frozenset({"score", "release_asc", "contrast", "neutral"})
 
 
 def _validate_sort_query(sort: str | None) -> str:
@@ -8025,7 +8027,7 @@ def _validate_sort_query(sort: str | None) -> str:
     if normalized not in _VALID_RECOMMENDATION_SORTS:
         raise HTTPException(
             status_code=400,
-            detail="Invalid sort order. Choose score, release_asc, or contrast.",
+            detail="Invalid sort order. Choose score, release_asc, contrast, or neutral.",
         )
     return normalized
 
@@ -9236,6 +9238,7 @@ def _prepare_tracked_recommendations(
         status in (None, "", "all", "recommended")
         and not has_similarity_anchor
         and not has_active_semantic_search
+        and clean_sort != "neutral"
     )
     fallback_triggered = False
     candidate_match_keys: dict[
@@ -9843,8 +9846,9 @@ def _complete_tracked_recommendations(
     final_pool = None
 
     if not can_personalize:
-        # Non-ranking requests (shortlist, history, decisions) never create a
-        # recommendation run or explore the tail.
+        # Non-personalized requests (shortlist, history, decisions, similarity,
+        # semantic search, and neutral sort) are already ordered by
+        # recommendation_list and never create a recommendation run or explore the tail.
         return _result(recommendations, "", prepared["has_more"])
 
     started_series = _resolve_started_series(
@@ -18617,6 +18621,7 @@ def _apply_similarity_filter_in_connection(
         int, tuple[set[tuple[str, ...]], set[tuple[str, ...]]]
     ]
     | None = None,
+    neutral: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     pos_reads, pos_candidates, neg_reads, neg_candidates = _validate_similarity_anchor_params(
         similar_to_read=similar_to_read,
@@ -19091,7 +19096,7 @@ def _apply_similarity_filter_in_connection(
             negative_seeds=negative_seeds, catalog=configured_open_catalog(),
         )
     if local_words:
-        similarities = adjust_for_fit(lexical, scored_items)
+        similarities = lexical if neutral else adjust_for_fit(lexical, scored_items)
     else:
         candidate_matrix = normalized_vector_matrix(scored_vectors, dimensions=anchor_dims)
         similarities = candidate_matrix @ anchor_unit
@@ -19100,15 +19105,27 @@ def _apply_similarity_filter_in_connection(
             similarities = hybrid_similarities(similarities, typical_similarity(candidate_matrix), lexical)
     # A zero score here means no positive local evidence after any exclusions.
     # Semantic cosines have no equivalent universal threshold.
-    order = sorted(
-        (i for i, similarity in enumerate(similarities) if not local_words or similarity > 0),
-        key=lambda idx: (
-            float(similarities[idx]),
-            float(scored_items[idx].get("score") or 0.0),
-            int(scored_items[idx].get("id") or 0),
-        ),
-        reverse=True,
+    qualifying = (
+        i for i, similarity in enumerate(similarities) if not local_words or similarity > 0
     )
+    if neutral:
+        order = sorted(
+            qualifying,
+            key=lambda idx: (
+                -float(similarities[idx]),
+                *neutral_recommendation_sort_key(scored_items[idx]),
+            ),
+        )
+    else:
+        order = sorted(
+            qualifying,
+            key=lambda idx: (
+                float(similarities[idx]),
+                float(scored_items[idx].get("score") or 0.0),
+                int(scored_items[idx].get("id") or 0),
+            ),
+            reverse=True,
+        )
     return [scored_items[idx] for idx in order], anchor_meta
 
 
@@ -19125,6 +19142,7 @@ def _apply_similarity_filter(
         int, tuple[set[tuple[str, ...]], set[tuple[str, ...]]]
     ]
     | None = None,
+    neutral: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     if connection is not None:
         return _apply_similarity_filter_in_connection(
@@ -19136,6 +19154,7 @@ def _apply_similarity_filter(
             not_similar_to_read=not_similar_to_read,
             not_similar_to_candidate=not_similar_to_candidate,
             candidate_match_keys=candidate_match_keys,
+            neutral=neutral,
         )
     with connect() as read_con:
         return _apply_similarity_filter_in_connection(
@@ -19147,6 +19166,7 @@ def _apply_similarity_filter(
             not_similar_to_read=not_similar_to_read,
             not_similar_to_candidate=not_similar_to_candidate,
             candidate_match_keys=candidate_match_keys,
+            neutral=neutral,
         )
 
 
@@ -19408,6 +19428,7 @@ def _apply_semantic_search_in_connection(
     query_unit: np.ndarray,
     target_fence: EmbeddingTargetFence | None = None,
     min_similarity: float = SEMANTIC_SEARCH_MIN_SIMILARITY,
+    neutral: bool = False,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Return cosine matches and, separately, books that still need a text search."""
     if not items:
@@ -19445,15 +19466,24 @@ def _apply_semantic_search_in_connection(
         for idx in range(len(scored_items))
         if float(similarities[idx]) >= float(min_similarity)
     ]
-    order = sorted(
-        qualifying,
-        key=lambda idx: (
-            float(similarities[idx]),
-            float(scored_items[idx].get("score") or 0.0),
-            int(scored_items[idx].get("id") or 0),
-        ),
-        reverse=True,
-    )
+    if neutral:
+        order = sorted(
+            qualifying,
+            key=lambda idx: (
+                -float(similarities[idx]),
+                *neutral_recommendation_sort_key(scored_items[idx]),
+            ),
+        )
+    else:
+        order = sorted(
+            qualifying,
+            key=lambda idx: (
+                float(similarities[idx]),
+                float(scored_items[idx].get("score") or 0.0),
+                int(scored_items[idx].get("id") or 0),
+            ),
+            reverse=True,
+        )
     return [scored_items[idx] for idx in order], pending
 
 
@@ -19464,6 +19494,7 @@ def _apply_semantic_search(
     query_unit: np.ndarray,
     target_fence: EmbeddingTargetFence | None = None,
     min_similarity: float = SEMANTIC_SEARCH_MIN_SIMILARITY,
+    neutral: bool = False,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     if connection is not None:
         return _apply_semantic_search_in_connection(
@@ -19472,6 +19503,7 @@ def _apply_semantic_search(
             query_unit=query_unit,
             target_fence=target_fence,
             min_similarity=min_similarity,
+            neutral=neutral,
         )
     with connect() as read_con:
         return _apply_semantic_search_in_connection(
@@ -19480,6 +19512,7 @@ def _apply_semantic_search(
             query_unit=query_unit,
             target_fence=target_fence,
             min_similarity=min_similarity,
+            neutral=neutral,
         )
 
 
@@ -20310,6 +20343,7 @@ def _recommendation_rows(
             not_similar_to_read=not_similar_to_read,
             not_similar_to_candidate=not_similar_to_candidate,
             candidate_match_keys=candidate_match_keys,
+            neutral=clean_sort == "neutral",
         )
         if page_summary is not None:
             page_summary["similar_anchor"] = anchor_meta
@@ -20322,14 +20356,22 @@ def _recommendation_rows(
             visible,
             query_unit=semantic_query_vector,
             target_fence=semantic_target_fence,
+            neutral=clean_sort == "neutral",
         )
         if pending:
             # Keep cosine order for indexed books. No comparable similarity
-            # exists for the rest, so append their literal hits in input order.
-            semantic_visible.extend(
+            # exists for the rest, so append their literal hits in input order
+            # (or neutral catalog order when neutral sort is active).
+            pending_matches = [
                 item for item in pending
                 if _matches_recommendation_filter(item, search=search, search_mode="literal")
-            )
+            ]
+            if clean_sort == "neutral":
+                pending_matches = rank_neutral_recommendations(
+                    pending_matches,
+                    search=search,
+                )
+            semantic_visible.extend(pending_matches)
             if page_summary is not None and len(pending) == len(visible):
                 prior_meta = page_summary.get("semantic_search")
                 fallback_backend = (
@@ -20387,6 +20429,49 @@ def _recommendation_rows(
             contrast_reads = _load_contrast_read_rows(connection)
             rec_items = rank_contrast_recommendations(rec_items, contrast_reads)
         visible = [*rec_items, *other_items]
+    elif clean_sort == "neutral":
+        has_similarity_or_semantic = _has_any_similarity_anchor(
+            similar_to_read=similar_to_read,
+            similar_to_candidate=similar_to_candidate,
+            similar_to_list=similar_to_list,
+            not_similar_to_read=not_similar_to_read,
+            not_similar_to_candidate=not_similar_to_candidate,
+        ) or (
+            semantic_query_vector is not None
+            and str(search_mode or "literal").strip().casefold() == "semantic"
+        )
+        if has_similarity_or_semantic:
+            if soft_mood_ranking_active:
+                visible = rank_items_by_mood_pace_length(
+                    visible,
+                    selected_moods=clean_moods,
+                    selected_pace=clean_pace,
+                    selected_length=clean_length,
+                    strictness=effective_mood_strictness,
+                    preserve_order=True,
+                )
+        else:
+            rec_items = [item for item in visible if item.get("status") == "recommended"]
+            other_items = [item for item in visible if item.get("status") != "recommended"]
+            rec_items = rank_neutral_recommendations(
+                rec_items,
+                search=search,
+                selected_moods=clean_moods,
+                selected_pace=clean_pace,
+                selected_length=clean_length,
+                mood_strictness=effective_mood_strictness,
+                soft_mood_ranking_active=soft_mood_ranking_active,
+            )
+            other_items = rank_neutral_recommendations(
+                other_items,
+                search=search,
+                selected_moods=clean_moods,
+                selected_pace=clean_pace,
+                selected_length=clean_length,
+                mood_strictness=effective_mood_strictness,
+                soft_mood_ranking_active=soft_mood_ranking_active,
+            )
+            visible = [*rec_items, *other_items]
     elif soft_mood_ranking_active:
         visible = rank_items_by_mood_pace_length(
             visible,

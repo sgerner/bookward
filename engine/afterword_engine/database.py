@@ -9081,7 +9081,7 @@ VALID_FILTER_PRESET_AUTHOR_FAMILIARITIES = (
 VALID_FILTER_PRESET_RELEASE_STATUSES = ("all", "published", "upcoming")
 VALID_FILTER_PRESET_BOOK_FORMATS = ("", "print", "ebook", "audiobook")
 VALID_FILTER_PRESET_SEARCH_MODES = ("literal", "semantic")
-VALID_FILTER_PRESET_DISCOVER_SORTS = ("score", "release_asc", "contrast")
+VALID_FILTER_PRESET_DISCOVER_SORTS = ("score", "release_asc", "contrast", "neutral")
 VALID_FILTER_PRESET_SHORTLIST_SORTS = (
     "score",
     "custom",
@@ -9436,7 +9436,7 @@ def validate_saved_filter_preset(
         sort_raw = filters_map.get("sort")
         if isinstance(sort_raw, str):
             sort_clean = sort_raw.strip().lower()
-            if sort_clean in ("release_asc", "contrast"):
+            if sort_clean in ("release_asc", "contrast", "neutral"):
                 sort = sort_clean
     elif view == "saved":
         sort_raw = filters_map.get("sort")
