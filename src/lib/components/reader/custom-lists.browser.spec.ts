@@ -1074,3 +1074,285 @@ describe("Curated personal lists picker and reorderable panel in Chromium", () =
     );
   });
 });
+
+describe("CustomListPicker inside ModalDialog layered Escape and focus restoration in Chromium", () => {
+  let session: CdpBrowserSession;
+
+  beforeAll(async () => {
+    const bundle = await compileSvelteClientBundle({
+      entryFile: "src/lib/components/reader/__virtual_custom_list_picker_modal_entry.ts",
+      files: {
+        "src/lib/components/reader/__virtual_CustomListPickerModalHost.svelte": `
+          <script lang="ts">
+            import ModalDialog from "../ModalDialog.svelte";
+            import CustomListPicker from "./CustomListPicker.svelte";
+            import type { CustomListSummary } from "#lib/custom-lists.js";
+
+            let modalOpen = $state(false);
+            let lists = $state<CustomListSummary[]>([
+              {
+                id: 1,
+                name: "2026 Sci-Fi",
+                description: "Cross-status sci-fi",
+                list_kind: "manual",
+                rules: null,
+                item_count: 1,
+                members: [
+                  {
+                    id: 11,
+                    candidate_id: 101,
+                    read_id: null,
+                    position: 1,
+                    note: "Up next",
+                  },
+                ],
+                created_at: "2026-01-01",
+                updated_at: "2026-01-01",
+              },
+            ]);
+
+            (window as unknown as Record<string, unknown>).__pickerModalHost = {
+              openModal: () => {
+                modalOpen = true;
+              },
+              isModalOpen: () => modalOpen,
+            };
+          </script>
+
+          <button
+            type="button"
+            data-open-picker-modal
+            onclick={() => {
+              modalOpen = true;
+            }}
+          >
+            Open book modal
+          </button>
+
+          <ModalDialog
+            open={modalOpen}
+            ariaLabel="Book details for The Dispossessed"
+            onClose={() => {
+              modalOpen = false;
+            }}
+          >
+            <div data-picker-modal-content>
+              <h2>The Dispossessed</h2>
+              <CustomListPicker
+                target={{ kind: "candidate", id: 101, title: "The Dispossessed" }}
+                {lists}
+                profileHeaders={{}}
+                onListsChanged={async () => {}}
+              />
+            </div>
+          </ModalDialog>
+        `,
+        "src/lib/components/reader/__virtual_custom_list_picker_modal_entry.ts": `
+          import { mount } from "svelte";
+          import Host from "./__virtual_CustomListPickerModalHost.svelte";
+
+          let holdNextNoteSave = false;
+          let releasePendingNoteSave: (() => void) | null = null;
+
+          (window as unknown as Record<string, unknown>).__pickerFetchControl = {
+            holdNextNoteSave: () => {
+              holdNextNoteSave = true;
+            },
+            releaseNoteSave: () => {
+              const fn = releasePendingNoteSave;
+              releasePendingNoteSave = null;
+              fn?.();
+            },
+          };
+
+          window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+            const url = typeof input === "string" ? input : input.toString();
+            const method = (init?.method ?? "GET").toUpperCase();
+            if (url === "/api/lists/1/items/11" && method === "PUT") {
+              if (holdNextNoteSave) {
+                holdNextNoteSave = false;
+                await new Promise<void>((resolve) => {
+                  releasePendingNoteSave = resolve;
+                });
+              }
+              return new Response(
+                JSON.stringify({ ok: true }),
+                { status: 200, headers: { "content-type": "application/json" } },
+              );
+            }
+            return new Response(
+              JSON.stringify({ message: "Unhandled" }),
+              { status: 404, headers: { "content-type": "application/json" } },
+            );
+          };
+
+          mount(Host, { target: document.getElementById("app")! });
+        `,
+      },
+    });
+    session = await CdpBrowserSession.launch();
+    await session.loadBundle(bundle);
+  }, 60_000);
+
+  afterAll(async () => {
+    await session?.close();
+  });
+
+  async function waitForExpr(expr: string) {
+    const ok = await session.evaluate<boolean>(`(async () => {
+      for (let i = 0; i < 80; i++) {
+        if (${expr}) return true;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      return Boolean(${expr});
+    })()`);
+    expect(ok).toBe(true);
+  }
+
+  it("closes innermost subforms first on Escape, restores focus, blocks Escape while busy, and lets Escape dismiss the modal when closed", async () => {
+    // Open modal
+    await session.evaluate(`document.querySelector('[data-open-picker-modal]').click()`);
+    await waitForExpr(`Boolean(document.querySelector('dialog[open] [data-add-to-list-trigger="candidate-101"]'))`);
+
+    // 1. Open picker with focus on trigger -> Escape closes picker only
+    await session.evaluate(`(() => {
+      const trigger = document.querySelector('[data-add-to-list-trigger="candidate-101"]');
+      trigger.focus();
+      trigger.click();
+    })()`);
+    await waitForExpr(`Boolean(document.querySelector('[data-custom-list-picker-panel="candidate-101"]'))`);
+
+    await session.pressKey("Escape");
+    await waitForExpr(`!document.querySelector('[data-custom-list-picker-panel="candidate-101"]')`);
+
+    const afterImmediateEscape = await session.evaluate<{
+      modalOpen: boolean;
+      activeTrigger: string | null;
+    }>(`(() => ({
+      modalOpen: Boolean(document.querySelector('dialog[open]')),
+      activeTrigger: document.activeElement?.getAttribute('data-add-to-list-trigger') ?? null,
+    }))()`);
+    expect(afterImmediateEscape.modalOpen).toBe(true);
+    expect(afterImmediateEscape.activeTrigger).toBe("candidate-101");
+
+    // 2. Open picker -> open note editor -> focus note input -> Escape closes note editor and restores focus to edit-note button
+    await session.evaluate(`document.querySelector('[data-add-to-list-trigger="candidate-101"]').click()`);
+    await waitForExpr(`Boolean(document.querySelector('[data-picker-edit-note="1"]'))`);
+    await session.evaluate(`document.querySelector('[data-picker-edit-note="1"]').click()`);
+    await waitForExpr(`Boolean(document.querySelector('[data-picker-note-input="1"]'))`);
+    await session.evaluate(`document.querySelector('[data-picker-note-input="1"]').focus()`);
+
+    await session.pressKey("Escape");
+    await waitForExpr(`!document.querySelector('[data-picker-note-form="1"]')`);
+
+    const afterNoteEscape = await session.evaluate<{
+      modalOpen: boolean;
+      pickerOpen: boolean;
+      activeEditNote: string | null;
+    }>(`(() => ({
+      modalOpen: Boolean(document.querySelector('dialog[open]')),
+      pickerOpen: Boolean(document.querySelector('[data-custom-list-picker-panel="candidate-101"]')),
+      activeEditNote: document.activeElement?.getAttribute('data-picker-edit-note') ?? null,
+    }))()`);
+    expect(afterNoteEscape.modalOpen).toBe(true);
+    expect(afterNoteEscape.pickerOpen).toBe(true);
+    expect(afterNoteEscape.activeEditNote).toBe("1");
+
+    // 3. Open create-list form -> focus name input -> Escape closes create form and restores focus to new-list toggle
+    await session.evaluate(`document.querySelector('[data-picker-new-list-toggle]').click()`);
+    await waitForExpr(`Boolean(document.querySelector('[data-picker-new-list-name]'))`);
+    await session.evaluate(`document.querySelector('[data-picker-new-list-name]').focus()`);
+
+    await session.pressKey("Escape");
+    await waitForExpr(`!document.querySelector('[data-picker-create-list-form]')`);
+
+    const afterCreateEscape = await session.evaluate<{
+      modalOpen: boolean;
+      pickerOpen: boolean;
+      focusedNewListToggle: boolean;
+    }>(`(() => ({
+      modalOpen: Boolean(document.querySelector('dialog[open]')),
+      pickerOpen: Boolean(document.querySelector('[data-custom-list-picker-panel="candidate-101"]')),
+      focusedNewListToggle: Boolean(document.activeElement?.hasAttribute('data-picker-new-list-toggle')),
+    }))()`);
+    expect(afterCreateEscape.modalOpen).toBe(true);
+    expect(afterCreateEscape.pickerOpen).toBe(true);
+    expect(afterCreateEscape.focusedNewListToggle).toBe(true);
+
+    // 4. Press Escape again -> closes picker panel and restores focus to trigger, keeping modal open
+    await session.pressKey("Escape");
+    await waitForExpr(`!document.querySelector('[data-custom-list-picker-panel="candidate-101"]')`);
+
+    const afterPanelEscape = await session.evaluate<{
+      modalOpen: boolean;
+      activeTrigger: string | null;
+    }>(`(() => ({
+      modalOpen: Boolean(document.querySelector('dialog[open]')),
+      activeTrigger: document.activeElement?.getAttribute('data-add-to-list-trigger') ?? null,
+    }))()`);
+    expect(afterPanelEscape.modalOpen).toBe(true);
+    expect(afterPanelEscape.activeTrigger).toBe("candidate-101");
+
+    // 5. Press Escape while picker is closed -> dismisses parent ModalDialog
+    await session.pressKey("Escape");
+    await waitForExpr(`!document.querySelector('dialog[open]')`);
+    expect(await session.evaluate<boolean>(`window.__pickerModalHost.isModalOpen()`)).toBe(false);
+
+    // 6. Re-open modal -> open picker -> click close (X) button -> restores focus to trigger
+    await session.evaluate(`document.querySelector('[data-open-picker-modal]').click()`);
+    await waitForExpr(`Boolean(document.querySelector('dialog[open] [data-add-to-list-trigger="candidate-101"]'))`);
+    await session.evaluate(`document.querySelector('[data-add-to-list-trigger="candidate-101"]').click()`);
+    await waitForExpr(`Boolean(document.querySelector('[data-custom-list-picker-panel="candidate-101"]'))`);
+    await session.evaluate(`(() => {
+      const closeBtn = document.querySelector('[aria-label="Close list picker for The Dispossessed"]');
+      closeBtn.focus();
+      closeBtn.click();
+    })()`);
+    await waitForExpr(`!document.querySelector('[data-custom-list-picker-panel="candidate-101"]')`);
+
+    const afterCloseButton = await session.evaluate<{
+      modalOpen: boolean;
+      activeTrigger: string | null;
+      activeTag: string;
+    }>(`(() => ({
+      modalOpen: Boolean(document.querySelector('dialog[open]')),
+      activeTrigger: document.activeElement?.getAttribute('data-add-to-list-trigger') ?? null,
+      activeTag: document.activeElement?.tagName ?? '',
+    }))()`);
+    expect(afterCloseButton.modalOpen).toBe(true);
+    expect(afterCloseButton.activeTrigger).toBe("candidate-101");
+    expect(afterCloseButton.activeTag).toBe("BUTTON");
+
+    // 7. Open picker -> open note editor -> start pending save -> Escape while busy does not close note form, picker, or modal
+    await session.evaluate(`document.querySelector('[data-add-to-list-trigger="candidate-101"]').click()`);
+    await waitForExpr(`Boolean(document.querySelector('[data-picker-edit-note="1"]'))`);
+    await session.evaluate(`document.querySelector('[data-picker-edit-note="1"]').click()`);
+    await waitForExpr(`Boolean(document.querySelector('[data-picker-save-note="1"]'))`);
+    await session.evaluate(`(() => {
+      window.__pickerFetchControl.holdNextNoteSave();
+      const saveBtn = document.querySelector('[data-picker-save-note="1"]');
+      saveBtn.focus();
+      saveBtn.click();
+    })()`);
+    await waitForExpr(`document.querySelector('[data-picker-save-note="1"]')?.getAttribute('aria-busy') === 'true'`);
+
+    await session.pressKey("Escape");
+    await new Promise((r) => setTimeout(r, 40));
+
+    const whileBusyAfterEscape = await session.evaluate<{
+      modalOpen: boolean;
+      pickerOpen: boolean;
+      noteFormOpen: boolean;
+    }>(`(() => ({
+      modalOpen: Boolean(document.querySelector('dialog[open]')),
+      pickerOpen: Boolean(document.querySelector('[data-custom-list-picker-panel="candidate-101"]')),
+      noteFormOpen: Boolean(document.querySelector('[data-picker-note-form="1"]')),
+    }))()`);
+    expect(whileBusyAfterEscape.modalOpen).toBe(true);
+    expect(whileBusyAfterEscape.pickerOpen).toBe(true);
+    expect(whileBusyAfterEscape.noteFormOpen).toBe(true);
+
+    await session.evaluate(`window.__pickerFetchControl.releaseNoteSave()`);
+    await waitForExpr(`!document.querySelector('[data-picker-note-form="1"]')`);
+  });
+});

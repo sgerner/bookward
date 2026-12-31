@@ -10980,7 +10980,10 @@
     if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
     // Unmount now: a view change would keep the dialog up while the old view fades.
     const closedId = detailsBookId;
-    flushSync(() => (detailsBookId = null));
+    flushSync(() => {
+      detailsBookId = null;
+      openCoverPickerBookId = null;
+    });
     if (!detailsBooks.some((book) => book.id === closedId)) focusAfterBookLeft();
   }
   function leaveBookDetails(next: () => void) {
@@ -10993,6 +10996,7 @@
       !detailsBooks.some((book) => book.id === detailsBookId)
     ) {
       detailsBookId = null;
+      openCoverPickerBookId = null;
       focusAfterBookLeft();
     }
   });
