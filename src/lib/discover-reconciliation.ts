@@ -985,6 +985,8 @@ export type DiscoverSessionContext = {
   translatedOnly?: boolean;
   originalLanguage?: string;
   country?: string;
+  publisher?: string;
+  imprint?: string;
   countryFamiliarity?: CountryFamiliarity;
   settingPlace?: string;
   settingPeriod?: string;
@@ -1118,6 +1120,8 @@ export type DiscoverSessionController<T extends ReconcilableBook> = {
     selectedSimilarToCandidates?: readonly number[],
     selectedNotSimilarToReads?: readonly number[],
     selectedNotSimilarToCandidates?: readonly number[],
+    selectedPublisher?: string,
+    selectedImprint?: string,
   ) => Promise<PagedRecommendationsOutcome<T>>;
   reloadFiltered: () => Promise<PagedRecommendationsOutcome<T> | undefined>;
   loadMore: () => Promise<PagedRecommendationsOutcome<T> | undefined>;
@@ -1744,6 +1748,8 @@ export function createDiscoverSessionController<
     selectedSimilarToCandidates?: readonly number[],
     selectedNotSimilarToReads?: readonly number[],
     selectedNotSimilarToCandidates?: readonly number[],
+    selectedPublisher = "",
+    selectedImprint = "",
   ): Promise<PagedRecommendationsOutcome<T>> {
     const ctx = options.getContext();
     const slices = options.getSlices();
@@ -1844,6 +1850,8 @@ export function createDiscoverSessionController<
             ? { originalLanguage: selectedOriginalLanguage.trim() }
             : {}),
           ...(selectedCountry.trim() ? { country: selectedCountry.trim() } : {}),
+          ...(selectedPublisher.trim() ? { publisher: selectedPublisher.trim() } : {}),
+          ...(selectedImprint.trim() ? { imprint: selectedImprint.trim() } : {}),
           ...(selectedCountryFamiliarity && selectedCountryFamiliarity !== "all"
             ? { countryFamiliarity: selectedCountryFamiliarity }
             : {}),
@@ -2050,6 +2058,8 @@ export function createDiscoverSessionController<
       ctx.similarToCandidates,
       ctx.notSimilarToReads,
       ctx.notSimilarToCandidates,
+      ctx.publisher ?? "",
+      ctx.imprint ?? "",
     );
   }
 
@@ -2195,6 +2205,8 @@ export function createDiscoverSessionController<
                 ? { originalLanguage: ctx.originalLanguage.trim() }
                 : {}),
               ...(ctx.country?.trim() ? { country: ctx.country.trim() } : {}),
+              ...(ctx.publisher?.trim() ? { publisher: ctx.publisher.trim() } : {}),
+              ...(ctx.imprint?.trim() ? { imprint: ctx.imprint.trim() } : {}),
               ...(ctx.countryFamiliarity && ctx.countryFamiliarity !== "all"
                 ? { countryFamiliarity: ctx.countryFamiliarity }
                 : {}),

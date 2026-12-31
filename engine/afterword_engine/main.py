@@ -695,6 +695,12 @@ from .world_coverage import (
     validate_country_input,
     validate_original_language_input,
 )
+from .publisher_metadata import (
+    normalize_imprint,
+    normalize_publisher,
+    validate_imprint_input,
+    validate_publisher_input,
+)
 from .read_dates import normalized_date_sql, read_day
 from .publication_year_metadata import attach_publication_years
 from .recommendation_filters import (
@@ -5637,6 +5643,20 @@ def _validate_country_http(value: Any) -> str | None:
         raise HTTPException(400, str(exc)) from exc
 
 
+def _validate_publisher_http(value: Any) -> str | None:
+    try:
+        return validate_publisher_input(value)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+def _validate_imprint_http(value: Any) -> str | None:
+    try:
+        return validate_imprint_input(value)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
 def _validate_cover_url_http(value: Any) -> str | None:
     try:
         return validate_user_cover_url(value)
@@ -5653,6 +5673,8 @@ class CandidateMetadataIn(BaseModel):
     translator: str | None = None
     original_language: str | None = None
     country: str | None = None
+    publisher: str | None = None
+    imprint: str | None = None
     audio_minutes: int | None = None
     shelf_location: str | None = None
     acquisition_source: str | None = None
@@ -5705,6 +5727,16 @@ class CandidateMetadataIn(BaseModel):
     @classmethod
     def validate_country(cls, value: Any) -> str | None:
         return _validate_country_http(value)
+
+    @field_validator("publisher", mode="before")
+    @classmethod
+    def validate_publisher(cls, value: Any) -> str | None:
+        return _validate_publisher_http(value)
+
+    @field_validator("imprint", mode="before")
+    @classmethod
+    def validate_imprint(cls, value: Any) -> str | None:
+        return _validate_imprint_http(value)
 
     @field_validator("audio_minutes", mode="before")
     @classmethod
@@ -5768,6 +5800,8 @@ class CandidateMetadataIn(BaseModel):
                 "translator",
                 "original_language",
                 "country",
+                "publisher",
+                "imprint",
                 "audio_minutes",
                 "shelf_location",
                 "acquisition_source",
@@ -5783,7 +5817,7 @@ class CandidateMetadataIn(BaseModel):
         ):
             raise HTTPException(
                 400,
-                "Provide owned, book_format, moods, pace, narrator, translator, original_language, country, audio_minutes, shelf_location, acquisition_source, acquired_at, purchase_price, recommended_by, copy_condition, inventory_status, last_verified_at, or cover_url to update",
+                "Provide owned, book_format, moods, pace, narrator, translator, original_language, country, publisher, imprint, audio_minutes, shelf_location, acquisition_source, acquired_at, purchase_price, recommended_by, copy_condition, inventory_status, last_verified_at, or cover_url to update",
             )
         return self
 
@@ -6513,6 +6547,8 @@ class MarkReadIn(BaseModel):
     translator: str | None = None
     original_language: str | None = None
     country: str | None = None
+    publisher: str | None = None
+    imprint: str | None = None
     audio_minutes: int | None = None
     run_id: str | None = Field(default=None, min_length=8, max_length=128)
     session_id: str | None = Field(
@@ -6576,6 +6612,16 @@ class MarkReadIn(BaseModel):
     def validate_country(cls, value: Any) -> str | None:
         return _validate_country_http(value)
 
+    @field_validator("publisher", mode="before")
+    @classmethod
+    def validate_publisher(cls, value: Any) -> str | None:
+        return _validate_publisher_http(value)
+
+    @field_validator("imprint", mode="before")
+    @classmethod
+    def validate_imprint(cls, value: Any) -> str | None:
+        return _validate_imprint_http(value)
+
     @field_validator("audio_minutes", mode="before")
     @classmethod
     def validate_audio_minutes(cls, value: Any) -> int | None:
@@ -6598,6 +6644,8 @@ class ReadingHistoryRatingIn(BaseModel):
     translator: str | None = None
     original_language: str | None = None
     country: str | None = None
+    publisher: str | None = None
+    imprint: str | None = None
     audio_minutes: int | None = None
     content_warnings: str | None = None
     shelf_location: str | None = None
@@ -6698,6 +6746,16 @@ class ReadingHistoryRatingIn(BaseModel):
     def validate_country(cls, value: Any) -> str | None:
         return _validate_country_http(value)
 
+    @field_validator("publisher", mode="before")
+    @classmethod
+    def validate_publisher(cls, value: Any) -> str | None:
+        return _validate_publisher_http(value)
+
+    @field_validator("imprint", mode="before")
+    @classmethod
+    def validate_imprint(cls, value: Any) -> str | None:
+        return _validate_imprint_http(value)
+
     @field_validator("audio_minutes", mode="before")
     @classmethod
     def validate_audio_minutes(cls, value: Any) -> int | None:
@@ -6766,6 +6824,8 @@ class ReadingHistoryRatingIn(BaseModel):
                 "translator",
                 "original_language",
                 "country",
+                "publisher",
+                "imprint",
                 "audio_minutes",
                 "content_warnings",
                 "shelf_location",
@@ -6781,7 +6841,7 @@ class ReadingHistoryRatingIn(BaseModel):
             & self.model_fields_set
         ):
             raise ValueError(
-                "Provide rating, read_at, review, review_dimensions, exclude_from_recommendations, tags, owned, book_format, moods, pace, narrator, translator, original_language, country, audio_minutes, content_warnings, shelf_location, acquisition_source, acquired_at, purchase_price, recommended_by, copy_condition, inventory_status, last_verified_at, or cover_url to update"
+                "Provide rating, read_at, review, review_dimensions, exclude_from_recommendations, tags, owned, book_format, moods, pace, narrator, translator, original_language, country, publisher, imprint, audio_minutes, content_warnings, shelf_location, acquisition_source, acquired_at, purchase_price, recommended_by, copy_condition, inventory_status, last_verified_at, or cover_url to update"
             )
         return self
 
@@ -8185,6 +8245,8 @@ def _format_recommendation_item(
         formatted.get("original_language")
     )
     formatted["country"] = normalize_country(formatted.get("country"))
+    formatted["publisher"] = normalize_publisher(formatted.get("publisher"))
+    formatted["imprint"] = normalize_imprint(formatted.get("imprint"))
     formatted["audio_minutes"] = normalize_audio_minutes(formatted.get("audio_minutes"))
     formatted["shelf_location"] = normalize_shelf_location(
         formatted.get("shelf_location")
@@ -9087,6 +9149,8 @@ def _prepare_tracked_recommendations(
     translated_only: bool = False,
     original_language: str | None = None,
     country: str | None = None,
+    publisher: str | None = None,
+    imprint: str | None = None,
     country_familiarity: str | None = None,
     setting_place: str | None = None,
     setting_period: str | None = None,
@@ -9188,6 +9252,8 @@ def _prepare_tracked_recommendations(
     clean_translated_only = bool(translated_only)
     clean_original_language = normalize_original_language(original_language)
     clean_country = normalize_country(country)
+    clean_publisher = normalize_publisher(publisher)
+    clean_imprint = normalize_imprint(imprint)
     clean_setting_place = str(setting_place or "").strip()[:80] or None
     clean_setting_period = str(setting_period or "").strip()[:80] or None
     clean_on_loan_only = bool(on_loan_only)
@@ -9222,6 +9288,8 @@ def _prepare_tracked_recommendations(
         or clean_translated_only
         or clean_original_language is not None
         or clean_country is not None
+        or clean_publisher is not None
+        or clean_imprint is not None
         or clean_country_familiarity is not None
         or clean_setting_place is not None
         or clean_setting_period is not None
@@ -9675,6 +9743,8 @@ def _prepare_tracked_recommendations(
             translated_only=clean_translated_only,
             original_language=clean_original_language,
             country=clean_country,
+            publisher=clean_publisher,
+            imprint=clean_imprint,
             country_familiarity=clean_country_familiarity,
             setting_place=clean_setting_place,
             setting_period=clean_setting_period,
@@ -9746,6 +9816,8 @@ def _prepare_tracked_recommendations(
         "translated_only": clean_translated_only,
         "original_language": clean_original_language,
         "country": clean_country,
+        "publisher": clean_publisher,
+        "imprint": clean_imprint,
         "country_familiarity": clean_country_familiarity,
         "setting_place": clean_setting_place,
         "setting_period": clean_setting_period,
@@ -9849,6 +9921,8 @@ def _complete_tracked_recommendations(
     translated_only = bool(prepared.get("translated_only"))
     original_language = prepared.get("original_language")
     country = prepared.get("country")
+    publisher = prepared.get("publisher")
+    imprint = prepared.get("imprint")
     country_familiarity = prepared.get("country_familiarity")
     setting_place = prepared.get("setting_place")
     setting_period = prepared.get("setting_period")
@@ -9980,6 +10054,8 @@ def _complete_tracked_recommendations(
                 or translated_only
                 or original_language is not None
                 or country is not None
+                or publisher is not None
+                or imprint is not None
                 or setting_place is not None
                 or setting_period is not None
                 or on_loan_only
@@ -10006,6 +10082,8 @@ def _complete_tracked_recommendations(
                         translated_only=translated_only,
                         original_language=original_language,
                         country=country,
+                        publisher=publisher,
+                        imprint=imprint,
                         setting_place=setting_place,
                         setting_period=setting_period,
                         on_loan_only=on_loan_only,
@@ -10033,6 +10111,8 @@ def _complete_tracked_recommendations(
                         translated_only=translated_only,
                         original_language=original_language,
                         country=country,
+                        publisher=publisher,
+                        imprint=imprint,
                         setting_place=setting_place,
                         setting_period=setting_period,
                         on_loan_only=on_loan_only,
@@ -10401,6 +10481,8 @@ def _complete_tracked_recommendations(
                     or translated_only
                     or original_language is not None
                     or country is not None
+                    or publisher is not None
+                    or imprint is not None
                     or setting_place is not None
                     or setting_period is not None
                     or on_loan_only
@@ -10427,6 +10509,8 @@ def _complete_tracked_recommendations(
                             translated_only=translated_only,
                             original_language=original_language,
                             country=country,
+                            publisher=publisher,
+                            imprint=imprint,
                             setting_place=setting_place,
                             setting_period=setting_period,
                             on_loan_only=on_loan_only,
@@ -10454,6 +10538,8 @@ def _complete_tracked_recommendations(
                             translated_only=translated_only,
                             original_language=original_language,
                             country=country,
+                            publisher=publisher,
+                            imprint=imprint,
                             setting_place=setting_place,
                             setting_period=setting_period,
                             on_loan_only=on_loan_only,
@@ -11071,6 +11157,8 @@ def tracked_recommendations_page(
     translated_only: bool = False,
     original_language: str | None = None,
     country: str | None = None,
+    publisher: str | None = None,
+    imprint: str | None = None,
     country_familiarity: str | None = None,
     setting_place: str | None = None,
     setting_period: str | None = None,
@@ -11128,6 +11216,8 @@ def tracked_recommendations_page(
         translated_only=translated_only,
         original_language=original_language,
         country=country,
+        publisher=publisher,
+        imprint=imprint,
         country_familiarity=country_familiarity,
         setting_place=setting_place,
         setting_period=setting_period,
@@ -11190,6 +11280,8 @@ def tracked_recommendations(
     translated_only: bool = False,
     original_language: str | None = None,
     country: str | None = None,
+    publisher: str | None = None,
+    imprint: str | None = None,
     country_familiarity: str | None = None,
     setting_place: str | None = None,
     setting_period: str | None = None,
@@ -11250,6 +11342,8 @@ def tracked_recommendations(
             translated_only=translated_only,
             original_language=original_language,
             country=country,
+            publisher=publisher,
+            imprint=imprint,
             country_familiarity=country_familiarity,
             setting_place=setting_place,
             setting_period=setting_period,
@@ -11316,6 +11410,8 @@ def tracked_recommendations(
             translated_only=translated_only,
             original_language=original_language,
             country=country,
+            publisher=publisher,
+            imprint=imprint,
             country_familiarity=country_familiarity,
             setting_place=setting_place,
             setting_period=setting_period,
@@ -12190,7 +12286,7 @@ def reading_history():
                     "r.source,r.created_at,r.openlibrary_work_id,"
                     "r.additional_authors,r.review,r.review_dimensions,"
                     "r.exclude_from_recommendations,r.tags,r.page_count,r.audio_minutes,"
-                    "r.owned,r.book_format,r.narrator,r.translator,r.original_language,r.country,r.content_warnings,"
+                    "r.owned,r.book_format,r.narrator,r.translator,r.original_language,r.country,r.publisher,r.imprint,r.content_warnings,"
                     "r.shelf_location,r.acquisition_source,r.acquired_at,r.purchase_price,r.recommended_by,"
                     "r.copy_condition,r.inventory_status,r.last_verified_at,"
                     f"r.moods,r.pace,{custom_cover_select_prefixed}"
@@ -12217,7 +12313,7 @@ def reading_history():
                 for item in connection.execute(
                     "SELECT id,title,author,rating,read_at,isbn,source,created_at,"
                     "openlibrary_work_id,additional_authors,review,review_dimensions,"
-                    "exclude_from_recommendations,tags,page_count,audio_minutes,owned,book_format,narrator,translator,original_language,country,content_warnings,"
+                    "exclude_from_recommendations,tags,page_count,audio_minutes,owned,book_format,narrator,translator,original_language,country,publisher,imprint,content_warnings,"
                     "shelf_location,acquisition_source,acquired_at,purchase_price,recommended_by,"
                     f"copy_condition,inventory_status,last_verified_at,moods,pace,{custom_cover_select_plain}NULL AS rm_read_id FROM reads "
                     f"ORDER BY {READS_RECENT_ORDER_SQL}"
@@ -12427,6 +12523,8 @@ def reading_history():
                         raw.get("original_language")
                     ),
                     "country": normalize_country(raw.get("country")),
+                    "publisher": normalize_publisher(raw.get("publisher")),
+                    "imprint": normalize_imprint(raw.get("imprint")),
                     "audio_minutes": normalize_audio_minutes(raw.get("audio_minutes")),
                     "shelf_location": normalize_shelf_location(
                         raw.get("shelf_location")
@@ -13877,6 +13975,7 @@ def delete_reading_history_copy(read_id: int, copy_id: int):
 
 
 @app.put("/api/reading-history/{read_id}")
+@app.patch("/api/reading-history/{read_id}")
 def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn):
     """Set, change, or clear rating, completion date, personal review, and/or personal tags on an existing read entry."""
     if read_id <= 0:
@@ -13895,6 +13994,8 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
     translator_updated = "translator" in payload.model_fields_set
     original_language_updated = "original_language" in payload.model_fields_set
     country_updated = "country" in payload.model_fields_set
+    publisher_updated = "publisher" in payload.model_fields_set
+    imprint_updated = "imprint" in payload.model_fields_set
     audio_minutes_updated = "audio_minutes" in payload.model_fields_set
     content_warnings_updated = "content_warnings" in payload.model_fields_set
     shelf_location_updated = "shelf_location" in payload.model_fields_set
@@ -13973,6 +14074,16 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
             payload.country
             if country_updated
             else normalize_country(existing["country"])
+        )
+        new_publisher = (
+            payload.publisher
+            if publisher_updated
+            else normalize_publisher(existing["publisher"])
+        )
+        new_imprint = (
+            payload.imprint
+            if imprint_updated
+            else normalize_imprint(existing["imprint"])
         )
         new_audio_minutes = (
             payload.audio_minutes
@@ -14060,7 +14171,7 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
         con.execute(
             "UPDATE reads SET rating=?, read_at=?, source=?, review=?, review_dimensions=?, "
             "exclude_from_recommendations=?, tags=?, owned=?, book_format=?, "
-            "narrator=?, translator=?, original_language=?, country=?, audio_minutes=?, content_warnings=?, shelf_location=?, acquisition_source=?, "
+            "narrator=?, translator=?, original_language=?, country=?, publisher=?, imprint=?, audio_minutes=?, content_warnings=?, shelf_location=?, acquisition_source=?, "
             "acquired_at=?, purchase_price=?, recommended_by=?, copy_condition=?, inventory_status=?, last_verified_at=?, moods=?, pace=?, custom_cover_url=? WHERE id=?",
             (
                 new_rating,
@@ -14076,6 +14187,8 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
                 new_translator,
                 new_original_language,
                 new_country,
+                new_publisher,
+                new_imprint,
                 new_audio_minutes,
                 new_content_warnings,
                 new_shelf_location,
@@ -14549,6 +14662,8 @@ def _serialize_reading_history_read_row(
             updated.get("original_language")
         ),
         "country": normalize_country(updated.get("country")),
+        "publisher": normalize_publisher(updated.get("publisher")),
+        "imprint": normalize_imprint(updated.get("imprint")),
         "audio_minutes": normalize_audio_minutes(updated.get("audio_minutes")),
         "shelf_location": normalize_shelf_location(updated.get("shelf_location")),
         "acquisition_source": normalize_acquisition_source(
@@ -20164,6 +20279,8 @@ def _recommendation_rows(
     translated_only: bool = False,
     original_language: str | None = None,
     country: str | None = None,
+    publisher: str | None = None,
+    imprint: str | None = None,
     country_familiarity: str | None = None,
     setting_place: str | None = None,
     setting_period: str | None = None,
@@ -20257,6 +20374,8 @@ def _recommendation_rows(
     clean_translated_only = bool(translated_only)
     clean_original_language = normalize_original_language(original_language)
     clean_country = normalize_country(country)
+    clean_publisher = normalize_publisher(publisher)
+    clean_imprint = normalize_imprint(imprint)
     clean_setting_place = str(setting_place or "").strip()[:80] or None
     clean_setting_period = str(setting_period or "").strip()[:80] or None
     clean_on_loan_only = bool(on_loan_only)
@@ -20307,6 +20426,8 @@ def _recommendation_rows(
         or clean_translated_only
         or clean_original_language is not None
         or clean_country is not None
+        or clean_publisher is not None
+        or clean_imprint is not None
         or clean_country_familiarity is not None
         or clean_setting_place is not None
         or clean_setting_period is not None
@@ -20372,6 +20493,8 @@ def _recommendation_rows(
                 translated_only=clean_translated_only,
                 original_language=clean_original_language,
                 country=clean_country,
+                publisher=clean_publisher,
+                imprint=clean_imprint,
                 country_familiarity=clean_country_familiarity,
                 read_countries=read_countries,
                 setting_place=clean_setting_place,
@@ -20722,6 +20845,8 @@ def recommendation_list(
     translated_only: bool = False,
     original_language: str | None = None,
     country: str | None = None,
+    publisher: str | None = None,
+    imprint: str | None = None,
     country_familiarity: str | None = None,
     setting_place: str | None = None,
     setting_period: str | None = None,
@@ -20794,6 +20919,8 @@ def recommendation_list(
             translated_only=translated_only,
             original_language=original_language,
             country=country,
+            publisher=publisher,
+            imprint=imprint,
             country_familiarity=country_familiarity,
             setting_place=setting_place,
             setting_period=setting_period,
@@ -20839,6 +20966,8 @@ def recommendation_list(
                 translated_only=translated_only,
                 original_language=original_language,
                 country=country,
+                publisher=publisher,
+                imprint=imprint,
                 country_familiarity=country_familiarity,
                 setting_place=setting_place,
                 setting_period=setting_period,
@@ -20901,6 +21030,8 @@ def recommendation_list(
             translated_only=translated_only,
             original_language=original_language,
             country=country,
+            publisher=publisher,
+            imprint=imprint,
             country_familiarity=country_familiarity,
             setting_place=setting_place,
             setting_period=setting_period,
@@ -20953,6 +21084,8 @@ def recommendation_list(
             item.get("original_language")
         )
         item["country"] = normalize_country(item.get("country"))
+        item["publisher"] = normalize_publisher(item.get("publisher"))
+        item["imprint"] = normalize_imprint(item.get("imprint"))
         item["audio_minutes"] = normalize_audio_minutes(item.get("audio_minutes"))
         item["shelf_location"] = normalize_shelf_location(item.get("shelf_location"))
         item["acquisition_source"] = normalize_acquisition_source(
@@ -21032,6 +21165,8 @@ def recommendations(
     translated_only: Annotated[bool, Query()] = False,
     original_language: Annotated[str | None, Query(max_length=100)] = None,
     country: Annotated[str | None, Query(max_length=100)] = None,
+    publisher: Annotated[str | None, Query(max_length=300)] = None,
+    imprint: Annotated[str | None, Query(max_length=300)] = None,
     country_familiarity: Annotated[Literal["all", "new_countries", "read_countries"] | None, Query()] = None,
     setting_place: Annotated[str | None, Query(max_length=80)] = None,
     setting_period: Annotated[str | None, Query(max_length=80)] = None,
@@ -21101,6 +21236,8 @@ def recommendations(
     clean_challenge = _validate_challenge_filter_query(challenge)
     clean_original_language = normalize_original_language(original_language)
     clean_country = normalize_country(country)
+    clean_publisher = normalize_publisher(publisher)
+    clean_imprint = normalize_imprint(imprint)
     clean_setting_place = str(setting_place or "").strip()[:80] or None
     clean_setting_period = str(setting_period or "").strip()[:80] or None
     page_summary: dict[str, Any] = {}
@@ -21144,6 +21281,8 @@ def recommendations(
             translated_only=translated_only,
             original_language=clean_original_language,
             country=clean_country,
+            publisher=clean_publisher,
+            imprint=clean_imprint,
             country_familiarity=country_familiarity,
             setting_place=clean_setting_place,
             setting_period=clean_setting_period,
@@ -21316,6 +21455,10 @@ def _mark_candidate_read_in_connection(
     original_language_provided: bool = False,
     country: str | None = None,
     country_provided: bool = False,
+    publisher: str | None = None,
+    publisher_provided: bool = False,
+    imprint: str | None = None,
+    imprint_provided: bool = False,
     audio_minutes: int | None = None,
     audio_minutes_provided: bool = False,
     strip_unverified_read_isbn: str = "",
@@ -21362,6 +21505,8 @@ def _mark_candidate_read_in_connection(
         candidate_dict.get("original_language")
     )
     candidate_country = normalize_country(candidate_dict.get("country"))
+    candidate_publisher = normalize_publisher(candidate_dict.get("publisher"))
+    candidate_imprint = normalize_imprint(candidate_dict.get("imprint"))
     candidate_audio_minutes = normalize_audio_minutes(candidate_dict.get("audio_minutes"))
     candidate_page_count = parse_page_count(candidate_dict.get("page_count"))
     candidate_page_isbn = isbn_parts(
@@ -21439,6 +21584,16 @@ def _mark_candidate_read_in_connection(
             if country_provided
             else candidate_country
         )
+        target_publisher = (
+            normalize_publisher(publisher)
+            if publisher_provided
+            else candidate_publisher
+        )
+        target_imprint = (
+            normalize_imprint(imprint)
+            if imprint_provided
+            else candidate_imprint
+        )
         target_audio_minutes = (
             normalize_audio_minutes(audio_minutes)
             if audio_minutes_provided
@@ -21446,10 +21601,10 @@ def _mark_candidate_read_in_connection(
         )
         cursor = con.execute(
             "INSERT INTO reads(title,author,rating,read_at,isbn,source,"
-            "openlibrary_work_id,openlibrary_lookup_attempted_at,review,review_dimensions,tags,owned,book_format,narrator,translator,original_language,country,audio_minutes,page_count,content_warnings,"
+            "openlibrary_work_id,openlibrary_lookup_attempted_at,review,review_dimensions,tags,owned,book_format,narrator,translator,original_language,country,publisher,imprint,audio_minutes,page_count,content_warnings,"
             "shelf_location,acquisition_source,acquired_at,purchase_price,recommended_by,copy_condition,inventory_status,last_verified_at,moods,pace,custom_cover_url) "
             "VALUES(?,?,?,?,?,?,?,"
-            "CASE WHEN ?!='' THEN CURRENT_TIMESTAMP ELSE NULL END,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "CASE WHEN ?!='' THEN CURRENT_TIMESTAMP ELSE NULL END,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 candidate["title"],
                 candidate["author"],
@@ -21470,6 +21625,8 @@ def _mark_candidate_read_in_connection(
                 target_translator,
                 target_original_language,
                 target_country,
+                target_publisher,
+                target_imprint,
                 target_audio_minutes,
                 candidate_page_count if candidate_page_isbn == isbn13 else None,
                 candidate_content_warnings,
@@ -21576,6 +21733,18 @@ def _mark_candidate_read_in_connection(
             if country_provided
             else (existing_country or candidate_country)
         )
+        existing_publisher = normalize_publisher(existing.get("publisher"))
+        target_publisher = (
+            normalize_publisher(publisher)
+            if publisher_provided
+            else (existing_publisher or candidate_publisher)
+        )
+        existing_imprint = normalize_imprint(existing.get("imprint"))
+        target_imprint = (
+            normalize_imprint(imprint)
+            if imprint_provided
+            else (existing_imprint or candidate_imprint)
+        )
         existing_audio_minutes = normalize_audio_minutes(existing.get("audio_minutes"))
         target_audio_minutes = (
             normalize_audio_minutes(audio_minutes)
@@ -21638,7 +21807,7 @@ def _mark_candidate_read_in_connection(
         target_custom_cover_url = existing_custom_cover_url or candidate_custom_cover_url
         stamp_completion_metadata_from_parent(con, read_row_id)
         con.execute(
-            "UPDATE reads SET rating=?, read_at=?, isbn=?, source=?, review=?, review_dimensions=?, tags=?, owned=?, book_format=?, narrator=?, translator=?, original_language=?, country=?, audio_minutes=?, page_count=?, content_warnings=?, "
+            "UPDATE reads SET rating=?, read_at=?, isbn=?, source=?, review=?, review_dimensions=?, tags=?, owned=?, book_format=?, narrator=?, translator=?, original_language=?, country=?, publisher=?, imprint=?, audio_minutes=?, page_count=?, content_warnings=?, "
             "shelf_location=?, acquisition_source=?, acquired_at=?, purchase_price=?, recommended_by=?, copy_condition=?, inventory_status=?, last_verified_at=?, moods=?, pace=?, custom_cover_url=? WHERE id=?",
             (
                 target_rating,
@@ -21654,6 +21823,8 @@ def _mark_candidate_read_in_connection(
                 target_translator,
                 target_original_language,
                 target_country,
+                target_publisher,
+                target_imprint,
                 target_audio_minutes,
                 target_page_count,
                 target_content_warnings,
@@ -21692,7 +21863,7 @@ def _mark_candidate_read_in_connection(
     if transfer_summary_out is not None:
         transfer_summary_out.update(transfer_summary)
     read = con.execute(
-        "SELECT id,title,author,additional_authors,rating,read_at,source,isbn,openlibrary_work_id,created_at,review,review_dimensions,tags,owned,book_format,narrator,translator,original_language,country,audio_minutes,content_warnings,"
+        "SELECT id,title,author,additional_authors,rating,read_at,source,isbn,openlibrary_work_id,created_at,review,review_dimensions,tags,owned,book_format,narrator,translator,original_language,country,publisher,imprint,audio_minutes,content_warnings,"
         "shelf_location,acquisition_source,acquired_at,purchase_price,recommended_by,copy_condition,inventory_status,last_verified_at,moods,pace,custom_cover_url "
         "FROM reads WHERE id=?",
         (read_row_id,),
@@ -21705,7 +21876,7 @@ def _mark_candidate_read_in_connection(
             (openlibrary_work_id, read["id"]),
         )
         read = con.execute(
-            "SELECT id,title,author,additional_authors,rating,read_at,source,isbn,openlibrary_work_id,created_at,review,review_dimensions,tags,owned,book_format,narrator,translator,original_language,country,audio_minutes,content_warnings,"
+            "SELECT id,title,author,additional_authors,rating,read_at,source,isbn,openlibrary_work_id,created_at,review,review_dimensions,tags,owned,book_format,narrator,translator,original_language,country,publisher,imprint,audio_minutes,content_warnings,"
             "shelf_location,acquisition_source,acquired_at,purchase_price,recommended_by,copy_condition,inventory_status,last_verified_at,moods,pace,custom_cover_url "
             "FROM reads WHERE id=?",
             (read["id"],),
@@ -22558,6 +22729,7 @@ def update_candidate_tags(candidate_id: int, payload: CandidateTagsIn):
 
 
 @app.put("/api/recommendations/{candidate_id}/metadata")
+@app.patch("/api/recommendations/{candidate_id}/metadata")
 def update_candidate_metadata(candidate_id: int, payload: CandidateMetadataIn):
     """Update owned status, book format, contributor credits, shelf location, and/or acquisition metadata on a candidate without rescoring."""
     if candidate_id <= 0:
@@ -22570,6 +22742,8 @@ def update_candidate_metadata(candidate_id: int, payload: CandidateMetadataIn):
     translator_updated = "translator" in payload.model_fields_set
     original_language_updated = "original_language" in payload.model_fields_set
     country_updated = "country" in payload.model_fields_set
+    publisher_updated = "publisher" in payload.model_fields_set
+    imprint_updated = "imprint" in payload.model_fields_set
     audio_minutes_updated = "audio_minutes" in payload.model_fields_set
     shelf_location_updated = "shelf_location" in payload.model_fields_set
     acquisition_source_updated = "acquisition_source" in payload.model_fields_set
@@ -22582,7 +22756,7 @@ def update_candidate_metadata(candidate_id: int, payload: CandidateMetadataIn):
     cover_url_updated = "cover_url" in payload.model_fields_set
     with transaction() as con:
         existing = con.execute(
-            "SELECT id, title, author, cover_url, source_url, status, owned, book_format, moods, pace, narrator, translator, original_language, country, audio_minutes, "
+            "SELECT id, title, author, cover_url, source_url, status, owned, book_format, moods, pace, narrator, translator, original_language, country, publisher, imprint, audio_minutes, "
             "shelf_location, acquisition_source, acquired_at, purchase_price, recommended_by, "
             "copy_condition, inventory_status, last_verified_at "
             "FROM candidates WHERE id=?",
@@ -22630,6 +22804,16 @@ def update_candidate_metadata(candidate_id: int, payload: CandidateMetadataIn):
             payload.country
             if country_updated
             else normalize_country(existing["country"])
+        )
+        next_publisher = (
+            payload.publisher
+            if publisher_updated
+            else normalize_publisher(existing["publisher"])
+        )
+        next_imprint = (
+            payload.imprint
+            if imprint_updated
+            else normalize_imprint(existing["imprint"])
         )
         next_audio_minutes = (
             payload.audio_minutes
@@ -22717,7 +22901,7 @@ def update_candidate_metadata(candidate_id: int, payload: CandidateMetadataIn):
                     restored_cover = previous_cover_snapshot
                 next_cover_url = restored_cover
         con.execute(
-            "UPDATE candidates SET owned=?, book_format=?, moods=?, pace=?, narrator=?, translator=?, original_language=?, country=?, audio_minutes=?, "
+            "UPDATE candidates SET owned=?, book_format=?, moods=?, pace=?, narrator=?, translator=?, original_language=?, country=?, publisher=?, imprint=?, audio_minutes=?, "
             "shelf_location=?, acquisition_source=?, acquired_at=?, purchase_price=?, recommended_by=?, "
             "copy_condition=?, inventory_status=?, last_verified_at=?, cover_url=?, "
             "updated_at=CURRENT_TIMESTAMP WHERE id=?",
@@ -22730,6 +22914,8 @@ def update_candidate_metadata(candidate_id: int, payload: CandidateMetadataIn):
                 next_translator,
                 next_original_language,
                 next_country,
+                next_publisher,
+                next_imprint,
                 next_audio_minutes,
                 next_shelf_location,
                 next_acquisition_source,
@@ -22788,6 +22974,8 @@ def update_candidate_metadata(candidate_id: int, payload: CandidateMetadataIn):
         "translator": next_translator,
         "original_language": next_original_language,
         "country": next_country,
+        "publisher": next_publisher,
+        "imprint": next_imprint,
         "audio_minutes": next_audio_minutes,
         "shelf_location": next_shelf_location,
         "acquisition_source": next_acquisition_source,
@@ -24544,7 +24732,7 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
             con, exclude_quarantined=True
         )
         candidate = con.execute(
-            f"SELECT c.id,c.status,c.defer_return_status,c.title,c.author,c.cover_url,c.source_url,c.isbn13,c.isbn10,c.tags,c.owned,c.book_format,c.narrator,c.translator,c.original_language,c.country,c.audio_minutes,c.page_count,c.content_warnings,"
+            f"SELECT c.id,c.status,c.defer_return_status,c.title,c.author,c.cover_url,c.source_url,c.isbn13,c.isbn10,c.tags,c.owned,c.book_format,c.narrator,c.translator,c.original_language,c.country,c.publisher,c.imprint,c.audio_minutes,c.page_count,c.content_warnings,"
             f"c.shelf_location,c.acquisition_source,c.acquired_at,c.purchase_price,c.recommended_by,"
             f"c.copy_condition,c.inventory_status,c.last_verified_at,c.moods,c.pace,{quality_projection} "
             "FROM candidates c LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
@@ -24606,6 +24794,10 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
                 in payload.model_fields_set,
                 country=payload.country,
                 country_provided="country" in payload.model_fields_set,
+                publisher=payload.publisher,
+                publisher_provided="publisher" in payload.model_fields_set,
+                imprint=payload.imprint,
+                imprint_provided="imprint" in payload.model_fields_set,
                 audio_minutes=payload.audio_minutes,
                 audio_minutes_provided="audio_minutes" in payload.model_fields_set,
                 strip_unverified_read_isbn=(
@@ -24663,7 +24855,7 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
                     raise HTTPException(409, str(exc)) from exc
                 promoted_prompt_count += sibling_summary.get("reading_challenge_prompts", 0)
             refreshed_meta_row = con.execute(
-                "SELECT tags, owned, book_format, narrator, translator, original_language, country, audio_minutes, content_warnings, "
+                "SELECT tags, owned, book_format, narrator, translator, original_language, country, publisher, imprint, audio_minutes, content_warnings, "
                 "shelf_location, acquisition_source, acquired_at, purchase_price, recommended_by, "
                 "copy_condition, inventory_status, last_verified_at, moods, pace "
                 "FROM reads WHERE id=?",
@@ -24679,6 +24871,8 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
                     "translator": refreshed_meta_row["translator"],
                     "original_language": refreshed_meta_row["original_language"],
                     "country": refreshed_meta_row["country"],
+                    "publisher": refreshed_meta_row["publisher"],
+                    "imprint": refreshed_meta_row["imprint"],
                     "audio_minutes": refreshed_meta_row["audio_minutes"],
                     "content_warnings": refreshed_meta_row["content_warnings"],
                     "shelf_location": refreshed_meta_row["shelf_location"],
@@ -24738,6 +24932,8 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
         "translator": normalize_contributor_credit(read["translator"]),
         "original_language": normalize_original_language(read["original_language"]),
         "country": normalize_country(read["country"]),
+        "publisher": normalize_publisher(read["publisher"]),
+        "imprint": normalize_imprint(read["imprint"]),
         "audio_minutes": normalize_audio_minutes(read["audio_minutes"]),
         "shelf_location": normalize_shelf_location(read["shelf_location"]),
         "acquisition_source": normalize_acquisition_source(read["acquisition_source"]),
@@ -31881,6 +32077,7 @@ def api_reading_history():
 
 
 @api_v1.put("/reading-history/{read_id}")
+@api_v1.patch("/reading-history/{read_id}")
 def api_update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn):
     return update_reading_history_rating(read_id, payload)
 
@@ -31937,6 +32134,8 @@ def api_recommendations(
     translated_only: Annotated[bool, Query()] = False,
     original_language: Annotated[str | None, Query(max_length=100)] = None,
     country: Annotated[str | None, Query(max_length=100)] = None,
+    publisher: Annotated[str | None, Query(max_length=300)] = None,
+    imprint: Annotated[str | None, Query(max_length=300)] = None,
     country_familiarity: Annotated[Literal["all", "new_countries", "read_countries"] | None, Query()] = None,
     setting_place: Annotated[str | None, Query(max_length=80)] = None,
     setting_period: Annotated[str | None, Query(max_length=80)] = None,
@@ -31982,6 +32181,8 @@ def api_recommendations(
         translated_only=translated_only,
         original_language=original_language,
         country=country,
+        publisher=publisher,
+        imprint=imprint,
         country_familiarity=country_familiarity,
         setting_place=setting_place,
         setting_period=setting_period,
@@ -31995,6 +32196,7 @@ def api_recommendations(
 
 
 @api_v1.put("/recommendations/{candidate_id}/metadata")
+@api_v1.patch("/recommendations/{candidate_id}/metadata")
 def api_update_candidate_metadata(candidate_id: int, payload: CandidateMetadataIn):
     return update_candidate_metadata(candidate_id, payload)
 

@@ -376,6 +376,8 @@ export function markCachedReadingHistoryMetadata(
     translator?: string | null;
     original_language?: string | null;
     country?: string | null;
+    publisher?: string | null;
+    imprint?: string | null;
     audio_minutes?: number | null;
     shelf_location?: string | null;
     acquisition_source?: string | null;
@@ -424,6 +426,12 @@ export function markCachedReadingHistoryMetadata(
         : (item.original_language ?? null);
     const nextCountry =
       patch.country !== undefined ? patch.country : (item.country ?? null);
+    const nextPublisher =
+      patch.publisher !== undefined
+        ? patch.publisher
+        : (item.publisher ?? null);
+    const nextImprint =
+      patch.imprint !== undefined ? patch.imprint : (item.imprint ?? null);
     const nextAudioMinutes =
       patch.audio_minutes !== undefined
         ? patch.audio_minutes
@@ -535,6 +543,8 @@ export function markCachedReadingHistoryMetadata(
       (item.translator ?? null) === nextTranslator &&
       (item.original_language ?? null) === nextOriginalLanguage &&
       (item.country ?? null) === nextCountry &&
+      (item.publisher ?? null) === nextPublisher &&
+      (item.imprint ?? null) === nextImprint &&
       (item.audio_minutes ?? null) === nextAudioMinutes &&
       (item.shelf_location ?? null) === nextShelfLocation &&
       (item.acquisition_source ?? null) === nextAcquisitionSource &&
@@ -569,6 +579,8 @@ export function markCachedReadingHistoryMetadata(
       translator: nextTranslator,
       original_language: nextOriginalLanguage,
       country: nextCountry,
+      publisher: nextPublisher,
+      imprint: nextImprint,
       audio_minutes: nextAudioMinutes,
       shelf_location: nextShelfLocation,
       acquisition_source: nextAcquisitionSource,

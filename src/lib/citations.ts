@@ -9,6 +9,8 @@ export type CitationBookInput = {
   author?: string | null;
   additional_authors?: string | null;
   translator?: string | null;
+  publisher?: string | null;
+  imprint?: string | null;
   isbn?: string | null;
   isbn13?: string | null;
   isbn10?: string | null;
@@ -258,16 +260,18 @@ export function formatApaCitation(book: CitationBookInput): string {
   const authors = extractAuthors(book).map(parseAuthorName);
   const year = resolveCitationYear(book) || "n.d.";
   const translator = normalizeInlineText(book.translator);
+  const publisher = normalizeInlineText(book.publisher);
 
   const titlePart = translator
     ? `${title} (${formatApaTranslator(translator)}, Trans.).`
     : ensureTerminalPeriod(title);
+  const publisherSuffix = publisher ? ` ${ensureTerminalPeriod(publisher)}` : "";
 
   if (authors.length === 0) {
-    return `${titlePart} (${year}).`;
+    return `${titlePart} (${year}).${publisherSuffix}`;
   }
   const authorText = ensureTerminalPeriod(formatApaAuthorList(authors));
-  return `${authorText} (${year}). ${titlePart}`;
+  return `${authorText} (${year}). ${titlePart}${publisherSuffix}`;
 }
 
 export function formatMlaCitation(book: CitationBookInput): string {
@@ -275,6 +279,7 @@ export function formatMlaCitation(book: CitationBookInput): string {
   const authors = extractAuthors(book).map(parseAuthorName);
   const year = resolveCitationYear(book);
   const translator = normalizeInlineText(book.translator);
+  const publisher = normalizeInlineText(book.publisher);
 
   const parts: string[] = [];
   if (authors.length > 0) {
@@ -284,7 +289,11 @@ export function formatMlaCitation(book: CitationBookInput): string {
   if (translator) {
     parts.push(ensureTerminalPeriod(`Translated by ${translator}`));
   }
-  if (year) {
+  if (publisher && year) {
+    parts.push(`${publisher}, ${year}.`);
+  } else if (publisher) {
+    parts.push(ensureTerminalPeriod(publisher));
+  } else if (year) {
     parts.push(`${year}.`);
   }
   return parts.join(" ");
@@ -295,6 +304,7 @@ export function formatChicagoCitation(book: CitationBookInput): string {
   const authors = extractAuthors(book).map(parseAuthorName);
   const year = resolveCitationYear(book);
   const translator = normalizeInlineText(book.translator);
+  const publisher = normalizeInlineText(book.publisher);
 
   const parts: string[] = [];
   if (authors.length > 0) {
@@ -304,7 +314,11 @@ export function formatChicagoCitation(book: CitationBookInput): string {
   if (translator) {
     parts.push(ensureTerminalPeriod(`Translated by ${translator}`));
   }
-  if (year) {
+  if (publisher && year) {
+    parts.push(`${publisher}, ${year}.`);
+  } else if (publisher) {
+    parts.push(ensureTerminalPeriod(publisher));
+  } else if (year) {
     parts.push(`${year}.`);
   }
   return parts.join(" ");
@@ -424,6 +438,7 @@ export function formatBibtexEntry(
   const authors = extractAuthors(book).map(parseAuthorName);
   const year = resolveCitationYear(book);
   const isbn = resolveCitationIsbn(book);
+  const publisher = normalizeInlineText(book.publisher);
   const translator = normalizeInlineText(book.translator);
   const note = normalizeInlineText(book.note);
 
@@ -437,6 +452,9 @@ export function formatBibtexEntry(
   fields.push(`  title = {{${escapeBibtexValue(title)}}}`);
   if (year) {
     fields.push(`  year = {${year}}`);
+  }
+  if (publisher) {
+    fields.push(`  publisher = {${escapeBibtexValue(publisher)}}`);
   }
   if (isbn) {
     fields.push(`  isbn = {${escapeBibtexValue(isbn)}}`);
@@ -461,6 +479,7 @@ export function formatRisEntry(book: CitationBookInput): string {
   const authors = extractAuthors(book).map(parseAuthorName);
   const year = resolveCitationYear(book);
   const isbn = resolveCitationIsbn(book);
+  const publisher = normalizeInlineText(book.publisher);
   const translator = normalizeInlineText(book.translator);
   const note = normalizeInlineText(book.note);
 
@@ -474,6 +493,9 @@ export function formatRisEntry(book: CitationBookInput): string {
   }
   if (year) {
     lines.push(`PY  - ${year}`);
+  }
+  if (publisher) {
+    lines.push(`PB  - ${publisher}`);
   }
   if (isbn) {
     lines.push(`SN  - ${isbn}`);

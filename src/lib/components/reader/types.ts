@@ -552,6 +552,8 @@ export type ReadingHistoryItem = {
   translator?: string | null;
   original_language?: string | null;
   country?: string | null;
+  publisher?: string | null;
+  imprint?: string | null;
   audio_minutes?: number | null;
   shelf_location?: string | null;
   work_ddc?: string | null;

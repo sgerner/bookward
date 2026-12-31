@@ -7,6 +7,10 @@ import {
   normalizeOriginalLanguage,
 } from "#lib/world-coverage.js";
 import {
+  normalizeImprint,
+  normalizePublisher,
+} from "#lib/publisher-metadata.js";
+import {
   MAX_SETTING_PERIODS,
   MAX_SETTING_PLACES,
   normalizeSettingFacets,
@@ -126,6 +130,8 @@ export type Recommendation = {
   translator?: string | null;
   original_language?: string | null;
   country?: string | null;
+  publisher?: string | null;
+  imprint?: string | null;
   setting_places?: string[];
   setting_periods?: string[];
   opening_sentence?: string | null;
@@ -213,6 +219,8 @@ export type PageBook = {
   translator: string | null;
   original_language: string | null;
   country: string | null;
+  publisher: string | null;
+  imprint: string | null;
   setting_places: string[];
   setting_periods: string[];
   opening_sentence?: string | null;
@@ -705,6 +713,8 @@ export function toPageBook(book: Recommendation): PageBook {
     translator: normalizeContributorCredit(book.translator),
     original_language: normalizeOriginalLanguage(book.original_language),
     country: normalizeCountry(book.country),
+    publisher: normalizePublisher(book.publisher),
+    imprint: normalizeImprint(book.imprint),
     setting_places: normalizeSettingFacets(book.setting_places, MAX_SETTING_PLACES),
     setting_periods: normalizeSettingFacets(book.setting_periods, MAX_SETTING_PERIODS),
     opening_sentence:

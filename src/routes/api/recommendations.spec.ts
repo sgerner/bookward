@@ -55,6 +55,7 @@ const PAGE_BOOK_KEYS = [
   "genre_groups",
   "genres",
   "id",
+  "imprint",
   "inventory_status",
   "is_standalone",
   "known_author",
@@ -73,6 +74,7 @@ const PAGE_BOOK_KEYS = [
   "preview_url",
   "published_kind",
   "published_on",
+  "publisher",
   "purchase_price",
   "quality_status",
   "reason",
@@ -200,6 +202,8 @@ describe("recommendations endpoint", () => {
           translator: null,
           original_language: null,
           country: null,
+          publisher: null,
+          imprint: null,
           setting_places: [],
           setting_periods: [],
           opening_sentence: null,
@@ -234,6 +238,33 @@ describe("recommendations endpoint", () => {
       has_more: false,
       recommendation_run_id: "run-page-2",
     });
+  });
+
+  it("forwards publisher and imprint filter query parameters to the engine", async () => {
+    engineWithHeadersMock.mockResolvedValue({
+      data: [
+        {
+          ...recommendation(99),
+          status: "recommended",
+          publisher: "Fitzcarraldo Editions",
+          imprint: "Fitzcarraldo Essays",
+        },
+      ],
+      headers: new Headers({ "x-bookward-has-more": "false" }),
+    });
+
+    const response = await GET({
+      url: new URL(
+        "http://bookward.test/api/recommendations?status=recommended&publisher=Fitzcarraldo&imprint=Essays",
+      ),
+    } as never);
+    expect(response.status).toBe(200);
+    const [calledPath] = engineWithHeadersMock.mock.calls[0];
+    expect(calledPath).toContain("publisher=Fitzcarraldo");
+    expect(calledPath).toContain("imprint=Essays");
+    const payload = await response.json();
+    expect(payload.items[0].publisher).toBe("Fitzcarraldo Editions");
+    expect(payload.items[0].imprint).toBe("Fitzcarraldo Essays");
   });
 
   it("sanitizes non-HTTP URLs and joins multiple explanation items", async () => {
@@ -311,6 +342,8 @@ describe("recommendations endpoint", () => {
       translator: null,
       original_language: null,
       country: null,
+      publisher: null,
+      imprint: null,
       setting_places: [],
       setting_periods: [],
       opening_sentence: null,

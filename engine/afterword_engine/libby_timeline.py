@@ -18,6 +18,7 @@ from .book_loans import (
 from .database import GOODREADS_SHELF_NAMES
 from .identity import book_identity, normalize_key
 from .isbn import isbn_parts, normalize_isbn_identifier
+from .publisher_metadata import normalize_publisher
 from .shelf_acquisition import normalize_acquisition_source
 
 LIBBY_TIMELINE_SOURCE = "libby_timeline"
@@ -522,6 +523,9 @@ def _fold_libby_events(
             events[0]["author"],
         )
         isbn = next((ev["isbn"] for ev in events if ev["isbn"]), "")
+        book_publisher = normalize_publisher(
+            next((ev["publisher"] for ev in events if ev["publisher"]), None)
+        )
         book_format = next((ev["book_format"] for ev in reversed(events) if ev["book_format"]), None)
         latest_library = next((ev["library"] for ev in reversed(events) if ev["library"]), "")
 
@@ -596,6 +600,7 @@ def _fold_libby_events(
                     "title": title,
                     "author": author,
                     "isbn": isbn,
+                    "publisher": book_publisher,
                     "book_format": book_format,
                     "acquisition_source": acq_source,
                 }
@@ -627,6 +632,7 @@ def _fold_libby_events(
                     "title": title,
                     "author": author,
                     "isbn": isbn,
+                    "publisher": book_publisher,
                     "book_format": book_format,
                     "acquisition_source": acq_source,
                 }
@@ -718,6 +724,7 @@ def _ensure_libby_candidate(
     title: str,
     author: str,
     isbn: str,
+    publisher: str | None = None,
     book_format: str | None,
     acquisition_source: str,
     loaned_at: str,
@@ -758,6 +765,10 @@ def _ensure_libby_candidate(
     if "book_format" in cand_cols and book_format:
         cols.append("book_format")
         vals.append(book_format)
+    clean_publisher = normalize_publisher(publisher)
+    if "publisher" in cand_cols and clean_publisher:
+        cols.append("publisher")
+        vals.append(clean_publisher)
     if "acquisition_source" in cand_cols and acquisition_source:
         cols.append("acquisition_source")
         vals.append(acquisition_source)
@@ -854,6 +865,7 @@ def persist_imported_book_loans(
             counterparty = str(op.get("counterparty") or "Libby")
             loaned_at = str(op.get("loaned_at") or "").strip() or None
             hold_status = op.get("hold_status")
+            clean_publisher = normalize_publisher(op.get("publisher"))
             preserved_note = _existing_active_loan_note(
                 con,
                 read_id=read_id,
@@ -861,6 +873,17 @@ def persist_imported_book_loans(
             )
 
             if read_id is not None:
+                if clean_publisher:
+                    read_cols = {
+                        str(col[1])
+                        for col in con.execute("PRAGMA table_info(reads)").fetchall()
+                    }
+                    if "publisher" in read_cols:
+                        con.execute(
+                            "UPDATE reads SET publisher=? "
+                            "WHERE id=? AND (publisher IS NULL OR TRIM(publisher)='')",
+                            (clean_publisher, read_id),
+                        )
                 # If a prior active loan was attached only to the candidate, close it before
                 # attaching to the read so there are never duplicate active loans for the book.
                 if candidate_id is not None:
@@ -889,10 +912,22 @@ def persist_imported_book_loans(
                         title=title,
                         author=author,
                         isbn=isbn,
+                        publisher=clean_publisher,
                         book_format=op.get("book_format"),
                         acquisition_source=str(op.get("acquisition_source") or "Libby"),
                         loaned_at=loaned_at or "",
                     )
+                elif clean_publisher:
+                    cand_cols = {
+                        str(col[1])
+                        for col in con.execute("PRAGMA table_info(candidates)").fetchall()
+                    }
+                    if "publisher" in cand_cols:
+                        con.execute(
+                            "UPDATE candidates SET publisher=? "
+                            "WHERE id=? AND (publisher IS NULL OR TRIM(publisher)='')",
+                            (clean_publisher, candidate_id),
+                        )
                 upsert_active_loan(
                     con,
                     candidate_id=candidate_id,

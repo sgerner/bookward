@@ -125,6 +125,12 @@ from .mood_pace import (
     serialize_moods_for_storage,
 )
 from .personal_tags import normalize_personal_tags, parse_stored_personal_tags
+from .publisher_metadata import (
+    normalize_imprint,
+    normalize_publisher,
+    parse_csv_imprint,
+    parse_csv_publisher,
+)
 from .world_coverage import (
     normalize_country,
     normalize_original_language,
@@ -3167,8 +3173,12 @@ def _merge_csv_read_entry(existing: dict, incoming: dict) -> None:
         existing["additional_authors"] = incoming["additional_authors"]
     if not existing.get("publication_year") and incoming.get("publication_year"):
         existing["publication_year"] = incoming["publication_year"]
-    if not existing.get("publisher") and incoming.get("publisher"):
-        existing["publisher"] = incoming["publisher"]
+    existing_publisher = normalize_publisher(existing.get("publisher"))
+    incoming_publisher = normalize_publisher(incoming.get("publisher"))
+    existing["publisher"] = existing_publisher or incoming_publisher
+    existing_imprint = normalize_imprint(existing.get("imprint"))
+    incoming_imprint = normalize_imprint(incoming.get("imprint"))
+    existing["imprint"] = existing_imprint or incoming_imprint
     if incoming.get("allow_isbn_update") and incoming.get("isbn"):
         existing["isbn"] = incoming["isbn"]
         existing["allow_isbn_update"] = True
@@ -4201,6 +4211,7 @@ def _parse_csv_import(
             extracted_translator: str | None = None
             publication_year: int | None = None
             publisher: str | None = None
+            imprint: str | None = None
             if source == "storygraph_csv":
                 (
                     author,
@@ -4400,7 +4411,8 @@ def _parse_csv_import(
                     parsed_year = int(raw_pub_year)
                     if 1000 <= parsed_year <= 2100:
                         publication_year = parsed_year
-                publisher = row_map.get("publisher", "").strip()[:300] or None
+                publisher = normalize_publisher(row_map.get("publisher"))
+                imprint = normalize_imprint(row_map.get("imprint"))
             elif source == "epub_metadata":
                 creators = list(structured_creators)
                 if not creators:
@@ -4868,6 +4880,8 @@ def _parse_csv_import(
             awards = parse_librarything_awards(raw_awards) if raw_awards else []
             original_language = parse_csv_original_language(row_map)
             country = parse_csv_country(row_map)
+            publisher = publisher or parse_csv_publisher(row_map)
+            imprint = imprint or parse_csv_imprint(row_map)
             direct_narrators = _parse_csv_contributor_list(
                 _first_present(row_map, "narrator", "narrators")
             )
@@ -5016,8 +5030,9 @@ def _parse_csv_import(
                 "translator": translator,
                 "original_language": original_language,
                 "country": country,
+                "publisher": publisher,
+                "imprint": imprint,
                 **({"publication_year": publication_year} if publication_year is not None else {}),
-                **({"publisher": publisher} if publisher else {}),
                 "shelf_location": shelf_location,
                 "acquisition_source": acquisition_source,
                 "acquired_at": acquired_at,
@@ -5113,15 +5128,11 @@ def preview_csv(content: bytes, *, filename: str | None = None) -> dict[str, Any
     for entry in parsed_reads.values():
         if entry.get("publication_year") is not None:
             preview_only_fields.add("publication_year")
-        if entry.get("publisher"):
-            preview_only_fields.add("publisher")
     items: list[dict[str, Any]] = []
     for entry in list(parsed_reads.values())[:MAX_CSV_PREVIEW_ITEMS]:
         preview_only: dict[str, Any] = {}
         if entry.get("publication_year") is not None:
             preview_only["publication_year"] = entry["publication_year"]
-        if entry.get("publisher"):
-            preview_only["publisher"] = entry["publisher"]
         items.append(
             {
                 "title": entry["title"],
@@ -5144,6 +5155,8 @@ def preview_csv(content: bytes, *, filename: str | None = None) -> dict[str, Any
                     else {}
                 ),
                 **({"country": entry["country"]} if entry.get("country") else {}),
+                **({"publisher": entry["publisher"]} if entry.get("publisher") else {}),
+                **({"imprint": entry["imprint"]} if entry.get("imprint") else {}),
                 **({"moods": list(entry["moods"])} if entry.get("moods") else {}),
                 **({"pace": entry["pace"]} if entry.get("pace") else {}),
                 **(
@@ -6676,7 +6689,9 @@ class ExistingReadReconciler:
             raw_original_language: object = None
             raw_country: object = None
             raw_copies: Sequence[Mapping[str, Any]] | None = None
-            if len(raw_row) in {22, 23, 24, 30, 31}:
+            raw_publisher: object = None
+            raw_imprint: object = None
+            if len(raw_row) in {22, 23, 24, 30, 31, 33}:
                 (
                     title,
                     author,
@@ -6719,6 +6734,19 @@ class ExistingReadReconciler:
                         raw_original_language,
                         raw_country,
                     ) = optional_metadata
+                elif len(raw_row) == 31:
+                    (
+                        raw_recommended_by,
+                        raw_moods,
+                        raw_pace,
+                        raw_copy_condition,
+                        raw_inventory_status,
+                        raw_last_verified_at,
+                        raw_awards,
+                        raw_original_language,
+                        raw_country,
+                        raw_copies,
+                    ) = optional_metadata
                 else:
                     (
                         raw_recommended_by,
@@ -6731,6 +6759,8 @@ class ExistingReadReconciler:
                         raw_original_language,
                         raw_country,
                         raw_copies,
+                        raw_publisher,
+                        raw_imprint,
                     ) = optional_metadata
                 allow_isbn_update: bool | None = bool(raw_allow_isbn_update)
             elif len(raw_row) == 21:
@@ -6946,6 +6976,8 @@ class ExistingReadReconciler:
                 raw_original_language
             )
             incoming_country = normalize_country(raw_country)
+            incoming_publisher = normalize_publisher(raw_publisher)
+            incoming_imprint = normalize_imprint(raw_imprint)
             incoming = {
                 "title": title,
                 "author": author,
@@ -6964,6 +6996,8 @@ class ExistingReadReconciler:
                 "translator": incoming_translator,
                 "original_language": incoming_original_language,
                 "country": incoming_country,
+                "publisher": incoming_publisher,
+                "imprint": incoming_imprint,
                 "shelf_location": incoming_shelf_location,
                 "acquisition_source": incoming_acquisition_source,
                 "acquired_at": incoming_acquired_at,
@@ -6986,10 +7020,10 @@ class ExistingReadReconciler:
                     "INSERT INTO reads("
                     "title,author,additional_authors,rating,read_at,isbn,source,"
                     "openlibrary_work_id,openlibrary_lookup_attempted_at,review,page_count,tags,owned,book_format,"
-                    "narrator,translator,original_language,country,shelf_location,acquisition_source,acquired_at,purchase_price,recommended_by,"
+                    "narrator,translator,original_language,country,publisher,imprint,shelf_location,acquisition_source,acquired_at,purchase_price,recommended_by,"
                     "copy_condition,inventory_status,last_verified_at,moods,pace"
                     ") VALUES(?,?,?,?,?,?,?,?,"
-                    "CASE WHEN ?!='' THEN CURRENT_TIMESTAMP ELSE NULL END,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    "CASE WHEN ?!='' THEN CURRENT_TIMESTAMP ELSE NULL END,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (
                         title,
                         author,
@@ -7009,6 +7043,8 @@ class ExistingReadReconciler:
                         incoming_translator,
                         incoming_original_language,
                         incoming_country,
+                        incoming_publisher,
+                        incoming_imprint,
                         incoming_shelf_location,
                         incoming_acquisition_source,
                         incoming_acquired_at,
@@ -7109,6 +7145,8 @@ class ExistingReadReconciler:
                     "translator": incoming_translator,
                     "original_language": incoming_original_language,
                     "country": incoming_country,
+                    "publisher": incoming_publisher,
+                    "imprint": incoming_imprint,
                     "shelf_location": incoming_shelf_location,
                     "acquisition_source": incoming_acquisition_source,
                     "acquired_at": incoming_acquired_at,
@@ -7284,6 +7322,10 @@ class ExistingReadReconciler:
             )
             existing_country = normalize_country(matched.get("country"))
             target_country = existing_country or incoming_country
+            existing_publisher = normalize_publisher(matched.get("publisher"))
+            target_publisher = existing_publisher or incoming_publisher
+            existing_imprint = normalize_imprint(matched.get("imprint"))
+            target_imprint = existing_imprint or incoming_imprint
             target_shelf_location = _resolve_optional_meta(
                 normalize_shelf_location(matched.get("shelf_location")),
                 incoming_shelf_location,
@@ -7326,7 +7368,7 @@ class ExistingReadReconciler:
             self.con.execute(
                 "UPDATE reads SET additional_authors=?,rating=?,read_at=?,"
                 "openlibrary_work_id=?,openlibrary_lookup_attempted_at=?,isbn=?,review=?,page_count=?,tags=?,owned=?,book_format=?,"
-                "narrator=?,translator=?,original_language=?,country=?,shelf_location=?,acquisition_source=?,acquired_at=?,purchase_price=?,"
+                "narrator=?,translator=?,original_language=?,country=?,publisher=?,imprint=?,shelf_location=?,acquisition_source=?,acquired_at=?,purchase_price=?,"
                 "recommended_by=?,copy_condition=?,inventory_status=?,last_verified_at=?,moods=?,pace=? "
                 "WHERE id=?",
                 (
@@ -7345,6 +7387,8 @@ class ExistingReadReconciler:
                     target_translator,
                     target_original_language,
                     target_country,
+                    target_publisher,
+                    target_imprint,
                     target_shelf_location,
                     target_acquisition_source,
                     target_acquired_at,
@@ -7417,6 +7461,8 @@ class ExistingReadReconciler:
                 translator=target_translator,
                 original_language=target_original_language,
                 country=target_country,
+                publisher=target_publisher,
+                imprint=target_imprint,
                 shelf_location=target_shelf_location,
                 acquisition_source=target_acquisition_source,
                 acquired_at=target_acquired_at,
@@ -10172,7 +10218,7 @@ def _upsert_imported_reads(
 
     normalized_rows: list[tuple] = []
     for raw_item in read_rows:
-        if len(raw_item) in {22, 23, 24, 30, 31}:
+        if len(raw_item) in {22, 23, 24, 30, 31, 33}:
             (
                 title,
                 author,
@@ -10207,6 +10253,8 @@ def _upsert_imported_reads(
             original_language = None
             country = None
             copies = ()
+            publisher = None
+            imprint = None
             if len(raw_item) == 22:
                 recommended_by = optional_metadata[0]
             elif len(raw_item) == 23:
@@ -10225,6 +10273,19 @@ def _upsert_imported_reads(
                     original_language,
                     country,
                 ) = optional_metadata
+            elif len(raw_item) == 31:
+                (
+                    recommended_by,
+                    moods,
+                    pace,
+                    copy_condition,
+                    inventory_status,
+                    last_verified_at,
+                    awards,
+                    original_language,
+                    country,
+                    copies,
+                ) = optional_metadata
             else:
                 (
                     recommended_by,
@@ -10237,6 +10298,8 @@ def _upsert_imported_reads(
                     original_language,
                     country,
                     copies,
+                    publisher,
+                    imprint,
                 ) = optional_metadata
             normalized_rows.append(
                 (
@@ -10271,6 +10334,8 @@ def _upsert_imported_reads(
                     normalize_original_language(original_language),
                     normalize_country(country),
                     tuple(copies or ()),
+                    normalize_publisher(publisher),
+                    normalize_imprint(imprint),
                 )
             )
         elif len(raw_item) == 21:
@@ -10866,6 +10931,8 @@ def _persist_imported_history(
                         normalize_original_language(entry.get("original_language")),
                         normalize_country(entry.get("country")),
                         tuple(entry.get("copies") or ()),
+                        normalize_publisher(entry.get("publisher")),
+                        normalize_imprint(entry.get("imprint")),
                     )
                     for entry in parsed_read_entries
                 ],
