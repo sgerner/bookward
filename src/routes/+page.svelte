@@ -17969,11 +17969,11 @@
     class="sticky top-0 z-40 bg-surface-50-950/70 text-surface-950-50 backdrop-blur-xl"
   >
     <div
-      class="header-reflow relative mx-auto flex min-h-16 max-w-7xl flex-wrap items-center gap-x-3 gap-y-2 px-4 py-2 sm:px-6 lg:gap-x-6 lg:px-8"
+      class="header-reflow relative mx-auto flex min-h-16 max-w-7xl flex-wrap items-center gap-x-2 gap-y-2 px-4 py-2 sm:gap-x-3 sm:px-6 lg:gap-x-6 lg:px-8"
     >
       <a
         href="/"
-        class="flex min-h-11 shrink-0 items-center gap-3 text-surface-950-50 no-underline"
+        class="mr-auto flex min-h-11 shrink-0 items-center gap-3 text-surface-950-50 no-underline md:mr-0"
         aria-label="Bookward home"
         onclick={onHomeClick}
         ><span class="grid size-10 overflow-hidden rounded-2xl shadow-lg shadow-primary-500/20"
@@ -17995,7 +17995,7 @@
             ><Icon size={16} strokeWidth={1.8} /><span>{item.label}</span>{#if item.id === "saved"}<span class="badge badge-sm preset-tonal-secondary">{shortlistTotalCount}</span>{/if}</button
       >{/each}
       </nav>
-      <div class="ml-auto flex shrink-0 items-center gap-2">
+      <div class="contents md:ml-auto md:flex md:max-w-full md:flex-wrap md:items-center md:justify-end md:gap-2">
         {#if !restoreFenced}
           <button
             type="button"
