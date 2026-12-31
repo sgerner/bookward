@@ -933,9 +933,32 @@ describe("WCAG 1.4.4 resize text and 1.4.12 text spacing reflow", () => {
             await cdp.eval(
               `document.getElementById('mode-override').textContent = ${JSON.stringify(cssMode)}`,
             );
-            // Trigger resize so ThemePicker's real $effect syncBounds listener updates inline top/maxHeight
-            await cdp.eval("window.dispatchEvent(new Event('resize'))");
-            await new Promise((r) => setTimeout(r, 30));
+            // Wait for any CSS transitions on header controls (triggered when rem doubles at 200%)
+            // to finish and for ResizeObserver / resize sync to settle before measuring rects.
+            await cdp.eval(`(async () => {
+              const header = document.querySelector('header');
+              let lastBottom = header?.getBoundingClientRect().bottom ?? 0;
+              const finiteAnimations = (header?.getAnimations?.({ subtree: true }) ?? []).filter((animation) => {
+                const timing = animation.effect?.getComputedTiming?.();
+                return Boolean(timing && Number.isFinite(timing.endTime));
+              });
+              if (finiteAnimations.length > 0) {
+                await Promise.allSettled(finiteAnimations.map((animation) => animation.finished));
+              }
+              let stableFrames = 0;
+              for (let frame = 0; frame < 60 && stableFrames < 2; frame++) {
+                await new Promise((resolve) => requestAnimationFrame(resolve));
+                const nextBottom = header?.getBoundingClientRect().bottom ?? 0;
+                if (Math.abs(nextBottom - lastBottom) < 0.5) {
+                  stableFrames += 1;
+                } else {
+                  stableFrames = 0;
+                  lastBottom = nextBottom;
+                }
+              }
+              window.dispatchEvent(new Event('resize'));
+              await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+            })()`);
 
             const pickerMetrics = await cdp.eval<{
               isOpen: boolean;
