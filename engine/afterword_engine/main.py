@@ -21497,6 +21497,7 @@ def _mark_candidate_read_in_connection(
             book_format=target_book_format,
             narrator=target_narrator,
             audio_minutes=target_audio_minutes,
+            review_dimensions=review_dimensions if review_dimensions_provided else None,
         )
     else:
         assert existing is not None
@@ -21681,6 +21682,7 @@ def _mark_candidate_read_in_connection(
             book_format=target_book_format,
             narrator=target_narrator,
             audio_minutes=target_audio_minutes,
+            review_dimensions=parse_stored_review_dimensions(target_review_dimensions) or None,
         )
     transfer_summary = transfer_book_links_in_connection(
         con,
