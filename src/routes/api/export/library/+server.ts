@@ -11,13 +11,24 @@ export const GET: RequestHandler = async ({ url }) => {
   const rawFormat = url?.searchParams?.get("format") ?? "csv";
   const normalized = rawFormat.trim().toLowerCase();
   const isJson = normalized === "json";
+  const isHtml = normalized === "html";
   const isMarkdownZip = normalized === "markdown_zip";
   const accept = isJson
     ? "application/json"
-    : isMarkdownZip
-      ? "application/zip"
-      : "text/csv";
-  const query = `?format=${encodeURIComponent(rawFormat)}`;
+    : isHtml
+      ? "text/html"
+      : isMarkdownZip
+        ? "application/zip"
+        : "text/csv";
+  const params = new URLSearchParams();
+  params.set("format", rawFormat);
+  for (const key of ["pkm_preset", "filename_pattern", "folder_layout"] as const) {
+    const value = url?.searchParams?.get(key);
+    if (value !== null) {
+      params.set(key, value);
+    }
+  }
+  const query = `?${params.toString()}`;
 
   let upstream: Response;
   try {
@@ -44,12 +55,14 @@ export const GET: RequestHandler = async ({ url }) => {
     upstream.headers.get("content-type") ||
     (isJson
       ? "application/json; charset=utf-8"
-      : isMarkdownZip
-        ? "application/zip"
-        : "text/csv; charset=utf-8");
+      : isHtml
+        ? "text/html; charset=utf-8"
+        : isMarkdownZip
+          ? "application/zip"
+          : "text/csv; charset=utf-8");
   const disposition =
     upstream.headers.get("content-disposition") ||
-    `attachment; filename="bookward-library.${isJson ? "json" : isMarkdownZip ? "zip" : "csv"}"`;
+    `attachment; filename="bookward-library.${isJson ? "json" : isHtml ? "html" : isMarkdownZip ? "zip" : "csv"}"`;
 
   return new Response(body, {
     status: 200,

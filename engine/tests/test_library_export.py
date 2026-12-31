@@ -20,6 +20,7 @@ from afterword_engine.library_export import (
     LIBRARY_CSV_HEADERS,
     LIBRARY_EXPORT_SCHEMA_VERSION,
     export_library_csv,
+    export_library_html,
     export_library_markdown_zip,
     neutralize_csv_cell,
 )
@@ -1921,3 +1922,259 @@ def test_export_library_includes_replacement_value_and_disposition_across_format
             assert 'disposition_status: "sold"' in note
             assert 'deaccessioned_at: "2026-04-12"' in note
             assert 'disposal_proceeds: "+$14.00"' in note
+
+
+def test_export_library_html_endpoint_escaping_offline_and_tenancy(database) -> None:
+    admin_headers = authenticated_headers()
+    _seed_sample_library()
+
+    with transaction() as con:
+        cur = con.execute(
+            "INSERT INTO reads (title, author, rating, read_at, review, tags, source) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                '<script>alert("xss")</script> & "Quotes"',
+                "Author <img src=x onerror=alert(1)>",
+                4.5,
+                "2025-04-01",
+                "Closing </script><script>evil()</script> review.",
+                json.dumps(["<b>tag</b>"]),
+                "manual",
+            ),
+        )
+        xss_read_id = int(cur.lastrowid)
+        con.execute(
+            "INSERT INTO book_quotes (read_id, quote_text, location_type, location_value, note) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (
+                xss_read_id,
+                "Quote with </script> and <em>markup</em>.",
+                "page",
+                "12",
+                "Note with <svg onload=alert(1)>",
+            ),
+        )
+
+    other_account = profiles.create_account("reader-html-b", "Another-Valid-Pass-99!")
+    profiles.update_password(other_account["id"], "Another-Valid-Pass-99!")
+    with profile_scope(other_account["profile_id"]):
+        initialize(seed_demo=False)
+        with transaction() as con:
+            con.execute(
+                "INSERT INTO reads (title, author, rating, source) VALUES (?, ?, ?, ?)",
+                ("HTML Profile B Only", "Author B", 5.0, "manual"),
+            )
+    other_session_id, _ = profiles.create_session(other_account["id"])
+    other_headers = {"x-bookward-session": other_session_id}
+
+    with TestClient(app) as client:
+        res = client.get("/api/export/library?format=html", headers=admin_headers)
+        assert res.status_code == 200
+        assert res.headers["content-type"] == "text/html; charset=utf-8"
+        assert res.headers["cache-control"] == "private, no-store"
+        assert re.match(
+            r'^attachment; filename="bookward-library-\d{4}-\d{2}-\d{2}\.html"$',
+            res.headers["content-disposition"],
+        )
+
+        doc = res.text
+        assert doc.startswith("<!DOCTYPE html>")
+        assert "The Left Hand of Darkness" in doc
+        assert "Piranesi" in doc
+        assert "Endless Tome" in doc
+        assert "HTML Profile B Only" not in doc
+
+        # User-authored HTML must be escaped and </script> neutralized in JSON.
+        assert '<script>alert("xss")</script>' not in doc
+        assert "&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;" in doc
+        assert "<img src=x onerror=alert(1)>" not in doc
+        assert "<svg onload=alert(1)>" not in doc
+        assert "Closing </script><script>evil()</script>" not in doc
+
+        # Embedded JSON must parse cleanly and not contain unescaped closing script tags.
+        match = re.search(
+            r'<script id="bookward-catalog-data" type="application/json">(.*?)</script>',
+            doc,
+            flags=re.DOTALL,
+        )
+        assert match is not None
+        raw_embedded = match.group(1)
+        assert "</script>" not in raw_embedded.lower()
+        catalog_data = json.loads(raw_embedded)
+        assert catalog_data["counts"]["reads"] == 3
+        assert catalog_data["counts"]["shortlist"] == 2
+        assert catalog_data["counts"]["decisions"] == 3
+        assert catalog_data["counts"]["all"] == 8
+
+        # Zero external resource URLs (no external stylesheets, scripts, fonts, or images).
+        assert not re.search(r'<link\b[^>]+href=', doc, flags=re.IGNORECASE)
+        assert not re.search(r'<script\b[^>]+src=', doc, flags=re.IGNORECASE)
+        assert not re.search(r'<img\b[^>]+src=', doc, flags=re.IGNORECASE)
+        assert "https://" not in doc
+        assert "http://" not in doc
+
+        res_b = client.get("/api/export/library?format=html", headers=other_headers)
+        assert res_b.status_code == 200
+        assert "HTML Profile B Only" in res_b.text
+        assert "The Left Hand of Darkness" not in res_b.text
+
+
+def test_export_library_html_empty_payload() -> None:
+    html_doc = export_library_html(
+        {
+            "exported_at": "2026-05-10T14:30:00Z",
+            "reads": [],
+            "shortlist": [],
+            "decisions": [],
+        }
+    )
+    assert "No books are in this library export yet." in html_doc
+    assert "0 books" in html_doc
+
+
+def test_export_library_markdown_zip_presets_filename_patterns_and_folder_layouts(
+    database,
+) -> None:
+    headers = authenticated_headers()
+    _seed_sample_library()
+
+    with TestClient(app) as client:
+        # Default call remains identical to explicit default parameters.
+        default_res = client.get(
+            "/api/export/library?format=markdown_zip", headers=headers
+        )
+        explicit_default_res = client.get(
+            "/api/export/library?format=markdown_zip&pkm_preset=obsidian&filename_pattern=title&folder_layout=status",
+            headers=headers,
+        )
+        assert default_res.status_code == 200
+        assert explicit_default_res.status_code == 200
+        with (
+            zipfile.ZipFile(io.BytesIO(default_res.content), "r") as zf_def,
+            zipfile.ZipFile(io.BytesIO(explicit_default_res.content), "r") as zf_exp,
+        ):
+            assert zf_def.namelist() == zf_exp.namelist()
+            for name in zf_def.namelist():
+                assert zf_def.read(name) == zf_exp.read(name)
+
+        # Logseq preset: top-of-file key:: value properties and indented bullet sections.
+        logseq_res = client.get(
+            "/api/export/library?format=markdown_zip&pkm_preset=logseq",
+            headers=headers,
+        )
+        assert logseq_res.status_code == 200
+        with zipfile.ZipFile(io.BytesIO(logseq_res.content), "r") as zf:
+            lh_text = zf.read("reads/The Left Hand of Darkness.md").decode("utf-8")
+            assert not lh_text.startswith("---")
+            assert "title:: The Left Hand of Darkness\n" in lh_text
+            assert "author:: Ursula K. Le Guin\n" in lh_text
+            assert "status:: read\n" in lh_text
+            assert "rating:: 5\n" in lh_text
+            assert "read_at:: 2025-01-15\n" in lh_text
+            assert "tags:: sci-fi-classics, winter\n" in lh_text
+            assert "\n- # The Left Hand of Darkness\n" in lh_text
+            assert "  - *by Ursula K. Le Guin*\n" in lh_text
+            assert "- ## Review\n  - Still unmatched.\n" in lh_text
+            assert "- ## Reading History\n" in lh_text
+
+        # Minimal preset: only core title, author, status, rating, read_at, and tags in frontmatter.
+        minimal_res = client.get(
+            "/api/export/library?format=markdown_zip&pkm_preset=minimal",
+            headers=headers,
+        )
+        assert minimal_res.status_code == 200
+        with zipfile.ZipFile(io.BytesIO(minimal_res.content), "r") as zf:
+            lh_text = zf.read("reads/The Left Hand of Darkness.md").decode("utf-8")
+            fm, body = _parse_frontmatter(lh_text)
+            assert set(fm.keys()) == {
+                "title",
+                "author",
+                "status",
+                "rating",
+                "read_at",
+                "tags",
+            }
+            assert fm["title"] == "The Left Hand of Darkness"
+            assert fm["author"] == "Ursula K. Le Guin"
+            assert fm["status"] == "read"
+            assert fm["rating"] == 5
+            assert fm["read_at"] == "2025-01-15"
+            assert fm["tags"] == ["sci-fi-classics", "winter"]
+            assert "## Review\n\nStill unmatched." in body
+
+        # Author - Title filename pattern.
+        author_title_res = client.get(
+            "/api/export/library?format=markdown_zip&filename_pattern=author_title",
+            headers=headers,
+        )
+        assert author_title_res.status_code == 200
+        with zipfile.ZipFile(io.BytesIO(author_title_res.content), "r") as zf:
+            names = zf.namelist()
+            assert "reads/Ursula K. Le Guin - The Left Hand of Darkness.md" in names
+            assert "shortlist/Susanna Clarke - Piranesi.md" in names
+            assert "decisions/A. Writer - Endless Tome.md" in names
+
+        # Year - Title filename pattern + flat folder layout.
+        year_flat_res = client.get(
+            "/api/export/library?format=markdown_zip&filename_pattern=year_title&folder_layout=flat",
+            headers=headers,
+        )
+        assert year_flat_res.status_code == 200
+        with zipfile.ZipFile(io.BytesIO(year_flat_res.content), "r") as zf:
+            names = zf.namelist()
+            assert all("/" not in name for name in names)
+            assert "2025 - The Left Hand of Darkness.md" in names
+            assert "2020 - Piranesi.md" in names
+            assert "1974 - The Dispossessed.md" in names
+            assert "2025 - Endless Tome.md" in names
+
+        # Invalid parameters return HTTP 400.
+        for query in (
+            "format=markdown_zip&pkm_preset=roam",
+            "format=markdown_zip&filename_pattern=isbn_title",
+            "format=markdown_zip&folder_layout=by_year",
+            "format=xml",
+        ):
+            bad_res = client.get(f"/api/export/library?{query}", headers=headers)
+            assert bad_res.status_code == 400, f"Expected 400 for {query}"
+
+
+def test_export_library_markdown_zip_flat_collision_and_year_fallback_sanitization() -> None:
+    payload = {
+        "exported_at": "2026-05-10T14:30:00Z",
+        "reads": [
+            {"title": "Dune", "author": "Frank Herbert", "read_at": ""},
+            {"title": "CON", "author": "../evil", "read_at": "2025-01-01"},
+        ],
+        "shortlist": [
+            {"title": "Dune", "author": "Frank Herbert", "status": "saved"},
+        ],
+        "decisions": [],
+    }
+
+    flat_zip = export_library_markdown_zip(
+        payload,
+        filename_pattern="year_title",
+        folder_layout="flat",
+    )
+    with zipfile.ZipFile(io.BytesIO(flat_zip), "r") as zf:
+        names = zf.namelist()
+        assert names == ["Dune.md", "2025 - CON.md", "Dune-2.md"]
+        for name in names:
+            assert "/" not in name
+            assert ".." not in name
+
+    author_zip = export_library_markdown_zip(
+        payload,
+        filename_pattern="author_title",
+        folder_layout="flat",
+    )
+    with zipfile.ZipFile(io.BytesIO(author_zip), "r") as zf:
+        names = zf.namelist()
+        assert len(names) == 3
+        for name in names:
+            assert "/" not in name
+            assert ".." not in name
+        assert "Frank Herbert - Dune.md" in names
+        assert "Frank Herbert - Dune-2.md" in names
+
