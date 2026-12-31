@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from datetime import date
 from pathlib import Path
 
@@ -20,7 +21,14 @@ from afterword_engine import (
 )
 from afterword_engine.book_loans import upsert_active_loan
 from afterword_engine.config import settings
-from afterword_engine.database import GOODREADS_SHELF_SOURCES, initialize, row, rows, transaction
+from afterword_engine.database import (
+    GOODREADS_SHELF_SOURCES,
+    initialize,
+    row,
+    rows,
+    transaction,
+    wake_due_deferrals,
+)
 from afterword_engine.identity import normalize_key
 from afterword_engine.ingestion import _detect_csv_source, import_csv, preview_csv
 from afterword_engine.main import _SHELF_SOURCE_LABELS, app
@@ -749,7 +757,7 @@ def test_libby_return_and_reattach_close_sibling_candidate_libby_loans(database)
 
 def test_libby_fallback_handles_hidden_and_dismissed_candidates_safely(database):
     with transaction() as con:
-        # 1) Rejected candidate with different normalized_key -> new saved candidate created.
+        # 1) Rejected candidate with different normalized_key -> reused without creating a duplicate.
         rej_other_id = con.execute(
             "INSERT INTO candidates(title,author,status,isbn13,normalized_key) "
             "VALUES('Dune: Deluxe Edition','Frank Herbert','rejected','9780441172719',?)",
@@ -787,17 +795,19 @@ def test_libby_fallback_handles_hidden_and_dismissed_candidates_safely(database)
     ).encode("utf-8")
     import_csv(csv_payload, include_shelves=True)
 
-    # Dune: rejected sibling stays rejected; new saved candidate gets the active loan.
+    # Dune: rejected sibling stays rejected and is reused without inserting a duplicate saved row.
     assert row("SELECT status FROM candidates WHERE id=?", (rej_other_id,)) == {"status": "rejected"}
-    dune_saved = row(
-        "SELECT id, status FROM candidates WHERE normalized_key=?",
-        (normalize_key("Dune", "Frank Herbert"),),
+    assert (
+        row(
+            "SELECT id FROM candidates WHERE normalized_key=?",
+            (normalize_key("Dune", "Frank Herbert"),),
+        )
+        is None
     )
-    assert dune_saved is not None and dune_saved["status"] == "saved"
     assert rows(
-        "SELECT candidate_id FROM book_loans WHERE candidate_id IN (?, ?) AND returned_at IS NULL",
-        (rej_other_id, dune_saved["id"]),
-    ) == [{"candidate_id": dune_saved["id"]}]
+        "SELECT candidate_id FROM book_loans WHERE candidate_id=? AND returned_at IS NULL",
+        (rej_other_id,),
+    ) == [{"candidate_id": rej_other_id}]
 
     # Hyperion: non-dismissed hidden candidate is promoted to saved on exact normalized_key collision.
     assert row("SELECT status FROM candidates WHERE id=?", (hidden_exact_id,)) == {"status": "saved"}
@@ -838,3 +848,276 @@ def test_libby_candidate_ranking_tie_breaks_by_exact_key_then_lowest_id(database
         {"candidate_id": imported_exact_id}
     ]
     assert rows("SELECT id FROM book_loans WHERE candidate_id=?", (saved_variant_id,)) == []
+
+
+def test_libby_snoozed_shortlist_variant_reused_before_and_after_wake(database):
+    with transaction() as con:
+        snoozed_id = con.execute(
+            "INSERT INTO candidates("
+            "title,author,status,defer_until,defer_return_status,isbn13,normalized_key"
+            ") VALUES("
+            "'Dune: Deluxe Edition','Frank Herbert','maybe_later','2026-01-01','saved',"
+            "'9780441172719',?"
+            ")",
+            (normalize_key("Dune: Deluxe Edition", "Frank Herbert"),),
+        ).lastrowid
+
+    csv_payload = (
+        "title,author,isbn,timestamp,activity,library,format\n"
+        "Dune,Frank Herbert,9780441172719,2026-02-10,Borrowed,Seattle Public Library,ebook\n"
+    ).encode("utf-8")
+    import_csv(csv_payload, include_shelves=True)
+
+    # Before wake_due_deferrals: snoozed shortlist row keeps its snooze state and receives the loan.
+    assert rows("SELECT id, status, defer_return_status FROM candidates") == [
+        {"id": snoozed_id, "status": "maybe_later", "defer_return_status": "saved"}
+    ]
+    assert rows("SELECT candidate_id FROM book_loans WHERE returned_at IS NULL") == [
+        {"candidate_id": snoozed_id}
+    ]
+
+    # After wake_due_deferrals: single shortlist row wakes to saved with no duplicate.
+    assert wake_due_deferrals() == 1
+    assert rows("SELECT id, status, defer_return_status FROM candidates") == [
+        {"id": snoozed_id, "status": "saved", "defer_return_status": None}
+    ]
+    assert rows("SELECT candidate_id FROM book_loans WHERE returned_at IS NULL") == [
+        {"candidate_id": snoozed_id}
+    ]
+
+
+def test_libby_reuses_rejected_and_dnf_subtitle_variants_without_duplicates(database):
+    with transaction() as con:
+        rejected_id = con.execute(
+            "INSERT INTO candidates(title,author,status,isbn13,normalized_key) "
+            "VALUES('Dune: Deluxe Edition','Frank Herbert','rejected','9780441172719',?)",
+            (normalize_key("Dune: Deluxe Edition", "Frank Herbert"),),
+        ).lastrowid
+        dnf_id = con.execute(
+            "INSERT INTO candidates(title,author,status,isbn13,normalized_key) "
+            "VALUES('The Left Hand of Darkness: 50th Anniversary Edition',"
+            "'Ursula K. Le Guin','dnf','9780441478125',?)",
+            (
+                normalize_key(
+                    "The Left Hand of Darkness: 50th Anniversary Edition",
+                    "Ursula K. Le Guin",
+                ),
+            ),
+        ).lastrowid
+
+    csv_payload = (
+        "title,author,isbn,timestamp,activity,library,format\n"
+        "Dune,Frank Herbert,9780441172719,2026-02-10,Borrowed,Seattle Public Library,ebook\n"
+        "The Left Hand of Darkness,Ursula K. Le Guin,9780441478125,2026-02-11,Borrowed,"
+        "Seattle Public Library,ebook\n"
+    ).encode("utf-8")
+    import_csv(csv_payload, include_shelves=True)
+
+    assert rows("SELECT id, status FROM candidates ORDER BY id") == [
+        {"id": rejected_id, "status": "rejected"},
+        {"id": dnf_id, "status": "dnf"},
+    ]
+    assert rows(
+        "SELECT candidate_id FROM book_loans WHERE returned_at IS NULL ORDER BY candidate_id"
+    ) == [
+        {"candidate_id": rejected_id},
+        {"candidate_id": dnf_id},
+    ]
+
+
+def test_libby_snoozed_shortlist_ranks_ahead_of_recommended_and_hidden_siblings(database):
+    with transaction() as con:
+        recommended_id = con.execute(
+            "INSERT INTO candidates(title,author,status,isbn13,normalized_key) "
+            "VALUES('Piranesi','Susanna Clarke','recommended','9781635575637',?)",
+            (normalize_key("Piranesi", "Susanna Clarke"),),
+        ).lastrowid
+        hidden_id = con.execute(
+            "INSERT INTO candidates(title,author,status,isbn13,normalized_key) "
+            "VALUES('Piranesi: Collector Edition','Susanna Clarke','hidden','9781635575637',?)",
+            (normalize_key("Piranesi: Collector Edition", "Susanna Clarke"),),
+        ).lastrowid
+        snoozed_id = con.execute(
+            "INSERT INTO candidates("
+            "title,author,status,defer_until,defer_return_status,isbn13,normalized_key"
+            ") VALUES("
+            "'Piranesi: Hardcover Edition','Susanna Clarke','maybe_later','2026-04-01','saved',"
+            "'9781635575637',?"
+            ")",
+            (normalize_key("Piranesi: Hardcover Edition", "Susanna Clarke"),),
+        ).lastrowid
+
+        # Active saved row still outranks a snoozed shortlist sibling and closes stale loans on it.
+        active_saved_id = con.execute(
+            "INSERT INTO candidates(title,author,status,isbn13,normalized_key) "
+            "VALUES('Hyperion: Special Edition','Dan Simmons','saved','9780553283686',?)",
+            (normalize_key("Hyperion: Special Edition", "Dan Simmons"),),
+        ).lastrowid
+        snoozed_hyperion_id = con.execute(
+            "INSERT INTO candidates("
+            "title,author,status,defer_until,defer_return_status,isbn13,normalized_key"
+            ") VALUES("
+            "'Hyperion','Dan Simmons','maybe_later','2026-04-01','saved','9780553283686',?"
+            ")",
+            (normalize_key("Hyperion", "Dan Simmons"),),
+        ).lastrowid
+        upsert_active_loan(
+            con,
+            candidate_id=snoozed_hyperion_id,
+            direction="borrowed",
+            counterparty="Libby (Seattle Public Library)",
+            loaned_at="2026-02-01",
+        )
+
+        # Verify ranking puts snoozed shortlist ahead of recommended and hidden,
+        # and active saved ahead of snoozed shortlist.
+        piranesi_matches = libby_timeline._find_matching_candidates(
+            con, title="Piranesi", author="Susanna Clarke", isbn="9781635575637"
+        )
+        assert [match["id"] for match in piranesi_matches] == [
+            snoozed_id,
+            recommended_id,
+            hidden_id,
+        ]
+        hyperion_matches = libby_timeline._find_matching_candidates(
+            con, title="Hyperion", author="Dan Simmons", isbn="9780553283686"
+        )
+        assert [match["id"] for match in hyperion_matches] == [
+            active_saved_id,
+            snoozed_hyperion_id,
+        ]
+
+    csv_payload = (
+        "title,author,isbn,timestamp,activity,library,format\n"
+        "Piranesi,Susanna Clarke,9781635575637,2026-02-10,Borrowed,Seattle Public Library,ebook\n"
+        "Hyperion,Dan Simmons,9780553283686,2026-02-10,Borrowed,Seattle Public Library,ebook\n"
+    ).encode("utf-8")
+    import_csv(csv_payload, include_shelves=True)
+
+    # Snoozed shortlist row keeps its snooze state; neither recommended nor hidden sibling is promoted.
+    assert rows(
+        "SELECT id, status, defer_return_status FROM candidates WHERE id IN (?, ?, ?) ORDER BY id",
+        (recommended_id, hidden_id, snoozed_id),
+    ) == [
+        {"id": recommended_id, "status": "hidden", "defer_return_status": None},
+        {"id": hidden_id, "status": "hidden", "defer_return_status": None},
+        {"id": snoozed_id, "status": "maybe_later", "defer_return_status": "saved"},
+    ]
+    assert rows("SELECT id FROM candidates WHERE author='Susanna Clarke'") == [
+        {"id": recommended_id},
+        {"id": hidden_id},
+        {"id": snoozed_id},
+    ]
+    assert rows(
+        "SELECT candidate_id FROM book_loans "
+        "WHERE candidate_id IN (?, ?, ?) AND returned_at IS NULL",
+        (recommended_id, hidden_id, snoozed_id),
+    ) == [{"candidate_id": snoozed_id}]
+
+    assert rows(
+        "SELECT candidate_id FROM book_loans "
+        "WHERE candidate_id IN (?, ?) AND returned_at IS NULL",
+        (active_saved_id, snoozed_hyperion_id),
+    ) == [{"candidate_id": active_saved_id}]
+    assert row(
+        "SELECT returned_at FROM book_loans WHERE candidate_id=? ORDER BY id DESC LIMIT 1",
+        (snoozed_hyperion_id,),
+    ) == {"returned_at": "2026-02-10"}
+
+
+def test_libby_pre_migration_schema_without_defer_return_status():
+    con = sqlite3.connect(":memory:")
+    con.row_factory = sqlite3.Row
+    try:
+        con.executescript(
+            """
+            CREATE TABLE reads (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                title TEXT NOT NULL,
+                author TEXT NOT NULL,
+                isbn TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE candidates (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                title TEXT NOT NULL,
+                author TEXT NOT NULL,
+                isbn13 TEXT NOT NULL DEFAULT '',
+                isbn10 TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'new',
+                normalized_key TEXT NOT NULL DEFAULT '',
+                updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE book_loans (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                candidate_id INTEGER,
+                read_id INTEGER,
+                direction TEXT NOT NULL,
+                counterparty TEXT NOT NULL DEFAULT '',
+                loaned_at TEXT,
+                due_at TEXT,
+                returned_at TEXT,
+                note TEXT NOT NULL DEFAULT '',
+                hold_status TEXT,
+                queue_position INTEGER,
+                estimated_wait_days INTEGER,
+                pickup_expires_at TEXT,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            """
+        )
+        candidate_id = con.execute(
+            "INSERT INTO candidates(title,author,status,isbn13,normalized_key) "
+            "VALUES('Dune: Deluxe Edition','Frank Herbert','maybe_later','9780441172719',?)",
+            (normalize_key("Dune: Deluxe Edition", "Frank Herbert"),),
+        ).lastrowid
+
+        matches = libby_timeline._find_matching_candidates(
+            con, title="Dune", author="Frank Herbert", isbn="9780441172719"
+        )
+        assert matches == [
+            {
+                "id": candidate_id,
+                "status": "maybe_later",
+                "defer_return_status": None,
+                "normalized_key": normalize_key("Dune: Deluxe Edition", "Frank Herbert"),
+                "is_exact_key": False,
+            }
+        ]
+
+        libby_timeline.persist_imported_book_loans(
+            con,
+            [
+                {
+                    "action": "upsert",
+                    "title": "Dune",
+                    "author": "Frank Herbert",
+                    "isbn": "9780441172719",
+                    "direction": "borrowed",
+                    "counterparty": "Libby (Seattle Public Library)",
+                    "loaned_at": "2026-02-10",
+                }
+            ],
+        )
+
+        cand_rows = [
+            dict(r) for r in con.execute("SELECT id, status FROM candidates ORDER BY id").fetchall()
+        ]
+        assert cand_rows == [{"id": candidate_id, "status": "maybe_later"}]
+        loan_rows = [
+            dict(r)
+            for r in con.execute(
+                "SELECT candidate_id, direction, counterparty, loaned_at "
+                "FROM book_loans WHERE returned_at IS NULL"
+            ).fetchall()
+        ]
+        assert loan_rows == [
+            {
+                "candidate_id": candidate_id,
+                "direction": "borrowed",
+                "counterparty": "Libby (Seattle Public Library)",
+                "loaned_at": "2026-02-10",
+            }
+        ]
+    finally:
+        con.close()
