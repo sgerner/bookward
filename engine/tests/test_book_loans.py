@@ -13,7 +13,11 @@ from auth_helpers import authenticated_headers
 
 from afterword_engine import database as db_module, profiles
 from afterword_engine.config import settings
-from afterword_engine.book_loans import fetch_active_loans_by_candidate_ids
+from afterword_engine.book_loans import (
+    ORPHANED_LOAN_BOOK_TITLE,
+    fetch_active_loans_by_candidate_ids,
+    fetch_loan_ledger,
+)
 from afterword_engine.database import (
     BOOK_HOLDS_MIGRATION_VERSION,
     BOOK_LOANS_MIGRATION_VERSION,
@@ -1277,3 +1281,252 @@ def test_hold_numbers_are_bounded_and_markdown_export_keeps_hold_fields(database
         "hold_pickup_expires_at",
     ):
         assert f"\n{key}: " in text
+
+
+def test_fetch_loan_ledger_filters_sorts_summarizes_and_handles_orphans(
+    database: str,
+) -> None:
+    cand_overdue = _insert_candidate(
+        title="Piranesi", author="Susanna Clarke", status="saved"
+    )
+    cand_hold = _insert_candidate(
+        title="Drive Your Plow Over the Bones of the Dead",
+        author="Olga Tokarczuk",
+        status="saved",
+    )
+    read_overdue = _insert_read(
+        title="The Left Hand of Darkness", author="Ursula K. Le Guin"
+    )
+    read_due_soon = _insert_read(title="Orbital", author="Samantha Harvey")
+    read_returned = _insert_read(
+        title="Invisible Cities", author="Italo Calvino"
+    )
+
+    with transaction() as con:
+        # Overdue lent candidate (due 2026-12-26)
+        con.execute(
+            "INSERT INTO book_loans "
+            "(candidate_id, direction, counterparty, loaned_at, due_at, note) "
+            "VALUES (?, 'lent', 'Maya Chen', '2026-11-28', '2026-12-26', 'Paperback copy')",
+            (cand_overdue,),
+        )
+        # Overdue borrowed read (due 2026-12-29)
+        con.execute(
+            "INSERT INTO book_loans "
+            "(read_id, direction, counterparty, loaned_at, due_at) "
+            "VALUES (?, 'borrowed', 'Seattle Public Library', '2026-12-08', '2026-12-29')",
+            (read_overdue,),
+        )
+        # Due soon lent read (due 2027-01-03)
+        con.execute(
+            "INSERT INTO book_loans "
+            "(read_id, direction, counterparty, loaned_at, due_at) "
+            "VALUES (?, 'lent', 'David Park', '2026-12-12', '2027-01-03')",
+            (read_due_soon,),
+        )
+        # Ready hold due soon (pickup_expires_at 2027-01-02)
+        con.execute(
+            "INSERT INTO book_loans "
+            "(candidate_id, direction, counterparty, loaned_at, hold_status, pickup_expires_at) "
+            "VALUES (?, 'hold', 'Seattle Public Library', '2026-12-10', 'ready', '2027-01-02')",
+            (cand_hold,),
+        )
+        # Returned loan (older) with different casing of Maya Chen
+        con.execute(
+            "INSERT INTO book_loans "
+            "(read_id, direction, counterparty, loaned_at, due_at, returned_at, note) "
+            "VALUES (?, 'lent', 'maya chen', '2026-09-01', '2026-09-20', '2026-09-18', 'Older return')",
+            (read_returned,),
+        )
+        # Orphaned returned loan (newer return date, both candidate_id and read_id NULL)
+        con.execute(
+            "INSERT INTO book_loans "
+            "(candidate_id, read_id, direction, counterparty, loaned_at, returned_at, note) "
+            "VALUES (NULL, NULL, 'borrowed', 'Alex Rivera', '2026-10-01', '2026-10-15', 'Removed from library')"
+        )
+
+    today = "2026-12-30"
+    with connect() as con:
+        active = fetch_loan_ledger(con, status="active", today=today)
+        assert active["total"] == 4
+        assert [item["book_title"] for item in active["items"]] == [
+            "Piranesi",
+            "The Left Hand of Darkness",
+            "Drive Your Plow Over the Bones of the Dead",
+            "Orbital",
+        ]
+        assert [item["urgency"] for item in active["items"]] == [
+            "overdue",
+            "overdue",
+            "due_soon",
+            "due_soon",
+        ]
+        assert active["items"][0]["book_scope"] == "shortlist"
+        assert active["items"][0]["target_view"] == "saved"
+        assert active["items"][1]["book_scope"] == "history"
+        assert active["items"][1]["target_view"] == "decisions"
+        assert active["summary"] == {
+            "active_lent": 2,
+            "active_borrowed": 1,
+            "active_holds": 1,
+            "active_total": 4,
+            "overdue": 2,
+            "due_soon": 2,
+            "returned": 2,
+        }
+        assert active["counterparties"] == [
+            {
+                "counterparty": "Seattle Public Library",
+                "active_count": 2,
+                "total_count": 2,
+            },
+            {"counterparty": "David Park", "active_count": 1, "total_count": 1},
+            {"counterparty": "Maya Chen", "active_count": 1, "total_count": 2},
+            {"counterparty": "Alex Rivera", "active_count": 0, "total_count": 1},
+        ]
+
+        # Returned items sorted reverse returned_at, orphan handled gracefully
+        returned = fetch_loan_ledger(con, status="returned", today=today)
+        assert returned["total"] == 2
+        assert [item["returned_at"] for item in returned["items"]] == [
+            "2026-10-15",
+            "2026-09-18",
+        ]
+        assert returned["items"][0]["book_title"] == ORPHANED_LOAN_BOOK_TITLE
+        assert returned["items"][0]["book_scope"] == "orphaned"
+        assert returned["items"][0]["target_view"] is None
+
+        # All status = active sorted first, then returned reverse chronological
+        all_loans = fetch_loan_ledger(con, status="all", today=today)
+        assert all_loans["total"] == 6
+        assert [item["is_active"] for item in all_loans["items"]] == [
+            True,
+            True,
+            True,
+            True,
+            False,
+            False,
+        ]
+
+        # Case-insensitive exact counterparty filter
+        maya_all = fetch_loan_ledger(
+            con, status="all", counterparty="MAYA CHEN", today=today
+        )
+        assert maya_all["total"] == 2
+        assert [item["book_title"] for item in maya_all["items"]] == [
+            "Piranesi",
+            "Invisible Cities",
+        ]
+
+        # Direction and overdue_only filters
+        holds = fetch_loan_ledger(con, status="active", direction="hold", today=today)
+        assert [item["book_title"] for item in holds["items"]] == [
+            "Drive Your Plow Over the Bones of the Dead"
+        ]
+        overdue = fetch_loan_ledger(con, status="active", overdue_only=True, today=today)
+        assert [item["book_title"] for item in overdue["items"]] == [
+            "Piranesi",
+            "The Left Hand of Darkness",
+        ]
+
+
+def test_loans_api_and_v1_endpoints_filter_validate_and_reflect_mutations(
+    database: str,
+) -> None:
+    cand_id = _insert_candidate(title="Austerlitz", author="W.G. Sebald", status="saved")
+    read_id = _insert_read(title="The Overstory", author="Richard Powers")
+
+    with TestClient(app) as client:
+        headers = authenticated_headers()
+
+        # Create active hold on candidate and overdue lent loan on read
+        res_hold = client.put(
+            f"/api/recommendations/{cand_id}/loan",
+            json={
+                "direction": "hold",
+                "counterparty": "Brooklyn Public Library",
+                "hold_status": "ready",
+                "pickup_expires_at": "2030-05-01",
+            },
+            headers=headers,
+        )
+        assert res_hold.status_code == 200
+
+        res_lent = client.put(
+            f"/api/reading-history/{read_id}/loan",
+            json={
+                "direction": "lent",
+                "counterparty": "Jordan Lee",
+                "loaned_at": "2024-01-01",
+                "due_at": "2024-01-15",
+                "note": "Signed copy",
+            },
+            headers=headers,
+        )
+        assert res_lent.status_code == 200
+
+        # Invalid query parameters return 400
+        assert client.get("/api/loans?status=bogus", headers=headers).status_code == 400
+        assert (
+            client.get("/api/loans?direction=invalid", headers=headers).status_code == 400
+        )
+
+        # GET /api/loans returns both active items with overdue first
+        ledger_res = client.get("/api/loans", headers=headers)
+        assert ledger_res.status_code == 200
+        ledger = ledger_res.json()
+        assert ledger["total"] == 2
+        assert [item["book_title"] for item in ledger["items"]] == [
+            "The Overstory",
+            "Austerlitz",
+        ]
+        assert ledger["summary"]["active_total"] == 2
+        assert ledger["summary"]["overdue"] == 1
+        assert ledger["summary"]["active_holds"] == 1
+
+        # Filter overdue_only=true
+        overdue_res = client.get("/api/loans?overdue_only=true", headers=headers)
+        assert overdue_res.status_code == 200
+        assert [item["book_title"] for item in overdue_res.json()["items"]] == [
+            "The Overstory"
+        ]
+
+        # /api/v1/loans returns matching payload using Bearer token
+        api_token = profiles.create_profile_api_token("legacy", "loans-v1-test")[
+            "token"
+        ]
+        v1_res = client.get(
+            "/api/v1/loans?counterparty=jordan%20lee",
+            headers={"Authorization": f"Bearer {api_token}"},
+        )
+        assert v1_res.status_code == 200
+        v1_body = v1_res.json()
+        assert v1_body["total"] == 1
+        assert v1_body["items"][0]["book_title"] == "The Overstory"
+
+        # Mark read loan returned and check out candidate hold
+        ret_res = client.post(
+            f"/api/reading-history/{read_id}/loan/return", headers=headers
+        )
+        assert ret_res.status_code == 200
+        chk_res = client.post(
+            f"/api/recommendations/{cand_id}/loan/checkout",
+            json={"due_at": "2030-06-01"},
+            headers=headers,
+        )
+        assert chk_res.status_code == 200
+
+        after_active = client.get("/api/loans?status=active", headers=headers).json()
+        assert after_active["total"] == 1
+        assert after_active["items"][0]["book_title"] == "Austerlitz"
+        assert after_active["items"][0]["direction"] == "borrowed"
+        assert after_active["summary"]["returned"] == 1
+        assert after_active["summary"]["active_holds"] == 0
+
+        after_returned = client.get(
+            "/api/loans?status=returned", headers=headers
+        ).json()
+        assert after_returned["total"] == 1
+        assert after_returned["items"][0]["book_title"] == "The Overstory"
+        assert after_returned["items"][0]["returned_at"] is not None
+

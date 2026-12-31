@@ -597,3 +597,262 @@ export function parseOnLoanFlagQuery(value: string | null | undefined): boolean 
 export function parseOnHoldFlagQuery(value: string | null | undefined): boolean {
   return parseOnLoanFlagQuery(value);
 }
+
+export const VALID_LOAN_STATUS_FILTERS = ["active", "returned", "all"] as const;
+
+export type LoanStatusFilter = (typeof VALID_LOAN_STATUS_FILTERS)[number];
+
+export type LoanLedgerBookScope =
+  | "shortlist"
+  | "candidate"
+  | "history"
+  | "orphaned";
+
+export type LoanLedgerTargetView = "saved" | "discover" | "decisions" | null;
+
+export type LoanLedgerItem = BookLoan & {
+  book_title: string;
+  book_author: string;
+  book_scope: LoanLedgerBookScope;
+  target_view: LoanLedgerTargetView;
+  candidate_status: string | null;
+  urgency: LoanUrgency;
+  is_active: boolean;
+};
+
+export type LoanLedgerSummary = {
+  active_lent: number;
+  active_borrowed: number;
+  active_holds: number;
+  active_total: number;
+  overdue: number;
+  due_soon: number;
+  returned: number;
+};
+
+export type LoanLedgerCounterparty = {
+  counterparty: string;
+  active_count: number;
+  total_count: number;
+};
+
+export type LoanLedgerResponse = {
+  items: LoanLedgerItem[];
+  summary: LoanLedgerSummary;
+  counterparties: LoanLedgerCounterparty[];
+  total: number;
+};
+
+export const LOAN_STATUS_FILTER_VALIDATION_MESSAGE =
+  "status must be 'active', 'returned', or 'all'.";
+export const LOAN_OVERDUE_ONLY_VALIDATION_MESSAGE =
+  "overdue_only must be a boolean ('true' or 'false').";
+
+export function parseLoanStatusFilter(
+  value: string | null | undefined,
+): { ok: true; value: LoanStatusFilter } | { ok: false; message: string } {
+  if (value === null || value === undefined || !value.trim()) {
+    return { ok: true, value: "active" };
+  }
+  const cleaned = value.trim().toLowerCase();
+  if (cleaned === "active" || cleaned === "returned" || cleaned === "all") {
+    return { ok: true, value: cleaned };
+  }
+  return { ok: false, message: LOAN_STATUS_FILTER_VALIDATION_MESSAGE };
+}
+
+export function parseLoanDirectionFilter(
+  value: string | null | undefined,
+): { ok: true; value: LoanDirection | null } | { ok: false; message: string } {
+  if (value === null || value === undefined || !value.trim()) {
+    return { ok: true, value: null };
+  }
+  const normalized = normalizeLoanDirection(value);
+  if (!normalized) {
+    return { ok: false, message: LOAN_DIRECTION_VALIDATION_MESSAGE };
+  }
+  return { ok: true, value: normalized };
+}
+
+export function parseOverdueOnlyQuery(
+  value: string | null | undefined,
+): { ok: true; value: boolean } | { ok: false; message: string } {
+  if (value === null || value === undefined || !value.trim()) {
+    return { ok: true, value: false };
+  }
+  const cleaned = value.trim().toLowerCase();
+  if (
+    cleaned === "1" ||
+    cleaned === "true" ||
+    cleaned === "yes" ||
+    cleaned === "on"
+  ) {
+    return { ok: true, value: true };
+  }
+  if (
+    cleaned === "0" ||
+    cleaned === "false" ||
+    cleaned === "no" ||
+    cleaned === "off"
+  ) {
+    return { ok: true, value: false };
+  }
+  return { ok: false, message: LOAN_OVERDUE_ONLY_VALIDATION_MESSAGE };
+}
+
+export function createEmptyLoanLedgerSummary(): LoanLedgerSummary {
+  return {
+    active_lent: 0,
+    active_borrowed: 0,
+    active_holds: 0,
+    active_total: 0,
+    overdue: 0,
+    due_soon: 0,
+    returned: 0,
+  };
+}
+
+export function createEmptyLoanLedgerResponse(): LoanLedgerResponse {
+  return {
+    items: [],
+    summary: createEmptyLoanLedgerSummary(),
+    counterparties: [],
+    total: 0,
+  };
+}
+
+function toNonNegativeInt(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0
+    ? Math.trunc(value)
+    : 0;
+}
+
+function normalizeBookScope(value: unknown): LoanLedgerBookScope {
+  if (
+    value === "shortlist" ||
+    value === "candidate" ||
+    value === "history" ||
+    value === "orphaned"
+  ) {
+    return value;
+  }
+  return "orphaned";
+}
+
+function normalizeTargetView(value: unknown): LoanLedgerTargetView {
+  if (value === "saved" || value === "discover" || value === "decisions") {
+    return value;
+  }
+  return null;
+}
+
+function normalizeUrgency(value: unknown): LoanUrgency | null {
+  if (value === "overdue" || value === "due_soon" || value === "normal") {
+    return value;
+  }
+  return null;
+}
+
+export function normalizeLoanLedgerItem(value: unknown): LoanLedgerItem | null {
+  const base = normalizeBookLoan(value);
+  if (!base) return null;
+  const record = value as Record<string, unknown>;
+  const isActive =
+    typeof record.is_active === "boolean"
+      ? record.is_active
+      : base.returned_at === null;
+  const urgency =
+    normalizeUrgency(record.urgency) ??
+    (isActive ? getLoanUrgency(base) : "normal");
+  const bookTitle =
+    typeof record.book_title === "string" && record.book_title.trim()
+      ? record.book_title.trim()
+      : "Deleted book";
+  const bookAuthor =
+    typeof record.book_author === "string" ? record.book_author.trim() : "";
+  const bookScope = normalizeBookScope(record.book_scope);
+  const targetView = normalizeTargetView(record.target_view);
+  const candidateStatus =
+    typeof record.candidate_status === "string" && record.candidate_status.trim()
+      ? record.candidate_status.trim()
+      : null;
+
+  return {
+    ...base,
+    book_title: bookTitle,
+    book_author: bookAuthor,
+    book_scope: bookScope,
+    target_view: targetView,
+    candidate_status: candidateStatus,
+    urgency,
+    is_active: isActive,
+  };
+}
+
+export function normalizeLoanLedgerResponse(raw: unknown): LoanLedgerResponse {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return createEmptyLoanLedgerResponse();
+  }
+  const record = raw as Record<string, unknown>;
+  const rawItems = Array.isArray(record.items) ? record.items : [];
+  const items: LoanLedgerItem[] = [];
+  for (const entry of rawItems) {
+    const normalized = normalizeLoanLedgerItem(entry);
+    if (normalized) items.push(normalized);
+  }
+
+  const rawSummary =
+    record.summary && typeof record.summary === "object" && !Array.isArray(record.summary)
+      ? (record.summary as Record<string, unknown>)
+      : {};
+  const activeLent = toNonNegativeInt(rawSummary.active_lent);
+  const activeBorrowed = toNonNegativeInt(rawSummary.active_borrowed);
+  const activeHolds = toNonNegativeInt(rawSummary.active_holds);
+  const activeTotal =
+    typeof rawSummary.active_total === "number" &&
+    Number.isFinite(rawSummary.active_total) &&
+    rawSummary.active_total >= 0
+      ? Math.trunc(rawSummary.active_total)
+      : activeLent + activeBorrowed + activeHolds;
+
+  const summary: LoanLedgerSummary = {
+    active_lent: activeLent,
+    active_borrowed: activeBorrowed,
+    active_holds: activeHolds,
+    active_total: activeTotal,
+    overdue: toNonNegativeInt(rawSummary.overdue),
+    due_soon: toNonNegativeInt(rawSummary.due_soon),
+    returned: toNonNegativeInt(rawSummary.returned),
+  };
+
+  const rawCounterparties = Array.isArray(record.counterparties)
+    ? record.counterparties
+    : [];
+  const counterparties: LoanLedgerCounterparty[] = [];
+  for (const entry of rawCounterparties) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const cp = entry as Record<string, unknown>;
+    const name =
+      typeof cp.counterparty === "string" ? cp.counterparty.trim() : "";
+    if (!name) continue;
+    counterparties.push({
+      counterparty: name,
+      active_count: toNonNegativeInt(cp.active_count),
+      total_count: toNonNegativeInt(cp.total_count),
+    });
+  }
+
+  const total =
+    typeof record.total === "number" &&
+    Number.isFinite(record.total) &&
+    record.total >= 0
+      ? Math.trunc(record.total)
+      : items.length;
+
+  return {
+    items,
+    summary,
+    counterparties,
+    total,
+  };
+}

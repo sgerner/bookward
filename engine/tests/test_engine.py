@@ -11695,7 +11695,7 @@ def test_api_v1_read_only_and_read_write_scopes_enforce_least_privilege_across_a
             else:
                 mutating_routes.append((method, route.path))
 
-    assert len(get_routes) == 17
+    assert len(get_routes) == 18
     assert len(mutating_routes) == 34
 
     # Seed a candidate, a reading-history entry, a custom source, a book award, and a completed job so real IDs exist.

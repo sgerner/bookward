@@ -39,6 +39,7 @@
     Printer,
     RefreshCw,
     RotateCcwClock,
+    ArrowLeftRight,
     Search,
     Settings2,
     Shuffle,
@@ -183,11 +184,14 @@
   } from "#lib/reading-history-metadata.js";
   import {
     isBorrowedOrLentLoan,
+    getLoanUrgency,
     isLibraryHold,
     normalizeBookLoan,
     type BookHoldCheckoutInput,
     type BookLoan,
     type BookLoanInput,
+    type LoanLedgerItem,
+    type LoanLedgerSummary,
   } from "#lib/book-loans.js";
   import BookLoanControls from "#lib/components/reader/BookLoanControls.svelte";
   import BookAwardControls from "#lib/components/reader/BookAwardControls.svelte";
@@ -528,6 +532,7 @@
   import type { MergeReadResponse } from "#lib/reading-history-duplicates.js";
   import {
     getSharedRatingSession,
+    markCachedReadingHistoryMetadata,
     removeCachedReadingHistoryItem,
     transformCachedReadingHistoryTags,
   } from "#lib/components/reader/shared-rating-session.js";
@@ -548,6 +553,8 @@
   import type AuthorBacklistModalType from "#lib/components/reader/AuthorBacklistModal.svelte";
   import type { ProfileRole } from "./api/authors/summary/+server.js";
   import type LibrarrModalType from "#lib/components/reader/LibrarrModal.svelte";
+  import type LendingLedgerModalType from "#lib/components/reader/LendingLedgerModal.svelte";
+  import type { LendingLedgerMutationEvent } from "#lib/components/reader/LendingLedgerModal.svelte";
   import type LibrarySearchModalType from "#lib/components/reader/LibrarySearchModal.svelte";
   import type MarkReadModalType from "#lib/components/reader/MarkReadModal.svelte";
   import type ReadingHistoryPanelType from "#lib/components/reader/ReadingHistoryPanel.svelte";
@@ -803,6 +810,7 @@
   let MarkReadModalComponent = $state<typeof MarkReadModalType | null>(null);
   let AuthorBacklistModalComponent = $state<typeof AuthorBacklistModalType | null>(null);
   let LibrarrModalComponent = $state<typeof LibrarrModalType | null>(null);
+  let LendingLedgerModalComponent = $state<typeof LendingLedgerModalType | null>(null);
   let LibrarySearchModalComponent = $state<typeof LibrarySearchModalType | null>(null);
   let RemoveReadModalComponent = $state<typeof RemoveReadModalType | null>(null);
   type AuthorModalTarget = { author: string; key?: string | null; role: ProfileRole };
@@ -820,6 +828,7 @@
   let markReadModalPromise: Promise<typeof MarkReadModalType> | null = null;
   let authorBacklistModalPromise: Promise<typeof AuthorBacklistModalType> | null = null;
   let librarrModalPromise: Promise<typeof LibrarrModalType> | null = null;
+  let lendingLedgerModalPromise: Promise<typeof LendingLedgerModalType> | null = null;
   let librarySearchModalPromise: Promise<typeof LibrarySearchModalType> | null = null;
 
   function loadSourcesView() {
@@ -2573,6 +2582,126 @@
     selectedCustomListId = listId;
     shortlistPanel = "lists";
     void loadCustomLists(true);
+  }
+
+  let lendingLedgerOpen = $state(false);
+  let lendingLedgerOpener = $state.raw<Element | null>(null);
+  let lendingLedgerOpenRequestId = 0;
+  let lendingLedgerOverdueOverride = $state<number | null>(null);
+
+  function loadLendingLedgerModal() {
+    if (LendingLedgerModalComponent) {
+      return Promise.resolve(LendingLedgerModalComponent);
+    }
+    lendingLedgerModalPromise ??= import(
+      "#lib/components/reader/LendingLedgerModal.svelte"
+    )
+      .then((mod) => {
+        LendingLedgerModalComponent = mod.default;
+        return mod.default;
+      })
+      .catch((error) => {
+        lendingLedgerModalPromise = null;
+        throw error;
+      });
+    return lendingLedgerModalPromise;
+  }
+
+  function openLendingLedger(opener?: Element | null) {
+    if (restoreFenced) return;
+    const resolvedOpener =
+      opener ?? (typeof document !== "undefined" ? document.activeElement : null);
+    const requestId = ++lendingLedgerOpenRequestId;
+    if (LendingLedgerModalComponent) {
+      lendingLedgerOpener = resolvedOpener;
+      lendingLedgerOpen = true;
+      return;
+    }
+    void loadLendingLedgerModal()
+      .then(() => {
+        if (requestId !== lendingLedgerOpenRequestId || restoreFenced) return;
+        lendingLedgerOpener = resolvedOpener;
+        lendingLedgerOpen = true;
+      })
+      .catch(() => {
+        if (requestId !== lendingLedgerOpenRequestId) return;
+        lendingLedgerOpen = false;
+        lendingLedgerOpener = null;
+        announceActionError("Lending ledger could not be loaded.");
+      });
+  }
+
+  function closeLendingLedger() {
+    lendingLedgerOpenRequestId += 1;
+    lendingLedgerOpen = false;
+  }
+
+  function handleLendingLedgerSummaryLoaded(summary: LoanLedgerSummary) {
+    lendingLedgerOverdueOverride = summary.overdue;
+  }
+
+  function handleLendingLedgerMutated(event: LendingLedgerMutationEvent) {
+    if (event.candidateId !== null) {
+      bookLoanOverrides = {
+        ...bookLoanOverrides,
+        [event.candidateId]: event.activeLoan,
+      };
+    }
+    if (event.readId !== null) {
+      markCachedReadingHistoryMetadata(readingHistoryCacheKey, event.readId, {
+        active_loan: event.activeLoan,
+      });
+      if (workspaceHistory.some((entry) => entry.id === event.readId)) {
+        workspaceHistory = workspaceHistory.map((entry) =>
+          entry.id === event.readId
+            ? { ...entry, active_loan: event.activeLoan }
+            : entry,
+        );
+      }
+    }
+  }
+
+  function handleLendingLedgerSelectBook(item: LoanLedgerItem) {
+    const opener = lendingLedgerOpener;
+    flushSync(() => {
+      lendingLedgerOpen = false;
+    });
+
+    if (item.book_scope === "history" && item.read_id !== null) {
+      focusReadId = item.read_id;
+      go("decisions", "read");
+      focusLibrarySearchDestination(
+        ["[data-view-heading]", "#main-content"],
+        opener,
+      );
+      return;
+    }
+
+    if (item.candidate_id !== null) {
+      const targetView = item.target_view ?? "saved";
+      clearFiltersForView(targetView);
+      if (targetView === "decisions") {
+        const decisionTab =
+          item.candidate_status === "dnf"
+            ? "dnf"
+            : item.candidate_status === "rejected"
+              ? "rejected"
+              : "all";
+        go("decisions", decisionTab);
+      } else {
+        go(targetView);
+      }
+      if (detailsBooks.some((book) => book.id === item.candidate_id)) {
+        void openBookDetails(item.candidate_id, opener);
+      } else {
+        pendingQuickJumpCandidate = {
+          candidateId: item.candidate_id,
+          targetView,
+          fallbackTitle: item.book_title.trim(),
+          opener,
+        };
+      }
+    }
   }
 
   let librarySearchOpen = $state(false);
@@ -4441,6 +4570,7 @@
     dnfDraftStoppedAt = "";
     dnfRevisitLaterOnly = false;
     bookLoanOverrides = {};
+    lendingLedgerOverdueOverride = null;
     bookAwardOverrides = {};
     bookComponentOverrides = {};
     bookCompanionLinkOverrides = {};
@@ -5930,6 +6060,33 @@
   const savedBooks = $derived(
     allBooks.filter(isOnActiveShortlist),
   );
+
+  const overdueLoanCount = $derived.by(() => {
+    if (lendingLedgerOverdueOverride !== null) {
+      return lendingLedgerOverdueOverride;
+    }
+    const seenLoanIds = new Set<number>();
+    let count = 0;
+    for (const book of allBooks) {
+      const loan = book.active_loan;
+      if (!loan || loan.returned_at) continue;
+      if (loan.id > 0) {
+        if (seenLoanIds.has(loan.id)) continue;
+        seenLoanIds.add(loan.id);
+      }
+      if (getLoanUrgency(loan) === "overdue") count += 1;
+    }
+    for (const entry of workspaceHistory) {
+      const loan = (entry as { active_loan?: BookLoan | null }).active_loan;
+      if (!loan || loan.returned_at) continue;
+      if (loan.id > 0) {
+        if (seenLoanIds.has(loan.id)) continue;
+        seenLoanIds.add(loan.id);
+      }
+      if (getLoanUrgency(loan) === "overdue") count += 1;
+    }
+    return count;
+  });
   const shortlistTotalCount = $derived(
     computeShortlistTotalCount({
       hydratedSaved: hydratedSlices.saved,
@@ -17810,11 +17967,11 @@
     class="sticky top-0 z-40 bg-surface-50-950/70 text-surface-950-50 backdrop-blur-xl"
   >
     <div
-      class="header-reflow relative mx-auto flex min-h-16 max-w-7xl flex-wrap items-center gap-x-3 gap-y-2 px-4 py-2 sm:px-6 lg:gap-x-6 lg:px-8"
+      class="header-reflow relative mx-auto flex min-h-16 max-w-7xl flex-wrap items-center gap-x-2 gap-y-2 px-4 py-2 sm:gap-x-3 sm:px-6 lg:gap-x-6 lg:px-8"
     >
       <a
         href="/"
-        class="flex min-h-11 shrink-0 items-center gap-3 text-surface-950-50 no-underline"
+        class="mr-auto flex min-h-11 shrink-0 items-center gap-3 text-surface-950-50 no-underline md:mr-0"
         aria-label="Bookward home"
         onclick={onHomeClick}
         ><span class="grid size-10 overflow-hidden rounded-2xl shadow-lg shadow-primary-500/20"
@@ -17836,8 +17993,27 @@
             ><Icon size={16} strokeWidth={1.8} /><span>{item.label}</span>{#if item.id === "saved"}<span class="badge badge-sm preset-tonal-secondary">{shortlistTotalCount}</span>{/if}</button
       >{/each}
       </nav>
-      <div class="ml-auto flex shrink-0 items-center gap-2">
+      <div class="contents md:ml-auto md:flex md:max-w-full md:flex-wrap md:items-center md:justify-end md:gap-2">
         {#if !restoreFenced}
+          <button
+            type="button"
+            data-lending-ledger-trigger
+            class="btn min-h-11 min-w-11 shrink-0 items-center gap-2 rounded-full border border-surface-300-700/70 bg-surface-100-900/70 px-3 text-surface-800-200 transition-colors hover:border-surface-400-600 hover:bg-surface-200-800/80 hover:text-surface-950-50"
+            aria-label={overdueLoanCount > 0
+              ? `Loans (${overdueLoanCount} overdue)`
+              : "Loans"}
+            title={overdueLoanCount > 0
+              ? `Lending ledger (${overdueLoanCount} overdue)`
+              : "Open lending ledger"}
+            onclick={(event) => openLendingLedger(event.currentTarget)}
+          >
+            <ArrowLeftRight size={17} strokeWidth={1.9} aria-hidden="true" /><span class="sr-only text-xs font-medium sm:not-sr-only sm:inline">Loans</span>{#if overdueLoanCount > 0}<span
+                data-lending-ledger-overdue-badge
+                aria-hidden="true"
+                class="badge badge-sm preset-tonal-error tabular-nums text-error-950-50"
+                >{overdueLoanCount}</span
+              >{/if}
+          </button>
           <button
             type="button"
             data-library-search-trigger
@@ -23822,6 +23998,18 @@
       onAfterDeleteRefresh={refreshAfterRemoveRead}
       {isFocusLost}
       onClose={closeRemoveRead}
+    />
+  {/if}
+  {#if LendingLedgerModalComponent}
+    {const LendingLedgerModal = $derived(LendingLedgerModalComponent)}
+    <LendingLedgerModal
+      open={lendingLedgerOpen}
+      opener={lendingLedgerOpener}
+      {profileHeaders}
+      onClose={closeLendingLedger}
+      onSelectBook={handleLendingLedgerSelectBook}
+      onLoanMutated={handleLendingLedgerMutated}
+      onSummaryLoaded={handleLendingLedgerSummaryLoaded}
     />
   {/if}
   {#if LibrarySearchModalComponent}
