@@ -12,11 +12,16 @@ VALID_LOAN_DIRECTIONS: tuple[str, ...] = ("lent", "borrowed", "hold")
 _VALID_LOAN_DIRECTION_SET = frozenset(VALID_LOAN_DIRECTIONS)
 VALID_HOLD_STATUSES: tuple[str, ...] = ("waiting", "ready", "suspended")
 _VALID_HOLD_STATUS_SET = frozenset(VALID_HOLD_STATUSES)
+VALID_LOAN_STATUS_FILTERS: tuple[str, ...] = ("active", "returned", "all")
+_VALID_LOAN_STATUS_FILTER_SET = frozenset(VALID_LOAN_STATUS_FILTERS)
 _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 MAX_LOAN_COUNTERPARTY_LENGTH = 200
 MAX_LOAN_NOTE_LENGTH = 500
 MAX_HOLD_NUMBER = 1_000_000
+LOAN_DUE_SOON_DAYS = 7
+HOLD_PICKUP_SOON_DAYS = 3
+ORPHANED_LOAN_BOOK_TITLE = "Deleted book"
 
 _BOOK_LOAN_SELECT_COLUMNS = (
     "id, candidate_id, read_id, direction, counterparty, "
@@ -269,6 +274,289 @@ def fetch_active_loans_by_read_ids(
             if serialized["read_id"] is not None:
                 result[serialized["read_id"]] = serialized
     return result
+
+
+def normalize_loan_status_filter(value: Any) -> str:
+    """Validate and normalize a loan ledger status filter ('active', 'returned', 'all')."""
+    if value is None:
+        return "active"
+    if not isinstance(value, str):
+        raise ValueError("status must be 'active', 'returned', or 'all'.")
+    cleaned = value.strip().lower()
+    if not cleaned:
+        return "active"
+    if cleaned not in _VALID_LOAN_STATUS_FILTER_SET:
+        raise ValueError("status must be 'active', 'returned', or 'all'.")
+    return cleaned
+
+
+def _parse_iso_date_safe(value: Any) -> date | None:
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    if not _ISO_DATE_RE.match(cleaned):
+        return None
+    try:
+        return date.fromisoformat(cleaned)
+    except ValueError:
+        return None
+
+
+def compute_loan_urgency(
+    loan: Mapping[str, Any],
+    *,
+    today: str | None = None,
+) -> str:
+    """Classify an active loan as 'overdue', 'due_soon', or 'normal'."""
+    if loan.get("returned_at"):
+        return "normal"
+    today_date = _parse_iso_date_safe(today) if today is not None else None
+    if today_date is None:
+        today_date = datetime.now(UTC).date()
+    direction = str(loan.get("direction") or "")
+    if direction == "hold":
+        if loan.get("hold_status") != "ready":
+            return "normal"
+        pickup_date = _parse_iso_date_safe(loan.get("pickup_expires_at"))
+        if pickup_date is None:
+            return "normal"
+        diff = (pickup_date - today_date).days
+        if diff < 0:
+            return "overdue"
+        if diff <= HOLD_PICKUP_SOON_DAYS:
+            return "due_soon"
+        return "normal"
+    due_date = _parse_iso_date_safe(loan.get("due_at"))
+    if due_date is None:
+        return "normal"
+    diff = (due_date - today_date).days
+    if diff < 0:
+        return "overdue"
+    if diff <= LOAN_DUE_SOON_DAYS:
+        return "due_soon"
+    return "normal"
+
+
+def _effective_due_sort_date(item: Mapping[str, Any]) -> str:
+    if item.get("direction") == "hold":
+        if item.get("hold_status") == "ready" and item.get("pickup_expires_at"):
+            return str(item["pickup_expires_at"])
+        return "9999-99-99"
+    if item.get("due_at"):
+        return str(item["due_at"])
+    return "9999-99-99"
+
+
+def _active_loan_sort_key(item: Mapping[str, Any]) -> tuple[int, str, str, int]:
+    urgency = str(item.get("urgency") or "normal")
+    urgency_rank = 0 if urgency == "overdue" else (1 if urgency == "due_soon" else 2)
+    return (
+        urgency_rank,
+        _effective_due_sort_date(item),
+        str(item.get("loaned_at") or ""),
+        int(item["id"]),
+    )
+
+
+def _returned_loan_sort_key(item: Mapping[str, Any]) -> tuple[str, str, int]:
+    return (
+        str(item.get("returned_at") or ""),
+        str(item.get("updated_at") or ""),
+        int(item["id"]),
+    )
+
+
+def _empty_loan_ledger_summary() -> dict[str, int]:
+    return {
+        "active_lent": 0,
+        "active_borrowed": 0,
+        "active_holds": 0,
+        "active_total": 0,
+        "overdue": 0,
+        "due_soon": 0,
+        "returned": 0,
+    }
+
+
+def fetch_loan_ledger(
+    con: sqlite3.Connection,
+    *,
+    status: str = "active",
+    direction: str | None = None,
+    counterparty: str | None = None,
+    overdue_only: bool = False,
+    today: str | None = None,
+) -> dict[str, Any]:
+    """Load unified active and returned loans across candidates and reads with summary counts."""
+    clean_status = normalize_loan_status_filter(status)
+    clean_direction = (
+        normalize_loan_direction(direction)
+        if direction is not None and str(direction).strip() != ""
+        else None
+    )
+    clean_counterparty: str | None = None
+    if counterparty is not None and str(counterparty).strip() != "":
+        clean_counterparty = normalize_loan_counterparty(counterparty)
+    clean_today = (
+        normalize_loan_date(today, field_name="today", required=True)
+        if today is not None and str(today).strip() != ""
+        else today_utc_iso_date()
+    )
+    assert clean_today is not None
+
+    if not _book_loans_table_exists(con):
+        return {
+            "items": [],
+            "summary": _empty_loan_ledger_summary(),
+            "counterparties": [],
+            "total": 0,
+        }
+
+    rows = con.execute(
+        "SELECT "
+        "bl.id, bl.candidate_id, bl.read_id, bl.direction, bl.counterparty, "
+        "bl.loaned_at, bl.due_at, bl.returned_at, bl.note, "
+        "bl.hold_status, bl.queue_position, bl.estimated_wait_days, bl.pickup_expires_at, "
+        "bl.created_at, bl.updated_at, "
+        "c.title AS candidate_title, c.author AS candidate_author, c.status AS candidate_status, "
+        "r.title AS read_title, r.author AS read_author "
+        "FROM book_loans bl "
+        "LEFT JOIN candidates c ON c.id = bl.candidate_id "
+        "LEFT JOIN reads r ON r.id = bl.read_id"
+    ).fetchall()
+
+    summary = _empty_loan_ledger_summary()
+    counterparty_stats: dict[str, dict[str, Any]] = {}
+    active_items: list[dict[str, Any]] = []
+    returned_items: list[dict[str, Any]] = []
+    counterparty_filter_key = (
+        clean_counterparty.casefold() if clean_counterparty is not None else None
+    )
+
+    for raw_row in rows:
+        row_dict = dict(raw_row)
+        serialized = serialize_book_loan(row_dict)
+        is_active = serialized["returned_at"] is None
+        urgency = compute_loan_urgency(serialized, today=clean_today)
+
+        read_title = row_dict.get("read_title")
+        candidate_title = row_dict.get("candidate_title")
+        candidate_status = (
+            str(row_dict["candidate_status"])
+            if row_dict.get("candidate_status")
+            else None
+        )
+
+        if serialized["read_id"] is not None and read_title:
+            book_title = str(read_title)
+            book_author = str(row_dict.get("read_author") or "")
+            book_scope = "history"
+            target_view: str | None = "decisions"
+        elif serialized["candidate_id"] is not None and candidate_title:
+            book_title = str(candidate_title)
+            book_author = str(row_dict.get("candidate_author") or "")
+            book_scope = "shortlist" if candidate_status == "saved" else "candidate"
+            if candidate_status == "saved":
+                target_view = "saved"
+            elif candidate_status in ("rejected", "dnf"):
+                target_view = "decisions"
+            else:
+                target_view = "discover"
+        else:
+            book_title = ORPHANED_LOAN_BOOK_TITLE
+            book_author = ""
+            book_scope = "orphaned"
+            target_view = None
+
+        enriched: dict[str, Any] = {
+            **serialized,
+            "book_title": book_title,
+            "book_author": book_author,
+            "book_scope": book_scope,
+            "target_view": target_view,
+            "candidate_status": candidate_status,
+            "urgency": urgency,
+            "is_active": is_active,
+        }
+
+        # Aggregate library-wide summary counts.
+        if is_active:
+            summary["active_total"] += 1
+            if serialized["direction"] == "lent":
+                summary["active_lent"] += 1
+            elif serialized["direction"] == "borrowed":
+                summary["active_borrowed"] += 1
+            elif serialized["direction"] == "hold":
+                summary["active_holds"] += 1
+            if urgency == "overdue":
+                summary["overdue"] += 1
+            elif urgency == "due_soon":
+                summary["due_soon"] += 1
+        else:
+            summary["returned"] += 1
+
+        # Aggregate distinct counterparties case-insensitively.
+        cp_name = serialized["counterparty"].strip()
+        cp_key = cp_name.casefold()
+        if cp_key:
+            stat = counterparty_stats.get(cp_key)
+            if stat is None:
+                stat = {
+                    "counterparty": cp_name,
+                    "active_count": 0,
+                    "total_count": 0,
+                    "_has_active_name": is_active,
+                }
+                counterparty_stats[cp_key] = stat
+            elif is_active and not stat["_has_active_name"]:
+                stat["counterparty"] = cp_name
+                stat["_has_active_name"] = True
+            stat["total_count"] += 1
+            if is_active:
+                stat["active_count"] += 1
+
+        # Apply query filters to the returned item list.
+        if clean_status == "active" and not is_active:
+            continue
+        if clean_status == "returned" and is_active:
+            continue
+        if clean_direction is not None and serialized["direction"] != clean_direction:
+            continue
+        if counterparty_filter_key is not None and cp_key != counterparty_filter_key:
+            continue
+        if overdue_only and not (is_active and urgency == "overdue"):
+            continue
+
+        if is_active:
+            active_items.append(enriched)
+        else:
+            returned_items.append(enriched)
+
+    active_items.sort(key=_active_loan_sort_key)
+    returned_items.sort(key=_returned_loan_sort_key, reverse=True)
+    items = [*active_items, *returned_items]
+
+    counterparties = [
+        {
+            "counterparty": str(entry["counterparty"]),
+            "active_count": int(entry["active_count"]),
+            "total_count": int(entry["total_count"]),
+        }
+        for entry in sorted(
+            counterparty_stats.values(),
+            key=lambda item: (
+                -int(item["active_count"]),
+                str(item["counterparty"]).casefold(),
+            ),
+        )
+    ]
+
+    return {
+        "items": items,
+        "summary": summary,
+        "counterparties": counterparties,
+        "total": len(items),
+    }
 
 
 def upsert_active_loan(

@@ -206,6 +206,7 @@ from .book_loans import (
     checkout_active_hold,
     fetch_active_loans_by_candidate_ids,
     fetch_active_loans_by_read_ids,
+    fetch_loan_ledger,
     mark_active_loan_returned,
     normalize_estimated_wait_days,
     normalize_hold_status,
@@ -13254,6 +13255,27 @@ def return_reading_history_loan(read_id: int):
         "returned_loan": returned_loan,
         "job_id": None,
     }
+
+
+@app.get("/api/loans")
+def list_loans(
+    status: str = "active",
+    direction: str | None = None,
+    counterparty: str | None = None,
+    overdue_only: bool = False,
+):
+    """List active and/or returned book loans across Shortlist and Reading History."""
+    with connect() as con:
+        try:
+            return fetch_loan_ledger(
+                con,
+                status=status,
+                direction=direction,
+                counterparty=counterparty,
+                overdue_only=overdue_only,
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
 
 
 @app.get("/api/reading-history/{read_id}/awards")
@@ -31997,6 +32019,21 @@ def api_recommendations(
 @api_v1.put("/recommendations/{candidate_id}/metadata")
 def api_update_candidate_metadata(candidate_id: int, payload: CandidateMetadataIn):
     return update_candidate_metadata(candidate_id, payload)
+
+
+@api_v1.get("/loans")
+def api_list_loans(
+    status: str = "active",
+    direction: str | None = None,
+    counterparty: str | None = None,
+    overdue_only: bool = False,
+):
+    return list_loans(
+        status=status,
+        direction=direction,
+        counterparty=counterparty,
+        overdue_only=overdue_only,
+    )
 
 
 @api_v1.put("/recommendations/{candidate_id}/loan")
