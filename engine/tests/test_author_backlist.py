@@ -898,3 +898,218 @@ def test_undo_backlist_shortlist_restores_new_discover_and_past_decisions():
             "defer_reason": "date",
             "defer_return_status": "recommended",
         }
+
+
+@pytest.mark.parametrize("initial_quality_status", ["quarantine", "rejected"])
+def test_shortlist_backlist_promotes_exact_key_quarantined_or_rejected_candidate(
+    initial_quality_status: str,
+):
+    from afterword_engine.identity import normalize_key
+
+    title = "The Farthest Shore"
+    author = "Ursula K. Le Guin"
+    with connect() as con:
+        source_id = _insert_source(con)
+        cur = con.execute(
+            "INSERT INTO candidates("
+            "source_id, title, author, description, genres, explanation, "
+            "release_date, date_kind, source_url, score, status, normalized_key"
+            ") VALUES (?, ?, ?, '', '[]', '[]', NULL, 'unknown', '', 40.0, 'recommended', ?)",
+            (source_id, title, author, normalize_key(title, author)),
+        )
+        cand_id = int(cur.lastrowid)
+        con.execute(
+            "INSERT OR REPLACE INTO candidate_quality("
+            "candidate_id, quality_status, flags_json, openlibrary_work_id, "
+            "metadata_provider, metadata_provider_id"
+            ") VALUES (?, ?, '[\"suspect_feed\"]', '', '', '')",
+            (cand_id, initial_quality_status),
+        )
+
+    with TestClient(app) as client:
+        res = client.post(
+            "/api/authors/backlist/shortlist",
+            json={
+                "title": title,
+                "author": author,
+                "work_id": "/works/OL59872W",
+                "first_publication_year": 1972,
+            },
+            headers=authenticated_headers(),
+        )
+        assert res.status_code == 200, res.text
+        body = res.json()
+        assert body["already_shortlisted"] is False
+        assert body["candidate"]["id"] == cand_id
+        assert body["candidate"]["status"] == "saved"
+
+    cand_row = row(
+        "SELECT status, release_date, date_kind FROM candidates WHERE id=?",
+        (cand_id,),
+    )
+    assert dict(cand_row) == {
+        "status": "saved",
+        "release_date": "1972-01-01",
+        "date_kind": "publication",
+    }
+
+    qual_row = row(
+        "SELECT quality_status, flags_json, openlibrary_work_id, "
+        "metadata_provider, metadata_provider_id FROM candidate_quality WHERE candidate_id=?",
+        (cand_id,),
+    )
+    assert dict(qual_row) == {
+        "quality_status": "accepted",
+        "flags_json": "[]",
+        "openlibrary_work_id": "/works/OL59872W",
+        "metadata_provider": "openlibrary",
+        "metadata_provider_id": "/works/OL59872W",
+    }
+
+    backlist_src = row(
+        "SELECT cs.candidate_id, cs.source_url FROM candidate_sources cs "
+        "JOIN sources s ON s.id = cs.source_id "
+        "WHERE cs.candidate_id = ? AND s.kind = ?",
+        (cand_id, ol_backlist.AUTHOR_BACKLIST_SOURCE_KIND),
+    )
+    assert backlist_src is not None
+    assert backlist_src["source_url"] == "https://openlibrary.org/works/OL59872W"
+
+
+def test_shortlist_backlist_promotes_already_saved_quarantined_candidate_and_backfills_isbn():
+    from afterword_engine.identity import normalize_key
+
+    title = "Tehanu"
+    author = "Ursula K. Le Guin"
+    with connect() as con:
+        source_id = _insert_source(con)
+        cur = con.execute(
+            "INSERT INTO candidates("
+            "source_id, title, author, description, genres, explanation, "
+            "release_date, date_kind, source_url, score, status, normalized_key, isbn13, isbn10"
+            ") VALUES (?, ?, ?, '', '[]', '[]', NULL, 'unknown', '', 80.0, 'saved', ?, '', '')",
+            (source_id, title, author, normalize_key(title, author)),
+        )
+        cand_id = int(cur.lastrowid)
+        con.execute(
+            "INSERT OR REPLACE INTO candidate_quality("
+            "candidate_id, quality_status, flags_json, openlibrary_work_id, "
+            "metadata_provider, metadata_provider_id"
+            ") VALUES (?, 'quarantine', '[\"corrupt_title\"]', '', '', '')",
+            (cand_id,),
+        )
+
+    reused_id, already_shortlisted = ol_backlist.shortlist_author_backlist_work(
+        title=title,
+        author=author,
+        work_id="/works/OL59873W",
+        first_publication_year=1990,
+        isbn="0-441-17271-7",
+    )
+    assert reused_id == cand_id
+    assert already_shortlisted is True
+
+    cand_row = row(
+        "SELECT status, isbn13, isbn10, release_date, date_kind FROM candidates WHERE id=?",
+        (cand_id,),
+    )
+    assert dict(cand_row) == {
+        "status": "saved",
+        "isbn13": "9780441172719",
+        "isbn10": "0441172717",
+        "release_date": "1990-01-01",
+        "date_kind": "publication",
+    }
+
+    qual_row = row(
+        "SELECT quality_status, flags_json, openlibrary_work_id, "
+        "metadata_provider, metadata_provider_id FROM candidate_quality WHERE candidate_id=?",
+        (cand_id,),
+    )
+    assert dict(qual_row) == {
+        "quality_status": "accepted",
+        "flags_json": "[]",
+        "openlibrary_work_id": "/works/OL59873W",
+        "metadata_provider": "openlibrary",
+        "metadata_provider_id": "/works/OL59873W",
+    }
+
+
+def test_shortlist_backlist_persists_and_backfills_normalized_isbns():
+    # 1. New insert with valid ISBN-13
+    id_13, already_13 = ol_backlist.shortlist_author_backlist_work(
+        title="The Other Wind",
+        author="Ursula K. Le Guin",
+        isbn="978-0-553-28368-6",
+    )
+    assert already_13 is False
+    row_13 = row("SELECT isbn13, isbn10 FROM candidates WHERE id=?", (id_13,))
+    assert dict(row_13) == {"isbn13": "9780553283686", "isbn10": ""}
+
+    # 2. New insert with valid ISBN-10 supplies both normalized isbn10 and equivalent isbn13
+    id_10, already_10 = ol_backlist.shortlist_author_backlist_work(
+        title="Tales from Earthsea",
+        author="Ursula K. Le Guin",
+        isbn="0-316-24662-x",
+    )
+    assert already_10 is False
+    row_10 = row("SELECT isbn13, isbn10 FROM candidates WHERE id=?", (id_10,))
+    assert dict(row_10) == {"isbn13": "9780316246620", "isbn10": "031624662X"}
+
+    # 3. New insert with invalid/malformed ISBN stores empty strings
+    id_bad, already_bad = ol_backlist.shortlist_author_backlist_work(
+        title="Planet of Exile",
+        author="Ursula K. Le Guin",
+        isbn="978-0-316-24662-9",
+    )
+    assert already_bad is False
+    row_bad = row("SELECT isbn13, isbn10 FROM candidates WHERE id=?", (id_bad,))
+    assert dict(row_bad) == {"isbn13": "", "isbn10": ""}
+
+    # 4. Reusing an existing saved candidate backfills blank ISBNs without overwriting existing ones
+    with connect() as con:
+        source_id = _insert_source(con, name="Feed B")
+        saved_blank_id = _insert_candidate(
+            con,
+            source_id=source_id,
+            title="City of Illusions",
+            author="Ursula K. Le Guin",
+            status="saved",
+        )
+        saved_filled_id = _insert_candidate(
+            con,
+            source_id=source_id,
+            title="The Word for World Is Forest",
+            author="Ursula K. Le Guin",
+            status="recommended",
+        )
+        con.execute(
+            "UPDATE candidates SET isbn13='9780553283686', isbn10='' WHERE id=?",
+            (saved_filled_id,),
+        )
+
+    reused_blank_id, already_blank = ol_backlist.shortlist_author_backlist_work(
+        title="City of Illusions",
+        author="Ursula K. Le Guin",
+        isbn="0-441-17271-7",
+    )
+    assert reused_blank_id == saved_blank_id
+    assert already_blank is True
+    assert dict(row("SELECT isbn13, isbn10 FROM candidates WHERE id=?", (saved_blank_id,))) == {
+        "isbn13": "9780441172719",
+        "isbn10": "0441172717",
+    }
+
+    reused_filled_id, already_filled = ol_backlist.shortlist_author_backlist_work(
+        title="The Word for World Is Forest",
+        author="Ursula K. Le Guin",
+        isbn="0-316-24662-X",
+    )
+    assert reused_filled_id == saved_filled_id
+    assert already_filled is False
+    # Existing non-empty isbn13 is preserved; blank isbn10 is backfilled.
+    assert dict(row("SELECT isbn13, isbn10 FROM candidates WHERE id=?", (saved_filled_id,))) == {
+        "isbn13": "9780553283686",
+        "isbn10": "031624662X",
+    }
+

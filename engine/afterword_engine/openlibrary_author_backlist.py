@@ -35,6 +35,7 @@ from .ingestion import (
     read_identity_rows_with_current_verified_work_ids,
     resolve_eligible_candidate_sources,
 )
+from .isbn import isbn_parts
 from .quality import (
     _projected_verified_identity_row,
     _quality_identity_projection,
@@ -740,6 +741,40 @@ def _ensure_author_backlist_source(con) -> int:
     return int(cursor.lastrowid)
 
 
+def _backfill_candidate_metadata(
+    con: sqlite3.Connection,
+    cand_id: int,
+    *,
+    release_date: str | None,
+    date_kind: str,
+    source_url: str,
+    isbn13: str,
+    isbn10: str,
+) -> None:
+    con.execute(
+        "UPDATE candidates SET "
+        "release_date=CASE WHEN (release_date IS NULL OR trim(release_date)='') AND ? IS NOT NULL THEN ? ELSE release_date END, "
+        "date_kind=CASE WHEN (date_kind IS NULL OR date_kind='' OR date_kind='unknown') AND ?!='unknown' THEN ? ELSE date_kind END, "
+        "source_url=CASE WHEN trim(source_url)='' AND ?!='' THEN ? ELSE source_url END, "
+        "isbn13=CASE WHEN trim(COALESCE(isbn13, ''))='' AND ?!='' THEN ? ELSE isbn13 END, "
+        "isbn10=CASE WHEN trim(COALESCE(isbn10, ''))='' AND ?!='' THEN ? ELSE isbn10 END, "
+        "updated_at=CURRENT_TIMESTAMP WHERE id=?",
+        (
+            release_date,
+            release_date,
+            date_kind,
+            date_kind,
+            source_url,
+            source_url,
+            isbn13,
+            isbn13,
+            isbn10,
+            isbn10,
+            cand_id,
+        ),
+    )
+
+
 def shortlist_author_backlist_work(
     *,
     title: str,
@@ -759,7 +794,7 @@ def shortlist_author_backlist_work(
         raise ValueError("Book title and author are required.")
 
     cleaned_work_id = normalize_ol_work_id(work_id) if work_id else ""
-    cleaned_isbn = "".join(ch for ch in str(isbn or "").strip() if ch.isalnum()).upper()[:32]
+    isbn13, isbn10 = isbn_parts(isbn)
     pub_year: int | None = None
     if isinstance(first_publication_year, int) and not isinstance(first_publication_year, bool):
         if 1400 <= first_publication_year <= _utc_now().year + 5:
@@ -769,9 +804,9 @@ def shortlist_author_backlist_work(
         "title": cleaned_title,
         "author": cleaned_author,
         "openlibrary_work_id": cleaned_work_id,
-        "isbn": cleaned_isbn,
-        "isbn13": cleaned_isbn if len(cleaned_isbn) == 13 else "",
-        "isbn10": cleaned_isbn if len(cleaned_isbn) == 10 else "",
+        "isbn": isbn13 or isbn10,
+        "isbn13": isbn13,
+        "isbn10": isbn10,
     }
     release_date = f"{pub_year:04d}-01-01" if pub_year is not None else None
     date_kind = "publication" if pub_year is not None else "unknown"
@@ -825,33 +860,75 @@ def shortlist_author_backlist_work(
                         updated_at=CURRENT_TIMESTAMP""",
                     (cand_id, cleaned_work_id, cleaned_work_id),
                 )
-            if current_status in ("saved", "imported"):
-                return (cand_id, True)
-            con.execute(
-                "UPDATE candidates SET "
-                "release_date=CASE WHEN (release_date IS NULL OR trim(release_date)='') AND ? IS NOT NULL THEN ? ELSE release_date END, "
-                "date_kind=CASE WHEN (date_kind IS NULL OR date_kind='' OR date_kind='unknown') AND ?!='unknown' THEN ? ELSE date_kind END, "
-                "source_url=CASE WHEN trim(source_url)='' AND ?!='' THEN ? ELSE source_url END, "
-                "updated_at=CURRENT_TIMESTAMP WHERE id=?",
-                (
-                    release_date,
-                    release_date,
-                    date_kind,
-                    date_kind,
-                    source_url,
-                    source_url,
-                    cand_id,
-                ),
+            _backfill_candidate_metadata(
+                con,
+                cand_id,
+                release_date=release_date,
+                date_kind=date_kind,
+                source_url=source_url,
+                isbn13=isbn13,
+                isbn10=isbn10,
             )
-            return (cand_id, False)
+            return (cand_id, current_status in ("saved", "imported"))
 
         source_id = _ensure_author_backlist_source(con)
         key = normalize_key(cleaned_title, cleaned_author)
+        colliding_row = con.execute(
+            "SELECT id, status FROM candidates WHERE normalized_key = ?",
+            (key,),
+        ).fetchone()
+        if colliding_row is not None:
+            cand_id = int(colliding_row["id"])
+            current_status = str(colliding_row["status"] or "")
+            _backfill_candidate_metadata(
+                con,
+                cand_id,
+                release_date=release_date,
+                date_kind=date_kind,
+                source_url=source_url,
+                isbn13=isbn13,
+                isbn10=isbn10,
+            )
+            upsert_candidate_source(con, cand_id, source_id, source_url)
+            con.execute(
+                """INSERT INTO candidate_quality(
+                    candidate_id, quality_status, flags_json, openlibrary_work_id,
+                    metadata_provider, metadata_provider_id
+                ) VALUES(?, 'accepted', '[]', ?, ?, ?)
+                ON CONFLICT(candidate_id) DO UPDATE SET
+                    quality_status='accepted',
+                    flags_json='[]',
+                    openlibrary_work_id=CASE
+                        WHEN trim(COALESCE(candidate_quality.openlibrary_work_id, ''))='' AND excluded.openlibrary_work_id!=''
+                        THEN excluded.openlibrary_work_id
+                        ELSE candidate_quality.openlibrary_work_id
+                    END,
+                    metadata_provider=CASE
+                        WHEN trim(COALESCE(candidate_quality.metadata_provider, ''))='' AND excluded.metadata_provider!=''
+                        THEN excluded.metadata_provider
+                        ELSE candidate_quality.metadata_provider
+                    END,
+                    metadata_provider_id=CASE
+                        WHEN trim(COALESCE(candidate_quality.metadata_provider_id, ''))='' AND excluded.metadata_provider_id!=''
+                        THEN excluded.metadata_provider_id
+                        ELSE candidate_quality.metadata_provider_id
+                    END,
+                    updated_at=CURRENT_TIMESTAMP""",
+                (
+                    cand_id,
+                    cleaned_work_id,
+                    "openlibrary" if cleaned_work_id else "",
+                    cleaned_work_id,
+                ),
+            )
+            return (cand_id, current_status in ("saved", "imported"))
+
         cursor = con.execute(
             """INSERT INTO candidates(
                 title, author, description, cover_url, source_url, source_id,
-                release_date, date_kind, genres, score, explanation, status, normalized_key
-            ) VALUES(?, ?, '', '', ?, ?, ?, ?, '[]', 0, '[]', 'new', ?)""",
+                release_date, date_kind, genres, score, explanation, status, normalized_key,
+                isbn13, isbn10
+            ) VALUES(?, ?, '', '', ?, ?, ?, ?, '[]', 0, '[]', 'new', ?, ?, ?)""",
             (
                 cleaned_title,
                 cleaned_author,
@@ -860,6 +937,8 @@ def shortlist_author_backlist_work(
                 release_date,
                 date_kind,
                 key,
+                isbn13,
+                isbn10,
             ),
         )
         cand_id = int(cursor.lastrowid)
