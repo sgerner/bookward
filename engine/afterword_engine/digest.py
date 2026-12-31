@@ -86,6 +86,7 @@ from .recommendation_filters import (
     _matches_recommendation_filter,
     _normalize_series_mode,
     hydrate_recommendation_series_labels,
+    rank_neutral_recommendations,
     release_date_sort_key,
 )
 from .security import (
@@ -1061,7 +1062,7 @@ def _candidate_rows(
         seen_candidates.add_keys(exact_keys, prefix_keys)
         if (
             retry_ids is None
-            and preset_sort not in {"release_asc", "contrast"}
+            and preset_sort not in {"release_asc", "contrast", "neutral"}
             and len(selected) >= config["maximum_books"]
         ):
             break
@@ -1093,6 +1094,18 @@ def _candidate_rows(
                 contrast_reads,
                 cached_vectors=cached_vectors,
                 slate_size=config["maximum_books"],
+            )[: config["maximum_books"]]
+    elif preset_sort == "neutral":
+        if selected:
+            if not publication_years_attached:
+                try:
+                    with connect() as pub_con:
+                        attach_publication_years(pub_con, [], selected)
+                except sqlite3.OperationalError:
+                    pass
+            selected = rank_neutral_recommendations(
+                selected,
+                search=preset_search or None,
             )[: config["maximum_books"]]
     result = selected
     for item in result:
