@@ -183,6 +183,7 @@ from .database import (
     purge_demo_reads,
     read_goodreads_rss_settings_generation,
     recompute_candidate_sources,
+    sync_latest_completion_from_read,
     sync_read_from_completions,
     upsert_read_completion,
     restore_fence_bypassed,
@@ -8106,55 +8107,63 @@ class ExistingReadReconciler:
                     read_id,
                 ),
             )
-            if mode == "fill_missing":
-                row_completions = [
-                    {
-                        "read_at": target_read_at,
-                        "rating": target_rating,
-                        "review": target_review,
-                        "source": source,
-                    }
-                ]
-            elif mode == "replace":
-                row_completions = [
-                    {
-                        "read_at": target_read_at,
-                        "rating": target_rating,
-                        "review": target_review,
-                        "source": source,
-                    }
-                ]
+            if mode == "replace":
+                sync_latest_completion_from_read(
+                    self.con,
+                    read_id,
+                    read_at=target_read_at,
+                    rating=target_rating,
+                    review=normalize_read_review(target_review, truncate=True),
+                    source=source,
+                    book_format=target_book_format,
+                    narrator=target_narrator,
+                    read_at_updated=_field_present("date_read"),
+                    rating_updated=_field_present("rating"),
+                    review_updated=_field_present("review") or _field_present("notes"),
+                    book_format_updated=_field_present("format"),
+                    narrator_updated=_field_present("narrator"),
+                )
             else:
-                row_completions = (
-                    list(raw_completions)
-                    if raw_completions
-                    else [
+                if mode == "fill_missing":
+                    row_completions = [
                         {
-                            "read_at": read_at,
-                            "rating": rating,
-                            "review": review,
+                            "read_at": target_read_at,
+                            "rating": target_rating,
+                            "review": target_review,
                             "source": source,
                         }
                     ]
-                )
-            for comp in row_completions:
-                upsert_read_completion(
-                    self.con,
-                    read_id,
-                    read_at=comp.get("read_at"),
-                    rating=comp.get("rating"),
-                    review=normalize_read_review(comp.get("review"), truncate=True),
-                    source=str(comp.get("source") or source),
-                )
-            if len(row_completions) > 1:
-                synced = sync_read_from_completions(self.con, read_id)
-                if synced is not None:
-                    if synced.get("read_at") is not None:
-                        target_read_at = synced.get("read_at")
-                    if synced.get("rating") is not None:
-                        target_rating = synced.get("rating")
-                    if synced.get("review"):
-                        target_review = str(synced.get("review") or "")
+                else:
+                    row_completions = (
+                        list(raw_completions)
+                        if raw_completions
+                        else [
+                            {
+                                "read_at": read_at,
+                                "rating": rating,
+                                "review": review,
+                                "source": source,
+                            }
+                        ]
+                    )
+                for comp in row_completions:
+                    upsert_read_completion(
+                        self.con,
+                        read_id,
+                        read_at=comp.get("read_at"),
+                        rating=comp.get("rating"),
+                        review=normalize_read_review(comp.get("review"), truncate=True),
+                        source=str(comp.get("source") or source),
+                    )
+                if len(row_completions) > 1:
+                    synced = sync_read_from_completions(self.con, read_id)
+                    if synced is not None:
+                        if synced.get("read_at") is not None:
+                            target_read_at = synced.get("read_at")
+                        if synced.get("rating") is not None:
+                            target_rating = synced.get("rating")
+                        if synced.get("review"):
+                            target_review = str(synced.get("review") or "")
             if target_work_id and target_isbn != old_isbn:
                 self.con.execute(
                     "UPDATE reads SET openlibrary_work_id=?,"
