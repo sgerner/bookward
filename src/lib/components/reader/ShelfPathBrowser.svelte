@@ -280,7 +280,7 @@
       class="mb-3 flex flex-wrap items-end gap-2 rounded-container bg-surface-500/10 p-3"
       onsubmit={(event) => void submitRename(event)}
     >
-      <label class="block min-w-[16rem] flex-1 text-xs font-medium text-surface-800-200">
+      <label class="block min-w-[min(100%,16rem)] flex-1 text-xs font-medium text-surface-800-200">
         <span>Rename “{activeBranchPath}” across your library</span>
         <input
           type="text"
@@ -292,7 +292,7 @@
           class="input mt-1 min-h-9 w-full rounded-lg px-2.5 py-1 text-xs"
         />
       </label>
-      <div class="flex items-center gap-2">
+      <div class="flex flex-wrap items-center gap-2">
         <button
           type="submit"
           data-shelf-browser-rename-save={scope}

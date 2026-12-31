@@ -10,8 +10,10 @@ describe("Shortlist multi-select bar with atomic bulk edits and undo (Chromium)"
   beforeAll(async () => {
     const bundle = await compileSvelteClientBundle({
       entryFile: "src/routes/__virtual_shortlist_bulk_entry.svelte.ts",
+      includeTailwindAndLayoutCss: true,
       files: {
         "src/routes/__virtual_shortlist_bulk_entry.svelte.ts": `
+          import "./layout.css";
           import { flushSync, mount, unmount } from "svelte";
           import { page, setHarnessPage } from "$app/state";
           import Page from "./+page.svelte";
@@ -27,6 +29,7 @@ describe("Shortlist multi-select bar with atomic bulk edits and undo (Chromium)"
             tags: string[];
             owned: boolean;
             book_format: "print" | "ebook" | "audiobook" | null;
+            shelf_location?: string | null;
             shortlist_position: number | null;
             defer_until?: string | null;
             defer_reason?: string | null;
@@ -48,6 +51,7 @@ describe("Shortlist multi-select bar with atomic bulk edits and undo (Chromium)"
               tags: ["fantasy", "short"],
               owned: false,
               book_format: null,
+              shelf_location: "Study > Wall Case > Shelf 2",
               shortlist_position: 1,
               score: 94,
               metadata_confidence: 0.95,
@@ -64,6 +68,7 @@ describe("Shortlist multi-select bar with atomic bulk edits and undo (Chromium)"
               tags: ["sci-fi", "old"],
               owned: true,
               book_format: "print",
+              shelf_location: "Living Room > Bookcase B > Shelf 1",
               shortlist_position: 2,
               score: 91,
               metadata_confidence: 0.95,
@@ -998,5 +1003,101 @@ describe("Shortlist multi-select bar with atomic bulk edits and undo (Chromium)"
     expect(
       await session.evaluate<number>(`window.__shortlistBulkHarness.getCounts().listsFetchCount`),
     ).toBeGreaterThan(prevLists);
+  }, 45_000);
+
+  it("reflows Shortlist bulk actions and shelf rename without horizontal overflow or clipped buttons at 320px", async () => {
+    await session.setViewport(320, 640);
+    await session.evaluate(`(() => {
+      if (!document.querySelector('meta[name="viewport"]')) {
+        document.head.insertAdjacentHTML("beforeend", '<meta name="viewport" content="width=device-width, initial-scale=1">');
+      }
+    })()`);
+    try {
+      await waitForExpr(`window.innerWidth === 320`);
+      await session.evaluate(`window.__shortlistBulkHarness.mountShortlist()`);
+      await waitForExpr(`document.querySelector('[data-shortlist-select-toggle]')`);
+
+      await session.evaluate(`document.querySelector('[data-shortlist-select-toggle]')?.click()`);
+      await waitForExpr(`document.querySelector('[data-shortlist-bulk-bar]')`);
+      await session.evaluate(`document.querySelector('[data-shortlist-select-all]')?.click()`);
+      await waitForExpr(`document.querySelector('[data-shortlist-selected-count]')?.textContent?.trim() === '3 selected'`);
+
+      const bulkMetrics = await session.evaluate<{
+        docFits: boolean;
+        bulkBarFits: boolean;
+        clippedSelectors: string[];
+      }>(`(() => {
+        const bulkBar = document.querySelector('[data-shortlist-bulk-bar]');
+        const box = bulkBar.getBoundingClientRect();
+        const paddingLeft = parseFloat(getComputedStyle(bulkBar).paddingLeft);
+        const clippedSelectors = [];
+        for (const el of bulkBar.querySelectorAll('form, input, select, button')) {
+          const rect = el.getBoundingClientRect();
+          if (rect.width === 0 && rect.height === 0) continue;
+          if (rect.left < box.left - 0.5 || rect.right > box.right + 0.5 || rect.right > 320.5) {
+            const attr = Array.from(el.attributes).map((a) => a.name).find((n) => n.startsWith('data-')) ?? el.tagName.toLowerCase();
+            clippedSelectors.push(attr + ':' + Math.round(rect.left) + '..' + Math.round(rect.right) + '/box:' + Math.round(box.left) + '..' + Math.round(box.right));
+          }
+        }
+        return {
+          docFits: document.documentElement.scrollWidth <= 320,
+          bulkBarFits: paddingLeft >= 15 && box.left >= -0.5 && box.right <= 320.5 && bulkBar.scrollWidth <= bulkBar.clientWidth + 1,
+          clippedSelectors,
+        };
+      })()`);
+
+      expect(bulkMetrics.docFits).toBe(true);
+      expect(bulkMetrics.bulkBarFits).toBe(true);
+      expect(bulkMetrics.clippedSelectors).toEqual([]);
+
+      await waitForExpr(`document.querySelector('[data-shortlist-filter-menu]')`);
+      await session.evaluate(`document.querySelector('[data-shortlist-filter-menu]')?.click()`);
+      await waitForExpr(`document.querySelector('[data-shortlist-filter-option="shelf"]')`);
+      await session.evaluate(`document.querySelector('[data-shortlist-filter-option="shelf"]')?.click()`);
+      await waitForExpr(`document.querySelector('[data-shortlist-shelf-browser-toggle]')`);
+      await session.evaluate(`document.querySelector('[data-shortlist-shelf-browser-toggle]')?.click()`);
+      await waitForExpr(`document.querySelector('[data-shelf-browser-room="Study"]')`);
+      await session.evaluate(`document.querySelector('[data-shelf-browser-room="Study"]')?.click()`);
+      await waitForExpr(`document.querySelector('[data-shelf-browser-rename-trigger="shortlist"]')`);
+      await session.evaluate(`document.querySelector('[data-shelf-browser-rename-trigger="shortlist"]')?.click()`);
+      await waitForExpr(`document.querySelector('[data-shelf-browser-rename-form="shortlist"]')`);
+
+      const renameMetrics = await session.evaluate<{
+        docFits: boolean;
+        renameFormFits: boolean;
+        clippedSelectors: string[];
+        saveVisible: boolean;
+        cancelVisible: boolean;
+      }>(`(() => {
+        const form = document.querySelector('[data-shelf-browser-rename-form="shortlist"]');
+        const box = form.getBoundingClientRect();
+        const clippedSelectors = [];
+        for (const el of form.querySelectorAll('label, input, button')) {
+          const rect = el.getBoundingClientRect();
+          if (rect.width === 0 && rect.height === 0) continue;
+          if (rect.left < box.left - 0.5 || rect.right > box.right + 0.5 || rect.right > 320.5) {
+            const attr = Array.from(el.attributes).map((a) => a.name).find((n) => n.startsWith('data-')) ?? el.tagName.toLowerCase();
+            clippedSelectors.push(attr + ':' + Math.round(rect.left) + '..' + Math.round(rect.right) + '/box:' + Math.round(box.left) + '..' + Math.round(box.right));
+          }
+        }
+        const saveRect = document.querySelector('[data-shelf-browser-rename-save="shortlist"]').getBoundingClientRect();
+        const cancelRect = document.querySelector('[data-shelf-browser-rename-cancel="shortlist"]').getBoundingClientRect();
+        return {
+          docFits: document.documentElement.scrollWidth <= 320,
+          renameFormFits: box.left >= -0.5 && box.right <= 320.5 && form.scrollWidth <= form.clientWidth + 1,
+          clippedSelectors,
+          saveVisible: saveRect.width > 0 && saveRect.right <= 320.5,
+          cancelVisible: cancelRect.width > 0 && cancelRect.right <= 320.5,
+        };
+      })()`);
+
+      expect(renameMetrics.docFits).toBe(true);
+      expect(renameMetrics.renameFormFits).toBe(true);
+      expect(renameMetrics.clippedSelectors).toEqual([]);
+      expect(renameMetrics.saveVisible).toBe(true);
+      expect(renameMetrics.cancelVisible).toBe(true);
+    } finally {
+      await session.setViewport(1280, 900);
+    }
   }, 45_000);
 });
