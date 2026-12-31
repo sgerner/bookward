@@ -1,7 +1,18 @@
 <script lang="ts">
+  import { tick } from "svelte";
   import { LoaderCircle, RefreshCw, X } from "@lucide/svelte";
+  import {
+    resolveFocusTarget,
+    type FocusTarget,
+  } from "#lib/actions/modal-focus.js";
   import ModalDialog from "#lib/components/ModalDialog.svelte";
   import StatusRegion from "#lib/components/StatusRegion.svelte";
+  import {
+    captureRetryFocusContext,
+    parkRetryFocusTarget,
+    reconcileRetryFocusAfterUpdate,
+    type RetryFocusContext,
+  } from "#lib/pending-focus.js";
   import {
     createEmptyLoanLedgerResponse,
     formatLoanBadgeText,
@@ -77,6 +88,17 @@
   let pendingLoanIds = $state<Set<number>>(new Set());
   let refreshSeq = $state(0);
   let fetchSeq = 0;
+  let modalContentEl = $state<HTMLDivElement | null>(null);
+  let closeButton = $state<HTMLButtonElement | null>(null);
+
+  type PendingMutationFocus = {
+    itemId: number;
+    action: "return" | "checkout";
+    rowIndex: number;
+    hadFocus: boolean;
+  };
+  let pendingMutationFocus: PendingMutationFocus | null = null;
+  let pendingRetryFocus: RetryFocusContext | null = null;
 
   const summary = $derived(response.summary);
   const counterparties = $derived(response.counterparties);
@@ -156,7 +178,159 @@
     actionError = "";
   }
 
+  function getDialogElement(): HTMLElement | null {
+    return modalContentEl?.closest("dialog") ?? modalContentEl;
+  }
+
+  function hasDialogFocus(): boolean {
+    if (typeof document === "undefined") return false;
+    const active = document.activeElement;
+    if (!active) return false;
+    const dialogEl = modalContentEl?.closest("dialog");
+    return Boolean(
+      dialogEl ? dialogEl.contains(active) : modalContentEl?.contains(active),
+    );
+  }
+
+  function isFocusInsideDialog(): boolean {
+    if (typeof document === "undefined") return false;
+    const active = document.activeElement;
+    if (!active) return false;
+    const dialogEl = modalContentEl?.closest("dialog");
+    const activeIsDisabled =
+      active instanceof HTMLElement && active.matches(":disabled");
+    if (activeIsDisabled) return false;
+    return Boolean(
+      dialogEl
+        ? dialogEl.contains(active) && active !== dialogEl
+        : modalContentEl?.contains(active),
+    );
+  }
+
+  async function restoreFocusAfterMutation(
+    context: PendingMutationFocus,
+    expectedSeq: number,
+  ) {
+    await tick();
+    if (
+      !open ||
+      expectedSeq !== fetchSeq ||
+      !context.hadFocus ||
+      typeof document === "undefined"
+    ) {
+      return;
+    }
+    if (isFocusInsideDialog()) return;
+
+    const searchRoot = getDialogElement();
+    const candidates: FocusTarget[] = [];
+    const mutatedRowStillVisible = items.some(
+      (entry) => entry.id === context.itemId,
+    );
+    if (mutatedRowStillVisible) {
+      if (context.action === "checkout") {
+        candidates.push(
+          `[data-ledger-return="${context.itemId}"]`,
+          `[data-ledger-open="${context.itemId}"]`,
+          `[data-ledger-book-title="${context.itemId}"]`,
+        );
+      } else {
+        candidates.push(
+          `[data-ledger-open="${context.itemId}"]`,
+          `[data-ledger-book-title="${context.itemId}"]`,
+        );
+      }
+    } else {
+      const adjacentItem =
+        items[context.rowIndex] ?? items[context.rowIndex - 1] ?? null;
+      if (adjacentItem) {
+        if (context.action === "checkout") {
+          candidates.push(
+            `[data-ledger-checkout="${adjacentItem.id}"]`,
+            `[data-ledger-return="${adjacentItem.id}"]`,
+            `[data-ledger-open="${adjacentItem.id}"]`,
+            `[data-ledger-book-title="${adjacentItem.id}"]`,
+          );
+        } else {
+          candidates.push(
+            `[data-ledger-return="${adjacentItem.id}"]`,
+            `[data-ledger-checkout="${adjacentItem.id}"]`,
+            `[data-ledger-open="${adjacentItem.id}"]`,
+            `[data-ledger-book-title="${adjacentItem.id}"]`,
+          );
+        }
+      }
+    }
+    candidates.push(
+      "[data-ledger-reset-filters]",
+      '[data-ledger-status="active"]',
+      closeButton,
+    );
+    resolveFocusTarget(candidates, searchRoot ?? undefined)?.focus({
+      preventScroll: true,
+    });
+  }
+
+  async function restoreFocusAfterMutationError(
+    context: PendingMutationFocus,
+    expectedSeq: number,
+  ) {
+    await tick();
+    if (
+      !open ||
+      expectedSeq !== fetchSeq ||
+      !context.hadFocus ||
+      typeof document === "undefined"
+    ) {
+      return;
+    }
+    if (isFocusInsideDialog()) return;
+    resolveFocusTarget(
+      ["[data-ledger-retry]", closeButton, '[data-ledger-status="active"]'],
+      getDialogElement() ?? undefined,
+    )?.focus({ preventScroll: true });
+  }
+
+  async function reconcileRetryFocus(
+    context: RetryFocusContext,
+    outcome: "ready" | "error",
+    expectedSeq: number,
+  ) {
+    await tick();
+    if (!open || expectedSeq !== fetchSeq) return;
+    reconcileRetryFocusAfterUpdate({
+      context,
+      outcome,
+      retryTargets: [
+        "[data-ledger-retry]",
+        closeButton,
+        '[data-ledger-status="active"]',
+      ],
+      recoveryTargets: [
+        "[data-ledger-return]",
+        "[data-ledger-checkout]",
+        "[data-ledger-open]",
+        "[data-ledger-book-title]",
+        "[data-ledger-reset-filters]",
+        '[data-ledger-status="active"]',
+        closeButton,
+      ],
+      scope: getDialogElement(),
+    });
+  }
+
   function resetFilters() {
+    const scope = getDialogElement();
+    const active = typeof document !== "undefined" ? document.activeElement : null;
+    if (
+      active instanceof Element &&
+      active.closest("[data-ledger-reset-filters]") !== null
+    ) {
+      resolveFocusTarget(
+        ['[data-ledger-status="active"]', closeButton],
+        scope ?? undefined,
+      )?.focus({ preventScroll: true });
+    }
     statusFilter = "active";
     directionFilter = "";
     counterpartyFilter = "";
@@ -166,6 +340,19 @@
   }
 
   function retryLoad() {
+    const scope = getDialogElement();
+    const context = captureRetryFocusContext({ scope });
+    pendingRetryFocus = context;
+    if (context.hadFocusBeforeRetry) {
+      const parkedTarget = resolveFocusTarget(
+        [closeButton, '[data-ledger-status="active"]'],
+        scope ?? undefined,
+      );
+      if (parkedTarget) {
+        parkedTarget.focus({ preventScroll: true });
+        context.parkedTarget = parkedTarget;
+      }
+    }
     errorMessage = "";
     refreshSeq += 1;
   }
@@ -232,6 +419,13 @@
         action === "checkout"
           ? `Checked out hold for ${item.book_title}.`
           : `Marked ${item.book_title} as returned.`;
+      const rowIndex = items.findIndex((entry) => entry.id === item.id);
+      pendingMutationFocus = {
+        itemId: item.id,
+        action,
+        rowIndex: rowIndex >= 0 ? rowIndex : 0,
+        hadFocus: hasDialogFocus(),
+      };
       refreshSeq += 1;
     } catch (err) {
       const fallback =
@@ -255,6 +449,8 @@
       actionAnnouncement = "";
       actionError = "";
       rowErrors = {};
+      pendingMutationFocus = null;
+      pendingRetryFocus = null;
       return;
     }
     const path = buildLoansQueryPath();
@@ -262,9 +458,24 @@
     const currentRefresh = refreshSeq;
     void currentRefresh;
     const seq = ++fetchSeq;
+    const mutationFocus = pendingMutationFocus;
+    pendingMutationFocus = null;
+    const retryFocus = pendingRetryFocus;
+    pendingRetryFocus = null;
     const controller = new AbortController();
     loading = true;
     errorMessage = "";
+
+    if (retryFocus) {
+      void tick().then(() => {
+        if (!open || seq !== fetchSeq || !loading) return;
+        parkRetryFocusTarget(
+          retryFocus,
+          [closeButton, '[data-ledger-status="active"]'],
+          getDialogElement(),
+        );
+      });
+    }
 
     void (async () => {
       try {
@@ -288,6 +499,11 @@
         response = normalized;
         onSummaryLoaded?.(normalized.summary);
         loading = false;
+        if (mutationFocus) {
+          await restoreFocusAfterMutation(mutationFocus, seq);
+        } else if (retryFocus) {
+          await reconcileRetryFocus(retryFocus, "ready", seq);
+        }
       } catch (err) {
         if (controller.signal.aborted || seq !== fetchSeq) return;
         loading = false;
@@ -295,6 +511,11 @@
           err instanceof Error
             ? err.message
             : "Lending ledger could not be loaded.";
+        if (retryFocus) {
+          await reconcileRetryFocus(retryFocus, "error", seq);
+        } else if (mutationFocus) {
+          await restoreFocusAfterMutationError(mutationFocus, seq);
+        }
       }
     })();
 
@@ -312,6 +533,7 @@
   class="my-auto w-[min(52rem,calc(100vw-2rem))] max-h-[min(44rem,calc(100dvh-3rem))] overflow-hidden rounded-xl border border-surface-300-700/70 preset-filled-surface-50-950 p-0 text-left shadow-2xl"
 >
   <div
+    bind:this={modalContentEl}
     data-lending-ledger-modal
     class="flex max-h-[min(44rem,calc(100dvh-3rem))] flex-col"
   >
@@ -332,6 +554,7 @@
           </p>
         </div>
         <button
+          bind:this={closeButton}
           type="button"
           class="focus-ring-inset flex size-9 shrink-0 items-center justify-center rounded-lg text-surface-600-400 transition-colors hover:bg-surface-200-800 hover:text-surface-950-50"
           aria-label="Close Lending Ledger"
@@ -469,6 +692,7 @@
           </p>
           <button
             type="button"
+            data-ledger-retry
             class="btn btn-sm focus-ring-inset min-h-9 preset-tonal-surface"
             onclick={retryLoad}
           >
