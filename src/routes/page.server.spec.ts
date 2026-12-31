@@ -5252,6 +5252,83 @@ describe("page actions", () => {
       new Response(
         JSON.stringify({
           status: "read",
+          read_id: 22,
+          title: "The Memory Police",
+          author: "Yoko Ogawa",
+          rating: 5,
+          read_at: "2026-05-04",
+          country: "  Japan  ",
+          already_present: false,
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      ),
+    );
+    const countryBody = new FormData();
+    countryBody.set("id", "43");
+    countryBody.set("rating", "5");
+    countryBody.set("read_at", "2026-05-04");
+    const countryResult = await actions.markRead!({
+      request: new Request("http://afterword.test", { method: "POST", body: countryBody }),
+    } as never);
+    expect(countryResult).toEqual({
+      message: "Marked Read and added to your history with a 5-star rating.",
+      delta: {
+        books: [{ id: 43, status: "read" }],
+        read: {
+          id: 22,
+          candidate_id: 43,
+          title: "The Memory Police",
+          author: "Yoko Ogawa",
+          rating: 5,
+          read_at: "2026-05-04",
+          country: "Japan",
+          already_present: false,
+        },
+      },
+    });
+
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          status: "read",
+          read_id: 23,
+          title: "Untitled Notes",
+          author: "Anonymous",
+          rating: null,
+          read_at: "2026-05-05",
+          country: null,
+          already_present: false,
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      ),
+    );
+    const nullCountryBody = new FormData();
+    nullCountryBody.set("id", "44");
+    nullCountryBody.set("read_at", "2026-05-05");
+    const nullCountryResult = await actions.markRead!({
+      request: new Request("http://afterword.test", { method: "POST", body: nullCountryBody }),
+    } as never);
+    expect(nullCountryResult).toEqual({
+      message: "Marked Read and added to your history.",
+      delta: {
+        books: [{ id: 44, status: "read" }],
+        read: {
+          id: 23,
+          candidate_id: 44,
+          title: "Untitled Notes",
+          author: "Anonymous",
+          rating: null,
+          read_at: "2026-05-05",
+          country: null,
+          already_present: false,
+        },
+      },
+    });
+
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          status: "read",
           read_id: 21,
           title: "Piranesi",
           author: "Susanna Clarke",

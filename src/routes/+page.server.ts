@@ -16,7 +16,11 @@ import {
   validateUpdatedFilterPreset,
   type SavedFilterPreset,
 } from "#lib/filter-presets.js";
-import { MAX_COUNTRY_LENGTH, MAX_ORIGINAL_LANGUAGE_LENGTH } from "#lib/world-coverage.js";
+import {
+  MAX_COUNTRY_LENGTH,
+  MAX_ORIGINAL_LANGUAGE_LENGTH,
+  normalizeCountry,
+} from "#lib/world-coverage.js";
 import {
   MAX_IMPRINT_LENGTH,
   MAX_PUBLISHER_LENGTH,
@@ -4127,6 +4131,7 @@ export const actions: Actions = {
         review?: string;
         review_dimensions?: ReviewDimensions;
         tags?: string[];
+        country?: string | null;
         content_warnings?: string | null;
         already_present?: boolean;
         transitioned_shortlist_ids?: number[];
@@ -4238,6 +4243,9 @@ export const actions: Actions = {
                     : {}),
                 ...(Array.isArray(result.tags)
                   ? { tags: normalizePersonalTags(result.tags) }
+                  : {}),
+                ...(result.country !== undefined
+                  ? { country: normalizeCountry(result.country) }
                   : {}),
                 ...(result.content_warnings !== undefined
                   ? { content_warnings: result.content_warnings }

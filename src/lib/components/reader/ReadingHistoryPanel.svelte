@@ -476,6 +476,7 @@
     announceActionError,
     onHistoryItemRated,
     onHistoryItemDateChanged,
+    onHistoryCountriesChanged = undefined,
     onDuplicatesMerged = undefined,
     onRequestRemoveRead,
     onFindSimilar,
@@ -540,6 +541,9 @@
     announceActionError: (message: string) => void;
     onHistoryItemRated?: (id: number, rating: number | null) => void;
     onHistoryItemDateChanged?: (id: number, patch: DateOverridePatch) => void;
+    onHistoryCountriesChanged?: (
+      updates: Array<{ id: number; country: string | null }>,
+    ) => void;
     onDuplicatesMerged?: (result: MergeReadResponse) => void;
     onRequestRemoveRead?: (request: {
       item: RemoveReadBookItem;
@@ -3863,6 +3867,11 @@
             }
           : {}),
       });
+      if (patch.country !== undefined) {
+        onHistoryCountriesChanged?.([
+          { id: item.id, country: persistedCountry },
+        ]);
+      }
       if (Array.isArray(payload.item?.completions)) {
         const nextCompletions = payload.item.completions;
         markCachedReadingHistoryItem(requestCacheKey, item.id, {
@@ -6301,6 +6310,14 @@
             source: item.source,
           })),
         );
+        if (hasCountry) {
+          onHistoryCountriesChanged?.(
+            changedItems.map((item) => ({
+              id: item.id,
+              country: normalizeCountry(item.country),
+            })),
+          );
+        }
       }
 
       if (payload.job_id) {
@@ -6607,6 +6624,18 @@
             source: item.source,
           })),
         );
+        if (
+          banner.restoreItems.some((item) =>
+            Object.prototype.hasOwnProperty.call(item, "country"),
+          )
+        ) {
+          onHistoryCountriesChanged?.(
+            items.map((item) => ({
+              id: item.id,
+              country: normalizeCountry(item.country),
+            })),
+          );
+        }
       }
       if (payload.job_id) {
         onScoreJobQueued?.(actionKey, payload, trackedMutation?.seq);
