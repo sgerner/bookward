@@ -183,6 +183,7 @@
     normalizeContributorCredit,
   } from "#lib/reading-history-metadata.js";
   import {
+    applyOverdueCountDelta,
     isBorrowedOrLentLoan,
     getLoanUrgency,
     isLibraryHold,
@@ -2887,6 +2888,11 @@
   }
 
   function handleLendingLedgerMutated(event: LendingLedgerMutationEvent) {
+    lendingLedgerOverdueOverride = applyOverdueCountDelta(
+      lendingLedgerOverdueOverride,
+      event.item,
+      event.activeLoan,
+    );
     if (event.candidateId !== null) {
       bookLoanOverrides = {
         ...bookLoanOverrides,
@@ -7354,10 +7360,20 @@
           payloadErrorMessage(payload, "Book loan could not be saved."),
         );
       }
+      const previousLoan =
+        book.id in bookLoanOverrides
+          ? bookLoanOverrides[book.id]
+          : (book.active_loan ?? null);
+      const nextLoan = normalizeBookLoan(payload.active_loan);
       bookLoanOverrides = {
         ...bookLoanOverrides,
-        [book.id]: normalizeBookLoan(payload.active_loan),
+        [book.id]: nextLoan,
       };
+      lendingLedgerOverdueOverride = applyOverdueCountDelta(
+        lendingLedgerOverdueOverride,
+        previousLoan,
+        nextLoan,
+      );
       return true;
     } catch (error) {
       if (isStale()) return false;
@@ -7411,10 +7427,19 @@
           ),
         );
       }
+      const previousLoan =
+        book.id in bookLoanOverrides
+          ? bookLoanOverrides[book.id]
+          : (book.active_loan ?? null);
       bookLoanOverrides = {
         ...bookLoanOverrides,
         [book.id]: null,
       };
+      lendingLedgerOverdueOverride = applyOverdueCountDelta(
+        lendingLedgerOverdueOverride,
+        previousLoan,
+        null,
+      );
       return true;
     } catch (error) {
       if (isStale()) return false;
@@ -7475,10 +7500,20 @@
           payloadErrorMessage(payload, "Library hold could not be checked out."),
         );
       }
+      const previousLoan =
+        book.id in bookLoanOverrides
+          ? bookLoanOverrides[book.id]
+          : (book.active_loan ?? null);
+      const nextLoan = normalizeBookLoan(payload.active_loan);
       bookLoanOverrides = {
         ...bookLoanOverrides,
-        [book.id]: normalizeBookLoan(payload.active_loan),
+        [book.id]: nextLoan,
       };
+      lendingLedgerOverdueOverride = applyOverdueCountDelta(
+        lendingLedgerOverdueOverride,
+        previousLoan,
+        nextLoan,
+      );
       return true;
     } catch (error) {
       if (isStale()) return false;
@@ -14170,6 +14205,30 @@
   function handleHistoryItemRated(id: number, rating: number | null) {
     workspaceHistory = workspaceHistory.map((entry) =>
       entry.id === id ? { ...entry, rating } : entry,
+    );
+  }
+
+  function handleHistoryItemLoanChanged(
+    id: number,
+    activeLoan: BookLoan | null,
+    previousLoan?: BookLoan | null,
+  ) {
+    const existingEntry = workspaceHistory.find((entry) => entry.id === id) as
+      | { active_loan?: BookLoan | null }
+      | undefined;
+    const resolvedPreviousLoan =
+      previousLoan !== undefined
+        ? previousLoan
+        : (existingEntry?.active_loan ?? null);
+    if (existingEntry) {
+      workspaceHistory = workspaceHistory.map((entry) =>
+        entry.id === id ? { ...entry, active_loan: activeLoan } : entry,
+      );
+    }
+    lendingLedgerOverdueOverride = applyOverdueCountDelta(
+      lendingLedgerOverdueOverride,
+      resolvedPreviousLoan,
+      activeLoan,
     );
   }
 
@@ -24321,6 +24380,7 @@
             {announceActionError}
             onHistoryItemRated={handleHistoryItemRated}
             onHistoryItemDateChanged={handleHistoryItemDateChanged}
+            onHistoryItemLoanChanged={handleHistoryItemLoanChanged}
             onDuplicatesMerged={handleDuplicatesMerged}
             onRequestRemoveRead={openRemoveRead}
             onFindSimilar={(book) =>
