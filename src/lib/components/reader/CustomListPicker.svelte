@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { tick } from "svelte";
   import {
     Check,
     ListPlus,
@@ -54,13 +55,70 @@
     return busyKey !== null;
   }
 
-  function toggleOpen() {
-    open = !open;
-    errorMessage = "";
-    if (!open) {
-      editingNoteListId = null;
-      showCreateForm = false;
+  async function restoreFocusIfLost(selector: string) {
+    await tick();
+    if (document.activeElement && document.activeElement !== document.body) {
+      return;
     }
+    document.querySelector<HTMLElement>(selector)?.focus();
+  }
+
+  async function closeNoteEditor(listId: number) {
+    editingNoteListId = null;
+    errorMessage = "";
+    await restoreFocusIfLost(
+      `[data-custom-list-picker="${target.kind}-${target.id}"] [data-picker-edit-note="${listId}"]`,
+    );
+  }
+
+  async function closeCreateForm() {
+    showCreateForm = false;
+    errorMessage = "";
+    await restoreFocusIfLost(
+      `[data-custom-list-picker="${target.kind}-${target.id}"] [data-picker-new-list-toggle]`,
+    );
+  }
+
+  async function closePicker() {
+    open = false;
+    errorMessage = "";
+    editingNoteListId = null;
+    showCreateForm = false;
+    await restoreFocusIfLost(
+      `[data-add-to-list-trigger="${target.kind}-${target.id}"]`,
+    );
+  }
+
+  function toggleOpen() {
+    if (open) {
+      void closePicker();
+      return;
+    }
+    open = true;
+    errorMessage = "";
+  }
+
+  function handleRootKeydown(event: KeyboardEvent) {
+    if (
+      !open ||
+      event.key !== "Escape" ||
+      event.isComposing ||
+      event.defaultPrevented
+    ) {
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    if (isBusy()) return;
+    if (editingNoteListId !== null) {
+      void closeNoteEditor(editingNoteListId);
+      return;
+    }
+    if (showCreateForm) {
+      void closeCreateForm();
+      return;
+    }
+    void closePicker();
   }
 
   async function addBookToList(list: CustomListSummary) {
@@ -272,7 +330,11 @@
   }
 </script>
 
-<div data-custom-list-picker={`${target.kind}-${target.id}`} >
+<!-- svelte-ignore a11y_no_static_element_interactions -->
+<div
+  data-custom-list-picker={`${target.kind}-${target.id}`}
+  onkeydown={handleRootKeydown}
+>
   <button
     type="button"
     data-add-to-list-trigger={`${target.kind}-${target.id}`}
@@ -443,7 +505,7 @@
                     <button
                       type="button"
                       class="btn btn-xs min-h-7 preset-tonal-surface"
-                      onclick={() => (editingNoteListId = null)}
+                      onclick={() => void closeNoteEditor(list.id)}
                     >
                       Cancel
                     </button>
@@ -544,10 +606,7 @@
             <button
               type="button"
               class="btn btn-xs min-h-7 preset-tonal-surface"
-              onclick={() => {
-                showCreateForm = false;
-                errorMessage = "";
-              }}
+              onclick={() => void closeCreateForm()}
             >
               Cancel
             </button>

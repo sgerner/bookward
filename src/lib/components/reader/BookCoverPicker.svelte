@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { untrack } from "svelte";
+  import { tick, untrack } from "svelte";
   import { Image, RotateCcw, Search, X } from "@lucide/svelte";
   import {
     MAX_COVER_URL_LENGTH,
@@ -174,15 +174,43 @@
     };
   });
 
+  async function restoreTriggerFocus() {
+    await tick();
+    if (document.activeElement && document.activeElement !== document.body) {
+      return;
+    }
+    document
+      .querySelector<HTMLElement>(
+        `[data-cover-picker-trigger="${scope}-${itemId}"]`,
+      )
+      ?.focus();
+  }
+
   function openPicker() {
     if (pending) return;
     setOpen(true);
   }
 
-  function closePicker() {
+  async function closePicker() {
     if (pending) return;
     localError = "";
     setOpen(false);
+    await restoreTriggerFocus();
+  }
+
+  function handleRootKeydown(event: KeyboardEvent) {
+    if (
+      !open ||
+      event.key !== "Escape" ||
+      event.isComposing ||
+      event.defaultPrevented
+    ) {
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    if (pending) return;
+    void closePicker();
   }
 
   async function selectAlternateCover(url: string) {
@@ -191,6 +219,7 @@
     const saved = await onSave(url);
     if (saved) {
       setOpen(false);
+      await restoreTriggerFocus();
     }
   }
 
@@ -211,6 +240,7 @@
     const saved = await onSave(parsed.value);
     if (saved) {
       setOpen(false);
+      await restoreTriggerFocus();
     }
   }
 
@@ -221,20 +251,17 @@
     if (saved) {
       customUrlDraft = "";
       setOpen(false);
+      await restoreTriggerFocus();
     }
   }
 </script>
 
-<svelte:window
-  onkeydown={(event) => {
-    if (open && event.key === "Escape" && !pending) {
-      event.preventDefault();
-      closePicker();
-    }
-  }}
-/>
-
-<div class="contents" data-book-cover-picker-root={`${scope}-${itemId}`}>
+<!-- svelte-ignore a11y_no_static_element_interactions -->
+<div
+  class="contents"
+  data-book-cover-picker-root={`${scope}-${itemId}`}
+  onkeydown={handleRootKeydown}
+>
   {#if showTrigger}
     <button
       type="button"
@@ -243,9 +270,9 @@
       aria-expanded={open}
       aria-controls={panelId}
       aria-busy={pending}
-      disabled={pending}
+      aria-disabled={pending}
       class={`btn btn-xs btn-reflow min-h-9 preset-tonal-surface inline-flex items-center gap-1.5 ${triggerClass}`.trim()}
-      onclick={() => (open ? closePicker() : openPicker())}
+      onclick={() => (open ? void closePicker() : openPicker())}
     >
       <Image size={14} aria-hidden="true" />
       <span>Cover</span>
@@ -268,8 +295,8 @@
           data-cover-picker-close={`${scope}-${itemId}`}
           aria-label={`Close cover picker for ${bookTitle}`}
           class="btn btn-xs min-h-8 min-w-8 preset-tonal-surface"
-          disabled={pending}
-          onclick={closePicker}
+          aria-disabled={pending}
+          onclick={() => void closePicker()}
         >
           <X size={14} aria-hidden="true" />
         </button>
@@ -279,6 +306,7 @@
         class="mt-2 flex flex-wrap items-end gap-2"
         onsubmit={(event) => {
           event.preventDefault();
+          if (pending || searching) return;
           void runCoverSearch(searchQuery);
         }}
       >
@@ -292,14 +320,14 @@
             placeholder="Title, author, or ISBN…"
             class="input mt-1 min-h-9 w-full rounded-lg px-2.5 py-1.5 text-xs preset-tonal-surface"
             bind:value={searchQuery}
-            disabled={pending}
+            readonly={pending}
           />
         </label>
         <button
           type="submit"
           data-cover-search-submit={`${scope}-${itemId}`}
           class="btn btn-xs btn-reflow min-h-9 shrink-0 preset-tonal-primary inline-flex items-center gap-1"
-          disabled={pending || searching}
+          aria-disabled={pending || searching}
           aria-busy={searching}
         >
           <Search size={13} aria-hidden="true" />
@@ -335,7 +363,7 @@
               data-cover-option={`${scope}-${itemId}-${idx}`}
               aria-pressed={isSelected}
               aria-label={`Use ${option.label || option.provider} cover ${idx + 1} for ${bookTitle}`}
-              disabled={pending}
+              aria-disabled={pending}
               class={`group relative flex flex-col items-center overflow-hidden rounded-container p-1 text-left transition focus-ring ${
                 isSelected
                   ? "border-primary-500 ring-2 ring-primary-500/40 preset-tonal-primary"
@@ -377,10 +405,11 @@
             class="input mt-1 min-h-9 w-full rounded-lg px-2.5 py-1.5 text-xs preset-tonal-surface"
             bind:value={customUrlDraft}
             oninput={() => {
+              if (pending) return;
               localError = "";
               previewFailedUrl = "";
             }}
-            disabled={pending}
+            readonly={pending}
           />
         </label>
 
@@ -419,7 +448,7 @@
             type="button"
             data-cover-reset-btn={`${scope}-${itemId}`}
             class="btn btn-xs btn-reflow min-h-9 preset-tonal-surface inline-flex items-center gap-1"
-            disabled={pending}
+            aria-disabled={pending}
             onclick={() => void handleResetCover()}
           >
             <RotateCcw size={13} aria-hidden="true" />
@@ -429,7 +458,7 @@
             type="submit"
             data-cover-custom-save-btn={`${scope}-${itemId}`}
             class="btn btn-xs btn-reflow min-h-9 preset-filled-primary-500"
-            disabled={pending}
+            aria-disabled={pending}
             aria-busy={pending}
           >
             Save custom URL
