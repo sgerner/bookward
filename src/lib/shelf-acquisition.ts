@@ -1,4 +1,7 @@
 export const MAX_SHELF_LOCATION_LENGTH = 120;
+export const SHELF_PATH_DELIMITER = ">";
+export const SHELF_PATH_JOINER = " > ";
+export const MAX_SHELF_PATH_DEPTH = 3;
 export const MAX_ACQUISITION_SOURCE_LENGTH = 120;
 export const MAX_PURCHASE_PRICE_LENGTH = 40;
 export const MAX_REPLACEMENT_VALUE_LENGTH = 40;
@@ -461,6 +464,245 @@ export function matchesCopyConditionFilter(
   const normalizedFilter = normalizeCopyCondition(filterValue);
   if (!normalizedFilter) return true;
   return normalizeCopyCondition(condition) === normalizedFilter;
+}
+
+export type ShelfLocationParts = {
+  room: string;
+  bookcase: string;
+  shelf: string;
+  segments: string[];
+  path: string | null;
+};
+
+export type ShelfTreeNode = {
+  label: string;
+  path: string;
+  level: 0 | 1 | 2;
+  count: number;
+  directCount: number;
+  children: ShelfTreeNode[];
+};
+
+export type ShelfLocationTree = {
+  rooms: ShelfTreeNode[];
+  unassignedCount: number;
+  totalAssignedCount: number;
+};
+
+export function parseShelfLocationPath(
+  value: string | null | undefined,
+): string[] {
+  if (typeof value !== "string") return [];
+  const cleaned = cleanSingleLine(value);
+  if (!cleaned) return [];
+  const normalized =
+    cleaned.length <= MAX_SHELF_LOCATION_LENGTH
+      ? cleaned
+      : cleaned.slice(0, MAX_SHELF_LOCATION_LENGTH).trim();
+  const parts = normalized
+    .split(SHELF_PATH_DELIMITER)
+    .map((part) => cleanSingleLine(part))
+    .filter(Boolean);
+  if (parts.length <= MAX_SHELF_PATH_DEPTH) {
+    return parts;
+  }
+  return [parts[0], parts[1], parts.slice(2).join(SHELF_PATH_JOINER)];
+}
+
+export function parseShelfLocationParts(
+  value: string | null | undefined,
+): ShelfLocationParts {
+  const segments = parseShelfLocationPath(value);
+  return {
+    room: segments[0] ?? "",
+    bookcase: segments[1] ?? "",
+    shelf: segments[2] ?? "",
+    segments,
+    path: segments.length > 0 ? segments.join(SHELF_PATH_JOINER) : null,
+  };
+}
+
+export function formatShelfLocationPath(
+  parts:
+    | readonly (string | null | undefined)[]
+    | {
+        room?: string | null;
+        bookcase?: string | null;
+        shelf?: string | null;
+      },
+): string | null {
+  const rawSegments: readonly (string | null | undefined)[] = Array.isArray(
+    parts,
+  )
+    ? parts
+    : [
+        (parts as Partial<ShelfLocationParts>).room,
+        (parts as Partial<ShelfLocationParts>).bookcase,
+        (parts as Partial<ShelfLocationParts>).shelf,
+      ];
+  const cleaned: string[] = [];
+  for (const segment of rawSegments) {
+    if (typeof segment !== "string") continue;
+    const single = cleanSingleLine(segment);
+    if (!single) continue;
+    for (const sub of single.split(SHELF_PATH_DELIMITER)) {
+      const trimmed = cleanSingleLine(sub);
+      if (trimmed) cleaned.push(trimmed);
+    }
+  }
+  if (cleaned.length === 0) return null;
+  const bounded =
+    cleaned.length <= MAX_SHELF_PATH_DEPTH
+      ? cleaned
+      : [cleaned[0], cleaned[1], cleaned.slice(2).join(SHELF_PATH_JOINER)];
+  const composed = bounded.join(SHELF_PATH_JOINER);
+  return composed.length <= MAX_SHELF_LOCATION_LENGTH
+    ? composed
+    : composed.slice(0, MAX_SHELF_LOCATION_LENGTH).trim();
+}
+
+export function matchesShelfPathPrefix(
+  value: string | null | undefined,
+  prefix: string,
+): boolean {
+  const prefixParts = parseShelfLocationPath(prefix);
+  if (prefixParts.length === 0) return true;
+  const valueParts = parseShelfLocationPath(value);
+  if (valueParts.length < prefixParts.length) return false;
+  return prefixParts.every(
+    (part, idx) => valueParts[idx].toLowerCase() === part.toLowerCase(),
+  );
+}
+
+export const SHELF_FILTER_UNASSIGNED = "__unassigned__";
+
+export function matchesShelfLocationFilter(
+  value: string | null | undefined,
+  filterValue: string,
+  mode: "substring" | "branch" = "substring",
+): boolean {
+  const trimmed = filterValue.trim();
+  if (!trimmed) return true;
+  if (trimmed === SHELF_FILTER_UNASSIGNED) {
+    return parseShelfLocationPath(value).length === 0;
+  }
+  if (mode === "branch") {
+    return matchesShelfPathPrefix(value, trimmed);
+  }
+  return matchesMetadataFilter(value, trimmed);
+}
+
+export function rewriteShelfLocationPrefix(
+  value: string | null | undefined,
+  fromPath: string,
+  toPath: string,
+  includeDescendants = true,
+): { ok: true; value: string | null; matched: boolean } | { ok: false; message: string } {
+  const fromParts = parseShelfLocationPath(fromPath);
+  const toParts = parseShelfLocationPath(toPath);
+  if (fromParts.length === 0 || toParts.length === 0) {
+    return {
+      ok: false,
+      message: "Both current and new shelf paths must be non-empty.",
+    };
+  }
+  const valueParts = parseShelfLocationPath(value);
+  if (valueParts.length < fromParts.length) {
+    return { ok: true, value: normalizeShelfLocation(value), matched: false };
+  }
+  if (!includeDescendants && valueParts.length !== fromParts.length) {
+    return { ok: true, value: normalizeShelfLocation(value), matched: false };
+  }
+  const matches = fromParts.every(
+    (part, idx) => valueParts[idx].toLowerCase() === part.toLowerCase(),
+  );
+  if (!matches) {
+    return { ok: true, value: normalizeShelfLocation(value), matched: false };
+  }
+  const suffix = valueParts.slice(fromParts.length);
+  const rewritten = [...toParts, ...suffix].join(SHELF_PATH_JOINER);
+  if (rewritten.length > MAX_SHELF_LOCATION_LENGTH) {
+    return {
+      ok: false,
+      message: `shelf_location must be ${MAX_SHELF_LOCATION_LENGTH} characters or fewer.`,
+    };
+  }
+  return { ok: true, value: rewritten, matched: true };
+}
+
+type MutableShelfNode = {
+  label: string;
+  path: string;
+  level: 0 | 1 | 2;
+  count: number;
+  directCount: number;
+  childMap: Map<string, MutableShelfNode>;
+};
+
+function sortShelfNodes(nodes: Iterable<MutableShelfNode>): ShelfTreeNode[] {
+  return Array.from(nodes)
+    .sort((a, b) =>
+      a.label.localeCompare(b.label, undefined, {
+        sensitivity: "base",
+        numeric: true,
+      }),
+    )
+    .map((node) => ({
+      label: node.label,
+      path: node.path,
+      level: node.level,
+      count: node.count,
+      directCount: node.directCount,
+      children: sortShelfNodes(node.childMap.values()),
+    }));
+}
+
+export function buildShelfLocationTree(
+  values: Iterable<string | null | undefined>,
+): ShelfLocationTree {
+  const roomMap = new Map<string, MutableShelfNode>();
+  let unassignedCount = 0;
+  let totalAssignedCount = 0;
+
+  for (const raw of values) {
+    const segments = parseShelfLocationPath(raw);
+    if (segments.length === 0) {
+      unassignedCount += 1;
+      continue;
+    }
+    totalAssignedCount += 1;
+    let currentMap = roomMap;
+    const pathParts: string[] = [];
+    for (let idx = 0; idx < segments.length; idx += 1) {
+      const segment = segments[idx];
+      const key = segment.toLowerCase();
+      let node = currentMap.get(key);
+      if (!node) {
+        const nextPathParts = [...pathParts, segment];
+        node = {
+          label: segment,
+          path: nextPathParts.join(SHELF_PATH_JOINER),
+          level: idx as 0 | 1 | 2,
+          count: 0,
+          directCount: 0,
+          childMap: new Map(),
+        };
+        currentMap.set(key, node);
+      }
+      pathParts.push(node.label);
+      node.count += 1;
+      if (idx === segments.length - 1) {
+        node.directCount += 1;
+      }
+      currentMap = node.childMap;
+    }
+  }
+
+  return {
+    rooms: sortShelfNodes(roomMap.values()),
+    unassignedCount,
+    totalAssignedCount,
+  };
 }
 
 export function computeShelfAuditSummary(

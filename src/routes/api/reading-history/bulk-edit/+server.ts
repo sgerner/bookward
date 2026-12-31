@@ -10,6 +10,7 @@ import {
   parseCountryPayload,
   parseOriginalLanguagePayload,
 } from "#lib/world-coverage.js";
+import { parseShelfLocationPayload } from "#lib/shelf-acquisition.js";
 import { engine, engineStatus } from "#lib/server/engine.js";
 
 const editErrorMessage = (error: unknown) =>
@@ -78,8 +79,13 @@ export const POST: RequestHandler = async ({ request }) => {
       "original_language",
     );
     const hasCountry = Object.prototype.hasOwnProperty.call(record, "country");
+    const hasShelfLocation = Object.prototype.hasOwnProperty.call(
+      record,
+      "shelf_location",
+    );
     let originalLanguage: string | null | undefined;
     let country: string | null | undefined;
+    let shelfLocation: string | null | undefined;
     if (hasOriginalLanguage) {
       const parsedLang = parseOriginalLanguagePayload(record.original_language);
       if (!parsedLang.ok) {
@@ -94,17 +100,25 @@ export const POST: RequestHandler = async ({ request }) => {
       }
       country = parsedCountry.value;
     }
+    if (hasShelfLocation) {
+      const parsedShelf = parseShelfLocationPayload(record.shelf_location);
+      if (!parsedShelf.ok) {
+        return Response.json({ message: parsedShelf.message }, { status: 400 });
+      }
+      shelfLocation = parsedShelf.value;
+    }
     if (
       parsedAdd.value.length === 0 &&
       parsedRemove.value.length === 0 &&
       exclude === undefined &&
       !hasOriginalLanguage &&
-      !hasCountry
+      !hasCountry &&
+      !hasShelfLocation
     ) {
       return Response.json(
         {
           message:
-            "Provide add_tags, remove_tags, exclude_from_recommendations, original_language, or country to update.",
+            "Provide add_tags, remove_tags, exclude_from_recommendations, original_language, country, or shelf_location to update.",
         },
         { status: 400 },
       );
@@ -116,6 +130,7 @@ export const POST: RequestHandler = async ({ request }) => {
       ...(exclude !== undefined ? { exclude_from_recommendations: exclude } : {}),
       ...(hasOriginalLanguage ? { original_language: originalLanguage } : {}),
       ...(hasCountry ? { country } : {}),
+      ...(hasShelfLocation ? { shelf_location: shelfLocation } : {}),
     };
   }
 
