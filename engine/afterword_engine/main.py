@@ -13304,6 +13304,14 @@ def shortlist_author_backlist(payload: AuthorBacklistShortlistIn):
             limit=1,
         )
         if not matched_rows:
+            matched_rows = _recommendation_rows(
+                connection,
+                statuses=("waiting",),
+                candidate_ids=(candidate_id,),
+                include_imported=True,
+                limit=1,
+            )
+        if not matched_rows:
             raise HTTPException(500, "Shortlisted book could not be loaded.")
         candidate = matched_rows[0]
         _hydrate_recommendation_series_labels([candidate], connection=connection)

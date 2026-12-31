@@ -20,10 +20,10 @@ def _init_db():
     initialize(seed_demo=False)
 
 
-def _insert_source(con, name: str = "Feed A") -> int:
+def _insert_source(con, name: str = "Feed A", *, enabled: int = 1) -> int:
     cur = con.execute(
-        "INSERT INTO sources(name, url, enabled) VALUES (?, ?, 1)",
-        (name, f"https://example.com/{name.lower().replace(' ', '-')}.xml"),
+        "INSERT INTO sources(name, url, enabled) VALUES (?, ?, ?)",
+        (name, f"https://example.com/{name.lower().replace(' ', '-')}.xml", enabled),
     )
     return int(cur.lastrowid)
 
@@ -36,6 +36,7 @@ def _insert_candidate(
     author: str,
     status: str = "recommended",
     work_id: str = "",
+    quality_status: str = "accepted",
 ) -> int:
     normalized_key = f"{title.lower()}::{author.lower()}"
     cur = con.execute(
@@ -49,8 +50,8 @@ def _insert_candidate(
     con.execute(
         "INSERT OR REPLACE INTO candidate_quality("
         "candidate_id, quality_status, flags_json, openlibrary_work_id"
-        ") VALUES (?, 'accepted', '[]', ?)",
-        (cand_id, work_id),
+        ") VALUES (?, ?, '[]', ?)",
+        (cand_id, quality_status, work_id),
     )
     return cand_id
 
@@ -506,3 +507,303 @@ def test_shortlisting_a_past_decision_behaves_like_a_save(status):
         "AND event_type='save'",
         (cand_id,),
     )["n"] == 1
+
+
+def test_author_backlist_filters_ineligible_discover_candidates():
+    with connect() as con:
+        enabled_source = _insert_source(con, "Enabled Feed", enabled=1)
+        disabled_source = _insert_source(con, "Disabled Feed", enabled=0)
+        accepted_id = _insert_candidate(
+            con,
+            source_id=enabled_source,
+            title="The Lathe of Heaven",
+            author="Ursula K. Le Guin",
+            status="recommended",
+            quality_status="accepted",
+        )
+        _insert_candidate(
+            con,
+            source_id=enabled_source,
+            title="A Wizard of Earthsea",
+            author="Ursula K. Le Guin",
+            status="recommended",
+            quality_status="rejected",
+        )
+        _insert_candidate(
+            con,
+            source_id=enabled_source,
+            title="The Tombs of Atuan",
+            author="Ursula K. Le Guin",
+            status="recommended",
+            quality_status="quarantine",
+        )
+        _insert_candidate(
+            con,
+            source_id=enabled_source,
+            title="The Farthest Shore",
+            author="Ursula K. Le Guin",
+            status="recommended",
+            quality_status="pending",
+        )
+        _insert_candidate(
+            con,
+            source_id=disabled_source,
+            title="Tehanu",
+            author="Ursula K. Le Guin",
+            status="recommended",
+            quality_status="accepted",
+        )
+
+    with respx.mock(assert_all_called=True) as router:
+        router.get("https://openlibrary.org/search/authors.json").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "docs": [
+                        {
+                            "key": "OL31356A",
+                            "name": "Ursula K. Le Guin",
+                            "work_count": 20,
+                        }
+                    ]
+                },
+            )
+        )
+        router.get(
+            "https://openlibrary.org/search.json",
+            params__contains={"author_key": "OL31356A"},
+        ).mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "numFound": 5,
+                    "docs": [
+                        {
+                            "key": "/works/OL59860W",
+                            "title": "The Lathe of Heaven",
+                            "first_publish_year": 1971,
+                        },
+                        {
+                            "key": "/works/OL59870W",
+                            "title": "A Wizard of Earthsea",
+                            "first_publish_year": 1968,
+                        },
+                        {
+                            "key": "/works/OL59871W",
+                            "title": "The Tombs of Atuan",
+                            "first_publish_year": 1971,
+                        },
+                        {
+                            "key": "/works/OL59872W",
+                            "title": "The Farthest Shore",
+                            "first_publish_year": 1972,
+                        },
+                        {
+                            "key": "/works/OL59873W",
+                            "title": "Tehanu",
+                            "first_publish_year": 1990,
+                        },
+                    ],
+                },
+            )
+        )
+
+        with TestClient(app) as client:
+            res = client.get(
+                "/api/authors/backlist",
+                params={"author": "Ursula K. Le Guin", "offset": 0, "limit": 10},
+                headers=authenticated_headers(),
+            )
+            assert res.status_code == 200
+            data = res.json()
+            assert data["unread_count"] == 4
+            by_work = {item["work_id"]: item for item in data["works"]}
+            assert by_work["/works/OL59860W"]["local_status"] == "discover"
+            assert by_work["/works/OL59860W"]["local_candidate_id"] == accepted_id
+            for wid in (
+                "/works/OL59870W",
+                "/works/OL59871W",
+                "/works/OL59872W",
+                "/works/OL59873W",
+            ):
+                assert by_work[wid]["local_status"] == "unread"
+                assert by_work[wid]["local_candidate_id"] is None
+
+
+def test_author_backlist_ignores_stale_read_metadata_verified_work_id():
+    with connect() as con:
+        cur = con.execute(
+            "INSERT INTO reads(title, author, rating, read_at, source, openlibrary_work_id) "
+            "VALUES (?, ?, ?, ?, 'manual', '')",
+            ("The Left Hand of Darkness", "Ursula K. Le Guin", 5.0, "2024-01-10"),
+        )
+        read_id = int(cur.lastrowid)
+        con.execute(
+            "INSERT INTO read_metadata("
+            "read_id, verified_work_id, identity_provider, identity_provider_id, identity_hash"
+            ") VALUES (?, ?, 'openlibrary', ?, 'stale-mismatched-hash')",
+            (read_id, "/works/OL59870W", "/works/OL59870W"),
+        )
+
+    with respx.mock(assert_all_called=True) as router:
+        router.get("https://openlibrary.org/search/authors.json").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "docs": [
+                        {
+                            "key": "OL31356A",
+                            "name": "Ursula K. Le Guin",
+                            "work_count": 20,
+                        }
+                    ]
+                },
+            )
+        )
+        router.get(
+            "https://openlibrary.org/search.json",
+            params__contains={"author_key": "OL31356A"},
+        ).mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "numFound": 2,
+                    "docs": [
+                        {
+                            "key": "/works/OL59863W",
+                            "title": "The Left Hand of Darkness",
+                            "first_publish_year": 1969,
+                        },
+                        {
+                            "key": "/works/OL59870W",
+                            "title": "A Wizard of Earthsea",
+                            "first_publish_year": 1968,
+                        },
+                    ],
+                },
+            )
+        )
+
+        with TestClient(app) as client:
+            headers = authenticated_headers()
+            res = client.get(
+                "/api/authors/backlist",
+                params={"author": "Ursula K. Le Guin", "offset": 0, "limit": 5},
+                headers=headers,
+            )
+            assert res.status_code == 200
+            data = res.json()
+            assert data["resolution_source"] == "author_search"
+            by_work = {item["work_id"]: item for item in data["works"]}
+            assert by_work["/works/OL59863W"]["local_status"] == "read"
+            assert by_work["/works/OL59870W"]["local_status"] == "unread"
+
+            shortlist_res = client.post(
+                "/api/authors/backlist/shortlist",
+                json={
+                    "title": "A Wizard of Earthsea",
+                    "author": "Ursula K. Le Guin",
+                    "work_id": "/works/OL59870W",
+                    "first_publication_year": 1968,
+                },
+                headers=headers,
+            )
+            assert shortlist_res.status_code == 200
+            assert shortlist_res.json()["candidate"]["title"] == "A Wizard of Earthsea"
+            assert shortlist_res.json()["candidate"]["status"] == "saved"
+
+
+def test_shortlist_backlist_ignores_quarantined_candidate_with_colliding_work_id():
+    with connect() as con:
+        source_id = _insert_source(con)
+        quarantined_id = _insert_candidate(
+            con,
+            source_id=source_id,
+            title="Unrelated Quarantined Volume",
+            author="Different Author",
+            status="recommended",
+            work_id="/works/OL59870W",
+            quality_status="quarantine",
+        )
+
+    with TestClient(app) as client:
+        res = client.post(
+            "/api/authors/backlist/shortlist",
+            json={
+                "title": "A Wizard of Earthsea",
+                "author": "Ursula K. Le Guin",
+                "work_id": "/works/OL59870W",
+                "first_publication_year": 1968,
+            },
+            headers=authenticated_headers(),
+        )
+        assert res.status_code == 200, res.text
+        data = res.json()
+        assert data["already_shortlisted"] is False
+        assert data["candidate"]["id"] != quarantined_id
+        assert data["candidate"]["title"] == "A Wizard of Earthsea"
+        assert data["candidate"]["author"] == "Ursula K. Le Guin"
+        assert data["candidate"]["status"] == "saved"
+
+    quarantined_row = row(
+        "SELECT status FROM candidates WHERE id=?",
+        (quarantined_id,),
+    )
+    assert quarantined_row is not None
+    assert quarantined_row["status"] == "recommended"
+
+
+def test_shortlist_backlist_work_in_held_series_returns_200_via_waiting_fallback():
+    with TestClient(app) as client:
+        headers = authenticated_headers()
+        hold_res = client.post(
+            "/api/settings/held-series",
+            json={"series": "Earthsea", "author": "Ursula K. Le Guin"},
+            headers=headers,
+        )
+        assert hold_res.status_code == 200, hold_res.text
+
+        shortlist_res = client.post(
+            "/api/authors/backlist/shortlist",
+            json={
+                "title": "The Tombs of Atuan (Earthsea, #2)",
+                "author": "Ursula K. Le Guin",
+                "work_id": "/works/OL59871W",
+                "first_publication_year": 1971,
+            },
+            headers=headers,
+        )
+        assert shortlist_res.status_code == 200, shortlist_res.text
+        body = shortlist_res.json()
+        assert body["already_shortlisted"] is False
+        assert body["candidate"]["title"] == "The Tombs of Atuan (Earthsea, #2)"
+        assert body["candidate"]["status"] == "saved"
+        cand_id = body["candidate"]["id"]
+
+        # Re-shortlisting the held-series book also succeeds via Waiting fallback.
+        repeat_res = client.post(
+            "/api/authors/backlist/shortlist",
+            json={
+                "title": "The Tombs of Atuan (Earthsea, #2)",
+                "author": "Ursula K. Le Guin",
+                "work_id": "/works/OL59871W",
+                "first_publication_year": 1971,
+            },
+            headers=headers,
+        )
+        assert repeat_res.status_code == 200, repeat_res.text
+        repeat_body = repeat_res.json()
+        assert repeat_body["already_shortlisted"] is True
+        assert repeat_body["candidate"]["id"] == cand_id
+
+        # Confirm the book is routed to Waiting (and excluded from active Shortlist).
+        saved_ids = {
+            item["id"]
+            for item in client.get("/api/recommendations?status=saved", headers=headers).json()
+        }
+        waiting_ids = {
+            item["id"]
+            for item in client.get("/api/recommendations?status=waiting", headers=headers).json()
+        }
+        assert cand_id not in saved_ids
+        assert cand_id in waiting_ids
