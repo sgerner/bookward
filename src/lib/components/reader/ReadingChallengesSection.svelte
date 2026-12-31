@@ -26,6 +26,7 @@
   import type {
     BingoGridSize,
     ChallengeShortlistOption,
+    ChecklistFilterMode,
     ReadingChallenge,
     ReadingChallengeLayoutMode,
     ReadingChallengePrompt,
@@ -102,6 +103,7 @@
   let formError = $state("");
   let pendingKey = $state<string | null>(null);
   let bingoViewModes = $state<Record<number, "grid" | "list">>({});
+  let checklistFilters = $state<Record<number, ChecklistFilterMode>>({});
 
   let editingChallengeId = $state<number | null>(null);
   let editChallengeTitle = $state("");
@@ -195,10 +197,41 @@
     editChallengeDescription = challenge.description;
   }
 
-  function startEditPrompt(prompt: ReadingChallengePrompt) {
+  function startEditPrompt(
+    prompt: ReadingChallengePrompt,
+    layoutMode: ReadingChallengeLayoutMode = "list",
+  ) {
     formError = "";
     editingPromptId = prompt.id;
-    editPromptTitle = prompt.title;
+    if (layoutMode === "checklist") {
+      const displayTitle = prompt.target_title ?? prompt.title;
+      editPromptTitle = prompt.target_author
+        ? `${displayTitle} - ${prompt.target_author}`
+        : displayTitle;
+    } else {
+      editPromptTitle = prompt.title;
+    }
+  }
+
+  function getChecklistFilter(challengeId: number): ChecklistFilterMode {
+    return checklistFilters[challengeId] ?? "all";
+  }
+
+  function setChecklistFilter(challengeId: number, filter: ChecklistFilterMode) {
+    checklistFilters = { ...checklistFilters, [challengeId]: filter };
+  }
+
+  function filteredChecklistPrompts(
+    challenge: ReadingChallenge,
+    filter: ChecklistFilterMode = getChecklistFilter(challenge.id),
+  ): ReadingChallengePrompt[] {
+    return challenge.prompts.filter((prompt) => {
+      if (filter === "read") return prompt.completed;
+      if (filter === "owned") return prompt.owned;
+      if (filter === "shortlisted") return prompt.status === "planned";
+      if (filter === "missing") return prompt.status === "missing";
+      return incompleteOnly ? !prompt.completed : true;
+    });
   }
 
   function startAssignPrompt(prompt: ReadingChallengePrompt) {
@@ -431,6 +464,7 @@
               >
                 <option value="list">Prompt list</option>
                 <option value="bingo">Bingo board</option>
+                <option value="checklist">Fixed book checklist</option>
               </select>
             </div>
             {#if newLayoutMode === "bingo"}
@@ -479,13 +513,17 @@
             <label for="new-challenge-prompts" class="text-xs font-medium text-surface-700-300">
               {newLayoutMode === "bingo"
                 ? `Square prompts (optional, one per line — auto-fills to ${newGridSize * newGridSize} squares)`
-                : "Initial prompts (optional, one per line)"}
+                : newLayoutMode === "checklist"
+                  ? "Books to track (optional, one per line — Title | Author, Title - Author, or Title by Author)"
+                  : "Initial prompts (optional, one per line)"}
             </label>
             <textarea
               id="new-challenge-prompts"
               name="prompts"
               rows="3"
-              placeholder={"A book in translation\nA debut novel\nA novella under 200 pages"}
+              placeholder={newLayoutMode === "checklist"
+                ? "The Left Hand of Darkness | Ursula K. Le Guin\nDune - Frank Herbert\nHyperion by Dan Simmons"
+                : "A book in translation\nA debut novel\nA novella under 200 pages"}
               class="textarea text-xs"
               bind:value={newPromptsText}
             ></textarea>
@@ -554,7 +592,13 @@
       {:else}
         <div class="space-y-3">
           {#each visibleChallenges as challenge (challenge.id)}
-            {const shownPrompts = $derived(filteredPrompts(challenge))}
+            {const isChecklist = $derived(challenge.layout_mode === "checklist")}
+            {const activeChecklistFilter = $derived(getChecklistFilter(challenge.id))}
+            {const shownPrompts = $derived(
+              isChecklist
+                ? filteredChecklistPrompts(challenge, activeChecklistFilter)
+                : filteredPrompts(challenge),
+            )}
             {const isBingo = $derived(challenge.layout_mode === "bingo" && challenge.grid_size !== null)}
             {const viewMode = $derived(getChallengeViewMode(challenge))}
             {const editingGridPrompt =
@@ -649,6 +693,13 @@
                           data-bingo-layout-badge={challenge.id}
                         >
                           {challenge.grid_size}×{challenge.grid_size} Bingo
+                        </span>
+                      {:else if isChecklist}
+                        <span
+                          class="rounded-full bg-surface-200-800 px-2 py-0.5 text-xs font-medium text-surface-700-300"
+                          data-checklist-layout-badge={challenge.id}
+                        >
+                          Fixed book checklist
                         </span>
                       {/if}
                       {#if challenge.bingo?.blackout}
@@ -766,37 +817,87 @@
                   </div>
                 </div>
 
-                <div class="space-y-1">
-                  <div class="flex flex-wrap items-baseline justify-between gap-2 text-xs">
-                    <span
-                      class="font-medium text-surface-700-300 tabular-nums"
+                <div class="space-y-1.5">
+                  {#if isChecklist}
+                    <div
+                      role="progressbar"
+                      aria-label={`${challenge.title} progress`}
+                      aria-valuenow={challenge.completed_prompts}
+                      aria-valuemin={0}
+                      aria-valuemax={Math.max(1, challenge.total_prompts)}
+                      class="h-1.5 w-full overflow-hidden rounded-full bg-surface-300-700/50"
+                    >
+                      <div
+                        class="h-full rounded-full bg-primary-500 transition-[width] motion-reduce:transition-none"
+                        style={`width: ${percent.toFixed(1)}%`}
+                      ></div>
+                    </div>
+                    <p
+                      class="text-xs font-medium text-surface-700-300 tabular-nums"
                       data-challenge-progress-label={challenge.id}
                     >
-                      {#if isBingo && challenge.bingo}
-                        {challenge.completed_prompts} / {challenge.total_prompts} squares completed · {challenge.bingo.total_bingos} {challenge.bingo.total_bingos === 1 ? "bingo" : "bingos"}{#if challenge.bingo.blackout} · Blackout{/if}
-                      {:else}
-                        {challenge.completed_prompts} / {challenge.total_prompts} {challenge.total_prompts === 1 ? "prompt" : "prompts"} completed
-                      {/if}
-                    </span>
-                    {#if challenge.planned_prompts > 0}
-                      <span class="text-xs text-surface-700-300 tabular-nums">
-                        {challenge.planned_prompts} planned from Shortlist
-                      </span>
-                    {/if}
-                  </div>
-                  <div
-                    role="progressbar"
-                    aria-label={`${challenge.title} progress`}
-                    aria-valuenow={challenge.completed_prompts}
-                    aria-valuemin={0}
-                    aria-valuemax={Math.max(1, challenge.total_prompts)}
-                    class="h-1.5 w-full overflow-hidden rounded-full bg-surface-300-700/50"
-                  >
+                      {challenge.completed_prompts} / {challenge.total_prompts} Read · {challenge.planned_prompts} Shortlisted · {challenge.missing_prompts} Missing · {challenge.owned_prompts} Owned
+                    </p>
                     <div
-                      class="h-full rounded-full bg-primary-500 transition-[width] motion-reduce:transition-none"
-                      style={`width: ${percent.toFixed(1)}%`}
-                    ></div>
-                  </div>
+                      class="flex flex-wrap items-center gap-1.5 border-b border-surface-300-700/40 pb-2.5 pt-1"
+                      data-checklist-filters={challenge.id}
+                      role="group"
+                      aria-label={`Filter ${challenge.title} books`}
+                    >
+                      {#each [
+                        { key: "all" as const, label: `All (${challenge.total_prompts})` },
+                        { key: "read" as const, label: `Read (${challenge.completed_prompts})` },
+                        { key: "owned" as const, label: `Owned (${challenge.owned_prompts})` },
+                        { key: "shortlisted" as const, label: `Shortlisted (${challenge.planned_prompts})` },
+                        { key: "missing" as const, label: `Missing (${challenge.missing_prompts})` },
+                      ] as chip (chip.key)}
+                        <button
+                          type="button"
+                          data-checklist-filter={chip.key}
+                          aria-pressed={activeChecklistFilter === chip.key}
+                          class={`btn btn-xs min-h-7 rounded-full px-2.5 text-xs tabular-nums ${
+                            activeChecklistFilter === chip.key
+                              ? "preset-filled-primary-500"
+                              : "preset-tonal-surface"
+                          }`}
+                          onclick={() => setChecklistFilter(challenge.id, chip.key)}
+                        >
+                          {chip.label}
+                        </button>
+                      {/each}
+                    </div>
+                  {:else}
+                    <div class="flex flex-wrap items-baseline justify-between gap-2 text-xs">
+                      <span
+                        class="font-medium text-surface-700-300 tabular-nums"
+                        data-challenge-progress-label={challenge.id}
+                      >
+                        {#if isBingo && challenge.bingo}
+                          {challenge.completed_prompts} / {challenge.total_prompts} squares completed · {challenge.bingo.total_bingos} {challenge.bingo.total_bingos === 1 ? "bingo" : "bingos"}{#if challenge.bingo.blackout} · Blackout{/if}
+                        {:else}
+                          {challenge.completed_prompts} / {challenge.total_prompts} {challenge.total_prompts === 1 ? "prompt" : "prompts"} completed
+                        {/if}
+                      </span>
+                      {#if challenge.planned_prompts > 0}
+                        <span class="text-xs text-surface-700-300 tabular-nums">
+                          {challenge.planned_prompts} planned from Shortlist
+                        </span>
+                      {/if}
+                    </div>
+                    <div
+                      role="progressbar"
+                      aria-label={`${challenge.title} progress`}
+                      aria-valuenow={challenge.completed_prompts}
+                      aria-valuemin={0}
+                      aria-valuemax={Math.max(1, challenge.total_prompts)}
+                      class="h-1.5 w-full overflow-hidden rounded-full bg-surface-300-700/50"
+                    >
+                      <div
+                        class="h-full rounded-full bg-primary-500 transition-[width] motion-reduce:transition-none"
+                        style={`width: ${percent.toFixed(1)}%`}
+                      ></div>
+                    </div>
+                  {/if}
                   {#if isBingo && hasDuplicateBooks(challenge)}
                     <p
                       data-bingo-duplicate-warning={challenge.id}
@@ -1107,6 +1208,310 @@
                     </form>
                   {/if}
                 </div>
+              {:else if isChecklist}
+                {#if shownPrompts.length === 0}
+                  <p class="py-1 text-xs text-surface-700-300">
+                    {challenge.prompts.length === 0
+                      ? "No books in this checklist yet. Add a Title - Author line below."
+                      : "No books match the current filter."}
+                  </p>
+                {:else}
+                  <ul
+                    class="divide-y divide-surface-300-700/40"
+                    data-challenge-prompts-list={challenge.id}
+                    data-checklist-rows={challenge.id}
+                  >
+                    {#each shownPrompts as prompt (prompt.id)}
+                      {const displayTitle = $derived(prompt.target_title ?? prompt.title)}
+                      {const manualMismatchBook = $derived(
+                        prompt.match_source === "manual"
+                          ? prompt.completed_book &&
+                            prompt.completed_book.title.toLowerCase() !==
+                              displayTitle.toLowerCase()
+                            ? {
+                                kind: "read" as const,
+                                title: prompt.completed_book.title,
+                                author: prompt.completed_book.author,
+                              }
+                            : prompt.planned_book &&
+                                prompt.planned_book.title.toLowerCase() !==
+                                  displayTitle.toLowerCase()
+                              ? {
+                                  kind: "candidate" as const,
+                                  title: prompt.planned_book.title,
+                                  author: prompt.planned_book.author,
+                                }
+                              : null
+                          : null,
+                      )}
+                      <li
+                        data-challenge-prompt-row={prompt.id}
+                        data-prompt-status={prompt.status}
+                        data-prompt-owned={prompt.owned ? "true" : "false"}
+                        class="space-y-2 py-2 first:pt-0.5 last:pb-0.5"
+                      >
+                        {#if editingPromptId === prompt.id}
+                          <form
+                            method="POST"
+                            action="?/updateChallengePrompt"
+                            novalidate
+                            {@attach enhance(createSubmitEnhance(`edit-prompt-${prompt.id}`, () => {
+                              editingPromptId = null;
+                            }))}
+                            class="flex flex-wrap items-center gap-2"
+                          >
+                            <ProfileField {profileId} view={activeView} />
+                            <input type="hidden" name="challenge_id" value={challenge.id} />
+                            <input type="hidden" name="prompt_id" value={prompt.id} />
+                            <input
+                              type="text"
+                              name="title"
+                              required
+                              maxlength="200"
+                              placeholder="Title - Author"
+                              aria-label="Book title and author"
+                              class="input input-sm min-h-8 flex-1 text-xs"
+                              bind:value={editPromptTitle}
+                            />
+                            <button
+                              type="submit"
+                              class="btn btn-xs min-h-8 preset-filled-primary-500"
+                              aria-disabled={pendingKey !== null || undefined}
+                            >
+                              Save
+                            </button>
+                            <button
+                              type="button"
+                              class="btn btn-xs min-h-8 preset-tonal-surface"
+                              onclick={() => (editingPromptId = null)}
+                            >
+                              Cancel
+                            </button>
+                          </form>
+                        {:else}
+                          <div class="flex flex-wrap items-center justify-between gap-2">
+                            <div class="min-w-0 flex-1 space-y-0.5">
+                              <div class="flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5">
+                                <span class="text-sm font-semibold text-surface-950-50">
+                                  {displayTitle}
+                                </span>
+                                {#if prompt.target_author}
+                                  <span class="text-xs text-surface-700-300">
+                                    by {prompt.target_author}
+                                  </span>
+                                {/if}
+                              </div>
+                              {#if manualMismatchBook}
+                                <div class="flex flex-wrap items-center gap-1.5 text-xs text-surface-700-300">
+                                  <span>
+                                    Matched: <strong>{manualMismatchBook.title}</strong>{#if manualMismatchBook.author}{" "}by {manualMismatchBook.author}{/if}
+                                  </span>
+                                  <form
+                                    method="POST"
+                                    action="?/updateChallengePrompt"
+                                    {@attach enhance(createSubmitEnhance(`clear-manual-${prompt.id}`))}
+                                    class="inline"
+                                  >
+                                    <ProfileField {profileId} view={activeView} />
+                                    <input type="hidden" name="challenge_id" value={challenge.id} />
+                                    <input type="hidden" name="prompt_id" value={prompt.id} />
+                                    <input
+                                      type="hidden"
+                                      name={manualMismatchBook.kind === "read" ? "read_id" : "candidate_id"}
+                                      value=""
+                                    />
+                                    <button
+                                      type="submit"
+                                      class="btn btn-icon btn-xs min-h-6 min-w-6 preset-tonal-surface"
+                                      aria-label={`Clear manual match for ${displayTitle}`}
+                                      title="Clear manual match"
+                                      aria-disabled={pendingKey !== null || undefined}
+                                    >
+                                      <X size={11} aria-hidden="true" />
+                                    </button>
+                                  </form>
+                                </div>
+                              {/if}
+                            </div>
+
+                            <div class="flex flex-wrap items-center gap-1.5">
+                              {#if prompt.status === "missing"}
+                                <form
+                                  method="POST"
+                                  action="?/shortlistChallengePrompt"
+                                  {@attach enhance(createSubmitEnhance(`shortlist-prompt-${prompt.id}`))}
+                                >
+                                  <ProfileField {profileId} view={activeView} />
+                                  <input type="hidden" name="challenge_id" value={challenge.id} />
+                                  <input type="hidden" name="prompt_id" value={prompt.id} />
+                                  <button
+                                    type="submit"
+                                    data-checklist-shortlist-btn={prompt.id}
+                                    class="btn btn-xs min-h-8 preset-outlined-surface-300-700"
+                                    aria-disabled={pendingKey !== null || undefined}
+                                    aria-busy={pendingKey === `shortlist-prompt-${prompt.id}` || undefined}
+                                  >
+                                    {#if pendingKey === `shortlist-prompt-${prompt.id}`}
+                                      <RefreshCw size={12} class="animate-spin" aria-hidden="true" />
+                                    {/if}
+                                    <span>Add to Shortlist</span>
+                                  </button>
+                                </form>
+                              {/if}
+
+                              <button
+                                type="button"
+                                data-prompt-assign-toggle={prompt.id}
+                                class="btn btn-xs min-h-8 preset-tonal-surface"
+                                aria-expanded={assigningPromptId === prompt.id}
+                                aria-label={`Assign book for ${displayTitle}`}
+                                onclick={() => startAssignPrompt(prompt)}
+                              >
+                                Assign
+                              </button>
+
+                              {#if prompt.owned}
+                                <span
+                                  data-checklist-owned-badge={prompt.id}
+                                  class="rounded-full bg-surface-200-800 px-2 py-0.5 text-xs font-medium text-surface-700-300"
+                                >
+                                  Owned
+                                </span>
+                              {/if}
+
+                              {#if prompt.completed}
+                                <span
+                                  data-checklist-status-badge={prompt.id}
+                                  class="inline-flex items-center gap-1 rounded-full bg-success-500/20 px-2.5 py-0.5 text-xs font-medium text-success-700-300"
+                                >
+                                  <Check size={12} aria-hidden="true" />
+                                  <span>Read</span>
+                                </span>
+                              {:else if prompt.status === "planned"}
+                                <span
+                                  data-checklist-status-badge={prompt.id}
+                                  class="rounded-full bg-primary-500/20 px-2.5 py-0.5 text-xs font-medium text-primary-700-300"
+                                >
+                                  Shortlisted
+                                </span>
+                              {:else}
+                                <span
+                                  data-checklist-status-badge={prompt.id}
+                                  class="rounded-full bg-surface-200-800 px-2.5 py-0.5 text-xs font-medium text-surface-700-300"
+                                >
+                                  Missing
+                                </span>
+                              {/if}
+
+                              <button
+                                type="button"
+                                class="btn btn-icon btn-xs min-h-7 min-w-7 preset-tonal-surface"
+                                aria-label={`Edit checklist item ${displayTitle}`}
+                                title="Edit book"
+                                onclick={() => startEditPrompt(prompt, "checklist")}
+                              >
+                                <Pencil size={11} aria-hidden="true" />
+                              </button>
+                              <form
+                                method="POST"
+                                action="?/deleteChallengePrompt"
+                                {@attach enhance(createSubmitEnhance(`delete-prompt-${prompt.id}`))}
+                              >
+                                <ProfileField {profileId} view={activeView} />
+                                <input type="hidden" name="challenge_id" value={challenge.id} />
+                                <input type="hidden" name="prompt_id" value={prompt.id} />
+                                <button
+                                  type="submit"
+                                  class="btn btn-icon btn-xs min-h-7 min-w-7 preset-tonal-error"
+                                  aria-label={`Delete checklist item ${displayTitle}`}
+                                  title="Delete book"
+                                  aria-disabled={pendingKey !== null || undefined}
+                                >
+                                  <Trash size={11} aria-hidden="true" />
+                                </button>
+                              </form>
+                            </div>
+                          </div>
+                        {/if}
+
+                        {#if assigningPromptId === prompt.id}
+                          <form
+                            method="POST"
+                            action="?/updateChallengePrompt"
+                            {@attach enhance(createSubmitEnhance(`assign-books-${prompt.id}`, () => {
+                              assigningPromptId = null;
+                            }))}
+                            data-prompt-assign-form={prompt.id}
+                            class="grid grid-cols-1 gap-2 rounded-container bg-surface-100-900/60 p-2.5 sm:grid-cols-2"
+                          >
+                            <ProfileField {profileId} view={activeView} />
+                            <input type="hidden" name="challenge_id" value={challenge.id} />
+                            <input type="hidden" name="prompt_id" value={prompt.id} />
+                            <div class="flex flex-col gap-1">
+                              <label
+                                for={`prompt-shortlist-${prompt.id}`}
+                                class="text-xs font-medium text-surface-700-300"
+                              >
+                                Planned book (Shortlist)
+                              </label>
+                              <select
+                                id={`prompt-shortlist-${prompt.id}`}
+                                name="candidate_id"
+                                class="select select-sm min-h-9 text-xs"
+                                bind:value={assignShortlistId}
+                              >
+                                <option value="">None (auto-match)</option>
+                                {#each shortlistBooks as book (book.id)}
+                                  <option value={String(book.id)}>
+                                    {book.title}{book.author ? ` — ${book.author}` : ""}
+                                  </option>
+                                {/each}
+                              </select>
+                            </div>
+                            <div class="flex flex-col gap-1">
+                              <label
+                                for={`prompt-read-${prompt.id}`}
+                                class="text-xs font-medium text-surface-700-300"
+                              >
+                                Completed book (Reading History)
+                              </label>
+                              <select
+                                id={`prompt-read-${prompt.id}`}
+                                name="read_id"
+                                class="select select-sm min-h-9 text-xs"
+                                bind:value={assignReadId}
+                              >
+                                <option value="">None (auto-match)</option>
+                                {#each readBooks as book (book.id)}
+                                  <option value={String(book.id)}>
+                                    {book.title}{book.author ? ` — ${book.author}` : ""}
+                                  </option>
+                                {/each}
+                              </select>
+                            </div>
+                            <div class="flex flex-wrap items-center gap-2 sm:col-span-2">
+                              <button
+                                type="submit"
+                                class="btn btn-xs min-h-8 preset-filled-primary-500"
+                                aria-disabled={pendingKey !== null || undefined}
+                                aria-busy={pendingKey === `assign-books-${prompt.id}` || undefined}
+                              >
+                                Save assignment
+                              </button>
+                              <button
+                                type="button"
+                                class="btn btn-xs min-h-8 preset-tonal-surface"
+                                onclick={() => (assigningPromptId = null)}
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          </form>
+                        {/if}
+                      </li>
+                    {/each}
+                  </ul>
+                {/if}
               {:else if shownPrompts.length === 0}
                 <p class="text-xs text-surface-700-300">
                   {challenge.prompts.length === 0
@@ -1472,7 +1877,9 @@
                   <ProfileField {profileId} view={activeView} />
                   <input type="hidden" name="challenge_id" value={challenge.id} />
                   <label for={`add-prompt-${challenge.id}`} class="sr-only">
-                    Add prompt to {challenge.title}
+                    {isChecklist
+                      ? `Add book to ${challenge.title}`
+                      : `Add prompt to ${challenge.title}`}
                   </label>
                   <input
                     id={`add-prompt-${challenge.id}`}
@@ -1480,7 +1887,9 @@
                     type="text"
                     required
                     maxlength="200"
-                    placeholder="Add a single-book prompt…"
+                    placeholder={isChecklist
+                      ? "Title - Author"
+                      : "Add a single-book prompt…"}
                     class="input input-sm min-h-9 flex-1 text-xs"
                     value={newPromptDrafts[challenge.id] ?? ""}
                     oninput={(event) => {
@@ -1497,7 +1906,7 @@
                     aria-busy={pendingKey === `add-prompt-${challenge.id}` || undefined}
                   >
                     <Plus size={13} aria-hidden="true" />
-                    <span>Add prompt</span>
+                    <span>{isChecklist ? "Add" : "Add prompt"}</span>
                   </button>
                 </form>
               {/if}

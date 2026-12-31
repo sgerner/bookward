@@ -707,6 +707,7 @@ def shortlist_author_backlist_work(
     author: str,
     work_id: str | None = None,
     first_publication_year: int | None = None,
+    isbn: str | None = None,
 ) -> tuple[int, bool]:
     """Find or create the candidate for a backlist work, without creating duplicates.
 
@@ -719,6 +720,7 @@ def shortlist_author_backlist_work(
         raise ValueError("Book title and author are required.")
 
     cleaned_work_id = normalize_ol_work_id(work_id) if work_id else ""
+    cleaned_isbn = "".join(ch for ch in str(isbn or "").strip() if ch.isalnum()).upper()[:32]
     pub_year: int | None = None
     if isinstance(first_publication_year, int) and not isinstance(first_publication_year, bool):
         if 1400 <= first_publication_year <= _utc_now().year + 5:
@@ -728,6 +730,9 @@ def shortlist_author_backlist_work(
         "title": cleaned_title,
         "author": cleaned_author,
         "openlibrary_work_id": cleaned_work_id,
+        "isbn": cleaned_isbn,
+        "isbn13": cleaned_isbn if len(cleaned_isbn) == 13 else "",
+        "isbn10": cleaned_isbn if len(cleaned_isbn) == 10 else "",
     }
     release_date = f"{pub_year:04d}-01-01" if pub_year is not None else None
     date_kind = "publication" if pub_year is not None else "unknown"
