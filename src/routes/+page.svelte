@@ -951,6 +951,182 @@
     return authorBacklistModalPromise;
   }
 
+  const unknownBacklistShortlistIds = new Set<number>();
+  let backlistExternalUndoSeq = 0;
+  let backlistExternalUndo = $state<{
+    seq: number;
+    items: Array<{ id: number; status: string }>;
+  } | null>(null);
+
+  function handleBacklistShortlistAdded(
+    candidate: { id: number; title: string; status: string },
+    alreadyShortlisted: boolean,
+    meta?: {
+      decision_id?: number;
+      previous_status?: string;
+      work_id: string;
+    },
+  ) {
+    if (alreadyShortlisted) return;
+    const id = candidate.id;
+    const existingBook = allBooks.find((item) => item.id === id);
+    if (existingBook && existingBook.status !== "read") {
+      const discoverIndex = additionalDiscoverBooks.findIndex((item) => item.id === id);
+      const discoverViewIndex = unfilteredDiscoverBooks.findIndex((item) => item.id === id);
+      const filteredDiscoverIndex = filteredDiscoverBooks.findIndex((item) => item.id === id);
+      const filteredDiscoverKey =
+        filteredDiscoverIndex >= 0 ? filteredDiscoverLoadedKey : "";
+      const decisionIndex = additionalDecisionBooks.findIndex((item) => item.id === id);
+      const decisionViewIndex = unfilteredDecisionBooks.findIndex((item) => item.id === id);
+      const queriedDecisionIndex = queriedDecisionBooks.findIndex((item) => item.id === id);
+      const queriedDecisionKey = queriedDecisionLoadedKey;
+      const sliceRunIds = captureSliceRunIds(id);
+      undoBookSnapshots.set(id, {
+        book: { ...existingBook, recommendation_run_id: "" },
+        previousStatus: meta?.previous_status ?? existingBook.status,
+        sliceRunIds,
+        discoverIndex,
+        discoverViewIndex,
+        filteredDiscoverIndex,
+        filteredDiscoverKey,
+        decisionIndex,
+        decisionViewIndex,
+        queriedDecisionIndex,
+        queriedDecisionKey,
+      });
+    }
+    const nextStatus = candidate.status || "saved";
+    const unknownIds = commitBookStatusDeltas([
+      {
+        id,
+        status: nextStatus,
+        defer_until: null,
+        defer_reason: null,
+        defer_return_status: null,
+        dnf_reason: null,
+        affects_taste: null,
+      },
+    ]);
+    if (unknownIds.includes(id)) {
+      unknownBacklistShortlistIds.add(id);
+      if (hydratedSlices.saved) {
+        hydratedSlices = { ...hydratedSlices, saved: false };
+      }
+      if (meta?.previous_status === "recommended" && hydratedSlices.discover) {
+        hydratedSlices = { ...hydratedSlices, discover: false };
+      }
+      if (
+        (meta?.previous_status === "rejected" ||
+          meta?.previous_status === "maybe_later" ||
+          meta?.previous_status === "dnf") &&
+        hydratedSlices.decisions
+      ) {
+        hydratedSlices = { ...hydratedSlices, decisions: false };
+      }
+    }
+    if (
+      typeof meta?.decision_id === "number" &&
+      Number.isInteger(meta.decision_id) &&
+      meta.decision_id > 0
+    ) {
+      notifications.applyForm({
+        message: `Added ${candidate.title} to Shortlist`,
+        undo_decisions: [{ id, decision_id: meta.decision_id }],
+        undo_label: "shortlisting this book",
+        profileId: data.user?.profile_id ?? undefined,
+      });
+    }
+  }
+
+  function handleBacklistShortlistUndone(result: {
+    candidateId: number;
+    decisionId: number;
+    workId: string;
+    restoredStatus: string;
+    deltaBook?: Record<string, unknown>;
+  }) {
+    const { candidateId, decisionId, restoredStatus, deltaBook } = result;
+    notifications.clearUndoKey(`undo-${decisionId}`);
+    const snapshot = undoBookSnapshots.get(candidateId);
+    const sliceRunIds = new Map<number, SliceRecommendationRunIds>();
+    if (snapshot) {
+      sliceRunIds.set(candidateId, snapshot.sliceRunIds);
+    }
+    const deltaPatch: BookStatusDelta = {
+      id: candidateId,
+      status: restoredStatus,
+    };
+    if (deltaBook) {
+      if ("shortlist_position" in deltaBook) {
+        const rawPos = deltaBook.shortlist_position;
+        deltaPatch.shortlist_position =
+          typeof rawPos === "number" && Number.isInteger(rawPos) && rawPos > 0
+            ? rawPos
+            : null;
+      }
+      if ("dnf_reason" in deltaBook) {
+        deltaPatch.dnf_reason = normalizeDnfReason(deltaBook.dnf_reason);
+      }
+      if ("affects_taste" in deltaBook) {
+        deltaPatch.affects_taste =
+          typeof deltaBook.affects_taste === "boolean"
+            ? deltaBook.affects_taste
+            : null;
+      }
+      if ("dnf_stopped_at" in deltaBook) {
+        deltaPatch.dnf_stopped_at =
+          typeof deltaBook.dnf_stopped_at === "string" &&
+          deltaBook.dnf_stopped_at.trim()
+            ? deltaBook.dnf_stopped_at.trim()
+            : null;
+      }
+      if ("defer_until" in deltaBook) {
+        deltaPatch.defer_until =
+          typeof deltaBook.defer_until === "string" && deltaBook.defer_until.trim()
+            ? deltaBook.defer_until.trim()
+            : null;
+      }
+      if ("defer_reason" in deltaBook) {
+        deltaPatch.defer_reason = normalizeDeferReason(deltaBook.defer_reason);
+      }
+      if ("defer_return_status" in deltaBook) {
+        const rawReturn =
+          typeof deltaBook.defer_return_status === "string"
+            ? deltaBook.defer_return_status.trim()
+            : "";
+        deltaPatch.defer_return_status =
+          rawReturn === "recommended" ||
+          rawReturn === "saved" ||
+          rawReturn === "imported"
+            ? rawReturn
+            : null;
+      }
+    }
+    const unknownIds = commitBookStatusDeltas([deltaPatch], undefined, {
+      sliceRunIds,
+    });
+    undoBookSnapshots.delete(candidateId);
+    if (unknownIds.includes(candidateId)) {
+      if (
+        unknownBacklistShortlistIds.delete(candidateId) &&
+        !isShortlistBookStatus(restoredStatus)
+      ) {
+        workspaceShortlistCount = Math.max(0, workspaceShortlistCount - 1);
+      }
+      if (restoredStatus === "recommended" && hydratedSlices.discover) {
+        hydratedSlices = { ...hydratedSlices, discover: false };
+      }
+      if (
+        (restoredStatus === "rejected" ||
+          restoredStatus === "maybe_later" ||
+          restoredStatus === "dnf") &&
+        hydratedSlices.decisions
+      ) {
+        hydratedSlices = { ...hydratedSlices, decisions: false };
+      }
+    }
+  }
+
   function openAuthorBacklistModal(
     authorName: string,
     opener?: Element | null,
@@ -13093,6 +13269,23 @@
         });
         if (responseData?.delta?.books?.length) {
           void hydrateReadingChallengesIfNeeded({ force: true });
+          const unknownIdSetForBacklist = new Set(unknownBookIds);
+          for (const entry of responseData.delta.books) {
+            if (
+              unknownIdSetForBacklist.has(entry.id) &&
+              unknownBacklistShortlistIds.delete(entry.id) &&
+              !isShortlistBookStatus(entry.status)
+            ) {
+              workspaceShortlistCount = Math.max(0, workspaceShortlistCount - 1);
+            }
+          }
+          backlistExternalUndo = {
+            seq: ++backlistExternalUndoSeq,
+            items: responseData.delta.books.map((entry) => ({
+              id: entry.id,
+              status: entry.status,
+            })),
+          };
         }
         if (unknownBookIds.length > 0 && responseData?.delta?.books?.length) {
           const unknownIdSet = new Set(unknownBookIds);
@@ -24518,14 +24711,9 @@
           : undefined
       }
       onFilterInView={(target, name) => leaveProfile(() => filterAuthorInView(target, name))}
-      onShortlistWorkAdded={(_candidate, alreadyShortlisted) => {
-        if (!alreadyShortlisted) {
-          workspaceShortlistCount += 1;
-        }
-        if (hydratedSlices.saved) {
-          hydratedSlices = { ...hydratedSlices, saved: false };
-        }
-      }}
+      onShortlistWorkAdded={handleBacklistShortlistAdded}
+      onShortlistWorkUndone={handleBacklistShortlistUndone}
+      externalUndoEvent={backlistExternalUndo}
       onClose={closeAuthorBacklistModal}
     />
   {/if}

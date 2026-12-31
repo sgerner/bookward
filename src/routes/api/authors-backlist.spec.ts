@@ -70,11 +70,13 @@ describe("authors backlist endpoint", () => {
 });
 
 describe("authors backlist shortlist endpoint", () => {
-  it("proxies POST /api/authors/backlist/shortlist to the engine", async () => {
+  it("proxies POST /api/authors/backlist/shortlist to the engine with decision_id and previous_status", async () => {
     engineMock.mockResolvedValue({
       candidate: { id: 901, title: "A Wizard of Earthsea", status: "saved" },
       already_shortlisted: false,
       work_id: "/works/OL59870W",
+      decision_id: 42,
+      previous_status: "new",
     });
 
     const request = new Request("http://localhost/api/authors/backlist/shortlist", {
@@ -97,7 +99,36 @@ describe("authors backlist shortlist endpoint", () => {
       candidate: { id: 901, title: "A Wizard of Earthsea", status: "saved" },
       already_shortlisted: false,
       work_id: "/works/OL59870W",
+      decision_id: 42,
+      previous_status: "new",
     });
+  });
+
+  it("forwards already_shortlisted responses without decision_id", async () => {
+    engineMock.mockResolvedValue({
+      candidate: { id: 901, title: "A Wizard of Earthsea", status: "saved" },
+      already_shortlisted: true,
+      work_id: "/works/OL59870W",
+    });
+
+    const request = new Request("http://localhost/api/authors/backlist/shortlist", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        title: "A Wizard of Earthsea",
+        author: "Ursula K. Le Guin",
+        work_id: "/works/OL59870W",
+      }),
+    });
+    const response = await shortlistRoute.POST({ request } as never);
+    expect(response.status).toBe(200);
+    const body = await response.json();
+    expect(body).toEqual({
+      candidate: { id: 901, title: "A Wizard of Earthsea", status: "saved" },
+      already_shortlisted: true,
+      work_id: "/works/OL59870W",
+    });
+    expect("decision_id" in body).toBe(false);
   });
 
   it("returns 400 when title or author is missing", async () => {

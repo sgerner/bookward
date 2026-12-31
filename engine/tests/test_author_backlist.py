@@ -807,3 +807,94 @@ def test_shortlist_backlist_work_in_held_series_returns_200_via_waiting_fallback
         }
         assert cand_id not in saved_ids
         assert cand_id in waiting_ids
+
+
+def test_undo_backlist_shortlist_restores_new_discover_and_past_decisions():
+    with connect() as con:
+        source_id = _insert_source(con)
+        discover_id = _insert_candidate(
+            con,
+            source_id=source_id,
+            title="The Lathe of Heaven",
+            author="Ursula K. Le Guin",
+            status="recommended",
+        )
+        past_id = _insert_candidate(
+            con,
+            source_id=source_id,
+            title="The Telling",
+            author="Ursula K. Le Guin",
+            status="maybe_later",
+        )
+        con.execute(
+            "UPDATE candidates SET defer_until='2099-01-01', defer_reason='date', "
+            "defer_return_status='recommended' WHERE id=?",
+            (past_id,),
+        )
+
+    with TestClient(app) as client:
+        headers = authenticated_headers()
+
+        new_res = client.post(
+            "/api/authors/backlist/shortlist",
+            json={
+                "title": "A Wizard of Earthsea",
+                "author": "Ursula K. Le Guin",
+                "work_id": "/works/OL59870W",
+                "first_publication_year": 1968,
+            },
+            headers=headers,
+        ).json()
+        discover_res = client.post(
+            "/api/authors/backlist/shortlist",
+            json={
+                "title": "The Lathe of Heaven",
+                "author": "Ursula K. Le Guin",
+                "work_id": "/works/OL59860W",
+            },
+            headers=headers,
+        ).json()
+        past_res = client.post(
+            "/api/authors/backlist/shortlist",
+            json={
+                "title": "The Telling",
+                "author": "Ursula K. Le Guin",
+                "work_id": "/works/OL59899W",
+            },
+            headers=headers,
+        ).json()
+
+        assert new_res["previous_status"] == "new"
+        assert discover_res["previous_status"] == "recommended"
+        assert past_res["previous_status"] == "maybe_later"
+
+        for res, expected_status in (
+            (new_res, "new"),
+            (discover_res, "recommended"),
+            (past_res, "maybe_later"),
+        ):
+            undo = client.post(
+                "/api/recommendations/bulk-undo",
+                json={
+                    "decisions": [
+                        {"id": res["candidate"]["id"], "decision_id": res["decision_id"]}
+                    ]
+                },
+                headers=headers,
+            )
+            assert undo.status_code == 200, undo.text
+            undo_body = undo.json()
+            assert undo_body["items"][0]["status"] == expected_status
+
+        assert row("SELECT status FROM candidates WHERE id=?", (new_res["candidate"]["id"],))["status"] == "new"
+        assert row("SELECT status FROM candidates WHERE id=?", (discover_id,))["status"] == "recommended"
+        restored_past = row(
+            "SELECT status, defer_until, defer_reason, defer_return_status FROM candidates WHERE id=?",
+            (past_id,),
+        )
+        assert dict(restored_past) == {
+            "status": "maybe_later",
+            "defer_until": "2099-01-01",
+            "defer_reason": "date",
+            "defer_return_status": "recommended",
+        }
