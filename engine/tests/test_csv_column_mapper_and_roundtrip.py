@@ -52,7 +52,8 @@ def test_export_library_csv_emits_stable_bookward_ids_and_neutralizes_formulas(d
         )
         shortlist_id = int(cur_shortlist.lastrowid)
 
-    assert LIBRARY_CSV_HEADERS[0] == "Bookward ID"
+    assert LIBRARY_CSV_HEADERS[0] == "Title"
+    assert "Bookward ID" in LIBRARY_CSV_HEADERS
     csv_text = export_library_csv()
     rows = list(csv.DictReader(io.StringIO(csv_text)))
     by_title = {r["Title"]: r for r in rows}

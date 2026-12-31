@@ -11337,11 +11337,15 @@ def _upsert_imported_reads(
                 batch_meta.append(row_meta[idx])
             idx += 1
         prev_touched_len = len(reconciler._touched_items)
-        for shelf_delete_key in reconciler.upsert_import_batch(
-            batch,
-            conflict_mode=conflict_mode,
-            row_meta=batch_meta if row_meta is not None else None,
-        ):
+        if conflict_mode == "merge" and row_meta is None:
+            batch_shelf_delete_keys = reconciler.upsert_import_batch(batch)
+        else:
+            batch_shelf_delete_keys = reconciler.upsert_import_batch(
+                batch,
+                conflict_mode=conflict_mode,
+                row_meta=batch_meta if row_meta is not None else None,
+            )
+        for shelf_delete_key in batch_shelf_delete_keys:
             add_shelf_delete_key(scope, shelf_delete_key)
         for touched_incoming in reconciler._touched_items[prev_touched_len:]:
             add_identity_row(

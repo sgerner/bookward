@@ -80,7 +80,6 @@ from .world_coverage import normalize_country, normalize_original_language
 LIBRARY_EXPORT_SCHEMA_VERSION = 1
 
 LIBRARY_CSV_HEADERS: tuple[str, ...] = (
-    "Bookward ID",
     "Title",
     "Author",
     "Narrator",
@@ -102,6 +101,7 @@ LIBRARY_CSV_HEADERS: tuple[str, ...] = (
     "Exclude From Recommendations",
     "Source",
     "Updated At",
+    "Bookward ID",
     "Owned",
     "Format",
     "Quote Count",
@@ -1123,7 +1123,6 @@ def export_library_csv(payload: Mapping[str, Any] | None = None) -> str:
             bookward_id = f"read:{item['id']}"
         writer.writerow(
             (
-                neutralize_csv_cell(str(bookward_id or "")),
                 neutralize_csv_cell(str(item.get("title") or "")),
                 neutralize_csv_cell(str(item.get("author") or "")),
                 neutralize_csv_cell(str(item.get("narrator") or "")),
@@ -1145,6 +1144,7 @@ def export_library_csv(payload: Mapping[str, Any] | None = None) -> str:
                 "true" if item.get("exclude_from_recommendations") else "false",
                 neutralize_csv_cell(str(item.get("source") or "")),
                 neutralize_csv_cell(str(item.get("created_at") or "")),
+                neutralize_csv_cell(str(bookward_id or "")),
                 "true" if item.get("owned") else "false",
                 neutralize_csv_cell(str(item.get("book_format") or "")),
                 str(len(quotes)),
@@ -1182,7 +1182,6 @@ def export_library_csv(payload: Mapping[str, Any] | None = None) -> str:
             bookward_id = f"shortlist:{item['id']}"
         writer.writerow(
             (
-                neutralize_csv_cell(str(bookward_id or "")),
                 neutralize_csv_cell(str(item.get("title") or "")),
                 neutralize_csv_cell(str(item.get("author") or "")),
                 neutralize_csv_cell(str(item.get("narrator") or "")),
@@ -1204,6 +1203,7 @@ def export_library_csv(payload: Mapping[str, Any] | None = None) -> str:
                 "",
                 neutralize_csv_cell(str(item.get("source_url") or "")),
                 neutralize_csv_cell(str(item.get("updated_at") or "")),
+                neutralize_csv_cell(str(bookward_id or "")),
                 "true" if item.get("owned") else "false",
                 neutralize_csv_cell(str(item.get("book_format") or "")),
                 "",
@@ -1244,7 +1244,6 @@ def export_library_csv(payload: Mapping[str, Any] | None = None) -> str:
             bookward_id = f"decision:{item['id']}"
         writer.writerow(
             (
-                neutralize_csv_cell(str(bookward_id or "")),
                 neutralize_csv_cell(str(item.get("title") or "")),
                 neutralize_csv_cell(str(item.get("author") or "")),
                 neutralize_csv_cell(str(item.get("narrator") or "")),
@@ -1266,6 +1265,7 @@ def export_library_csv(payload: Mapping[str, Any] | None = None) -> str:
                 "",
                 "",
                 neutralize_csv_cell(str(item.get("decision_at") or "")),
+                neutralize_csv_cell(str(bookward_id or "")),
                 "true" if item.get("owned") else "false",
                 neutralize_csv_cell(str(item.get("book_format") or "")),
                 "",
