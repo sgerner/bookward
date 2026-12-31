@@ -22105,6 +22105,39 @@ def _collect_rescore_check_ids(con, candidate_ids: Iterable[int]) -> list[int]:
     ]
 
 
+def _is_scheduled_situational_dnf(
+    status: object,
+    defer_until: object,
+    defer_return_status: object,
+) -> bool:
+    """Return True for situational DNF rows scheduled to return to the shortlist."""
+    return (
+        status == "dnf"
+        and normalize_defer_until(defer_until) is not None
+        and normalize_defer_return_status(defer_return_status) in {"saved", "imported"}
+    )
+
+
+def _lookup_prior_dnf_metadata(
+    con,
+    candidate_id: int,
+    exclude_decision_id: int,
+) -> tuple[str | None, bool | None]:
+    """Return (dnf_reason, affects_taste) from the latest active DNF feedback row."""
+    prior_dnf_row = con.execute(
+        f"SELECT dnf_reason, affects_taste FROM feedback f "
+        f"WHERE f.candidate_id=? AND f.action='dnf' AND f.id != ? AND {feedback_active_sql('f')} "
+        "ORDER BY f.id DESC LIMIT 1",
+        (candidate_id, exclude_decision_id),
+    ).fetchone()
+    if prior_dnf_row is None:
+        return None, None
+    return (
+        normalize_dnf_reason(prior_dnf_row["dnf_reason"]),
+        normalize_stored_affects_taste(prior_dnf_row["affects_taste"]),
+    )
+
+
 def _apply_feedback(
     candidate_id: int,
     payload: FeedbackIn,
@@ -22147,6 +22180,11 @@ def _apply_feedback(
             candidate["defer_return_status"]
         )
         was_on_shortlist = is_on_shortlist(previous_status, previous_defer_return_status)
+        was_scheduled_situational_dnf = _is_scheduled_situational_dnf(
+            previous_status,
+            previous_defer_until,
+            previous_defer_return_status,
+        )
         previous_shortlist_position = _normalize_shortlist_position(
             candidate["shortlist_position"]
         )
@@ -22171,7 +22209,7 @@ def _apply_feedback(
             if previous_status in {"saved", "imported"}:
                 next_defer_return_status = previous_status
                 next_dnf_stopped_at = previous_dnf_stopped_at
-            elif was_on_shortlist:
+            elif was_on_shortlist or was_scheduled_situational_dnf:
                 next_defer_return_status = previous_defer_return_status
                 next_dnf_stopped_at = previous_dnf_stopped_at
             else:
@@ -22234,7 +22272,13 @@ def _apply_feedback(
         # Snoozing, rescheduling or waking a shortlisted book is not a verdict on
         # it. The "pause" action is invisible to the learners, which keeps the
         # original save standing; no event or outcome changes are recorded.
-        is_pause = stays_on_shortlist and payload.action in {"restore", "maybe_later"}
+        is_pause = (
+            stays_on_shortlist
+            or (
+                was_scheduled_situational_dnf
+                and is_on_shortlist(status, next_defer_return_status)
+            )
+        ) and payload.action in {"restore", "maybe_later"}
         if next_defer_until is not None and payload.timezone:
             upsert_setting("defer_timezone", payload.timezone, connection=con)
         compacted_positions: list[dict[str, int]] | None = None
@@ -24086,11 +24130,24 @@ def _undo_feedback_in_connection(
         # rank, challenge picks and learning signals were never touched.
         if not currently_on_shortlist:
             raise HTTPException(409, "The recommendation changed after this decision")
+        pause_dnf_reason: str | None = None
+        pause_affects_taste: bool | None = None
+        if raw_previous_status == "dnf":
+            pause_dnf_reason, pause_affects_taste = _lookup_prior_dnf_metadata(
+                con, candidate_id, decision_id
+            )
+        stored_pause_affects_taste = (
+            int(pause_affects_taste) if pause_affects_taste is not None else None
+        )
         con.execute(
-            "UPDATE candidates SET status=?,defer_until=?,defer_reason=?,defer_return_status=?,"
+            "UPDATE candidates SET status=?,dnf_reason=?,affects_taste=?,dnf_stopped_at=?,"
+            "defer_until=?,defer_reason=?,defer_return_status=?,"
             "updated_at=CURRENT_TIMESTAMP WHERE id=?",
             (
                 raw_previous_status,
+                pause_dnf_reason,
+                stored_pause_affects_taste,
+                decision_prev_dnf_stopped_at,
                 decision_prev_defer_until,
                 decision_prev_defer_reason,
                 decision_prev_defer_return_status,
@@ -24101,13 +24158,23 @@ def _undo_feedback_in_connection(
             "UPDATE feedback SET undone_at=CURRENT_TIMESTAMP WHERE id=?",
             (decision_id,),
         )
-        return {
+        pause_undo_result: dict[str, Any] = {
             "id": candidate_id,
             "status": raw_previous_status,
             "defer_until": decision_prev_defer_until,
             "defer_reason": decision_prev_defer_reason,
             "defer_return_status": decision_prev_defer_return_status,
         }
+        if raw_previous_status == "dnf":
+            pause_undo_result["dnf_reason"] = pause_dnf_reason
+            pause_undo_result["affects_taste"] = pause_affects_taste
+        if (
+            decision_prev_dnf_stopped_at is not None
+            or normalize_dnf_stopped_at(decision["dnf_stopped_at"]) is not None
+            or current_dnf_stopped_at is not None
+        ):
+            pause_undo_result["dnf_stopped_at"] = decision_prev_dnf_stopped_at
+        return pause_undo_result
     if decision["action"] == "restore":
         expected_statuses = {"recommended", "new"}
         if (
@@ -24165,17 +24232,9 @@ def _undo_feedback_in_connection(
     restored_dnf_reason: str | None = None
     restored_affects_taste: bool | None = None
     if previous_status == "dnf":
-        prior_dnf_row = con.execute(
-            f"SELECT dnf_reason, affects_taste FROM feedback f "
-            f"WHERE f.candidate_id=? AND f.action='dnf' AND f.id != ? AND {feedback_active_sql('f')} "
-            "ORDER BY f.id DESC LIMIT 1",
-            (candidate_id, decision_id),
-        ).fetchone()
-        if prior_dnf_row is not None:
-            restored_dnf_reason = normalize_dnf_reason(prior_dnf_row["dnf_reason"])
-            restored_affects_taste = normalize_stored_affects_taste(
-                prior_dnf_row["affects_taste"]
-            )
+        restored_dnf_reason, restored_affects_taste = _lookup_prior_dnf_metadata(
+            con, candidate_id, decision_id
+        )
     stored_restored_affects_taste = (
         int(restored_affects_taste) if restored_affects_taste is not None else None
     )
@@ -25008,9 +25067,14 @@ def _apply_bulk_feedback(
                 ] == "maybe_later" and is_on_shortlist(
                     "maybe_later", item["defer_return_status"]
                 )
+                scheduled_situational_dnf = _is_scheduled_situational_dnf(
+                    candidate_rows[candidate_id],
+                    item["defer_until"],
+                    item["defer_return_status"],
+                )
                 target_statuses[candidate_id] = (
-                    str(item["defer_return_status"])
-                    if snoozed_from_shortlist
+                    str(normalize_defer_return_status(item["defer_return_status"]))
+                    if snoozed_from_shortlist or scheduled_situational_dnf
                     else _resolve_restore_target_status(
                         item,
                         previous_status=candidate_rows[candidate_id],
@@ -25061,6 +25125,11 @@ def _apply_bulk_feedback(
             was_on_shortlist = is_on_shortlist(
                 previous_status, previous_defer_return_status
             )
+            was_scheduled_situational_dnf = _is_scheduled_situational_dnf(
+                previous_status,
+                previous_defer_until,
+                previous_defer_return_status,
+            )
             next_defer_until: str | None = None
             next_defer_reason: str | None = None
             next_defer_return_status: str | None = None
@@ -25069,7 +25138,7 @@ def _apply_bulk_feedback(
                 next_defer_reason = payload.defer_reason
                 if previous_status in {"saved", "imported"}:
                     next_defer_return_status = previous_status
-                elif was_on_shortlist:
+                elif was_on_shortlist or was_scheduled_situational_dnf:
                     next_defer_return_status = previous_defer_return_status
                 else:
                     next_defer_return_status = "recommended"
@@ -25077,13 +25146,20 @@ def _apply_bulk_feedback(
                 target_status, next_defer_return_status
             )
             leaving_shortlist = was_on_shortlist and not stays_on_shortlist
-            is_pause = stays_on_shortlist and payload.action in {"restore", "maybe_later"}
+            is_pause = (
+                stays_on_shortlist
+                or (
+                    was_scheduled_situational_dnf
+                    and is_on_shortlist(target_status, next_defer_return_status)
+                )
+            ) and payload.action in {"restore", "maybe_later"}
             # As in _apply_feedback: the stopping note lasts while the book stays saved.
             previous_dnf_stopped_at = normalize_dnf_stopped_at(previous["dnf_stopped_at"])
             next_dnf_stopped_at = (
                 previous_dnf_stopped_at
                 if payload.action == "save"
                 or stays_on_shortlist
+                or is_pause
                 or target_status in {"saved", "imported"}
                 else None
             )
