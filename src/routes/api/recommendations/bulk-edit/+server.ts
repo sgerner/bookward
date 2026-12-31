@@ -1,5 +1,6 @@
 import type { RequestHandler } from "./$types";
 import { parseBookFormatPayload } from "#lib/book-format.js";
+import { parseShelfLocationPayload } from "#lib/shelf-acquisition.js";
 import {
   type BulkCandidateEditResponse,
   normalizeBulkCandidateEditResponse,
@@ -82,6 +83,19 @@ export const POST: RequestHandler = async ({ request }) => {
       bookFormat = parsedFormat.value;
     }
 
+    const hasShelfLocation = Object.prototype.hasOwnProperty.call(
+      record,
+      "shelf_location",
+    );
+    let shelfLocation: string | null | undefined;
+    if (hasShelfLocation) {
+      const parsedShelf = parseShelfLocationPayload(record.shelf_location);
+      if (!parsedShelf.ok) {
+        return Response.json({ message: parsedShelf.message }, { status: 400 });
+      }
+      shelfLocation = parsedShelf.value;
+    }
+
     let addToListId: number | undefined;
     if (record.add_to_list_id !== undefined && record.add_to_list_id !== null) {
       if (
@@ -102,12 +116,13 @@ export const POST: RequestHandler = async ({ request }) => {
       parsedRemove.value.length === 0 &&
       owned === undefined &&
       !hasBookFormat &&
+      !hasShelfLocation &&
       addToListId === undefined
     ) {
       return Response.json(
         {
           message:
-            "Provide add_tags, remove_tags, owned, book_format, or add_to_list_id to update.",
+            "Provide add_tags, remove_tags, owned, book_format, shelf_location, or add_to_list_id to update.",
         },
         { status: 400 },
       );
@@ -119,6 +134,7 @@ export const POST: RequestHandler = async ({ request }) => {
       remove_tags: parsedRemove.value,
       ...(owned !== undefined ? { owned } : {}),
       ...(hasBookFormat ? { book_format: bookFormat } : {}),
+      ...(hasShelfLocation ? { shelf_location: shelfLocation } : {}),
       ...(addToListId !== undefined ? { add_to_list_id: addToListId } : {}),
     };
   }

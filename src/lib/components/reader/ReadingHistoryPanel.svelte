@@ -372,10 +372,16 @@
     normalizeAcquisitionSource,
     normalizeCopyCondition,
     normalizeInventoryStatus,
+    MAX_SHELF_LOCATION_LENGTH,
+    SHELF_FILTER_UNASSIGNED,
+    matchesShelfLocationFilter,
     normalizeLastVerifiedAt,
     normalizePurchasePrice,
     normalizeRecommendedBy,
     normalizeShelfLocation,
+    parseShelfLocationPath,
+    parseShelfLocationPayload,
+    rewriteShelfLocationPrefix,
     type CopyCondition,
     type InventoryStatus,
     type InventoryStatusFilter,
@@ -402,6 +408,7 @@
     markCachedReadingHistoryTags,
     notifyCachedReadingHistoryItems,
     patchCachedReadingHistoryBulk,
+    renameCachedReadingHistoryShelfLocation,
     subscribeCachedReadingHistoryItems,
     type ExclusionSessionState,
     type ReviewSessionState,
@@ -412,6 +419,9 @@
     type MutedSeries,
   } from "#lib/muted-series.js";
   import BookRelationshipsControl from "./BookRelationshipsControl.svelte";
+  import ShelfPathBrowser, {
+    type ShelfRenameResult,
+  } from "./ShelfPathBrowser.svelte";
   import CustomListPicker from "./CustomListPicker.svelte";
   import CustomListsPanel from "./CustomListsPanel.svelte";
   import {
@@ -1009,6 +1019,10 @@
   let readingHistoryOwnedOnly = $state(false);
   let readingHistoryFormatFilter = $state<BookFormatFilter>("");
   let readingHistoryShelfFilter = $state("");
+  let readingHistoryShelfFilterMode = $state<"substring" | "branch">(
+    "substring",
+  );
+  let readingHistoryShelfBrowserOpen = $state(false);
   let readingHistoryInventoryFilter = $state<InventoryStatusFilter>("all");
   let readingHistoryConditionFilter = $state("");
   let readingHistoryAcquisitionSourceFilter = $state("");
@@ -1048,6 +1062,7 @@
   let historyBulkRemoveTag = $state("");
   let historyBulkOriginalLanguage = $state("");
   let historyBulkCountry = $state("");
+  let historyBulkShelfLocation = $state("");
   let historyBulkPending = $state(false);
   let historyBulkError = $state("");
   let historyBulkUndoPending = $state(false);
@@ -5500,6 +5515,25 @@
       synchronizedReadingHistory.map((item) => item.shelf_location),
     ),
   );
+  const readingHistoryAllShelfValues = $derived(
+    synchronizedReadingHistory.map((item) => item.shelf_location),
+  );
+  const readingHistoryShelfBranchCount = $derived.by(() => {
+    const trimmed = readingHistoryShelfFilter.trim();
+    if (!trimmed) return synchronizedReadingHistory.length;
+    return synchronizedReadingHistory.filter((item) =>
+      matchesShelfLocationFilter(
+        item.shelf_location,
+        trimmed,
+        readingHistoryShelfFilterMode,
+      ),
+    ).length;
+  });
+  const historyBulkShelfQuickChips = $derived.by(() => {
+    const parsed = parseShelfLocationPath(historyBulkShelfLocation);
+    if (parsed.length > 0) return parsed;
+    return readingHistoryShelfLocations.slice(0, 3);
+  });
   const readingHistoryAcquisitionSources = $derived(
     collectDistinctMetadataValues(
       synchronizedReadingHistory.map((item) => item.acquisition_source),
@@ -5558,7 +5592,11 @@
         (!readingHistoryOwnedOnly || Boolean(item.owned)) &&
         (!readingHistoryFormatFilter ||
           normalizeBookFormat(item.book_format) === readingHistoryFormatFilter) &&
-        matchesMetadataFilter(item.shelf_location, readingHistoryShelfFilter) &&
+        matchesShelfLocationFilter(
+          item.shelf_location,
+          readingHistoryShelfFilter,
+          readingHistoryShelfFilterMode,
+        ) &&
         matchesCopyConditionFilter(
           item.copy_condition,
           readingHistoryConditionFilter,
@@ -6059,6 +6097,7 @@
     excludeFromRecommendations?: boolean;
     originalLanguage?: string | null;
     country?: string | null;
+    shelfLocation?: string | null;
   }) {
     if (historyBulkPending) return;
     const ids = [...reconcileHistorySelection()];
@@ -6074,12 +6113,17 @@
       "originalLanguage",
     );
     const hasCountry = Object.prototype.hasOwnProperty.call(action, "country");
+    const hasShelfLocation = Object.prototype.hasOwnProperty.call(
+      action,
+      "shelfLocation",
+    );
     if (
       !addTags.length &&
       !removeTags.length &&
       !hasExclude &&
       !hasOriginalLanguage &&
-      !hasCountry
+      !hasCountry &&
+      !hasShelfLocation
     ) {
       return;
     }
@@ -6114,6 +6158,9 @@
             ? { original_language: action.originalLanguage ?? null }
             : {}),
           ...(hasCountry ? { country: action.country ?? null } : {}),
+          ...(hasShelfLocation
+            ? { shelf_location: action.shelfLocation ?? null }
+            : {}),
         }),
       });
       const payload = (await response.json().catch(() => ({}))) as Partial<
@@ -6144,6 +6191,9 @@
             ...(item.country !== undefined
               ? { country: normalizeCountry(item.country) }
               : {}),
+            ...(item.shelf_location !== undefined
+              ? { shelf_location: normalizeShelfLocation(item.shelf_location) }
+              : {}),
             source: item.source,
           })),
         );
@@ -6165,6 +6215,9 @@
       }
       if (hasCountry) {
         historyBulkCountry = "";
+      }
+      if (hasShelfLocation) {
+        historyBulkShelfLocation = "";
       }
 
       const capSuffix =
@@ -6205,13 +6258,30 @@
         addTags.length === 0 &&
         removeTags.length === 0 &&
         !hasExclude &&
-        !hasOriginalLanguage
+        !hasOriginalLanguage &&
+        !hasShelfLocation
       ) {
         const countryLabel = action.country ?? "empty";
         summaryMessage =
           updatedCount > 0
             ? `Set country to “${countryLabel}” on ${updatedCount} ${updatedCount === 1 ? "book" : "books"}.`
             : `All selected books already had country “${countryLabel}”.`;
+      } else if (
+        hasShelfLocation &&
+        addTags.length === 0 &&
+        removeTags.length === 0 &&
+        !hasExclude &&
+        !hasOriginalLanguage &&
+        !hasCountry
+      ) {
+        const shelfLabel = action.shelfLocation;
+        summaryMessage = shelfLabel
+          ? updatedCount > 0
+            ? `Moved ${updatedCount} ${updatedCount === 1 ? "book" : "books"} to “${shelfLabel}”.`
+            : `All selected books were already on “${shelfLabel}”.`
+          : updatedCount > 0
+            ? `Cleared shelf location on ${updatedCount} ${updatedCount === 1 ? "book" : "books"}.`
+            : "Selected books already had no shelf location.";
       } else if (
         addTags.length > 0 &&
         removeTags.length === 0 &&
@@ -6254,6 +6324,13 @@
               : {}),
             ...(hasCountry
               ? { country: normalizeCountry(item.previous_country) }
+              : {}),
+            ...(hasShelfLocation
+              ? {
+                  shelf_location: normalizeShelfLocation(
+                    item.previous_shelf_location,
+                  ),
+                }
               : {}),
           })),
         };
@@ -6318,6 +6395,61 @@
     void applyHistoryBulkEdit({ country: parsed.value });
   }
 
+  function submitHistoryBulkShelfLocation() {
+    const parsed = parseShelfLocationPayload(historyBulkShelfLocation);
+    if (!parsed.ok) {
+      historyBulkError = parsed.message;
+      return;
+    }
+    if (!parsed.value) {
+      historyBulkError = "Enter a shelf path to move selected books.";
+      return;
+    }
+    void applyHistoryBulkEdit({ shelfLocation: parsed.value });
+  }
+
+  function submitHistoryBulkClearShelfLocation() {
+    void applyHistoryBulkEdit({ shelfLocation: null });
+  }
+
+  function handleHistoryShelfSelect(
+    nextPath: string,
+    mode: "branch" | "substring",
+  ) {
+    readingHistoryShelfFilter = nextPath;
+    readingHistoryShelfFilterMode = mode;
+    immediate = false;
+  }
+
+  function handleHistoryShelfRenamed(result: ShelfRenameResult) {
+    renameCachedReadingHistoryShelfLocation(activeCacheKey, (current) => {
+      const rewritten = rewriteShelfLocationPrefix(
+        current,
+        result.from_path,
+        result.to_path,
+        result.include_descendants,
+      );
+      return rewritten.ok ? rewritten.value : current;
+    });
+    if (
+      readingHistoryShelfFilter.trim() &&
+      readingHistoryShelfFilter !== SHELF_FILTER_UNASSIGNED
+    ) {
+      const rewrittenFilter = rewriteShelfLocationPrefix(
+        readingHistoryShelfFilter,
+        result.from_path,
+        result.to_path,
+        result.include_descendants,
+      );
+      if (rewrittenFilter.ok && rewrittenFilter.matched && rewrittenFilter.value) {
+        readingHistoryShelfFilter = rewrittenFilter.value;
+      }
+    }
+    announceActionSuccess(
+      `Renamed “${result.from_path}” to “${result.to_path}” across ${result.total_updated} ${result.total_updated === 1 ? "record" : "records"}.`,
+    );
+  }
+
   async function undoHistoryBulkEdit() {
     const banner = historyBulkUndoBanner;
     if (!banner || historyBulkUndoPending) return;
@@ -6364,6 +6496,9 @@
               : {}),
             ...(item.country !== undefined
               ? { country: normalizeCountry(item.country) }
+              : {}),
+            ...(item.shelf_location !== undefined
+              ? { shelf_location: normalizeShelfLocation(item.shelf_location) }
               : {}),
             source: item.source,
           })),
@@ -8922,14 +9057,51 @@
             list="reading-history-shelf-locations"
             aria-label="Filter read books by shelf location"
             placeholder="Shelf location…"
-            bind:value={readingHistoryShelfFilter}
-            oninput={() => (immediate = false)}
+            value={
+              readingHistoryShelfFilter === SHELF_FILTER_UNASSIGNED
+                ? ""
+                : readingHistoryShelfFilter
+            }
+            oninput={(event) => {
+              readingHistoryShelfFilter = event.currentTarget.value;
+              readingHistoryShelfFilterMode = "substring";
+              immediate = false;
+            }}
             class={`input min-h-10 w-40 rounded-lg px-2.5 py-1 text-xs ${
               readingHistoryShelfFilter.trim()
                 ? "ring-1 ring-primary-500/60 preset-tonal-primary"
                 : "preset-tonal-surface"
             }`}
           />
+          <button
+            type="button"
+            data-reading-history-shelf-browser-toggle
+            aria-expanded={readingHistoryShelfBrowserOpen}
+            class={`btn btn-sm btn-reflow min-h-10 gap-1.5 ${
+              readingHistoryShelfFilter.trim() || readingHistoryShelfBrowserOpen
+                ? "preset-tonal-primary ring-1 ring-primary-500/50"
+                : "preset-tonal-surface"
+            }`}
+            onclick={() => {
+              readingHistoryShelfBrowserOpen = !readingHistoryShelfBrowserOpen;
+            }}
+          >
+            <BookOpen size={14} aria-hidden="true" />
+            <span class="max-w-[14rem] truncate tabular-nums">
+              {#if readingHistoryShelfFilter === SHELF_FILTER_UNASSIGNED}
+                Unassigned ({readingHistoryShelfBranchCount})
+              {:else if readingHistoryShelfFilter.trim()}
+                {readingHistoryShelfFilter.trim()} ({readingHistoryShelfBranchCount})
+              {:else}
+                Browse shelves
+              {/if}
+            </span>
+            {#if readingHistoryShelfBrowserOpen}
+              <ChevronUp size={14} aria-hidden="true" />
+            {:else}
+              <ChevronDown size={14} aria-hidden="true" />
+            {/if}
+          </button>
           <select
             data-reading-history-inventory-filter
             aria-label="Filter read books by shelf verification status"
@@ -8991,6 +9163,19 @@
             }`}
           />
         </div>
+        {#if readingHistoryShelfBrowserOpen}
+          <div class="mt-2 w-full">
+            <ShelfPathBrowser
+              scope="history"
+              shelfLocations={readingHistoryAllShelfValues}
+              activePath={readingHistoryShelfFilter}
+              activeMode={readingHistoryShelfFilterMode}
+              {profileHeaders}
+              onSelectPath={handleHistoryShelfSelect}
+              onRenamed={handleHistoryShelfRenamed}
+            />
+          </div>
+        {/if}
         <div class="flex w-full flex-wrap items-center gap-2 pt-1">
           <div
             role="group"
@@ -10457,6 +10642,66 @@
             >
               Set country
             </button>
+          </form>
+          <form
+            data-history-bulk-shelf-form
+            class="basis-full space-y-1.5 border-t border-surface-200-800/70 pt-2.5"
+            onsubmit={(event) => {
+              event.preventDefault();
+              submitHistoryBulkShelfLocation();
+            }}
+          >
+            <div class="flex flex-wrap items-end gap-2">
+              <label class="block min-w-[16rem] flex-1 text-xs font-medium text-surface-800-200">
+                <span>Move to shelf</span>
+                <input
+                  type="text"
+                  data-history-bulk-shelf-input
+                  list="reading-history-shelf-locations"
+                  maxlength={MAX_SHELF_LOCATION_LENGTH}
+                  class="input mt-1 min-h-10 w-full preset-tonal-surface"
+                  placeholder="Living Room > Bookcase B > Shelf 1"
+                  bind:value={historyBulkShelfLocation}
+                  disabled={historyBulkPending}
+                />
+              </label>
+              <button
+                type="submit"
+                data-history-bulk-shelf-btn
+                class="btn btn-sm btn-reflow min-h-10 shrink-0 preset-filled-primary-500"
+                disabled={historyBulkPending || selectedHistoryCount === 0}
+                aria-busy={historyBulkPending}
+              >
+                Apply move
+              </button>
+              <button
+                type="button"
+                data-history-bulk-shelf-clear-btn
+                class="btn btn-sm btn-reflow min-h-10 shrink-0 preset-tonal-surface"
+                disabled={historyBulkPending || selectedHistoryCount === 0}
+                onclick={submitHistoryBulkClearShelfLocation}
+              >
+                Clear shelf
+              </button>
+            </div>
+            {#if historyBulkShelfQuickChips.length > 0}
+              <div class="flex flex-wrap items-center gap-1.5">
+                <span class="text-[11px] text-surface-700-300">Quick pick:</span>
+                {#each historyBulkShelfQuickChips as chip (chip)}
+                  <button
+                    type="button"
+                    data-history-bulk-shelf-chip={chip}
+                    class="badge preset-tonal-surface cursor-pointer text-[11px] hover:preset-tonal-primary"
+                    disabled={historyBulkPending}
+                    onclick={() => {
+                      historyBulkShelfLocation = chip;
+                    }}
+                  >
+                    {chip}
+                  </button>
+                {/each}
+              </div>
+            {/if}
           </form>
           <div class="flex flex-wrap items-center gap-2">
             <button

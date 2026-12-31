@@ -246,11 +246,14 @@
     COPY_CONDITION_LABELS,
     COPY_CONDITION_VALUES,
     MAX_RECOMMENDED_BY_LENGTH,
+    MAX_SHELF_LOCATION_LENGTH,
+    SHELF_FILTER_UNASSIGNED,
     collectDistinctMetadataValues,
     computeShelfAuditSummary,
     matchesCopyConditionFilter,
     matchesInventoryStatusFilter,
     matchesMetadataFilter,
+    matchesShelfLocationFilter,
     normalizeAcquiredAt,
     normalizeAcquisitionSource,
     normalizeCopyCondition,
@@ -259,11 +262,17 @@
     normalizePurchasePrice,
     normalizeRecommendedBy,
     normalizeShelfLocation,
+    parseShelfLocationPath,
+    parseShelfLocationPayload,
+    rewriteShelfLocationPrefix,
     type CopyCondition,
     type InventoryStatus,
     type InventoryStatusFilter,
     type ShelfAcquisitionMetadata,
   } from "#lib/shelf-acquisition.js";
+  import ShelfPathBrowser, {
+    type ShelfRenameResult,
+  } from "#lib/components/reader/ShelfPathBrowser.svelte";
   import {
     splitContributorCredit,
     buildFollowedAuthorKeySet,
@@ -1452,6 +1461,10 @@
       : undefined,
   );
   let savedShelfLocationFilter = $state("");
+  let savedShelfLocationFilterMode = $state<"substring" | "branch">(
+    "substring",
+  );
+  let shortlistShelfBrowserOpen = $state(false);
   let savedInventoryStatusFilter = $state<InventoryStatusFilter>("all");
   let savedCopyConditionFilter = $state("");
   let savedAcquisitionSourceFilter = $state("");
@@ -2295,6 +2308,7 @@
   let shortlistBulkTagInput = $state("");
   let shortlistBulkRemoveTag = $state("");
   let shortlistBulkFormatValue = $state<"" | BookFormat | "__clear__">("");
+  let shortlistBulkShelfLocation = $state("");
   let shortlistBulkListId = $state("");
   let shortlistBulkSnoozeMonths = $state<SnoozeMonths>(
     untrack(() => normalizeSnoozeMonths(data.profile?.snooze_months)),
@@ -6038,6 +6052,25 @@
   const shortlistShelfLocations = $derived(
     collectDistinctMetadataValues(savedBooks.map((book) => book.shelf_location)),
   );
+  const shortlistAllShelfValues = $derived(
+    savedBooks.map((book) => book.shelf_location),
+  );
+  const shortlistShelfBranchCount = $derived.by(() => {
+    const trimmed = savedShelfLocationFilter.trim();
+    if (!trimmed) return savedBooks.length;
+    return savedBooks.filter((book) =>
+      matchesShelfLocationFilter(
+        book.shelf_location,
+        trimmed,
+        savedShelfLocationFilterMode,
+      ),
+    ).length;
+  });
+  const shortlistBulkShelfQuickChips = $derived.by(() => {
+    const parsed = parseShelfLocationPath(shortlistBulkShelfLocation);
+    if (parsed.length > 0) return parsed;
+    return shortlistShelfLocations.slice(0, 3);
+  });
   const shortlistAcquisitionSources = $derived(
     collectDistinctMetadataValues(
       savedBooks.map((book) => book.acquisition_source),
@@ -6113,7 +6146,11 @@
           ),
         )
         .filter((book) =>
-          matchesMetadataFilter(book.shelf_location, savedShelfLocationFilter),
+          matchesShelfLocationFilter(
+            book.shelf_location,
+            savedShelfLocationFilter,
+            savedShelfLocationFilterMode,
+          ),
         )
         .filter((book) =>
           matchesCopyConditionFilter(
@@ -6179,7 +6216,11 @@
               activeChallengePromptsForShortlistBook(book),
               savedChallengeFilter,
             ) &&
-            matchesMetadataFilter(book.shelf_location, savedShelfLocationFilter) &&
+            matchesShelfLocationFilter(
+              book.shelf_location,
+              savedShelfLocationFilter,
+              savedShelfLocationFilterMode,
+            ) &&
             matchesCopyConditionFilter(
               book.copy_condition,
               savedCopyConditionFilter,
@@ -8033,6 +8074,7 @@
     shortlistBulkTagInput = "";
     shortlistBulkRemoveTag = "";
     shortlistBulkFormatValue = "";
+    shortlistBulkShelfLocation = "";
     shortlistBulkListId = "";
     shortlistBulkError = "";
     if (!customListsLoaded) {
@@ -8056,6 +8098,7 @@
     shortlistBulkTagInput = "";
     shortlistBulkRemoveTag = "";
     shortlistBulkFormatValue = "";
+    shortlistBulkShelfLocation = "";
     shortlistBulkListId = "";
     shortlistBulkError = "";
     if (hadFocusInside) {
@@ -8119,6 +8162,7 @@
     removeTags?: string[];
     owned?: boolean;
     bookFormat?: BookFormat | null;
+    shelfLocation?: string | null;
     addToListId?: number;
     addToListName?: string;
   }) {
@@ -8135,6 +8179,10 @@
       action,
       "bookFormat",
     );
+    const hasShelfLocation = Object.prototype.hasOwnProperty.call(
+      action,
+      "shelfLocation",
+    );
     const hasAddToList =
       typeof action.addToListId === "number" &&
       Number.isInteger(action.addToListId) &&
@@ -8144,6 +8192,7 @@
       !removeTags.length &&
       !hasOwned &&
       !hasBookFormat &&
+      !hasShelfLocation &&
       !hasAddToList
     ) {
       return;
@@ -8166,6 +8215,9 @@
           remove_tags: removeTags,
           ...(hasOwned ? { owned: action.owned } : {}),
           ...(hasBookFormat ? { book_format: action.bookFormat ?? null } : {}),
+          ...(hasShelfLocation
+            ? { shelf_location: action.shelfLocation ?? null }
+            : {}),
           ...(hasAddToList ? { add_to_list_id: action.addToListId } : {}),
         }),
       });
@@ -8193,14 +8245,22 @@
         const nextTags = { ...bookTagsOverrides };
         const nextOwned = { ...bookOwnedOverrides };
         const nextFormats = { ...bookFormatOverrides };
+        const nextShelfOverrides = { ...bookShelfAcquisitionOverrides };
         for (const item of changedItems) {
           nextTags[item.id] = item.tags;
           nextOwned[item.id] = Boolean(item.owned);
           nextFormats[item.id] = normalizeBookFormat(item.book_format);
+          if (item.shelf_location !== undefined) {
+            nextShelfOverrides[item.id] = {
+              ...(nextShelfOverrides[item.id] ?? {}),
+              shelf_location: normalizeShelfLocation(item.shelf_location),
+            };
+          }
         }
         bookTagsOverrides = nextTags;
         bookOwnedOverrides = nextOwned;
         bookFormatOverrides = nextFormats;
+        bookShelfAcquisitionOverrides = nextShelfOverrides;
       }
 
       if (listAddedCount > 0) {
@@ -8210,6 +8270,7 @@
       if (addTags.length > 0) shortlistBulkTagInput = "";
       if (removeTags.length > 0) shortlistBulkRemoveTag = "";
       if (hasBookFormat) shortlistBulkFormatValue = "";
+      if (hasShelfLocation) shortlistBulkShelfLocation = "";
       if (hasAddToList) shortlistBulkListId = "";
 
       const restoreItems: BulkCandidateRestoreItem[] = changedItems.map(
@@ -8218,6 +8279,13 @@
           tags: item.previous_tags,
           owned: item.previous_owned,
           book_format: normalizeBookFormat(item.previous_book_format),
+          ...(hasShelfLocation
+            ? {
+                shelf_location: normalizeShelfLocation(
+                  item.previous_shelf_location,
+                ),
+              }
+            : {}),
           ...(item.added_to_list_id !== null
             ? { remove_from_list_id: item.added_to_list_id }
             : {}),
@@ -8253,6 +8321,10 @@
         summaryMessage = fmtLabel
           ? `Set format to ${fmtLabel} on ${updatedCount} ${updatedCount === 1 ? "book" : "books"}.`
           : `Cleared book format on ${updatedCount} ${updatedCount === 1 ? "book" : "books"}.`;
+      } else if (hasShelfLocation) {
+        summaryMessage = action.shelfLocation
+          ? `Moved ${updatedCount} ${updatedCount === 1 ? "book" : "books"} to “${action.shelfLocation}”.`
+          : `Cleared shelf location on ${updatedCount} ${updatedCount === 1 ? "book" : "books"}.`;
       } else {
         summaryMessage = `Updated ${updatedCount} shortlist ${updatedCount === 1 ? "book" : "books"}.`;
       }
@@ -8311,6 +8383,71 @@
         ? null
         : shortlistBulkFormatValue;
     void applyShortlistBulkEdit({ bookFormat: nextFormat });
+  }
+
+  function submitShortlistBulkShelfLocation() {
+    const parsed = parseShelfLocationPayload(shortlistBulkShelfLocation);
+    if (!parsed.ok) {
+      shortlistBulkError = parsed.message;
+      return;
+    }
+    if (!parsed.value) {
+      shortlistBulkError = "Enter a shelf path to move selected books.";
+      return;
+    }
+    void applyShortlistBulkEdit({ shelfLocation: parsed.value });
+  }
+
+  function submitShortlistBulkClearShelfLocation() {
+    void applyShortlistBulkEdit({ shelfLocation: null });
+  }
+
+  function handleShortlistShelfSelect(
+    nextPath: string,
+    mode: "branch" | "substring",
+  ) {
+    savedShelfLocationFilter = nextPath;
+    savedShelfLocationFilterMode = mode;
+  }
+
+  function handleShortlistShelfRenamed(result: ShelfRenameResult) {
+    const nextShelfOverrides = { ...bookShelfAcquisitionOverrides };
+    let anyPatched = false;
+    for (const book of savedBooks) {
+      const rewritten = rewriteShelfLocationPrefix(
+        book.shelf_location,
+        result.from_path,
+        result.to_path,
+        result.include_descendants,
+      );
+      if (rewritten.ok && rewritten.matched && rewritten.value !== book.shelf_location) {
+        nextShelfOverrides[book.id] = {
+          ...(nextShelfOverrides[book.id] ?? {}),
+          shelf_location: rewritten.value,
+        };
+        anyPatched = true;
+      }
+    }
+    if (anyPatched) {
+      bookShelfAcquisitionOverrides = nextShelfOverrides;
+    }
+    if (
+      savedShelfLocationFilter.trim() &&
+      savedShelfLocationFilter !== SHELF_FILTER_UNASSIGNED
+    ) {
+      const rewrittenFilter = rewriteShelfLocationPrefix(
+        savedShelfLocationFilter,
+        result.from_path,
+        result.to_path,
+        result.include_descendants,
+      );
+      if (rewrittenFilter.ok && rewrittenFilter.matched && rewrittenFilter.value) {
+        savedShelfLocationFilter = rewrittenFilter.value;
+      }
+    }
+    announceActionSuccess(
+      `Renamed “${result.from_path}” to “${result.to_path}” across ${result.total_updated} ${result.total_updated === 1 ? "record" : "records"}.`,
+    );
   }
 
   function submitShortlistBulkAddToList() {
@@ -8506,14 +8643,22 @@
           const nextTags = { ...bookTagsOverrides };
           const nextOwned = { ...bookOwnedOverrides };
           const nextFormats = { ...bookFormatOverrides };
+          const nextShelfOverrides = { ...bookShelfAcquisitionOverrides };
           for (const item of items) {
             nextTags[item.id] = item.tags;
             nextOwned[item.id] = Boolean(item.owned);
             nextFormats[item.id] = normalizeBookFormat(item.book_format);
+            if (item.shelf_location !== undefined) {
+              nextShelfOverrides[item.id] = {
+                ...(nextShelfOverrides[item.id] ?? {}),
+                shelf_location: normalizeShelfLocation(item.shelf_location),
+              };
+            }
           }
           bookTagsOverrides = nextTags;
           bookOwnedOverrides = nextOwned;
           bookFormatOverrides = nextFormats;
+          bookShelfAcquisitionOverrides = nextShelfOverrides;
         }
         if (Number(payload.list_removed_count ?? 0) > 0) {
           void loadCustomLists(true);
@@ -19452,7 +19597,15 @@
                     list="shortlist-shelf-locations"
                     aria-label="Filter shortlist by shelf location"
                     placeholder="Shelf location…"
-                    bind:value={savedShelfLocationFilter}
+                    value={
+                      savedShelfLocationFilter === SHELF_FILTER_UNASSIGNED
+                        ? ""
+                        : savedShelfLocationFilter
+                    }
+                    oninput={(event) => {
+                      savedShelfLocationFilter = event.currentTarget.value;
+                      savedShelfLocationFilterMode = "substring";
+                    }}
                     class={`input mt-1 min-h-11 w-full rounded-lg px-2.5 py-1 text-xs ${
                       savedShelfLocationFilter.trim()
                         ? "ring-1 ring-primary-500/60 preset-tonal-primary"
@@ -19460,6 +19613,35 @@
                     }`}
                   />
                 </label>
+                <button
+                  type="button"
+                  data-shortlist-shelf-browser-toggle
+                  aria-expanded={shortlistShelfBrowserOpen}
+                  class={`btn btn-sm btn-reflow min-h-11 gap-1.5 ${
+                    savedShelfLocationFilter.trim() || shortlistShelfBrowserOpen
+                      ? "preset-tonal-primary ring-1 ring-primary-500/50"
+                      : "preset-tonal-surface"
+                  }`}
+                  onclick={() => {
+                    shortlistShelfBrowserOpen = !shortlistShelfBrowserOpen;
+                  }}
+                >
+                  <BookOpen size={14} aria-hidden="true" />
+                  <span class="max-w-[14rem] truncate tabular-nums">
+                    {#if savedShelfLocationFilter === SHELF_FILTER_UNASSIGNED}
+                      Unassigned ({shortlistShelfBranchCount})
+                    {:else if savedShelfLocationFilter.trim()}
+                      {savedShelfLocationFilter.trim()} ({shortlistShelfBranchCount})
+                    {:else}
+                      Browse shelves
+                    {/if}
+                  </span>
+                  {#if shortlistShelfBrowserOpen}
+                    <ChevronUp size={14} aria-hidden="true" />
+                  {:else}
+                    <ChevronDown size={14} aria-hidden="true" />
+                  {/if}
+                </button>
                 <label class="block min-w-0 text-xs font-medium text-surface-700-300 sm:w-44">
                   <span>Verification</span>
                   <select
@@ -19496,6 +19678,19 @@
                     {/each}
                   </select>
                 </label>
+                {#if shortlistShelfBrowserOpen}
+                  <div class="w-full">
+                    <ShelfPathBrowser
+                      scope="shortlist"
+                      shelfLocations={shortlistAllShelfValues}
+                      activePath={savedShelfLocationFilter}
+                      activeMode={savedShelfLocationFilterMode}
+                      {profileHeaders}
+                      onSelectPath={handleShortlistShelfSelect}
+                      onRenamed={handleShortlistShelfRenamed}
+                    />
+                  </div>
+                {/if}
                 {#if shortlistShelfAuditSummary}
                   <div
                     data-shortlist-shelf-audit-summary
@@ -19973,6 +20168,66 @@
                     Set format
                   </button>
                 </div>
+                <form
+                  data-shortlist-bulk-shelf-form
+                  class="basis-full space-y-1.5 border-t border-surface-200-800/70 pt-2.5"
+                  onsubmit={(event) => {
+                    event.preventDefault();
+                    submitShortlistBulkShelfLocation();
+                  }}
+                >
+                  <div class="flex flex-wrap items-end gap-2">
+                    <label class="block min-w-[16rem] flex-1 text-xs font-medium text-surface-800-200">
+                      <span>Move to shelf</span>
+                      <input
+                        type="text"
+                        data-shortlist-bulk-shelf-input
+                        list="shortlist-shelf-locations"
+                        maxlength={MAX_SHELF_LOCATION_LENGTH}
+                        class="input mt-1 min-h-10 w-full preset-tonal-surface"
+                        placeholder="Living Room > Bookcase B > Shelf 1"
+                        bind:value={shortlistBulkShelfLocation}
+                        disabled={shortlistBulkPending}
+                      />
+                    </label>
+                    <button
+                      type="submit"
+                      data-shortlist-bulk-shelf-btn
+                      class="btn btn-sm btn-reflow min-h-10 shrink-0 preset-filled-primary-500"
+                      disabled={shortlistBulkPending || selectedShortlistCount === 0}
+                      aria-busy={shortlistBulkPending}
+                    >
+                      Apply move
+                    </button>
+                    <button
+                      type="button"
+                      data-shortlist-bulk-shelf-clear-btn
+                      class="btn btn-sm btn-reflow min-h-10 shrink-0 preset-tonal-surface"
+                      disabled={shortlistBulkPending || selectedShortlistCount === 0}
+                      onclick={submitShortlistBulkClearShelfLocation}
+                    >
+                      Clear shelf
+                    </button>
+                  </div>
+                  {#if shortlistBulkShelfQuickChips.length > 0}
+                    <div class="flex flex-wrap items-center gap-1.5">
+                      <span class="text-[11px] text-surface-700-300">Quick pick:</span>
+                      {#each shortlistBulkShelfQuickChips as chip (chip)}
+                        <button
+                          type="button"
+                          data-shortlist-bulk-shelf-chip={chip}
+                          class="badge preset-tonal-surface cursor-pointer text-[11px] hover:preset-tonal-primary"
+                          disabled={shortlistBulkPending}
+                          onclick={() => {
+                            shortlistBulkShelfLocation = chip;
+                          }}
+                        >
+                          {chip}
+                        </button>
+                      {/each}
+                    </div>
+                  {/if}
+                </form>
                 {#if manualCustomLists.length > 0}
                   <div class="flex flex-wrap items-end gap-2">
                     <label class="block min-w-[11rem] text-xs font-medium text-surface-800-200">

@@ -1,8 +1,12 @@
 import { describe, expect, it } from "vitest";
 import {
+  buildShelfLocationTree,
   computeShelfAuditSummary,
+  formatShelfLocationPath,
   matchesCopyConditionFilter,
   matchesInventoryStatusFilter,
+  matchesShelfLocationFilter,
+  matchesShelfPathPrefix,
   normalizeCopyCondition,
   normalizeDeaccessionedAt,
   normalizeDisposalProceeds,
@@ -17,6 +21,10 @@ import {
   parseInventoryStatusPayload,
   parseLastVerifiedAtPayload,
   parseReplacementValuePayload,
+  parseShelfLocationParts,
+  parseShelfLocationPath,
+  rewriteShelfLocationPrefix,
+  SHELF_FILTER_UNASSIGNED,
 } from "./shelf-acquisition.js";
 
 describe("shelf verification and copy condition helpers", () => {
@@ -157,3 +165,147 @@ describe("shelf verification and copy condition helpers", () => {
     });
   });
 });
+
+describe("delimited shelf path helpers", () => {
+  it("parses and formats Room > Bookcase > Shelf paths while preserving flat labels", () => {
+    expect(parseShelfLocationPath("Living Room > Bookcase A > Shelf 2")).toEqual([
+      "Living Room",
+      "Bookcase A",
+      "Shelf 2",
+    ]);
+    expect(parseShelfLocationPath("Kindle")).toEqual(["Kindle"]);
+    expect(
+      parseShelfLocationPath("  Living Room >  Bookcase A > Shelf 2 > Row B "),
+    ).toEqual(["Living Room", "Bookcase A", "Shelf 2 > Row B"]);
+    expect(parseShelfLocationPath("   >  >  ")).toEqual([]);
+    expect(parseShelfLocationPath(null)).toEqual([]);
+
+    expect(parseShelfLocationParts("Living Room > Bookcase A > Shelf 2")).toEqual({
+      room: "Living Room",
+      bookcase: "Bookcase A",
+      shelf: "Shelf 2",
+      segments: ["Living Room", "Bookcase A", "Shelf 2"],
+      path: "Living Room > Bookcase A > Shelf 2",
+    });
+    expect(parseShelfLocationParts("Kindle")).toEqual({
+      room: "Kindle",
+      bookcase: "",
+      shelf: "",
+      segments: ["Kindle"],
+      path: "Kindle",
+    });
+
+    expect(
+      formatShelfLocationPath({
+        room: "Living Room",
+        bookcase: "Bookcase A",
+        shelf: "Shelf 2",
+      }),
+    ).toBe("Living Room > Bookcase A > Shelf 2");
+    expect(formatShelfLocationPath(["Kindle", "", null])).toBe("Kindle");
+    expect(formatShelfLocationPath({ room: "", bookcase: "", shelf: "" })).toBeNull();
+  });
+
+  it("matches branch prefixes and unassigned filters accurately", () => {
+    expect(
+      matchesShelfPathPrefix("Living Room > Bookcase A > Shelf 2", "living room"),
+    ).toBe(true);
+    expect(
+      matchesShelfPathPrefix(
+        "Living Room > Bookcase A > Shelf 2",
+        "Living Room > Bookcase A",
+      ),
+    ).toBe(true);
+    expect(
+      matchesShelfPathPrefix("Living Room Annex > Bookcase A", "Living Room"),
+    ).toBe(false);
+
+    expect(matchesShelfLocationFilter(null, SHELF_FILTER_UNASSIGNED)).toBe(true);
+    expect(matchesShelfLocationFilter("   ", SHELF_FILTER_UNASSIGNED)).toBe(true);
+    expect(
+      matchesShelfLocationFilter("Living Room", SHELF_FILTER_UNASSIGNED),
+    ).toBe(false);
+    expect(
+      matchesShelfLocationFilter("Living Room > Bookcase A", "Living Room"),
+    ).toBe(true);
+    expect(matchesShelfLocationFilter("Study > Shelf 1", "Living Room")).toBe(false);
+    expect(matchesShelfLocationFilter(null, "")).toBe(true);
+  });
+
+  it("rewrites matching prefixes and rejects overflow past 120 characters", () => {
+    expect(
+      rewriteShelfLocationPrefix(
+        "Office > Tall Case > Shelf 2",
+        "Office > Tall Case",
+        "Study > Tall Case",
+      ),
+    ).toEqual({
+      ok: true,
+      matched: true,
+      value: "Study > Tall Case > Shelf 2",
+    });
+    expect(
+      rewriteShelfLocationPrefix(
+        "Office > Tall Case > Shelf 2",
+        "Office > Tall Case",
+        "Study > Tall Case",
+        false,
+      ),
+    ).toEqual({
+      ok: true,
+      matched: false,
+      value: "Office > Tall Case > Shelf 2",
+    });
+    expect(
+      rewriteShelfLocationPrefix(
+        "Living Room > Bookcase A",
+        "Office > Tall Case",
+        "Study > Tall Case",
+      ),
+    ).toEqual({
+      ok: true,
+      matched: false,
+      value: "Living Room > Bookcase A",
+    });
+    const overflow = rewriteShelfLocationPrefix(
+      "Office > Tall Case > Shelf 2",
+      "Office > Tall Case",
+      "X".repeat(118),
+    );
+    expect(overflow.ok).toBe(false);
+    if (!overflow.ok) {
+      expect(overflow.message).toMatch(/120 characters/);
+    }
+  });
+
+  it("builds a grouped Room > Bookcase > Shelf tree with roll-up counts and unassigned totals", () => {
+    const tree = buildShelfLocationTree([
+      "Living Room > Bookcase A > Shelf 1",
+      "Living Room > Bookcase A > Shelf 2",
+      "Living Room > Bookcase B > Shelf 1",
+      "living room > bookcase a > shelf 1",
+      "Kindle",
+      null,
+      "",
+    ]);
+
+    expect(tree.totalAssignedCount).toBe(5);
+    expect(tree.unassignedCount).toBe(2);
+    expect(tree.rooms.map((r) => [r.label, r.count])).toEqual([
+      ["Kindle", 1],
+      ["Living Room", 4],
+    ]);
+
+    const livingRoom = tree.rooms.find((r) => r.label === "Living Room");
+    expect(livingRoom?.children.map((b) => [b.label, b.count])).toEqual([
+      ["Bookcase A", 3],
+      ["Bookcase B", 1],
+    ]);
+    const bookcaseA = livingRoom?.children.find((b) => b.label === "Bookcase A");
+    expect(bookcaseA?.children.map((s) => [s.label, s.count, s.path])).toEqual([
+      ["Shelf 1", 2, "Living Room > Bookcase A > Shelf 1"],
+      ["Shelf 2", 1, "Living Room > Bookcase A > Shelf 2"],
+    ]);
+  });
+});
+

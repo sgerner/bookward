@@ -8,6 +8,9 @@ from collections.abc import Mapping
 from typing import Any
 
 MAX_SHELF_LOCATION_LENGTH = 120
+SHELF_PATH_DELIMITER = ">"
+SHELF_PATH_JOINER = " > "
+MAX_SHELF_PATH_DEPTH = 3
 MAX_ACQUISITION_SOURCE_LENGTH = 120
 MAX_PURCHASE_PRICE_LENGTH = 40
 MAX_REPLACEMENT_VALUE_LENGTH = 40
@@ -245,6 +248,117 @@ def normalize_shelf_location(value: Any) -> str | None:
     if not cleaned:
         return None
     return cleaned[:MAX_SHELF_LOCATION_LENGTH]
+
+
+def parse_shelf_location_path(value: Any) -> tuple[str, ...]:
+    """Split a shelf location on '>' into up to three trimmed non-empty hierarchy segments.
+
+    Flat labels without '>' return a 1-tuple. Values with more than three '>' segments
+    fold the trailing segments into the third segment so no information is dropped.
+    """
+    normalized = normalize_shelf_location(value)
+    if normalized is None:
+        return ()
+    raw_parts = [
+        _clean_single_line(part)
+        for part in normalized.split(SHELF_PATH_DELIMITER)
+    ]
+    parts = [part for part in raw_parts if part]
+    if not parts:
+        return ()
+    if len(parts) <= MAX_SHELF_PATH_DEPTH:
+        return tuple(parts)
+    return (
+        parts[0],
+        parts[1],
+        SHELF_PATH_JOINER.join(parts[2:]),
+    )
+
+
+def format_shelf_location_path(
+    *segments: Any,
+    strict: bool = False,
+) -> str | None:
+    """Join up to three non-empty shelf path segments with ' > '.
+
+    When strict=True, raises ValueError if the composed path exceeds MAX_SHELF_LOCATION_LENGTH.
+    """
+    cleaned_parts: list[str] = []
+    for segment in segments:
+        if segment is None or isinstance(segment, bool):
+            continue
+        cleaned = _clean_single_line(str(segment))
+        if not cleaned:
+            continue
+        subparts = [
+            _clean_single_line(part)
+            for part in cleaned.split(SHELF_PATH_DELIMITER)
+        ]
+        cleaned_parts.extend(part for part in subparts if part)
+    if not cleaned_parts:
+        return None
+    if len(cleaned_parts) > MAX_SHELF_PATH_DEPTH:
+        cleaned_parts = [
+            cleaned_parts[0],
+            cleaned_parts[1],
+            SHELF_PATH_JOINER.join(cleaned_parts[2:]),
+        ]
+    composed = SHELF_PATH_JOINER.join(cleaned_parts)
+    if len(composed) > MAX_SHELF_LOCATION_LENGTH:
+        if strict:
+            raise ValueError(SHELF_LOCATION_LENGTH_ERROR)
+        return composed[:MAX_SHELF_LOCATION_LENGTH].rstrip()
+    return composed
+
+
+def matches_shelf_path_prefix(value: Any, prefix: Any) -> bool:
+    """Return True when value's parsed shelf segments match prefix exactly or as a descendant."""
+    prefix_parts = parse_shelf_location_path(prefix)
+    if not prefix_parts:
+        return True
+    value_parts = parse_shelf_location_path(value)
+    if len(value_parts) < len(prefix_parts):
+        return False
+    return all(
+        value_parts[idx].casefold() == prefix_parts[idx].casefold()
+        for idx in range(len(prefix_parts))
+    )
+
+
+def rewrite_shelf_location_prefix(
+    value: Any,
+    from_path: str,
+    to_path: str,
+    *,
+    include_descendants: bool = True,
+) -> str | None:
+    """Rewrite a shelf location if it matches from_path (or a descendant when include_descendants=True).
+
+    Returns the rewritten string if matched, or None if value does not match from_path.
+    Raises ValueError if the rewritten path exceeds MAX_SHELF_LOCATION_LENGTH.
+    """
+    from_parts = parse_shelf_location_path(from_path)
+    to_parts = parse_shelf_location_path(to_path)
+    if not from_parts or not to_parts:
+        raise ValueError("from_path and to_path must each contain at least one segment.")
+    value_parts = parse_shelf_location_path(value)
+    if not value_parts:
+        return None
+    if len(value_parts) < len(from_parts):
+        return None
+    if not include_descendants and len(value_parts) != len(from_parts):
+        return None
+    if not all(
+        value_parts[idx].casefold() == from_parts[idx].casefold()
+        for idx in range(len(from_parts))
+    ):
+        return None
+    suffix = value_parts[len(from_parts) :]
+    rewritten_parts = (*to_parts, *suffix)
+    rewritten = SHELF_PATH_JOINER.join(rewritten_parts)
+    if len(rewritten) > MAX_SHELF_LOCATION_LENGTH:
+        raise ValueError(SHELF_LOCATION_LENGTH_ERROR)
+    return rewritten
 
 
 def normalize_acquisition_source(value: Any) -> str | None:

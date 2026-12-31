@@ -241,6 +241,7 @@ from .review_dimensions import (
     validate_review_dimensions_input,
 )
 from .shelf_acquisition import (
+    SHELF_PATH_JOINER,
     normalize_acquired_at,
     normalize_acquisition_source,
     normalize_copy_condition,
@@ -253,6 +254,8 @@ from .shelf_acquisition import (
     normalize_recommended_by,
     normalize_replacement_value,
     normalize_shelf_location,
+    parse_shelf_location_path,
+    rewrite_shelf_location_prefix,
     validate_acquired_at_input,
     validate_acquisition_source_input,
     validate_copy_condition_input,
@@ -7083,6 +7086,7 @@ class BulkReadingHistoryRestoreItemIn(BaseModel):
     exclude_from_recommendations: bool | None = None
     original_language: str | None = None
     country: str | None = None
+    shelf_location: str | None = None
 
     @field_validator("tags", mode="before")
     @classmethod
@@ -7101,6 +7105,11 @@ class BulkReadingHistoryRestoreItemIn(BaseModel):
     def validate_country(cls, value: Any) -> str | None:
         return _validate_country_http(value)
 
+    @field_validator("shelf_location", mode="before")
+    @classmethod
+    def validate_shelf_location(cls, value: Any) -> str | None:
+        return _validate_shelf_location_http(value)
+
 
 class BulkReadingHistoryEditIn(BaseModel):
     ids: list[int] = Field(default_factory=list, max_length=MAX_BULK_CURATION_IDS)
@@ -7109,6 +7118,7 @@ class BulkReadingHistoryEditIn(BaseModel):
     exclude_from_recommendations: bool | None = None
     original_language: str | None = None
     country: str | None = None
+    shelf_location: str | None = None
     restore_items: list[BulkReadingHistoryRestoreItemIn] | None = Field(
         default=None, min_length=1, max_length=MAX_BULK_CURATION_IDS
     )
@@ -7137,6 +7147,11 @@ class BulkReadingHistoryEditIn(BaseModel):
     def validate_country(cls, value: Any) -> str | None:
         return _validate_country_http(value)
 
+    @field_validator("shelf_location", mode="before")
+    @classmethod
+    def validate_shelf_location(cls, value: Any) -> str | None:
+        return _validate_shelf_location_http(value)
+
     @model_validator(mode="after")
     def validate_operation(self) -> "BulkReadingHistoryEditIn":
         if self.restore_items is not None:
@@ -7151,10 +7166,11 @@ class BulkReadingHistoryEditIn(BaseModel):
             and self.exclude_from_recommendations is None
             and "original_language" not in self.model_fields_set
             and "country" not in self.model_fields_set
+            and "shelf_location" not in self.model_fields_set
         ):
             raise HTTPException(
                 400,
-                "Provide add_tags, remove_tags, exclude_from_recommendations, original_language, or country to update.",
+                "Provide add_tags, remove_tags, exclude_from_recommendations, original_language, country, or shelf_location to update.",
             )
         return self
 
@@ -7171,6 +7187,7 @@ class BulkCandidateRestoreItemIn(BaseModel):
     tags: list[str] | None = None
     owned: bool | None = None
     book_format: str | None = None
+    shelf_location: str | None = None
     remove_from_list_id: int | None = None
 
     @field_validator("id", mode="before")
@@ -7201,6 +7218,11 @@ class BulkCandidateRestoreItemIn(BaseModel):
     def validate_book_format(cls, value: Any) -> str | None:
         return _validate_book_format_input(value)
 
+    @field_validator("shelf_location", mode="before")
+    @classmethod
+    def validate_shelf_location(cls, value: Any) -> str | None:
+        return _validate_shelf_location_http(value)
+
     @field_validator("remove_from_list_id", mode="before")
     @classmethod
     def validate_remove_from_list_id(cls, value: Any) -> int | None:
@@ -7217,6 +7239,7 @@ class BulkCandidateEditIn(BaseModel):
     remove_tags: list[str] = Field(default_factory=list)
     owned: bool | None = None
     book_format: str | None = None
+    shelf_location: str | None = None
     add_to_list_id: int | None = None
     restore_items: list[BulkCandidateRestoreItemIn] | None = None
 
@@ -7247,6 +7270,11 @@ class BulkCandidateEditIn(BaseModel):
     @classmethod
     def validate_book_format(cls, value: Any) -> str | None:
         return _validate_book_format_input(value)
+
+    @field_validator("shelf_location", mode="before")
+    @classmethod
+    def validate_shelf_location(cls, value: Any) -> str | None:
+        return _validate_shelf_location_http(value)
 
     @field_validator("add_to_list_id", mode="before")
     @classmethod
@@ -7288,13 +7316,38 @@ class BulkCandidateEditIn(BaseModel):
             and not self.remove_tags
             and self.owned is None
             and "book_format" not in self.model_fields_set
+            and "shelf_location" not in self.model_fields_set
             and self.add_to_list_id is None
         ):
             raise HTTPException(
                 400,
-                "Provide add_tags, remove_tags, owned, book_format, or add_to_list_id to update.",
+                "Provide add_tags, remove_tags, owned, book_format, shelf_location, or add_to_list_id to update.",
             )
         return self
+
+
+class ShelfLocationRenameIn(BaseModel):
+    from_path: str
+    to_path: str
+    include_descendants: bool = True
+
+    @field_validator("from_path", "to_path", mode="before")
+    @classmethod
+    def validate_path(cls, value: Any) -> str:
+        validated = _validate_shelf_location_http(value)
+        if not validated or not parse_shelf_location_path(validated):
+            raise HTTPException(
+                400,
+                "from_path and to_path must each be a non-empty shelf path.",
+            )
+        return SHELF_PATH_JOINER.join(parse_shelf_location_path(validated))
+
+    @field_validator("include_descendants", mode="before")
+    @classmethod
+    def validate_include_descendants(cls, value: Any) -> bool:
+        if isinstance(value, bool):
+            return value
+        raise HTTPException(400, "include_descendants must be a boolean.")
 
 
 class DuplicateDismissIn(BaseModel):
@@ -14260,7 +14313,7 @@ def bulk_edit_reading_history(payload: BulkReadingHistoryEditIn):
     with transaction() as con:
         placeholders = ",".join("?" for _ in ids)
         rows = con.execute(
-            f"SELECT id, title, author, source, tags, exclude_from_recommendations, original_language, country FROM reads WHERE id IN ({placeholders})",
+            f"SELECT id, title, author, source, tags, exclude_from_recommendations, original_language, country, shelf_location FROM reads WHERE id IN ({placeholders})",
             ids,
         ).fetchall()
         rows_by_id = {int(item["id"]): item for item in rows}
@@ -14268,6 +14321,7 @@ def bulk_edit_reading_history(payload: BulkReadingHistoryEditIn):
         newly_excluded_reads: list[dict[str, Any]] = []
         bulk_original_language_set = "original_language" in payload.model_fields_set
         bulk_country_set = "country" in payload.model_fields_set
+        bulk_shelf_location_set = "shelf_location" in payload.model_fields_set
 
         for read_id in found_ids:
             item = rows_by_id[read_id]
@@ -14278,6 +14332,7 @@ def bulk_edit_reading_history(payload: BulkReadingHistoryEditIn):
                 item["original_language"]
             )
             previous_country = normalize_country(item["country"])
+            previous_shelf_location = normalize_shelf_location(item["shelf_location"])
 
             capped_tags: list[str] = []
             if restore_map:
@@ -14302,6 +14357,11 @@ def bulk_edit_reading_history(payload: BulkReadingHistoryEditIn):
                     if "country" in restore_item.model_fields_set
                     else previous_country
                 )
+                next_shelf_location = (
+                    restore_item.shelf_location
+                    if "shelf_location" in restore_item.model_fields_set
+                    else previous_shelf_location
+                )
             else:
                 next_tags, capped_tags = _apply_bulk_personal_tag_delta(
                     previous_tags,
@@ -14323,6 +14383,11 @@ def bulk_edit_reading_history(payload: BulkReadingHistoryEditIn):
                     if bulk_country_set
                     else previous_country
                 )
+                next_shelf_location = (
+                    payload.shelf_location
+                    if bulk_shelf_location_set
+                    else previous_shelf_location
+                )
 
             tags_changed = next_tags != previous_tags
             exclusion_changed = next_excluded != previous_excluded
@@ -14330,11 +14395,13 @@ def bulk_edit_reading_history(payload: BulkReadingHistoryEditIn):
                 next_original_language != previous_original_language
             )
             country_changed = next_country != previous_country
+            shelf_location_changed = next_shelf_location != previous_shelf_location
             any_changed = (
                 tags_changed
                 or exclusion_changed
                 or original_language_changed
                 or country_changed
+                or shelf_location_changed
             )
             next_source = previous_source
             if exclusion_changed and next_source == "demo":
@@ -14342,16 +14409,19 @@ def bulk_edit_reading_history(payload: BulkReadingHistoryEditIn):
 
             if any_changed:
                 con.execute(
-                    "UPDATE reads SET source=?, exclude_from_recommendations=?, tags=?, original_language=?, country=? WHERE id=?",
+                    "UPDATE reads SET source=?, exclude_from_recommendations=?, tags=?, original_language=?, country=?, shelf_location=? WHERE id=?",
                     (
                         next_source,
                         int(next_excluded),
                         json.dumps(next_tags, ensure_ascii=False),
                         next_original_language,
                         next_country,
+                        next_shelf_location,
                         read_id,
                     ),
                 )
+                if shelf_location_changed:
+                    sync_primary_copy_from_parent(con, read_id=read_id)
                 updated_count += 1
             if exclusion_changed:
                 exclusion_changed_count += 1
@@ -14376,6 +14446,8 @@ def bulk_edit_reading_history(payload: BulkReadingHistoryEditIn):
                     "previous_original_language": previous_original_language,
                     "country": next_country,
                     "previous_country": previous_country,
+                    "shelf_location": next_shelf_location,
+                    "previous_shelf_location": previous_shelf_location,
                     "source": next_source,
                     "changed": any_changed,
                     "capped_tags": capped_tags,
@@ -24801,12 +24873,13 @@ def bulk_edit_recommendations(payload: BulkCandidateEditIn):
 
             placeholders = ",".join("?" for _ in ids)
             rows = con.execute(
-                f"SELECT id, status, tags, owned, book_format FROM candidates WHERE id IN ({placeholders})",
+                f"SELECT id, status, tags, owned, book_format, shelf_location FROM candidates WHERE id IN ({placeholders})",
                 ids,
             ).fetchall()
             rows_by_id = {int(item["id"]): item for item in rows}
             found_ids = [candidate_id for candidate_id in ids if candidate_id in rows_by_id]
             bulk_book_format_set = "book_format" in payload.model_fields_set
+            bulk_shelf_location_set = "shelf_location" in payload.model_fields_set
             lists_to_compact: set[int] = set()
 
             for candidate_id in found_ids:
@@ -24814,6 +24887,7 @@ def bulk_edit_recommendations(payload: BulkCandidateEditIn):
                 previous_tags = parse_stored_personal_tags(item["tags"])
                 previous_owned = bool(item["owned"])
                 previous_book_format = normalize_book_format(item["book_format"])
+                previous_shelf_location = normalize_shelf_location(item["shelf_location"])
 
                 capped_tags: list[str] = []
                 added_to_list_id: int | None = None
@@ -24836,6 +24910,11 @@ def bulk_edit_recommendations(payload: BulkCandidateEditIn):
                         normalize_book_format(restore_item.book_format)
                         if "book_format" in restore_item.model_fields_set
                         else previous_book_format
+                    )
+                    next_shelf_location = (
+                        restore_item.shelf_location
+                        if "shelf_location" in restore_item.model_fields_set
+                        else previous_shelf_location
                     )
                     if restore_item.remove_from_list_id is not None:
                         del_cursor = con.execute(
@@ -24863,6 +24942,11 @@ def bulk_edit_recommendations(payload: BulkCandidateEditIn):
                         if bulk_book_format_set
                         else previous_book_format
                     )
+                    next_shelf_location = (
+                        payload.shelf_location
+                        if bulk_shelf_location_set
+                        else previous_shelf_location
+                    )
                     if target_list_id is not None:
                         if candidate_id in existing_list_candidate_ids:
                             list_skipped_existing_count += 1
@@ -24882,21 +24966,28 @@ def bulk_edit_recommendations(payload: BulkCandidateEditIn):
                 tags_changed = next_tags != previous_tags
                 owned_changed = next_owned != previous_owned
                 book_format_changed = next_book_format != previous_book_format
-                metadata_changed = tags_changed or owned_changed or book_format_changed
+                shelf_location_changed = next_shelf_location != previous_shelf_location
+                metadata_changed = (
+                    tags_changed
+                    or owned_changed
+                    or book_format_changed
+                    or shelf_location_changed
+                )
                 any_changed = metadata_changed or list_changed
 
                 if metadata_changed:
                     con.execute(
-                        "UPDATE candidates SET tags=?, owned=?, book_format=?, "
+                        "UPDATE candidates SET tags=?, owned=?, book_format=?, shelf_location=?, "
                         "updated_at=CURRENT_TIMESTAMP WHERE id=?",
                         (
                             json.dumps(next_tags, ensure_ascii=False),
                             int(next_owned),
                             next_book_format,
+                            next_shelf_location,
                             candidate_id,
                         ),
                     )
-                if book_format_changed:
+                if book_format_changed or shelf_location_changed:
                     sync_primary_copy_from_parent(con, candidate_id=candidate_id)
                 if any_changed:
                     updated_count += 1
@@ -24913,6 +25004,8 @@ def bulk_edit_recommendations(payload: BulkCandidateEditIn):
                         "previous_owned": previous_owned,
                         "book_format": next_book_format,
                         "previous_book_format": previous_book_format,
+                        "shelf_location": next_shelf_location,
+                        "previous_shelf_location": previous_shelf_location,
                         "added_to_list_id": added_to_list_id,
                         "removed_from_list_id": removed_from_list_id,
                         "changed": any_changed,
@@ -24945,6 +25038,87 @@ def bulk_edit_recommendations(payload: BulkCandidateEditIn):
         "list_removed_count": list_removed_count,
         "items": items_out,
         "job_id": None,
+    }
+
+
+@app.post("/api/shelf-locations/rename")
+def rename_shelf_locations(payload: ShelfLocationRenameIn):
+    """Atomically rename an exact shelf location or prefix across book_copies, reads, and candidates."""
+    copy_updates: list[tuple[str, int]] = []
+    read_updates: list[tuple[str, int]] = []
+    candidate_updates: list[tuple[str, int]] = []
+
+    try:
+        with transaction() as con:
+            if _table_exists(con, "book_copies"):
+                copy_rows = con.execute(
+                    "SELECT id, shelf_location FROM book_copies WHERE shelf_location IS NOT NULL AND TRIM(shelf_location) != ''"
+                ).fetchall()
+                for copy_row in copy_rows:
+                    current_value = str(copy_row["shelf_location"])
+                    rewritten = rewrite_shelf_location_prefix(
+                        current_value,
+                        payload.from_path,
+                        payload.to_path,
+                        include_descendants=payload.include_descendants,
+                    )
+                    if rewritten is not None and rewritten != current_value:
+                        copy_updates.append((rewritten, int(copy_row["id"])))
+
+            read_rows = con.execute(
+                "SELECT id, shelf_location FROM reads WHERE shelf_location IS NOT NULL AND TRIM(shelf_location) != ''"
+            ).fetchall()
+            for read_row in read_rows:
+                current_value = str(read_row["shelf_location"])
+                rewritten = rewrite_shelf_location_prefix(
+                    current_value,
+                    payload.from_path,
+                    payload.to_path,
+                    include_descendants=payload.include_descendants,
+                )
+                if rewritten is not None and rewritten != current_value:
+                    read_updates.append((rewritten, int(read_row["id"])))
+
+            candidate_rows = con.execute(
+                "SELECT id, shelf_location FROM candidates WHERE shelf_location IS NOT NULL AND TRIM(shelf_location) != ''"
+            ).fetchall()
+            for cand_row in candidate_rows:
+                current_value = str(cand_row["shelf_location"])
+                rewritten = rewrite_shelf_location_prefix(
+                    current_value,
+                    payload.from_path,
+                    payload.to_path,
+                    include_descendants=payload.include_descendants,
+                )
+                if rewritten is not None and rewritten != current_value:
+                    candidate_updates.append((rewritten, int(cand_row["id"])))
+
+            if copy_updates:
+                con.executemany(
+                    "UPDATE book_copies SET shelf_location=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                    copy_updates,
+                )
+            if read_updates:
+                con.executemany(
+                    "UPDATE reads SET shelf_location=? WHERE id=?",
+                    read_updates,
+                )
+            if candidate_updates:
+                con.executemany(
+                    "UPDATE candidates SET shelf_location=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                    candidate_updates,
+                )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+    return {
+        "from_path": payload.from_path,
+        "to_path": payload.to_path,
+        "include_descendants": payload.include_descendants,
+        "updated_copies": len(copy_updates),
+        "updated_reads": len(read_updates),
+        "updated_candidates": len(candidate_updates),
+        "total_updated": len(copy_updates) + len(read_updates) + len(candidate_updates),
     }
 
 

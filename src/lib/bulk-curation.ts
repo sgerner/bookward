@@ -20,6 +20,11 @@ import {
   parseOriginalLanguagePayload,
 } from "./world-coverage.js";
 
+import {
+  normalizeShelfLocation,
+  parseShelfLocationPayload,
+} from "./shelf-acquisition.js";
+
 export const MAX_BULK_CURATION_IDS = 100;
 
 export const BULK_CURATION_IDS_VALIDATION_MESSAGE = `Select between 1 and ${MAX_BULK_CURATION_IDS} books at a time.`;
@@ -34,6 +39,8 @@ export type BulkReadingHistoryItemResult = {
   previous_original_language?: string | null;
   country?: string | null;
   previous_country?: string | null;
+  shelf_location?: string | null;
+  previous_shelf_location?: string | null;
   source: string;
   changed: boolean;
   capped_tags: string[];
@@ -54,6 +61,7 @@ export type BulkReadingHistoryRestoreItem = {
   exclude_from_recommendations?: boolean;
   original_language?: string | null;
   country?: string | null;
+  shelf_location?: string | null;
 };
 
 export function parseBulkTagInput(raw: string): {
@@ -175,6 +183,11 @@ export function parseBulkReadingHistoryRestoreItems(
       if (!parsedCountry.ok) return parsedCountry;
       entry.country = parsedCountry.value;
     }
+    if (Object.prototype.hasOwnProperty.call(record, "shelf_location")) {
+      const parsedShelf = parseShelfLocationPayload(record.shelf_location);
+      if (!parsedShelf.ok) return parsedShelf;
+      entry.shelf_location = parsedShelf.value;
+    }
     if (seen.has(record.id)) continue;
     seen.add(record.id);
     result.push(entry);
@@ -226,6 +239,16 @@ export function normalizeBulkReadingHistoryResponse(
       ...(item.previous_country !== undefined
         ? { previous_country: normalizeCountry(item.previous_country) }
         : {}),
+      ...(item.shelf_location !== undefined
+        ? { shelf_location: normalizeShelfLocation(item.shelf_location) }
+        : {}),
+      ...(item.previous_shelf_location !== undefined
+        ? {
+            previous_shelf_location: normalizeShelfLocation(
+              item.previous_shelf_location,
+            ),
+          }
+        : {}),
       capped_tags: normalizePersonalTags(item.capped_tags),
     })),
     job_id: raw.job_id ?? null,
@@ -241,6 +264,8 @@ export type BulkCandidateItemResult = {
   previous_owned: boolean;
   book_format: BookFormat | null;
   previous_book_format: BookFormat | null;
+  shelf_location?: string | null;
+  previous_shelf_location?: string | null;
   added_to_list_id: number | null;
   removed_from_list_id: number | null;
   changed: boolean;
@@ -263,6 +288,7 @@ export type BulkCandidateRestoreItem = {
   tags?: string[];
   owned?: boolean;
   book_format?: BookFormat | null;
+  shelf_location?: string | null;
   remove_from_list_id?: number | null;
 };
 
@@ -309,6 +335,11 @@ export function parseBulkCandidateRestoreItems(
       if (!parsedFormat.ok) return parsedFormat;
       entry.book_format = parsedFormat.value;
     }
+    if (Object.prototype.hasOwnProperty.call(record, "shelf_location")) {
+      const parsedShelf = parseShelfLocationPayload(record.shelf_location);
+      if (!parsedShelf.ok) return parsedShelf;
+      entry.shelf_location = parsedShelf.value;
+    }
     if (
       record.remove_from_list_id !== undefined &&
       record.remove_from_list_id !== null
@@ -351,6 +382,16 @@ export function normalizeBulkCandidateEditResponse(
       previous_owned: Boolean(item.previous_owned),
       book_format: normalizeBookFormat(item.book_format),
       previous_book_format: normalizeBookFormat(item.previous_book_format),
+      ...(item.shelf_location !== undefined
+        ? { shelf_location: normalizeShelfLocation(item.shelf_location) }
+        : {}),
+      ...(item.previous_shelf_location !== undefined
+        ? {
+            previous_shelf_location: normalizeShelfLocation(
+              item.previous_shelf_location,
+            ),
+          }
+        : {}),
       added_to_list_id:
         typeof item.added_to_list_id === "number" &&
         Number.isInteger(item.added_to_list_id) &&
