@@ -477,6 +477,7 @@
     onHistoryItemRated,
     onHistoryItemDateChanged,
     onDuplicatesMerged = undefined,
+    onShelfRenamed = undefined,
     onRequestRemoveRead,
     onFindSimilar,
     onFindSimilarList = undefined,
@@ -541,6 +542,7 @@
     onHistoryItemRated?: (id: number, rating: number | null) => void;
     onHistoryItemDateChanged?: (id: number, patch: DateOverridePatch) => void;
     onDuplicatesMerged?: (result: MergeReadResponse) => void;
+    onShelfRenamed?: (result: ShelfRenameResult) => void;
     onRequestRemoveRead?: (request: {
       item: RemoveReadBookItem;
       surface: "history";
@@ -6533,7 +6535,7 @@
         result.to_path,
         result.include_descendants,
       );
-      return rewritten.ok ? rewritten.value : current;
+      return rewritten.ok && rewritten.matched ? rewritten.value : current;
     });
     if (
       readingHistoryShelfFilter.trim() &&
@@ -6549,6 +6551,7 @@
         readingHistoryShelfFilter = rewrittenFilter.value;
       }
     }
+    onShelfRenamed?.(result);
     announceActionSuccess(
       `Renamed “${result.from_path}” to “${result.to_path}” across ${result.total_updated} ${result.total_updated === 1 ? "record" : "records"}.`,
     );

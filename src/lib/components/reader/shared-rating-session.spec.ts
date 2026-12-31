@@ -1,4 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { BookCopy } from "#lib/book-copies.js";
+import { rewriteShelfLocationPrefix } from "#lib/shelf-acquisition.js";
 import {
   getOrCreateReadingHistoryCacheEntry,
   getSharedDateSession,
@@ -7,6 +9,7 @@ import {
   getSharedReviewSession,
   patchCachedReadingHistoryBulk,
   removeCachedReadingHistoryItem,
+  renameCachedReadingHistoryShelfLocation,
   subscribeCachedReadingHistoryItems,
 } from "./shared-rating-session.js";
 import type { ReadingHistoryItem } from "./types.js";
@@ -1595,6 +1598,163 @@ describe("shared reading-history sessions", () => {
     expect(secondChanged).toBe(false);
     expect(entry.items).toBe(refAfterFirst);
     expect(notifications).toHaveLength(1);
+    unsubscribe();
+  });
+
+  it("rewrites top-level and nested copy shelf locations, preserves untouched items, and notifies subscribers", () => {
+    const makeCopy = (
+      overrides: Partial<BookCopy> & { id: number; shelf_location: string | null },
+    ): BookCopy => ({
+      candidate_id: null,
+      read_id: 1,
+      is_primary: true,
+      book_format: "print",
+      isbn: null,
+      ddc: null,
+      lcc: null,
+      call_number: null,
+      acquisition_source: null,
+      acquired_at: null,
+      purchase_price: null,
+      replacement_value: null,
+      copy_condition: null,
+      inventory_status: null,
+      last_verified_at: null,
+      disposition_status: null,
+      deaccessioned_at: null,
+      disposal_proceeds: null,
+      note: "",
+      created_at: "2026-08-01T00:00:00Z",
+      updated_at: "2026-08-01T00:00:00Z",
+      ...overrides,
+    });
+
+    const cacheKey = {};
+    const entry = getOrCreateReadingHistoryCacheEntry(cacheKey);
+    const matchingCopy = makeCopy({
+      id: 101,
+      read_id: 1,
+      shelf_location: "Office > Sci-Fi > Favorites",
+    });
+    const untouchedCopy = makeCopy({
+      id: 102,
+      read_id: 1,
+      is_primary: false,
+      shelf_location: "Bedroom > Nightstand",
+    });
+    const copyOnlyMatch = makeCopy({
+      id: 201,
+      read_id: 2,
+      shelf_location: "Office > Sci-Fi",
+    });
+    const originalItems = [
+      makeHistoryItem({
+        id: 1,
+        title: "Book With Top-Level And Copy Match",
+        shelf_location: "Office > Sci-Fi",
+        copies: [matchingCopy, untouchedCopy],
+      }),
+      makeHistoryItem({
+        id: 2,
+        title: "Book With Nested Copy-Only Match",
+        shelf_location: "Living Room > Shelf A",
+        copies: [copyOnlyMatch],
+      }),
+      makeHistoryItem({
+        id: 3,
+        title: "Untouched Book With Empty Copies",
+        shelf_location: "Bedroom > Shelf B",
+        copies: [],
+      }),
+      makeHistoryItem({
+        id: 4,
+        title: "Untouched Book With Missing Copies",
+        shelf_location: null,
+      }),
+    ];
+    entry.items = originalItems;
+    entry.state = "ready";
+
+    const notifications: ReadingHistoryItem[][] = [];
+    const unsubscribe = subscribeCachedReadingHistoryItems(cacheKey, (items) => {
+      notifications.push(items);
+    });
+    notifications.length = 0;
+
+    const rewriteDescendant = (current: string | null | undefined) => {
+      const rewritten = rewriteShelfLocationPrefix(
+        current,
+        "Office > Sci-Fi",
+        "Study > Speculative",
+        true,
+      );
+      return rewritten.ok && rewritten.matched ? rewritten.value : current;
+    };
+
+    const changed = renameCachedReadingHistoryShelfLocation(
+      cacheKey,
+      rewriteDescendant,
+    );
+    expect(changed).toBe(true);
+    expect(notifications).toHaveLength(1);
+    expect(entry.items).not.toBe(originalItems);
+
+    // Item 1: both top-level and matching copy updated; untouched copy preserved
+    expect(entry.items[0]?.shelf_location).toBe("Study > Speculative");
+    expect(entry.items[0]?.copies).not.toBe(originalItems[0]?.copies);
+    expect(entry.items[0]?.copies?.[0]?.shelf_location).toBe(
+      "Study > Speculative > Favorites",
+    );
+    expect(entry.items[0]?.copies?.[1]).toBe(untouchedCopy);
+
+    // Item 2: top-level unchanged, nested copy updated, new copies array allocated
+    expect(entry.items[1]?.shelf_location).toBe("Living Room > Shelf A");
+    expect(entry.items[1]?.copies).not.toBe(originalItems[1]?.copies);
+    expect(entry.items[1]?.copies?.[0]?.shelf_location).toBe("Study > Speculative");
+
+    // Items 3 and 4: untouched by reference
+    expect(entry.items[2]).toBe(originalItems[2]);
+    expect(entry.items[3]).toBe(originalItems[3]);
+
+    // Copy-only rename in a separate pass still notifies subscribers
+    const itemsBeforeCopyOnly = entry.items;
+    const copyOnlyChanged = renameCachedReadingHistoryShelfLocation(
+      cacheKey,
+      (current) => {
+        const rewritten = rewriteShelfLocationPrefix(
+          current,
+          "Bedroom > Nightstand",
+          "Bedroom > Top Shelf",
+          false,
+        );
+        return rewritten.ok && rewritten.matched ? rewritten.value : current;
+      },
+    );
+    expect(copyOnlyChanged).toBe(true);
+    expect(notifications).toHaveLength(2);
+    expect(entry.items).not.toBe(itemsBeforeCopyOnly);
+    expect(entry.items[0]?.shelf_location).toBe("Study > Speculative");
+    expect(entry.items[0]?.copies?.[1]?.shelf_location).toBe("Bedroom > Top Shelf");
+    expect(entry.items[1]).toBe(itemsBeforeCopyOnly[1]);
+
+    // Exact-match (includeDescendants = false) leaves descendant paths untouched and does not notify
+    const itemsBeforeExactNoop = entry.items;
+    const exactChanged = renameCachedReadingHistoryShelfLocation(
+      cacheKey,
+      (current) => {
+        const rewritten = rewriteShelfLocationPrefix(
+          current,
+          "Study",
+          "Library",
+          false,
+        );
+        return rewritten.ok && rewritten.matched ? rewritten.value : current;
+      },
+    );
+    expect(exactChanged).toBe(false);
+    expect(entry.items).toBe(itemsBeforeExactNoop);
+    expect(notifications).toHaveLength(2);
+
     unsubscribe();
   });
 });

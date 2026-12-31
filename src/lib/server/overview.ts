@@ -24,6 +24,7 @@ export type OverviewHistoryItem = {
   rating: number | null;
   read_at: string | null;
   country?: string | null;
+  shelf_location?: string | null;
   source?: string;
   created_at?: string;
 };
