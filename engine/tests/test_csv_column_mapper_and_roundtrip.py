@@ -294,6 +294,54 @@ def test_bookward_id_roundtrip_replace_fill_missing_and_merge_modes(database):
         assert r["owned"] == 1
 
 
+def test_publisher_and_imprint_mapping_respects_replace_mode(database):
+    with transaction() as con:
+        cursor = con.execute(
+            "INSERT INTO reads (title, author, publisher, imprint, source) "
+            "VALUES (?, ?, ?, ?, ?)",
+            ("Dune", "Frank Herbert", "Old Publisher", "Old Imprint", "manual"),
+        )
+        read_id = int(cursor.lastrowid)
+
+    mapped_csv = (
+        "Bookward Key,Book Name,Publishing House,Publisher Imprint\n"
+        f"read:{read_id},Dune,New Publisher,New Imprint\n"
+    ).encode("utf-8")
+    column_map = {
+        "Bookward Key": "bookward_id",
+        "Book Name": "title",
+        "Publishing House": "publisher",
+        "Publisher Imprint": "imprint",
+    }
+
+    mapped_preview = preview_csv(mapped_csv)
+    assert mapped_preview["needs_column_mapping"] is True
+    suggested = mapped_preview["suggested_column_map"]
+    assert suggested["Publishing House"] == "publisher"
+    assert suggested["Publisher Imprint"] == "imprint"
+
+    import_csv(mapped_csv, column_map=column_map, conflict_mode="replace")
+    with connect() as con:
+        row = con.execute(
+            "SELECT publisher, imprint FROM reads WHERE id=?", (read_id,)
+        ).fetchone()
+        assert row["publisher"] == "New Publisher"
+        assert row["imprint"] == "New Imprint"
+
+    # An explicit blank column in replace mode clears the existing values.
+    blank_csv = (
+        "Title,Author,Bookward ID,Publisher,Imprint\n"
+        f"Dune,Frank Herbert,read:{read_id},,\n"
+    ).encode("utf-8")
+    import_csv(blank_csv, conflict_mode="replace")
+    with connect() as con:
+        row = con.execute(
+            "SELECT publisher, imprint FROM reads WHERE id=?", (read_id,)
+        ).fetchone()
+        assert row["publisher"] is None
+        assert row["imprint"] is None
+
+
 def test_legacy_bookward_csv_without_bookward_id_imports_unchanged(database):
     legacy_csv = (
         "Title,Author,Rating,Status,Date Read,Tags,Shortlist Position,Exclude From Recommendations\n"

@@ -126,6 +126,8 @@ from .mood_pace import (
 )
 from .personal_tags import normalize_personal_tags, parse_stored_personal_tags
 from .publisher_metadata import (
+    CSV_IMPRINT_HEADERS,
+    CSV_PUBLISHER_HEADERS,
     normalize_imprint,
     normalize_publisher,
     parse_csv_imprint,
@@ -2304,6 +2306,8 @@ CUSTOM_CSV_COLUMN_MAP_TARGETS: dict[str, str] = {
     "pace": "pace",
     "shelf_location": "shelf location",
     "recommended_by": "recommended by",
+    "publisher": "publisher",
+    "imprint": "imprint",
 }
 _BOOKWARD_READ_ID_RE = re.compile(r"^read:(\d+)$", re.IGNORECASE)
 
@@ -2378,6 +2382,10 @@ def _suggest_column_target(raw_header: str) -> str:
         return "shelf_location"
     if norm in {"recommended by", "recommended_by"}:
         return "recommended_by"
+    if norm in CSV_PUBLISHER_HEADERS:
+        return "publisher"
+    if norm in CSV_IMPRINT_HEADERS:
+        return "imprint"
     # Soft substring fallbacks for arbitrary tracker exports
     if "bookward" in norm and "id" in norm:
         return "bookward_id"
@@ -2596,6 +2604,10 @@ def _detect_present_fields(
         present.add("purchase_price")
     if header_set & {"recommended by", "recommended_by"}:
         present.add("recommended_by")
+    if header_set & frozenset(CSV_PUBLISHER_HEADERS):
+        present.add("publisher")
+    if header_set & frozenset(CSV_IMPRINT_HEADERS):
+        present.add("imprint")
     if header_set & {"copy condition", "copy_condition"}:
         present.add("copy_condition")
     if header_set & {"inventory status", "inventory_status"}:

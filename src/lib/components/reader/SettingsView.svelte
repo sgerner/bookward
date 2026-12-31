@@ -1021,6 +1021,8 @@
     { value: "pace", label: "Pace" },
     { value: "shelf_location", label: "Shelf Location" },
     { value: "recommended_by", label: "Recommended By" },
+    { value: "publisher", label: "Publisher" },
+    { value: "imprint", label: "Imprint" },
   ];
 
   let dismissedCsvPreview = $state.raw<CsvPreviewPayload | null>(null);
