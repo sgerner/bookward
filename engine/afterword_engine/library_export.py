@@ -1,8 +1,9 @@
-"""Stdlib CSV, JSON, and Markdown ZIP library export for the active Bookward profile."""
+"""Stdlib CSV, JSON, HTML, and Markdown ZIP library export for the active Bookward profile."""
 
 from __future__ import annotations
 
 import csv
+import html
 import io
 import json
 import re
@@ -1306,6 +1307,11 @@ _WINDOWS_RESERVED_FILENAMES: frozenset[str] = frozenset(
 )
 _MAX_FILENAME_UTF8_BYTES = 100
 _DEFAULT_ZIP_TIMESTAMP: tuple[int, int, int, int, int, int] = (1980, 1, 1, 0, 0, 0)
+_LEADING_YEAR_RE = re.compile(r"^\s*(\d{4})\b")
+
+MARKDOWN_PKM_PRESETS: tuple[str, ...] = ("obsidian", "logseq", "minimal")
+MARKDOWN_FILENAME_PATTERNS: tuple[str, ...] = ("title", "author_title", "year_title")
+MARKDOWN_FOLDER_LAYOUTS: tuple[str, ...] = ("status", "flat")
 
 
 def _truncate_utf8(text: str, max_bytes: int) -> str:
@@ -1414,37 +1420,122 @@ def _extract_list_names_and_notes(
     return names, notes
 
 
-def _render_book_markdown(item: Mapping[str, Any], *, section: str) -> str:
+def _extract_year_from_item(item: Mapping[str, Any], *, section: str) -> str | None:
+    date_keys: tuple[str, ...]
+    if section == "reads":
+        date_keys = ("read_at", "created_at")
+    elif section == "shortlist":
+        date_keys = ("release_date", "updated_at")
+    else:
+        date_keys = ("decision_at", "updated_at")
+    for key in date_keys:
+        raw_val = _clean_optional_str(item.get(key))
+        if not raw_val:
+            continue
+        match = _LEADING_YEAR_RE.match(raw_val)
+        if match:
+            return match.group(1)
+    return None
+
+
+def _build_markdown_filename_stem(
+    item: Mapping[str, Any],
+    *,
+    section: str,
+    filename_pattern: str = "title",
+) -> str:
+    if filename_pattern == "title":
+        return _sanitize_markdown_filename(item.get("title"))
+
+    raw_title = _clean_optional_str(item.get("title"))
+    if filename_pattern == "author_title":
+        raw_author = _clean_optional_str(item.get("author"))
+        if raw_author and raw_title:
+            candidate = f"{raw_author} - {raw_title}"
+        elif raw_title:
+            candidate = raw_title
+        elif raw_author:
+            candidate = raw_author
+        else:
+            candidate = ""
+        return _sanitize_markdown_filename(candidate)
+
+    if filename_pattern == "year_title":
+        year = _extract_year_from_item(item, section=section)
+        if year and raw_title:
+            candidate = f"{year} - {raw_title}"
+        elif year:
+            candidate = f"{year} - untitled"
+        else:
+            candidate = raw_title or ""
+        return _sanitize_markdown_filename(candidate)
+
+    raise ValueError(
+        f"Unsupported filename_pattern {filename_pattern!r}. "
+        f"Use one of: {', '.join(MARKDOWN_FILENAME_PATTERNS)}."
+    )
+
+
+def _logseq_clean_value(value: Any) -> str:
+    return _WHITESPACE_RE.sub(" ", str(value or "")).strip()
+
+
+def _append_logseq_property(lines: list[str], key: str, value: Any) -> None:
+    if value is None:
+        return
+    if isinstance(value, bool):
+        lines.append(f"{key}:: {'true' if value else 'false'}")
+        return
+    if isinstance(value, (int, float)):
+        if value != value:  # NaN guard
+            return
+        lines.append(f"{key}:: {value}")
+        return
+    cleaned = _logseq_clean_value(value)
+    if cleaned:
+        lines.append(f"{key}:: {cleaned}")
+
+
+def _append_logseq_string_list(lines: list[str], key: str, values: list[str]) -> None:
+    cleaned = [_logseq_clean_value(entry) for entry in values if _logseq_clean_value(entry)]
+    if cleaned:
+        lines.append(f"{key}:: {', '.join(cleaned)}")
+
+
+def _render_logseq_book_markdown(item: Mapping[str, Any], *, section: str) -> str:
     title = str(item.get("title") or "").strip()
     author = str(item.get("author") or "").strip()
     status = "read" if section == "reads" else str(item.get("status") or "").strip()
 
-    frontmatter: list[str] = ["---"]
-    _append_yaml_scalar(frontmatter, "title", title)
+    properties: list[str] = []
+    _append_logseq_property(properties, "title", title or "Untitled")
     if author:
-        _append_yaml_scalar(frontmatter, "author", author)
+        _append_logseq_property(properties, "author", author)
     if status:
-        _append_yaml_scalar(frontmatter, "status", status)
+        _append_logseq_property(properties, "status", status)
 
+    review_dimensions: dict[str, Any] = {}
     if section == "reads":
         rating = _normalize_rating(item.get("rating"))
         if rating is not None:
-            _append_yaml_scalar(frontmatter, "rating", rating)
+            _append_logseq_property(properties, "rating", rating)
         review_dimensions = parse_stored_review_dimensions(
             item.get("review_dimensions")
         )
         if review_dimensions:
-            frontmatter.append("review_dimensions:")
-            for dim_key in VALID_REVIEW_DIMENSIONS:
-                if dim_key in review_dimensions:
-                    frontmatter.append(f"  {dim_key}: {review_dimensions[dim_key]}")
+            dim_summary = ", ".join(
+                f"{REVIEW_DIMENSION_LABELS[dim_key]} {review_dimensions[dim_key]}/5"
+                for dim_key in VALID_REVIEW_DIMENSIONS
+                if dim_key in review_dimensions
+            )
+            _append_logseq_property(properties, "review_dimensions", dim_summary)
         read_at = _clean_optional_str(item.get("read_at"))
         if read_at:
-            _append_yaml_scalar(frontmatter, "read_at", read_at)
+            _append_logseq_property(properties, "read_at", read_at)
 
     isbn = _clean_optional_str(item.get("isbn"))
     if isbn:
-        _append_yaml_scalar(frontmatter, "isbn", isbn)
+        _append_logseq_property(properties, "isbn", isbn)
 
     raw_tags = item.get("tags")
     tags = [
@@ -1452,24 +1543,23 @@ def _render_book_markdown(item: Mapping[str, Any], *, section: str) -> str:
         for tag in (raw_tags if isinstance(raw_tags, (list, tuple)) else ())
         if str(tag).strip()
     ]
-    _append_yaml_string_list(frontmatter, "tags", tags)
+    _append_logseq_string_list(properties, "tags", tags)
 
     page_count = _normalize_positive_int(item.get("page_count"))
     if page_count is not None:
-        _append_yaml_scalar(frontmatter, "page_count", page_count)
+        _append_logseq_property(properties, "page_count", page_count)
     audio_minutes = _normalize_positive_int(item.get("audio_minutes"))
     if audio_minutes is not None:
-        _append_yaml_scalar(frontmatter, "audio_minutes", audio_minutes)
-    _append_yaml_string_list(frontmatter, "moods", list(item.get("moods") or ()))
-
-    _append_yaml_scalar(frontmatter, "owned", bool(item.get("owned")))
+        _append_logseq_property(properties, "audio_minutes", audio_minutes)
+    _append_logseq_string_list(properties, "moods", list(item.get("moods") or ()))
+    _append_logseq_property(properties, "owned", bool(item.get("owned")))
 
     book_format = _clean_optional_str(item.get("book_format"))
     if book_format:
-        _append_yaml_scalar(frontmatter, "book_format", book_format)
+        _append_logseq_property(properties, "book_format", book_format)
 
     list_names, list_notes = _extract_list_names_and_notes(item.get("lists"))
-    _append_yaml_string_list(frontmatter, "lists", list_names)
+    _append_logseq_string_list(properties, "lists", list_names)
 
     raw_awards = item.get("awards")
     award_labels = [
@@ -1477,7 +1567,7 @@ def _render_book_markdown(item: Mapping[str, Any], *, section: str) -> str:
         for entry in (raw_awards if isinstance(raw_awards, (list, tuple)) else ())
         if isinstance(entry, Mapping) and (formatted := format_award_display(entry))
     ]
-    _append_yaml_string_list(frontmatter, "awards", award_labels)
+    _append_logseq_string_list(properties, "awards", award_labels)
 
     for optional_key in (
         "recommended_by",
@@ -1501,53 +1591,50 @@ def _render_book_markdown(item: Mapping[str, Any], *, section: str) -> str:
     ):
         val = _clean_optional_str(item.get(optional_key))
         if val:
-            _append_yaml_scalar(frontmatter, optional_key, val)
+            _append_logseq_property(properties, optional_key, val)
 
     if section == "reads":
         if item.get("exclude_from_recommendations"):
-            _append_yaml_scalar(frontmatter, "exclude_from_recommendations", True)
+            _append_logseq_property(properties, "exclude_from_recommendations", True)
         source = _clean_optional_str(item.get("source"))
         if source:
-            _append_yaml_scalar(frontmatter, "source", source)
+            _append_logseq_property(properties, "source", source)
     elif section == "shortlist":
         shortlist_position = _normalize_positive_int(item.get("shortlist_position"))
         if shortlist_position is not None:
-            _append_yaml_scalar(frontmatter, "shortlist_position", shortlist_position)
+            _append_logseq_property(
+                properties, "shortlist_position", shortlist_position
+            )
         release_date = _clean_optional_str(item.get("release_date"))
         if release_date:
-            _append_yaml_scalar(frontmatter, "release_date", release_date)
+            _append_logseq_property(properties, "release_date", release_date)
         source_url = _clean_optional_str(item.get("source_url"))
         if source_url:
-            _append_yaml_scalar(frontmatter, "source_url", source_url)
+            _append_logseq_property(properties, "source_url", source_url)
     elif section == "decisions":
         decision_at = _clean_optional_str(item.get("decision_at"))
         if decision_at:
-            _append_yaml_scalar(frontmatter, "decision_at", decision_at)
+            _append_logseq_property(properties, "decision_at", decision_at)
         if status == "dnf":
             dnf_reason = _clean_optional_str(item.get("dnf_reason"))
             if dnf_reason:
-                _append_yaml_scalar(frontmatter, "dnf_reason", dnf_reason)
+                _append_logseq_property(properties, "dnf_reason", dnf_reason)
             affects_taste = item.get("affects_taste")
             if isinstance(affects_taste, bool):
-                _append_yaml_scalar(frontmatter, "affects_taste", affects_taste)
+                _append_logseq_property(properties, "affects_taste", affects_taste)
 
     active_loan = item.get("active_loan")
     if isinstance(active_loan, Mapping):
-        loan_direction = _clean_optional_str(active_loan.get("direction"))
-        loan_counterparty = _clean_optional_str(active_loan.get("counterparty"))
-        loaned_at = _clean_optional_str(active_loan.get("loaned_at"))
-        loan_due_at = _clean_optional_str(active_loan.get("due_at"))
-        loan_note = _clean_optional_str(active_loan.get("note"))
-        if loan_direction:
-            _append_yaml_scalar(frontmatter, "loan_direction", loan_direction)
-        if loan_counterparty:
-            _append_yaml_scalar(frontmatter, "loan_counterparty", loan_counterparty)
-        if loaned_at:
-            _append_yaml_scalar(frontmatter, "loaned_at", loaned_at)
-        if loan_due_at:
-            _append_yaml_scalar(frontmatter, "loan_due_at", loan_due_at)
-        if loan_note:
-            _append_yaml_scalar(frontmatter, "loan_note", loan_note)
+        for loan_key, export_key in (
+            ("direction", "loan_direction"),
+            ("counterparty", "loan_counterparty"),
+            ("loaned_at", "loaned_at"),
+            ("due_at", "loan_due_at"),
+            ("note", "loan_note"),
+        ):
+            loan_val = _clean_optional_str(active_loan.get(loan_key))
+            if loan_val:
+                _append_logseq_property(properties, export_key, loan_val)
         for hold_key, export_key in (
             ("hold_status", "hold_status"),
             ("queue_position", "hold_queue_position"),
@@ -1556,7 +1643,307 @@ def _render_book_markdown(item: Mapping[str, Any], *, section: str) -> str:
         ):
             hold_value = active_loan.get(hold_key)
             if hold_value is not None:
-                _append_yaml_scalar(frontmatter, export_key, hold_value)
+                _append_logseq_property(properties, export_key, hold_value)
+
+    heading_title = _WHITESPACE_RE.sub(" ", title).strip() or "Untitled"
+    outline_lines: list[str] = [f"- # {heading_title}"]
+    if author:
+        clean_author = _WHITESPACE_RE.sub(" ", author).strip()
+        if clean_author:
+            outline_lines.append(f"  - *by {clean_author}*")
+
+    if section == "reads":
+        review = _normalize_multiline(item.get("review"))
+        if review:
+            outline_lines.append("- ## Review")
+            for paragraph in review.split("\n"):
+                if paragraph.strip():
+                    outline_lines.append(f"  - {paragraph.strip()}")
+        if review_dimensions:
+            outline_lines.append("- ## Review Breakdown")
+            for dim_key in VALID_REVIEW_DIMENSIONS:
+                if dim_key in review_dimensions:
+                    outline_lines.append(
+                        f"  - **{REVIEW_DIMENSION_LABELS[dim_key]}**: {review_dimensions[dim_key]}/5"
+                    )
+    else:
+        note = _normalize_multiline(item.get("note"))
+        if note:
+            outline_lines.append("- ## Notes")
+            for paragraph in note.split("\n"):
+                if paragraph.strip():
+                    outline_lines.append(f"  - {paragraph.strip()}")
+
+    if section == "reads":
+        raw_completions = item.get("completions")
+        completions = (
+            raw_completions if isinstance(raw_completions, (list, tuple)) else ()
+        )
+        completion_blocks: list[str] = []
+        for comp in completions:
+            if not isinstance(comp, Mapping):
+                continue
+            comp_date = _clean_optional_str(comp.get("read_at")) or "Undated"
+            comp_rating = _normalize_rating(comp.get("rating"))
+            comp_review = _normalize_multiline(comp.get("review"))
+            header = f"  - **{comp_date}**"
+            if comp_rating is not None:
+                header += f" — Rating: {comp_rating}/5"
+            completion_blocks.append(header)
+            if comp_review:
+                for line in comp_review.split("\n"):
+                    if line.strip():
+                        completion_blocks.append(f"    - {line.strip()}")
+        if completion_blocks:
+            outline_lines.append("- ## Reading History")
+            outline_lines.extend(completion_blocks)
+
+    if award_labels:
+        outline_lines.append("- ## Awards")
+        for label in award_labels:
+            outline_lines.append(f"  - {label}")
+
+    raw_companion_links = item.get("companion_links")
+    companion_links = (
+        raw_companion_links
+        if isinstance(raw_companion_links, (list, tuple))
+        else ()
+    )
+    companion_link_lines: list[str] = []
+    for link in companion_links:
+        if not isinstance(link, Mapping):
+            continue
+        link_title = _clean_optional_str(link.get("title"))
+        link_url = _clean_optional_str(link.get("url"))
+        if not link_title or not link_url:
+            continue
+        safe_title = link_title.replace("[", "\\[").replace("]", "\\]")
+        safe_url = link_url.replace("(", "%28").replace(")", "%29")
+        link_note = _normalize_multiline(link.get("note"))
+        if link_note:
+            companion_link_lines.append(
+                f"  - [{safe_title}]({safe_url}) — {link_note.replace(chr(10), ' ')}"
+            )
+        else:
+            companion_link_lines.append(f"  - [{safe_title}]({safe_url})")
+    if companion_link_lines:
+        outline_lines.append("- ## Companion Links")
+        outline_lines.extend(companion_link_lines)
+
+    if list_notes:
+        outline_lines.append("- ## List Notes")
+        for name, note_text in list_notes:
+            outline_lines.append(
+                f"  - **{name}**: {note_text.replace(chr(10), ' ')}"
+            )
+
+    if section == "reads":
+        raw_quotes = item.get("quotes")
+        quotes = raw_quotes if isinstance(raw_quotes, (list, tuple)) else ()
+        quote_lines: list[str] = []
+        for quote in quotes:
+            if not isinstance(quote, Mapping):
+                continue
+            quote_text = _normalize_multiline(quote.get("quote_text"))
+            if not quote_text:
+                continue
+            collapsed_quote = " ".join(
+                line.strip() for line in quote_text.split("\n") if line.strip()
+            )
+            quote_lines.append(f"  - > {collapsed_quote}")
+            location = format_quote_location(
+                _clean_optional_str(quote.get("location_type")),
+                _clean_optional_str(quote.get("location_value")),
+            )
+            if location:
+                quote_lines.append(f"    - — *{location}*")
+            quote_note = _normalize_multiline(quote.get("note"))
+            if quote_note:
+                quote_lines.append(
+                    f"    - Note: {quote_note.replace(chr(10), ' ')}"
+                )
+        if quote_lines:
+            outline_lines.append("- ## Saved Quotes")
+            outline_lines.extend(quote_lines)
+
+    return "\n".join(properties) + "\n\n" + "\n".join(outline_lines) + "\n"
+
+
+def _render_book_markdown(
+    item: Mapping[str, Any],
+    *,
+    section: str,
+    pkm_preset: str = "obsidian",
+) -> str:
+    if pkm_preset not in MARKDOWN_PKM_PRESETS:
+        raise ValueError(
+            f"Unsupported pkm_preset {pkm_preset!r}. "
+            f"Use one of: {', '.join(MARKDOWN_PKM_PRESETS)}."
+        )
+    if pkm_preset == "logseq":
+        return _render_logseq_book_markdown(item, section=section)
+
+    title = str(item.get("title") or "").strip()
+    author = str(item.get("author") or "").strip()
+    status = "read" if section == "reads" else str(item.get("status") or "").strip()
+
+    frontmatter: list[str] = ["---"]
+    _append_yaml_scalar(frontmatter, "title", title)
+    if author:
+        _append_yaml_scalar(frontmatter, "author", author)
+    if status:
+        _append_yaml_scalar(frontmatter, "status", status)
+
+    if section == "reads":
+        rating = _normalize_rating(item.get("rating"))
+        if rating is not None:
+            _append_yaml_scalar(frontmatter, "rating", rating)
+        if pkm_preset == "obsidian":
+            review_dimensions = parse_stored_review_dimensions(
+                item.get("review_dimensions")
+            )
+            if review_dimensions:
+                frontmatter.append("review_dimensions:")
+                for dim_key in VALID_REVIEW_DIMENSIONS:
+                    if dim_key in review_dimensions:
+                        frontmatter.append(
+                            f"  {dim_key}: {review_dimensions[dim_key]}"
+                        )
+        read_at = _clean_optional_str(item.get("read_at"))
+        if read_at:
+            _append_yaml_scalar(frontmatter, "read_at", read_at)
+
+    raw_tags = item.get("tags")
+    tags = [
+        str(tag).strip()
+        for tag in (raw_tags if isinstance(raw_tags, (list, tuple)) else ())
+        if str(tag).strip()
+    ]
+
+    list_names, list_notes = _extract_list_names_and_notes(item.get("lists"))
+    raw_awards = item.get("awards")
+    award_labels = [
+        formatted
+        for entry in (raw_awards if isinstance(raw_awards, (list, tuple)) else ())
+        if isinstance(entry, Mapping) and (formatted := format_award_display(entry))
+    ]
+
+    if pkm_preset == "minimal":
+        _append_yaml_string_list(frontmatter, "tags", tags)
+    else:
+        isbn = _clean_optional_str(item.get("isbn"))
+        if isbn:
+            _append_yaml_scalar(frontmatter, "isbn", isbn)
+
+        _append_yaml_string_list(frontmatter, "tags", tags)
+
+        page_count = _normalize_positive_int(item.get("page_count"))
+        if page_count is not None:
+            _append_yaml_scalar(frontmatter, "page_count", page_count)
+        audio_minutes = _normalize_positive_int(item.get("audio_minutes"))
+        if audio_minutes is not None:
+            _append_yaml_scalar(frontmatter, "audio_minutes", audio_minutes)
+        _append_yaml_string_list(frontmatter, "moods", list(item.get("moods") or ()))
+
+        _append_yaml_scalar(frontmatter, "owned", bool(item.get("owned")))
+
+        book_format = _clean_optional_str(item.get("book_format"))
+        if book_format:
+            _append_yaml_scalar(frontmatter, "book_format", book_format)
+
+        _append_yaml_string_list(frontmatter, "lists", list_names)
+        _append_yaml_string_list(frontmatter, "awards", award_labels)
+
+        for optional_key in (
+            "recommended_by",
+            "pace",
+            "narrator",
+            "translator",
+            "original_language",
+            "country",
+            "content_warnings",
+            "shelf_location",
+            "acquisition_source",
+            "acquired_at",
+            "purchase_price",
+            "replacement_value",
+            "copy_condition",
+            "inventory_status",
+            "last_verified_at",
+            "disposition_status",
+            "deaccessioned_at",
+            "disposal_proceeds",
+        ):
+            val = _clean_optional_str(item.get(optional_key))
+            if val:
+                _append_yaml_scalar(frontmatter, optional_key, val)
+
+        if section == "reads":
+            if item.get("exclude_from_recommendations"):
+                _append_yaml_scalar(
+                    frontmatter, "exclude_from_recommendations", True
+                )
+            source = _clean_optional_str(item.get("source"))
+            if source:
+                _append_yaml_scalar(frontmatter, "source", source)
+        elif section == "shortlist":
+            shortlist_position = _normalize_positive_int(
+                item.get("shortlist_position")
+            )
+            if shortlist_position is not None:
+                _append_yaml_scalar(
+                    frontmatter, "shortlist_position", shortlist_position
+                )
+            release_date = _clean_optional_str(item.get("release_date"))
+            if release_date:
+                _append_yaml_scalar(frontmatter, "release_date", release_date)
+            source_url = _clean_optional_str(item.get("source_url"))
+            if source_url:
+                _append_yaml_scalar(frontmatter, "source_url", source_url)
+        elif section == "decisions":
+            decision_at = _clean_optional_str(item.get("decision_at"))
+            if decision_at:
+                _append_yaml_scalar(frontmatter, "decision_at", decision_at)
+            if status == "dnf":
+                dnf_reason = _clean_optional_str(item.get("dnf_reason"))
+                if dnf_reason:
+                    _append_yaml_scalar(frontmatter, "dnf_reason", dnf_reason)
+                affects_taste = item.get("affects_taste")
+                if isinstance(affects_taste, bool):
+                    _append_yaml_scalar(
+                        frontmatter, "affects_taste", affects_taste
+                    )
+
+        active_loan = item.get("active_loan")
+        if isinstance(active_loan, Mapping):
+            loan_direction = _clean_optional_str(active_loan.get("direction"))
+            loan_counterparty = _clean_optional_str(
+                active_loan.get("counterparty")
+            )
+            loaned_at = _clean_optional_str(active_loan.get("loaned_at"))
+            loan_due_at = _clean_optional_str(active_loan.get("due_at"))
+            loan_note = _clean_optional_str(active_loan.get("note"))
+            if loan_direction:
+                _append_yaml_scalar(frontmatter, "loan_direction", loan_direction)
+            if loan_counterparty:
+                _append_yaml_scalar(
+                    frontmatter, "loan_counterparty", loan_counterparty
+                )
+            if loaned_at:
+                _append_yaml_scalar(frontmatter, "loaned_at", loaned_at)
+            if loan_due_at:
+                _append_yaml_scalar(frontmatter, "loan_due_at", loan_due_at)
+            if loan_note:
+                _append_yaml_scalar(frontmatter, "loan_note", loan_note)
+            for hold_key, export_key in (
+                ("hold_status", "hold_status"),
+                ("queue_position", "hold_queue_position"),
+                ("estimated_wait_days", "hold_estimated_wait_days"),
+                ("pickup_expires_at", "hold_pickup_expires_at"),
+            ):
+                hold_value = active_loan.get(hold_key)
+                if hold_value is not None:
+                    _append_yaml_scalar(frontmatter, export_key, hold_value)
 
     frontmatter.append("---")
 
@@ -1685,22 +2072,46 @@ def export_library_markdown_zip(
     payload: Mapping[str, Any] | None = None,
     *,
     now: datetime | None = None,
+    pkm_preset: str = "obsidian",
+    filename_pattern: str = "title",
+    folder_layout: str = "status",
 ) -> bytes:
     """Render the active profile library as a deterministic ZIP of per-book Markdown notes."""
+    if pkm_preset not in MARKDOWN_PKM_PRESETS:
+        raise ValueError(
+            f"Unsupported pkm_preset {pkm_preset!r}. "
+            f"Use one of: {', '.join(MARKDOWN_PKM_PRESETS)}."
+        )
+    if filename_pattern not in MARKDOWN_FILENAME_PATTERNS:
+        raise ValueError(
+            f"Unsupported filename_pattern {filename_pattern!r}. "
+            f"Use one of: {', '.join(MARKDOWN_FILENAME_PATTERNS)}."
+        )
+    if folder_layout not in MARKDOWN_FOLDER_LAYOUTS:
+        raise ValueError(
+            f"Unsupported folder_layout {folder_layout!r}. "
+            f"Use one of: {', '.join(MARKDOWN_FOLDER_LAYOUTS)}."
+        )
+
     data = payload if payload is not None else build_library_export_payload(now=now)
     zip_timestamp = _resolve_zip_timestamp(data, now=now)
     buffer = io.BytesIO()
+    flat_seen_names: set[str] = set()
 
     with zipfile.ZipFile(buffer, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
         for folder in ("reads", "shortlist", "decisions"):
             raw_items = data.get(folder)
             if not isinstance(raw_items, (list, tuple)):
                 continue
-            seen_names: set[str] = set()
+            seen_names = flat_seen_names if folder_layout == "flat" else set()
             for item in raw_items:
                 if not isinstance(item, Mapping):
                     continue
-                base_stem = _sanitize_markdown_filename(item.get("title"))
+                base_stem = _build_markdown_filename_stem(
+                    item,
+                    section=folder,
+                    filename_pattern=filename_pattern,
+                )
                 stem = base_stem
                 suffix = 2
                 while stem.casefold() in seen_names:
@@ -1708,11 +2119,652 @@ def export_library_markdown_zip(
                     suffix += 1
                 seen_names.add(stem.casefold())
 
-                entry_path = f"{folder}/{stem}.md"
-                markdown = _render_book_markdown(item, section=folder)
+                entry_path = (
+                    f"{stem}.md" if folder_layout == "flat" else f"{folder}/{stem}.md"
+                )
+                markdown = _render_book_markdown(
+                    item, section=folder, pkm_preset=pkm_preset
+                )
                 info = zipfile.ZipInfo(filename=entry_path, date_time=zip_timestamp)
                 info.compress_type = zipfile.ZIP_DEFLATED
                 info.external_attr = 0o644 << 16
                 zf.writestr(info, markdown.encode("utf-8"))
 
     return buffer.getvalue()
+
+
+def _safe_embedded_json(value: Any) -> str:
+    """Serialize JSON for an HTML <script> tag with closing sequences neutralized."""
+    return (
+        json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+        .replace("&", "\\u0026")
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
+
+
+def _html_escape(value: Any) -> str:
+    return html.escape(str(value or ""), quote=True)
+
+
+def _render_html_multiline(text: str) -> str:
+    return _html_escape(text).replace("\n", "<br>")
+
+
+def export_library_html(
+    payload: Mapping[str, Any] | None = None,
+    *,
+    now: datetime | None = None,
+) -> str:
+    """Render the active profile library as a self-contained offline HTML5 catalog."""
+    data = payload if payload is not None else build_library_export_payload(now=now)
+    exported_at = _clean_optional_str(data.get("exported_at")) or (
+        (now or datetime.now(UTC))
+        .astimezone(UTC)
+        .replace(microsecond=0)
+        .isoformat()
+        .replace("+00:00", "Z")
+    )
+
+    section_labels: dict[str, str] = {
+        "reads": "Reads",
+        "shortlist": "Shortlist",
+        "decisions": "Decisions",
+    }
+    section_counts: dict[str, int] = {"reads": 0, "shortlist": 0, "decisions": 0}
+    index_records: list[dict[str, Any]] = []
+    cards_html: list[str] = []
+
+    book_index = 0
+    for section in ("reads", "shortlist", "decisions"):
+        raw_items = data.get(section)
+        if not isinstance(raw_items, (list, tuple)):
+            continue
+        for item in raw_items:
+            if not isinstance(item, Mapping):
+                continue
+            section_counts[section] += 1
+            title = str(item.get("title") or "").strip() or "Untitled"
+            author = str(item.get("author") or "").strip()
+            status = (
+                "read"
+                if section == "reads"
+                else str(item.get("status") or "").strip() or section
+            )
+            rating = (
+                _normalize_rating(item.get("rating")) if section == "reads" else None
+            )
+            date_label = ""
+            date_value = ""
+            if section == "reads":
+                date_value = _clean_optional_str(item.get("read_at")) or ""
+                if date_value:
+                    date_label = f"Read {date_value}"
+            elif section == "shortlist":
+                date_value = _clean_optional_str(item.get("release_date")) or ""
+                if date_value:
+                    date_label = f"Release {date_value}"
+            else:
+                date_value = _clean_optional_str(item.get("decision_at")) or ""
+                if date_value:
+                    date_label = f"Decided {date_value[:10]}"
+
+            isbn = _clean_optional_str(item.get("isbn")) or ""
+            book_format = _clean_optional_str(item.get("book_format")) or ""
+            page_count = _normalize_positive_int(item.get("page_count"))
+            owned = bool(item.get("owned"))
+
+            raw_tags = item.get("tags")
+            tags = [
+                str(tag).strip()
+                for tag in (raw_tags if isinstance(raw_tags, (list, tuple)) else ())
+                if str(tag).strip()
+            ]
+            list_names, list_notes = _extract_list_names_and_notes(item.get("lists"))
+
+            review = (
+                _normalize_multiline(item.get("review")) if section == "reads" else ""
+            )
+            note = (
+                _normalize_multiline(item.get("note")) if section != "reads" else ""
+            )
+
+            raw_quotes = item.get("quotes") if section == "reads" else ()
+            quotes_data: list[tuple[str, str, str]] = []
+            for quote in raw_quotes if isinstance(raw_quotes, (list, tuple)) else ():
+                if not isinstance(quote, Mapping):
+                    continue
+                quote_text = _normalize_multiline(quote.get("quote_text"))
+                if not quote_text:
+                    continue
+                location = (
+                    format_quote_location(
+                        _clean_optional_str(quote.get("location_type")),
+                        _clean_optional_str(quote.get("location_value")),
+                    )
+                    or ""
+                )
+                quote_note = _normalize_multiline(quote.get("note"))
+                quotes_data.append((quote_text, location, quote_note))
+
+            search_parts = [
+                title,
+                author,
+                status,
+                isbn,
+                book_format,
+                " ".join(tags),
+                " ".join(list_names),
+                review,
+                note,
+                " ".join(q[0] for q in quotes_data),
+                " ".join(q[2] for q in quotes_data if q[2]),
+            ]
+            search_haystack = " ".join(part for part in search_parts if part).lower()
+
+            index_records.append(
+                {
+                    "id": book_index,
+                    "section": section,
+                    "title": title,
+                    "author": author,
+                    "rating": rating,
+                    "search": search_haystack,
+                }
+            )
+
+            meta_badges: list[str] = [
+                f'<span class="badge badge-section">{_html_escape(section_labels[section])}</span>'
+            ]
+            if status and status != section and not (section == "reads" and status == "read"):
+                meta_badges.append(
+                    f'<span class="badge">{_html_escape(status.replace("_", " "))}</span>'
+                )
+            if rating is not None:
+                meta_badges.append(
+                    f'<span class="badge badge-rating" aria-label="Rating {_html_escape(rating)} out of 5">★ {_html_escape(rating)}/5</span>'
+                )
+            if date_label:
+                meta_badges.append(
+                    f'<span class="meta-item">{_html_escape(date_label)}</span>'
+                )
+            if page_count is not None:
+                meta_badges.append(
+                    f'<span class="meta-item">{page_count} pp.</span>'
+                )
+            if book_format:
+                meta_badges.append(
+                    f'<span class="meta-item">{_html_escape(book_format)}</span>'
+                )
+            if owned:
+                meta_badges.append('<span class="meta-item">Owned</span>')
+            if isbn:
+                meta_badges.append(
+                    f'<span class="meta-item">ISBN {_html_escape(isbn)}</span>'
+                )
+
+            tags_html = ""
+            if tags or list_names:
+                pill_items = [
+                    f'<span class="tag">#{_html_escape(tag)}</span>' for tag in tags
+                ] + [
+                    f'<span class="tag tag-list">{_html_escape(name)}</span>'
+                    for name in list_names
+                ]
+                tags_html = f'<div class="tag-row">{"".join(pill_items)}</div>'
+
+            body_parts: list[str] = []
+            if review:
+                body_parts.append(
+                    '<div class="prose-block">'
+                    '<h3 class="block-label">Review</h3>'
+                    f'<p class="prose">{_render_html_multiline(review)}</p>'
+                    "</div>"
+                )
+            if note:
+                body_parts.append(
+                    '<div class="prose-block">'
+                    '<h3 class="block-label">Notes</h3>'
+                    f'<p class="prose">{_render_html_multiline(note)}</p>'
+                    "</div>"
+                )
+            if list_notes:
+                ln_items = "".join(
+                    f"<li><strong>{_html_escape(name)}:</strong> {_html_escape(note_text)}</li>"
+                    for name, note_text in list_notes
+                )
+                body_parts.append(
+                    '<div class="prose-block">'
+                    '<h3 class="block-label">List notes</h3>'
+                    f'<ul class="note-list">{ln_items}</ul>'
+                    "</div>"
+                )
+            if quotes_data:
+                quote_items: list[str] = []
+                for q_text, q_loc, q_note in quotes_data:
+                    loc_html = (
+                        f'<footer class="quote-meta">— {_html_escape(q_loc)}</footer>'
+                        if q_loc
+                        else ""
+                    )
+                    qnote_html = (
+                        f'<p class="quote-note">Note: {_render_html_multiline(q_note)}</p>'
+                        if q_note
+                        else ""
+                    )
+                    quote_items.append(
+                        f'<blockquote class="quote-item"><p>{_render_html_multiline(q_text)}</p>{loc_html}{qnote_html}</blockquote>'
+                    )
+                quote_count = len(quotes_data)
+                quote_heading = (
+                    "1 saved quote" if quote_count == 1 else f"{quote_count} saved quotes"
+                )
+                body_parts.append(
+                    '<details class="quotes-disclosure" open>'
+                    f"<summary>{quote_heading}</summary>"
+                    f'<div class="quotes-list">{"".join(quote_items)}</div>'
+                    "</details>"
+                )
+
+            author_html = (
+                f'<p class="book-author">by {_html_escape(author)}</p>'
+                if author
+                else ""
+            )
+            cards_html.append(
+                f'<article class="book-card" data-book-id="{book_index}" data-section="{_html_escape(section)}">'
+                '<header class="book-header">'
+                f'<h2 class="book-title">{_html_escape(title)}</h2>'
+                f"{author_html}"
+                f'<div class="meta-row">{"".join(meta_badges)}</div>'
+                f"{tags_html}"
+                "</header>"
+                f'{"".join(body_parts)}'
+                "</article>"
+            )
+            book_index += 1
+
+    total_books = sum(section_counts.values())
+    embedded_json = _safe_embedded_json(
+        {
+            "exported_at": exported_at,
+            "counts": {
+                "all": total_books,
+                "reads": section_counts["reads"],
+                "shortlist": section_counts["shortlist"],
+                "decisions": section_counts["decisions"],
+            },
+            "books": index_records,
+        }
+    )
+
+    cards_markup = (
+        "\n".join(cards_html)
+        if cards_html
+        else '<p class="empty-state">No books are in this library export yet.</p>'
+    )
+    exported_date_display = _html_escape(exported_at[:10])
+    total_label = "1 book" if total_books == 1 else f"{total_books} books"
+
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bookward Library Catalog</title>
+<style>
+:root {{
+  color-scheme: light dark;
+  --bg: #fbf9f6;
+  --surface: #ffffff;
+  --surface-muted: #f3f1ed;
+  --border: #d8dcd4;
+  --text: #1b1c1a;
+  --text-muted: #4b524a;
+  --accent: #183b1e;
+  --accent-soft: #e3efe3;
+  --accent-text: #183b1e;
+  --rating-bg: #f6eedc;
+  --rating-text: #6e4800;
+}}
+@media (prefers-color-scheme: dark) {{
+  :root {{
+    --bg: #151715;
+    --surface: #1e211e;
+    --surface-muted: #262a26;
+    --border: #363c36;
+    --text: #f0eee9;
+    --text-muted: #b5bcb4;
+    --accent: #8dc48e;
+    --accent-soft: #223524;
+    --accent-text: #bfe4bf;
+    --rating-bg: #352b16;
+    --rating-text: #f2cf84;
+  }}
+}}
+* {{ box-sizing: border-box; }}
+body {{
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  line-height: 1.55;
+}}
+.container {{
+  max-width: 1040px;
+  margin: 0 auto;
+  padding: 2rem 1.25rem 4rem;
+}}
+.page-header {{
+  border-bottom: 1px solid var(--border);
+  padding-bottom: 1.25rem;
+  margin-bottom: 1.5rem;
+}}
+.page-title {{
+  margin: 0;
+  font-size: clamp(1.5rem, 2.5vw, 2rem);
+  letter-spacing: -0.015em;
+}}
+.page-subtitle {{
+  margin: 0.35rem 0 0;
+  color: var(--text-muted);
+  font-size: 0.95rem;
+}}
+.controls {{
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem 1rem;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 1rem;
+}}
+.filter-bar {{
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}}
+.filter-btn {{
+  appearance: none;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  border-radius: 999px;
+  padding: 0.45rem 0.9rem;
+  font-size: 0.9rem;
+  font-weight: 500;
+  cursor: pointer;
+}}
+.filter-btn[aria-pressed="true"] {{
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--bg);
+}}
+.filter-btn:focus-visible,
+.search-input:focus-visible {{
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}}
+.search-wrap {{
+  flex: 1 1 260px;
+  max-width: 360px;
+}}
+.search-input {{
+  width: 100%;
+  min-height: 2.5rem;
+  padding: 0.45rem 0.85rem;
+  border-radius: 0.5rem;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 0.95rem;
+}}
+.results-summary {{
+  margin: 0 0 1.25rem;
+  color: var(--text-muted);
+  font-size: 0.9rem;
+}}
+.catalog-grid {{
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 1rem;
+}}
+.book-card {{
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 0.75rem;
+  padding: 1.25rem;
+}}
+.book-card[hidden] {{
+  display: none;
+}}
+.book-title {{
+  margin: 0;
+  font-size: 1.15rem;
+  line-height: 1.35;
+}}
+.book-author {{
+  margin: 0.2rem 0 0;
+  color: var(--text-muted);
+  font-size: 0.95rem;
+}}
+.meta-row {{
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem 0.6rem;
+  align-items: center;
+  margin-top: 0.7rem;
+}}
+.badge {{
+  display: inline-block;
+  font-size: 0.78rem;
+  font-weight: 600;
+  padding: 0.15rem 0.55rem;
+  border-radius: 999px;
+  background: var(--surface-muted);
+  color: var(--text);
+  text-transform: capitalize;
+}}
+.badge-section {{
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}}
+.badge-rating {{
+  background: var(--rating-bg);
+  color: var(--rating-text);
+}}
+.meta-item {{
+  font-size: 0.85rem;
+  color: var(--text-muted);
+}}
+.tag-row {{
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  margin-top: 0.65rem;
+}}
+.tag {{
+  font-size: 0.8rem;
+  padding: 0.12rem 0.5rem;
+  border-radius: 0.35rem;
+  background: var(--surface-muted);
+  color: var(--text-muted);
+}}
+.prose-block {{
+  margin-top: 0.95rem;
+  padding-top: 0.85rem;
+  border-top: 1px solid var(--border);
+}}
+.block-label {{
+  margin: 0 0 0.35rem;
+  font-size: 0.8rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+}}
+.prose {{
+  margin: 0;
+  font-size: 0.95rem;
+}}
+.note-list {{
+  margin: 0;
+  padding-left: 1.25rem;
+  font-size: 0.92rem;
+}}
+.quotes-disclosure {{
+  margin-top: 0.95rem;
+  padding-top: 0.85rem;
+  border-top: 1px solid var(--border);
+}}
+.quotes-disclosure summary {{
+  cursor: pointer;
+  font-size: 0.88rem;
+  font-weight: 600;
+  color: var(--accent-text);
+}}
+.quotes-list {{
+  margin-top: 0.65rem;
+  display: grid;
+  gap: 0.65rem;
+}}
+.quote-item {{
+  margin: 0;
+  padding: 0.65rem 0.9rem;
+  border-left: 3px solid var(--accent);
+  background: var(--surface-muted);
+  border-radius: 0 0.4rem 0.4rem 0;
+}}
+.quote-item p {{
+  margin: 0;
+  font-size: 0.92rem;
+}}
+.quote-meta {{
+  margin-top: 0.35rem;
+  font-size: 0.82rem;
+  color: var(--text-muted);
+}}
+.quote-note {{
+  margin-top: 0.35rem !important;
+  font-size: 0.85rem;
+  color: var(--text-muted);
+}}
+.empty-state {{
+  padding: 2rem;
+  text-align: center;
+  color: var(--text-muted);
+  background: var(--surface);
+  border: 1px dashed var(--border);
+  border-radius: 0.75rem;
+}}
+.sr-only {{
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}}
+@media print {{
+  .controls {{ display: none; }}
+  .book-card {{ break-inside: avoid; }}
+}}
+@media (prefers-reduced-motion: reduce) {{
+  * {{ transition: none !important; animation: none !important; }}
+}}
+</style>
+</head>
+<body>
+<main class="container">
+  <header class="page-header">
+    <h1 class="page-title">Bookward Library Catalog</h1>
+    <p class="page-subtitle">Offline archive exported on {exported_date_display} · {total_label}</p>
+  </header>
+
+  <section class="controls" aria-label="Filter and search library">
+    <div class="filter-bar" role="group" aria-label="Filter by section">
+      <button type="button" class="filter-btn" data-section-filter="all" aria-pressed="true">All ({total_books})</button>
+      <button type="button" class="filter-btn" data-section-filter="reads" aria-pressed="false">Reads ({section_counts["reads"]})</button>
+      <button type="button" class="filter-btn" data-section-filter="shortlist" aria-pressed="false">Shortlist ({section_counts["shortlist"]})</button>
+      <button type="button" class="filter-btn" data-section-filter="decisions" aria-pressed="false">Decisions ({section_counts["decisions"]})</button>
+    </div>
+    <div class="search-wrap">
+      <label class="sr-only" for="catalog-search">Search books by title, author, tag, review, or quote</label>
+      <input id="catalog-search" class="search-input" type="search" placeholder="Search title, author, tags, reviews, quotes…" autocomplete="off">
+    </div>
+  </section>
+
+  <p id="results-summary" class="results-summary" aria-live="polite">Showing {total_label}</p>
+
+  <section id="catalog-grid" class="catalog-grid" aria-label="Books">
+{cards_markup}
+  </section>
+  <p id="no-matches" class="empty-state" hidden>No books match your current filter and search.</p>
+</main>
+
+<script id="bookward-catalog-data" type="application/json">{embedded_json}</script>
+<script>
+(function () {{
+  var dataNode = document.getElementById("bookward-catalog-data");
+  if (!dataNode) return;
+  var catalog;
+  try {{
+    catalog = JSON.parse(dataNode.textContent || "{{}}");
+  }} catch (_err) {{
+    return;
+  }}
+  var books = Array.isArray(catalog.books) ? catalog.books : [];
+  var cardsById = new Map();
+  document.querySelectorAll("[data-book-id]").forEach(function (el) {{
+    cardsById.set(Number(el.getAttribute("data-book-id")), el);
+  }});
+  var activeSection = "all";
+  var searchInput = document.getElementById("catalog-search");
+  var summaryEl = document.getElementById("results-summary");
+  var noMatchesEl = document.getElementById("no-matches");
+  var filterButtons = document.querySelectorAll("[data-section-filter]");
+
+  function applyFilters() {{
+    var query = (searchInput && searchInput.value ? searchInput.value : "").trim().toLowerCase();
+    var visible = 0;
+    for (var i = 0; i < books.length; i++) {{
+      var item = books[i];
+      var card = cardsById.get(item.id);
+      if (!card) continue;
+      var sectionMatch = activeSection === "all" || item.section === activeSection;
+      var queryMatch = !query || (typeof item.search === "string" && item.search.indexOf(query) !== -1);
+      var show = sectionMatch && queryMatch;
+      card.hidden = !show;
+      if (show) visible++;
+    }}
+    if (summaryEl) {{
+      summaryEl.textContent = "Showing " + (visible === 1 ? "1 book" : visible + " books");
+    }}
+    if (noMatchesEl) {{
+      noMatchesEl.hidden = !(books.length > 0 && visible === 0);
+    }}
+  }}
+
+  filterButtons.forEach(function (btn) {{
+    btn.addEventListener("click", function () {{
+      activeSection = btn.getAttribute("data-section-filter") || "all";
+      filterButtons.forEach(function (other) {{
+        other.setAttribute("aria-pressed", other === btn ? "true" : "false");
+      }});
+      applyFilters();
+    }});
+  }});
+
+  if (searchInput) {{
+    searchInput.addEventListener("input", applyFilters);
+  }}
+}})();
+</script>
+</body>
+</html>
+"""
+

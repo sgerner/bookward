@@ -422,12 +422,15 @@
   }
 
   let libraryExportFormat = $state<
-    "csv" | "json" | "markdown_zip" | "ics" | "reading_calendar" | null
+    "csv" | "json" | "html" | "markdown_zip" | "ics" | "reading_calendar" | null
   >(null);
   let libraryExportError = $state("");
+  let markdownPkmPreset = $state<"obsidian" | "logseq" | "minimal">("obsidian");
+  let markdownFilenamePattern = $state<"title" | "author_title" | "year_title">("title");
+  let markdownFolderLayout = $state<"status" | "flat">("status");
 
   async function downloadLibraryExport(
-    format: "csv" | "json" | "markdown_zip" | "ics" | "reading_calendar",
+    format: "csv" | "json" | "html" | "markdown_zip" | "ics" | "reading_calendar",
   ) {
     if (typeof window === "undefined" || libraryExportFormat !== null) return;
     libraryExportFormat = format;
@@ -437,15 +440,19 @@
         ? "/api/export/reading-calendar"
         : format === "ics"
           ? "/api/export/upcoming-releases?scope=all"
-          : `/api/export/library?format=${format}`;
+          : format === "markdown_zip"
+            ? `/api/export/library?format=markdown_zip&pkm_preset=${encodeURIComponent(markdownPkmPreset)}&filename_pattern=${encodeURIComponent(markdownFilenamePattern)}&folder_layout=${encodeURIComponent(markdownFolderLayout)}`
+            : `/api/export/library?format=${format}`;
     const fallbackErrorMessage =
       format === "reading_calendar"
         ? "Could not export your reading calendar as an iCalendar (.ics) file. Please try again in a moment."
         : format === "ics"
           ? "Could not export upcoming releases as an iCalendar (.ics) file. Please try again in a moment."
-          : format === "markdown_zip"
-            ? "Could not export your library as a Markdown vault (.zip). Please try again in a moment."
-            : `Could not export your library as ${format.toUpperCase()}. Please try again in a moment.`;
+          : format === "html"
+            ? "Could not export your library as an offline HTML catalog. Please try again in a moment."
+            : format === "markdown_zip"
+              ? "Could not export your library as a Markdown vault (.zip). Please try again in a moment."
+              : `Could not export your library as ${format.toUpperCase()}. Please try again in a moment.`;
     try {
       const response = await fetch(endpoint, {
         headers: { ...profileHeaders },
@@ -3373,9 +3380,15 @@
     <StatusRegion
       message={libraryExportFormat === "ics"
         ? "Preparing upcoming releases (.ics) calendar export…"
-        : libraryExportFormat
-          ? `Preparing ${libraryExportFormat.toUpperCase()} library export…`
-          : ""}
+        : libraryExportFormat === "reading_calendar"
+          ? "Preparing reading calendar (.ics) export…"
+          : libraryExportFormat === "html"
+            ? "Preparing offline HTML catalog export…"
+            : libraryExportFormat === "markdown_zip"
+              ? "Preparing Markdown vault (.zip) export…"
+              : libraryExportFormat
+                ? `Preparing ${libraryExportFormat.toUpperCase()} library export…`
+                : ""}
       immediate
       paused={activeView !== "settings"}
     />
@@ -3400,7 +3413,7 @@
             </h2>
           </div>
           <p class="mt-1 text-sm leading-6 text-surface-700-300">
-            Download your reading history, shortlist, and past decisions. CSV is for spreadsheets and re-imports reading history only. JSON keeps everything, including rereads, tags, and notes. The Markdown vault has one note per book for Obsidian. Calendar files (.ics) export upcoming releases alone or your unified reading calendar (releases, loan due dates, hold expirations, and snoozed books).
+            Download a complete backup of your shelves, reading progress, and notes in CSV, JSON, offline HTML catalog, Markdown vault for Obsidian or Logseq, or iCalendar (.ics) formats.
           </p>
         </div>
       </div>
@@ -3429,6 +3442,20 @@
             <RefreshCw size={16} class="animate-spin" /> Exporting JSON…
           {:else}
             <Download size={16} /> Download JSON
+          {/if}
+        </button>
+        <button
+          class="btn btn-reflow min-h-11 preset-tonal-surface"
+          type="button"
+          data-settings-export-html
+          onclick={() => downloadLibraryExport("html")}
+          disabled={libraryExportFormat !== null}
+          aria-busy={libraryExportFormat === "html"}
+        >
+          {#if libraryExportFormat === "html"}
+            <RefreshCw size={16} class="animate-spin" /> Exporting HTML…
+          {:else}
+            <Download size={16} /> Download HTML catalog
           {/if}
         </button>
         <button
@@ -3483,6 +3510,60 @@
             Find duplicate books
           </button>
         {/if}
+      </div>
+    </div>
+    <div class="mt-5 rounded-lg border border-surface-200-800 bg-surface-100-900/60 p-4">
+      <p class="mb-3 text-xs font-medium tracking-wide text-surface-700-300">
+        Markdown vault options
+      </p>
+      <div class="grid min-w-0 grid-cols-1 gap-3 md:grid-cols-3">
+        <label
+          class="block min-w-0 text-sm font-medium text-surface-800-200"
+          for="settings-markdown-pkm-preset"
+        >
+          Vault preset
+          <select
+            id="settings-markdown-pkm-preset"
+            data-settings-markdown-pkm-preset
+            class="select mt-1.5 min-h-11 w-full"
+            bind:value={markdownPkmPreset}
+          >
+            <option value="obsidian">Obsidian (YAML frontmatter)</option>
+            <option value="logseq">Logseq (Page properties)</option>
+            <option value="minimal">Minimal frontmatter</option>
+          </select>
+        </label>
+        <label
+          class="block min-w-0 text-sm font-medium text-surface-800-200"
+          for="settings-markdown-filename-pattern"
+        >
+          Filename format
+          <select
+            id="settings-markdown-filename-pattern"
+            data-settings-markdown-filename-pattern
+            class="select mt-1.5 min-h-11 w-full"
+            bind:value={markdownFilenamePattern}
+          >
+            <option value="title">Title</option>
+            <option value="author_title">Author - Title</option>
+            <option value="year_title">Year - Title</option>
+          </select>
+        </label>
+        <label
+          class="block min-w-0 text-sm font-medium text-surface-800-200"
+          for="settings-markdown-folder-layout"
+        >
+          Folder layout
+          <select
+            id="settings-markdown-folder-layout"
+            data-settings-markdown-folder-layout
+            class="select mt-1.5 min-h-11 w-full"
+            bind:value={markdownFolderLayout}
+          >
+            <option value="status">By status (reads, shortlist, decisions)</option>
+            <option value="flat">Flat (archive root)</option>
+          </select>
+        </label>
       </div>
     </div>
     {#if libraryExportError}

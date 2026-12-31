@@ -154,6 +154,88 @@ describe("browser library export endpoint", () => {
     expect(new Uint8Array(await response.arrayBuffer())).toEqual(rawZipBytes);
   });
 
+  it("forwards format=html with Accept: text/html and preserves HTML attachment headers", async () => {
+    const htmlPayload = "<!DOCTYPE html><html lang=\"en\"><body>Catalog</body></html>";
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(htmlPayload, {
+        status: 200,
+        headers: {
+          "content-type": "text/html; charset=utf-8",
+          "content-disposition":
+            'attachment; filename="bookward-library-2026-05-10.html"',
+        },
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const response = await GET({
+      url: new URL("http://localhost/api/export/library?format=html"),
+    } as never);
+
+    expect(response.status).toBe(200);
+    expect(response.headers.get("content-type")).toBe("text/html; charset=utf-8");
+    expect(response.headers.get("content-disposition")).toBe(
+      'attachment; filename="bookward-library-2026-05-10.html"',
+    );
+    expect(response.headers.get("cache-control")).toBe("private, no-store");
+    expect(await response.text()).toBe(htmlPayload);
+
+    const [target, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(target).toBe("http://127.0.0.1:8000/api/export/library?format=html");
+    expect(new Headers(init.headers).get("accept")).toBe("text/html");
+  });
+
+  it("uses text/html and .html fallback headers when upstream omits them for format=html", async () => {
+    const htmlPayload = "<!DOCTYPE html><html></html>";
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(new TextEncoder().encode(htmlPayload), {
+        status: 200,
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const response = await GET({
+      url: new URL("http://localhost/api/export/library?format=html"),
+    } as never);
+
+    expect(response.status).toBe(200);
+    expect(response.headers.get("content-type")).toBe("text/html; charset=utf-8");
+    expect(response.headers.get("content-disposition")).toBe(
+      'attachment; filename="bookward-library.html"',
+    );
+    expect(await response.text()).toBe(htmlPayload);
+  });
+
+  it("forwards pkm_preset, filename_pattern, and folder_layout query parameters for markdown_zip", async () => {
+    const rawZipBytes = new Uint8Array([0x50, 0x4b, 0x03, 0x04]);
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(rawZipBytes, {
+        status: 200,
+        headers: {
+          "content-type": "application/zip",
+          "content-disposition":
+            'attachment; filename="bookward-library-2026-05-10.zip"',
+        },
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const response = await GET({
+      url: new URL(
+        "http://localhost/api/export/library?format=markdown_zip&pkm_preset=logseq&filename_pattern=author_title&folder_layout=flat",
+      ),
+    } as never);
+
+    expect(response.status).toBe(200);
+    expect(new Uint8Array(await response.arrayBuffer())).toEqual(rawZipBytes);
+
+    const [target, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(target).toBe(
+      "http://127.0.0.1:8000/api/export/library?format=markdown_zip&pkm_preset=logseq&filename_pattern=author_title&folder_layout=flat",
+    );
+    expect(new Headers(init.headers).get("accept")).toBe("application/zip");
+  });
+
   it("forwards upstream 400 validation errors with private no-store caching", async () => {
     const fetchMock = vi.fn().mockResolvedValue(
       new Response(

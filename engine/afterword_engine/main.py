@@ -134,7 +134,11 @@ from .calendar_export import (
     upcoming_calendar_filename,
 )
 from .library_export import (
+    MARKDOWN_FILENAME_PATTERNS,
+    MARKDOWN_FOLDER_LAYOUTS,
+    MARKDOWN_PKM_PRESETS,
     export_library_csv,
+    export_library_html,
     export_library_json,
     export_library_markdown_zip,
     library_export_filename,
@@ -26333,7 +26337,12 @@ def _import_csv_and_enqueue_jobs(
 
 
 @app.get("/api/export/library")
-def export_library(format: Annotated[str, Query()] = "csv") -> Response:
+def export_library(
+    format: Annotated[str, Query()] = "csv",
+    pkm_preset: Annotated[str | None, Query()] = None,
+    filename_pattern: Annotated[str | None, Query()] = None,
+    folder_layout: Annotated[str | None, Query()] = None,
+) -> Response:
     normalized = (format or "").strip().lower()
     payload: str | bytes
     if normalized == "csv":
@@ -26344,13 +26353,48 @@ def export_library(format: Annotated[str, Query()] = "csv") -> Response:
         payload = export_library_json()
         media_type = "application/json; charset=utf-8"
         filename = library_export_filename("json")
+    elif normalized == "html":
+        payload = export_library_html()
+        media_type = "text/html; charset=utf-8"
+        filename = library_export_filename("html")
     elif normalized == "markdown_zip":
-        payload = export_library_markdown_zip()
+        clean_preset = (
+            "obsidian" if pkm_preset is None else pkm_preset.strip().lower()
+        )
+        if clean_preset not in MARKDOWN_PKM_PRESETS:
+            raise HTTPException(
+                400,
+                "Unsupported pkm_preset. Use 'obsidian', 'logseq', or 'minimal'.",
+            )
+        clean_filename_pattern = (
+            "title"
+            if filename_pattern is None
+            else filename_pattern.strip().lower()
+        )
+        if clean_filename_pattern not in MARKDOWN_FILENAME_PATTERNS:
+            raise HTTPException(
+                400,
+                "Unsupported filename_pattern. Use 'title', 'author_title', or 'year_title'.",
+            )
+        clean_folder_layout = (
+            "status" if folder_layout is None else folder_layout.strip().lower()
+        )
+        if clean_folder_layout not in MARKDOWN_FOLDER_LAYOUTS:
+            raise HTTPException(
+                400,
+                "Unsupported folder_layout. Use 'status' or 'flat'.",
+            )
+        payload = export_library_markdown_zip(
+            pkm_preset=clean_preset,
+            filename_pattern=clean_filename_pattern,
+            folder_layout=clean_folder_layout,
+        )
         media_type = "application/zip"
         filename = library_export_filename("zip")
     else:
         raise HTTPException(
-            400, "Unsupported export format. Use 'csv', 'json', or 'markdown_zip'."
+            400,
+            "Unsupported export format. Use 'csv', 'json', 'html', or 'markdown_zip'.",
         )
     return Response(
         content=payload,
