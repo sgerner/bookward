@@ -20756,7 +20756,7 @@
               </div>
               <div class="flex flex-wrap items-end gap-2.5">
                 <form
-                  class="flex min-w-[16rem] flex-1 flex-wrap items-end gap-2 sm:flex-nowrap"
+                  class="flex min-w-[min(100%,16rem)] flex-1 flex-wrap items-end gap-2 sm:flex-nowrap"
                   onsubmit={(event) => {
                     event.preventDefault();
                     submitShortlistBulkAddTags();
@@ -20847,7 +20847,7 @@
                   }}
                 >
                   <div class="flex flex-wrap items-end gap-2">
-                    <label class="block min-w-[16rem] flex-1 text-xs font-medium text-surface-800-200">
+                    <label class="block min-w-[min(100%,16rem)] flex-1 text-xs font-medium text-surface-800-200">
                       <span>Move to shelf</span>
                       <input
                         type="text"
