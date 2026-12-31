@@ -1166,6 +1166,7 @@
   let anniversariesItems = $state<ReadingAnniversaryEntry[]>([]);
   let anniversariesHasWeekMatches = $state(false);
   let anniversariesState = $state<"idle" | "loading" | "ready" | "error">("idle");
+  let anniversariesError = $state("");
   let anniversariesRequestSeq = 0;
   let anniversariesAbortController: AbortController | null = null;
 
@@ -2506,7 +2507,11 @@
 
   async function loadReadingAnniversaries(
     windowMode: "day" | "week" = anniversariesWindow,
+    options: { fromRetry?: boolean } = {},
   ) {
+    const wasError = anniversariesState === "error";
+    const focusContext =
+      options.fromRetry || wasError ? captureRetryFocusContext() : null;
     const seq = ++anniversariesRequestSeq;
     anniversariesAbortController?.abort();
     const controller = new AbortController();
@@ -2514,6 +2519,7 @@
     const requestCacheKey = activeCacheKey;
     anniversariesWindow = windowMode;
     anniversariesState = "loading";
+    anniversariesError = "";
 
     const params = new URLSearchParams({
       date: formatLocalIsoDate(),
@@ -2532,13 +2538,10 @@
       ) {
         return;
       }
-      if (!response.ok) {
-        anniversariesItems = [];
-        anniversariesState = "error";
-        return;
-      }
       const payload = (await response.json().catch(() => ({}))) as {
         items?: unknown[];
+        message?: string;
+        detail?: string;
       };
       if (
         controller.signal.aborted ||
@@ -2546,6 +2549,14 @@
         requestCacheKey !== activeCacheKey
       ) {
         return;
+      }
+      if (!response.ok) {
+        throw new Error(
+          payloadErrorMessage(
+            payload,
+            "Could not load reading anniversaries. Please try again.",
+          ),
+        );
       }
       const items: ReadingAnniversaryEntry[] = Array.isArray(payload.items)
         ? payload.items
@@ -2570,16 +2581,49 @@
             }))
         : [];
       anniversariesItems = items;
+      anniversariesError = "";
       if (windowMode === "week") {
         anniversariesHasWeekMatches = items.length > 0;
       } else if (items.length > 0) {
         anniversariesHasWeekMatches = true;
       }
       anniversariesState = "ready";
-    } catch {
-      if (controller.signal.aborted || seq !== anniversariesRequestSeq) return;
+      if (focusContext) {
+        await tick();
+        if (options.fromRetry || isDocumentFocusLost(focusContext.doc)) {
+          reconcileRetryFocusAfterUpdate({
+            context: focusContext,
+            outcome: "ready",
+            retryTargets: "[data-reading-anniversaries-retry]",
+            recoveryTargets: ANNIVERSARIES_RECOVERY_TARGETS,
+          });
+        }
+      }
+    } catch (error) {
+      if (
+        controller.signal.aborted ||
+        seq !== anniversariesRequestSeq ||
+        requestCacheKey !== activeCacheKey
+      ) {
+        return;
+      }
       anniversariesItems = [];
+      anniversariesError = clientFetchErrorMessage(
+        error,
+        "Could not load reading anniversaries. Please try again.",
+      );
       anniversariesState = "error";
+      if (focusContext) {
+        await tick();
+        if (options.fromRetry || isDocumentFocusLost(focusContext.doc)) {
+          reconcileRetryFocusAfterUpdate({
+            context: focusContext,
+            outcome: "error",
+            retryTargets: "[data-reading-anniversaries-retry]",
+            recoveryTargets: ANNIVERSARIES_RECOVERY_TARGETS,
+          });
+        }
+      }
     }
   }
 
@@ -6471,6 +6515,13 @@
     "#reading-history-rating-filter",
   ] as const;
 
+  const ANNIVERSARIES_RECOVERY_TARGETS = [
+    "[data-reading-anniversary-open]",
+    '[data-anniversaries-window][aria-pressed="true"]',
+    "[data-reading-anniversaries-toggle]",
+    ...READING_HISTORY_RECOVERY_TARGETS,
+  ] as const;
+
   async function loadStartedSeries() {
     const generation = ++startedSeriesGeneration;
     const requestCacheKey = activeCacheKey;
@@ -7057,6 +7108,7 @@
       anniversariesItems = [];
       anniversariesHasWeekMatches = false;
       anniversariesState = "idle";
+      anniversariesError = "";
       resurfacedQuote = null;
       resurfacedQuoteTotal = 0;
       resurfacedQuoteDueCount = 0;
@@ -7110,12 +7162,14 @@
       ) {
         void loadStartedSeries();
       }
+      const currentAnniversariesState = untrack(() => anniversariesState);
       if (
         isOpen &&
         readingHistory.length > 0 &&
-        untrack(() => anniversariesState) === "idle"
+        (currentAnniversariesState === "idle" ||
+          currentAnniversariesState === "error")
       ) {
-        void loadReadingAnniversaries("week");
+        void loadReadingAnniversaries(untrack(() => anniversariesWindow));
       }
       const entry = getOrCreateReadingHistoryCacheEntry(activeCacheKey);
       if (
@@ -8514,7 +8568,7 @@
     data-history-books
   >
   {#if readingHistoryState === "ready"}
-    {#if anniversariesHasWeekMatches || anniversariesItems.length > 0}
+    {#if anniversariesHasWeekMatches || anniversariesItems.length > 0 || anniversariesState === "error"}
       <section
         id="reading-history-anniversaries-card"
         data-reading-anniversaries-card
@@ -8531,12 +8585,14 @@
             >
               On this day in your reading history
             </h3>
-            <span
-              data-reading-anniversaries-count
-              class="badge badge-sm rounded-full preset-tonal-primary tabular-nums"
-            >
-              {anniversariesItems.length}
-            </span>
+            {#if anniversariesState !== "error"}
+              <span
+                data-reading-anniversaries-count
+                class="badge badge-sm rounded-full preset-tonal-primary tabular-nums"
+              >
+                {anniversariesItems.length}
+              </span>
+            {/if}
           </div>
           <div class="flex flex-wrap items-center gap-2">
             <div
@@ -8550,7 +8606,7 @@
                 aria-pressed={anniversariesWindow === "day"}
                 class={`btn btn-xs btn-reflow min-h-8 rounded-full px-2.5 text-xs ${anniversariesWindow === "day" ? "preset-filled-primary-500 font-semibold" : "preset-tonal-surface"}`}
                 onclick={() => {
-                  if (anniversariesWindow !== "day") {
+                  if (anniversariesWindow !== "day" || anniversariesState === "error") {
                     void loadReadingAnniversaries("day");
                   }
                 }}
@@ -8563,7 +8619,7 @@
                 aria-pressed={anniversariesWindow === "week"}
                 class={`btn btn-xs btn-reflow min-h-8 rounded-full px-2.5 text-xs ${anniversariesWindow === "week" ? "preset-filled-primary-500 font-semibold" : "preset-tonal-surface"}`}
                 onclick={() => {
-                  if (anniversariesWindow !== "week") {
+                  if (anniversariesWindow !== "week" || anniversariesState === "error") {
                     void loadReadingAnniversaries("week");
                   }
                 }}
@@ -8638,6 +8694,30 @@
                   </li>
                 {/each}
               </ul>
+            {:else if anniversariesState === "error"}
+              <InlineAlert tone="error" size="sm">
+                <div
+                  data-reading-anniversaries-error
+                  class="flex flex-wrap items-center justify-between gap-3"
+                >
+                  <p class="min-w-0 flex-1 text-reflow">
+                    {anniversariesError ||
+                      "Could not load reading anniversaries. Please try again."}
+                  </p>
+                  <button
+                    type="button"
+                    data-reading-anniversaries-retry
+                    class="btn btn-xs btn-reflow min-h-8 shrink-0 gap-1.5 rounded-full preset-tonal-surface"
+                    onclick={() =>
+                      void loadReadingAnniversaries(anniversariesWindow, {
+                        fromRetry: true,
+                      })}
+                  >
+                    <RefreshCw size={14} aria-hidden="true" />
+                    <span>Retry</span>
+                  </button>
+                </div>
+              </InlineAlert>
             {:else if anniversariesState !== "loading"}
               <p class="text-xs text-surface-700-300">
                 No books finished on this exact date in earlier years. Switch to <button
