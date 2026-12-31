@@ -476,7 +476,10 @@
     announceActionError,
     onHistoryItemRated,
     onHistoryItemDateChanged,
+    onHistoryCountriesChanged = undefined,
+    onHistoryItemLoanChanged = undefined,
     onDuplicatesMerged = undefined,
+    onShelfRenamed = undefined,
     onRequestRemoveRead,
     onFindSimilar,
     onFindSimilarList = undefined,
@@ -540,7 +543,16 @@
     announceActionError: (message: string) => void;
     onHistoryItemRated?: (id: number, rating: number | null) => void;
     onHistoryItemDateChanged?: (id: number, patch: DateOverridePatch) => void;
+    onHistoryCountriesChanged?: (
+      updates: Array<{ id: number; country: string | null }>,
+    ) => void;
+    onHistoryItemLoanChanged?: (
+      id: number,
+      activeLoan: BookLoan | null,
+      previousLoan: BookLoan | null,
+    ) => void;
     onDuplicatesMerged?: (result: MergeReadResponse) => void;
+    onShelfRenamed?: (result: ShelfRenameResult) => void;
     onRequestRemoveRead?: (request: {
       item: RemoveReadBookItem;
       surface: "history";
@@ -3863,6 +3875,11 @@
             }
           : {}),
       });
+      if (patch.country !== undefined) {
+        onHistoryCountriesChanged?.([
+          { id: item.id, country: persistedCountry },
+        ]);
+      }
       if (Array.isArray(payload.item?.completions)) {
         const nextCompletions = payload.item.completions;
         markCachedReadingHistoryItem(requestCacheKey, item.id, {
@@ -4035,10 +4052,12 @@
           payloadErrorMessage(payload, "Book loan could not be saved."),
         );
       }
+      const previousLoan = item.active_loan ?? null;
       const persistedLoan = normalizeBookLoan(payload.active_loan);
       markCachedReadingHistoryMetadata(requestCacheKey, item.id, {
         active_loan: persistedLoan,
       });
+      onHistoryItemLoanChanged?.(item.id, persistedLoan, previousLoan);
       announceActionSuccess(
         input.direction === "hold"
           ? `Recorded library hold for ${item.title} at ${input.counterparty}.`
@@ -4103,9 +4122,11 @@
           ),
         );
       }
+      const previousLoan = item.active_loan ?? null;
       markCachedReadingHistoryMetadata(requestCacheKey, item.id, {
         active_loan: null,
       });
+      onHistoryItemLoanChanged?.(item.id, null, previousLoan);
       announceActionSuccess(
         isLibraryHold(item.active_loan)
           ? `Canceled library hold for ${item.title}.`
@@ -4175,10 +4196,12 @@
           ),
         );
       }
+      const previousLoan = item.active_loan ?? null;
       const persistedLoan = normalizeBookLoan(payload.active_loan);
       markCachedReadingHistoryMetadata(requestCacheKey, item.id, {
         active_loan: persistedLoan,
       });
+      onHistoryItemLoanChanged?.(item.id, persistedLoan, previousLoan);
       announceActionSuccess(
         `Checked out library hold for ${item.title} as a borrowed loan.`,
       );
@@ -6301,6 +6324,14 @@
             source: item.source,
           })),
         );
+        if (hasCountry) {
+          onHistoryCountriesChanged?.(
+            changedItems.map((item) => ({
+              id: item.id,
+              country: normalizeCountry(item.country),
+            })),
+          );
+        }
       }
 
       if (payload.job_id) {
@@ -6533,7 +6564,7 @@
         result.to_path,
         result.include_descendants,
       );
-      return rewritten.ok ? rewritten.value : current;
+      return rewritten.ok && rewritten.matched ? rewritten.value : current;
     });
     if (
       readingHistoryShelfFilter.trim() &&
@@ -6549,6 +6580,7 @@
         readingHistoryShelfFilter = rewrittenFilter.value;
       }
     }
+    onShelfRenamed?.(result);
     announceActionSuccess(
       `Renamed “${result.from_path}” to “${result.to_path}” across ${result.total_updated} ${result.total_updated === 1 ? "record" : "records"}.`,
     );
@@ -6607,6 +6639,18 @@
             source: item.source,
           })),
         );
+        if (
+          banner.restoreItems.some((item) =>
+            Object.prototype.hasOwnProperty.call(item, "country"),
+          )
+        ) {
+          onHistoryCountriesChanged?.(
+            items.map((item) => ({
+              id: item.id,
+              country: normalizeCountry(item.country),
+            })),
+          );
+        }
       }
       if (payload.job_id) {
         onScoreJobQueued?.(actionKey, payload, trackedMutation?.seq);
@@ -10729,7 +10773,7 @@
         </div>
         <div class="flex flex-wrap items-end gap-2.5">
           <form
-            class="flex min-w-[17rem] flex-1 flex-wrap items-end gap-2 sm:flex-nowrap"
+            class="flex min-w-[min(100%,17rem)] flex-1 flex-wrap items-end gap-2 sm:flex-nowrap"
             onsubmit={(event) => {
               event.preventDefault();
               submitHistoryBulkAddTags();
@@ -10786,7 +10830,7 @@
             </div>
           {/if}
           <form
-            class="flex min-w-[17rem] flex-1 flex-wrap items-end gap-2 sm:flex-nowrap"
+            class="flex min-w-[min(100%,17rem)] flex-1 flex-wrap items-end gap-2 sm:flex-nowrap"
             onsubmit={(event) => {
               event.preventDefault();
               submitHistoryBulkOriginalLanguage();
@@ -10816,7 +10860,7 @@
             </button>
           </form>
           <form
-            class="flex min-w-[17rem] flex-1 flex-wrap items-end gap-2 sm:flex-nowrap"
+            class="flex min-w-[min(100%,17rem)] flex-1 flex-wrap items-end gap-2 sm:flex-nowrap"
             onsubmit={(event) => {
               event.preventDefault();
               submitHistoryBulkCountry();
@@ -10854,7 +10898,7 @@
             }}
           >
             <div class="flex flex-wrap items-end gap-2">
-              <label class="block min-w-[16rem] flex-1 text-xs font-medium text-surface-800-200">
+              <label class="block min-w-[min(100%,16rem)] flex-1 text-xs font-medium text-surface-800-200">
                 <span>Move to shelf</span>
                 <input
                   type="text"

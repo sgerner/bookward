@@ -286,3 +286,58 @@ def test_reading_history_and_candidate_api_put_and_filter(database: Path):
         assert imp_filter.status_code == 200
         imp_ids = [item["id"] for item in imp_filter.json()]
         assert imp_ids == [cand1_id]
+
+
+def test_mark_read_and_remove_read_round_trip_preserves_publisher_and_imprint(
+    database: Path,
+):
+    with connect() as con:
+        con.execute(
+            "INSERT INTO sources(name, url, enabled) VALUES('Test Feed','https://example.com/feed',1)"
+        )
+        source_id = int(con.execute("SELECT last_insert_rowid()").fetchone()[0])
+        con.execute(
+            "INSERT INTO candidates("
+            "title, author, description, source_url, normalized_key, source_id, status, score, publisher, imprint"
+            ") VALUES("
+            "'Austerlitz', 'W. G. Sebald', 'Memory and architecture', 'https://example.com/austerlitz', "
+            "'austerlitz::w g sebald', ?, 'saved', 85, 'Modern Library', 'Modern Library Classics'"
+            ")",
+            (source_id,),
+        )
+        cand_id = int(con.execute("SELECT last_insert_rowid()").fetchone()[0])
+        con.execute(
+            "INSERT OR REPLACE INTO candidate_quality(candidate_id,quality_status,quality_score,flags_json) "
+            "VALUES(?,'accepted',0.92,'[]')",
+            (cand_id,),
+        )
+        con.commit()
+
+    with TestClient(app) as client:
+        headers = authenticated_headers()
+
+        # Mark Read copies publisher and imprint forward onto the read entry.
+        mark_res = client.post(
+            f"/api/recommendations/{cand_id}/read",
+            headers=headers,
+            json={"rating": 5},
+        )
+        assert mark_res.status_code == 200, mark_res.text
+        read_id = mark_res.json()["read_id"]
+        assert mark_res.json()["publisher"] == "Modern Library"
+        assert mark_res.json()["imprint"] == "Modern Library Classics"
+
+        # Removing the read back to Shortlist restores both fields.
+        del_res = client.delete(
+            f"/api/reading-history/{read_id}?target_status=shortlist",
+            headers=headers,
+        )
+        assert del_res.status_code == 200, del_res.text
+        restored = row(
+            "SELECT status, publisher, imprint FROM candidates WHERE id=?",
+            (cand_id,),
+        )
+        assert restored["status"] == "saved"
+        assert restored["publisher"] == "Modern Library"
+        assert restored["imprint"] == "Modern Library Classics"
+

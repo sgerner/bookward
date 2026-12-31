@@ -10,6 +10,7 @@ describe("bulk curation multi-select in Reading History (Chromium)", () => {
   beforeAll(async () => {
     const bundle = await compileSvelteClientBundle({
       entryFile: "src/routes/__virtual_bulk_curation_entry.svelte.ts",
+      includeTailwindAndLayoutCss: true,
       files: {
         "src/routes/__virtual_ReadingHistoryBulkHost.svelte": `
           <script lang="ts">
@@ -37,23 +38,26 @@ describe("bulk curation multi-select in Reading History (Chromium)", () => {
             }
           </script>
 
-          <main>
-            <h1 data-view-heading tabindex="-1">Reading History</h1>
-            <ReadingHistoryPanel
-              {cacheKey}
-              {sessionKey}
-              isOpen={true}
-              serverHistory={[]}
-              decisionsSearch=""
-              browserTimeZone="UTC"
-              profileHeaders={{}}
-              announceActionSuccess={() => {}}
-              announceActionError={() => {}}
-              onRequestRemoveRead={handleRequestRemoveRead}
-            />
+          <main id="main-content" class="min-h-0 min-w-0 w-full flex-1">
+            <div class="mx-auto min-w-0 w-full max-w-7xl px-4 pb-10 pt-8">
+              <h1 data-view-heading tabindex="-1">Reading History</h1>
+              <ReadingHistoryPanel
+                {cacheKey}
+                {sessionKey}
+                isOpen={true}
+                serverHistory={[]}
+                decisionsSearch=""
+                browserTimeZone="UTC"
+                profileHeaders={{}}
+                announceActionSuccess={() => {}}
+                announceActionError={() => {}}
+                onRequestRemoveRead={handleRequestRemoveRead}
+              />
+            </div>
           </main>
         `,
         "src/routes/__virtual_bulk_curation_entry.svelte.ts": `
+          import "./layout.css";
           import { flushSync, mount, unmount } from "svelte";
           import ReadingHistoryBulkHost from "./__virtual_ReadingHistoryBulkHost.svelte";
 
@@ -74,6 +78,7 @@ describe("bulk curation multi-select in Reading History (Chromium)", () => {
               algorithm_explanation: [],
               metadata_confidence: 1,
               tags: ["systems"],
+              shelf_location: "Living Room > Bookcase A > Shelf 1",
             },
             {
               id: 502,
@@ -91,6 +96,7 @@ describe("bulk curation multi-select in Reading History (Chromium)", () => {
               algorithm_explanation: [],
               metadata_confidence: 1,
               tags: ["systems", "os"],
+              shelf_location: "Study > Wall Case > Shelf 2",
             },
           ];
 
@@ -438,6 +444,137 @@ describe("bulk curation multi-select in Reading History (Chromium)", () => {
     })()`);
 
     expect(result.historyFocusWithRemainingVisible).toBe("select-all");
+  });
+
+  it("reflows Reading History bulk actions and shelf rename without horizontal overflow or clipped buttons at 320px", async () => {
+    await session.setViewport(320, 640);
+    await session.evaluate(`(() => {
+      if (!document.querySelector('meta[name="viewport"]')) {
+        document.head.insertAdjacentHTML("beforeend", '<meta name="viewport" content="width=device-width, initial-scale=1">');
+      }
+    })()`);
+    try {
+      const result = await session.evaluate<{
+        innerWidth: number;
+        bulkDocFits: boolean;
+        bulkBarFits: boolean;
+        bulkClippedSelectors: string[];
+        renameDocFits: boolean;
+        renameFormFits: boolean;
+        renameClippedSelectors: string[];
+        renameSaveVisible: boolean;
+        renameCancelVisible: boolean;
+      }>(`(async () => {
+        const waitFor = async (fn, label) => {
+          const deadline = Date.now() + 6000;
+          while (Date.now() < deadline) {
+            if (fn()) return;
+            await new Promise((r) => setTimeout(r, 25));
+          }
+          throw new Error("Timed out waiting for: " + label);
+        };
+
+        await waitFor(() => window.innerWidth === 320, "320px layout");
+        const h = window.__bulkCurationHarness;
+        h.mountReadingHistory();
+        await waitFor(() => Boolean(document.querySelector('[data-history-select-toggle]')), "history select toggle");
+
+        document.querySelector('[data-history-select-toggle]').click();
+        await waitFor(() => Boolean(document.querySelector('[data-history-bulk-bar]')), "history bulk bar");
+        document.querySelector('[data-history-select-all]').click();
+        await waitFor(
+          () => document.querySelector('[data-history-selected-count]')?.textContent?.trim() === '2 selected',
+          "2 selected",
+        );
+
+        const describeEl = (el) =>
+          el.getAttribute('data-history-bulk-add-btn') !== null
+            ? 'add-btn'
+            : Array.from(el.attributes)
+                .map((a) => a.name)
+                .find((name) => name.startsWith('data-')) ?? el.tagName.toLowerCase();
+
+        const findClipped = (container, selector) => {
+          const box = container.getBoundingClientRect();
+          const clipped = [];
+          for (const el of container.querySelectorAll(selector)) {
+            const rect = el.getBoundingClientRect();
+            if (rect.width === 0 && rect.height === 0) continue;
+            if (rect.left < box.left - 0.5 || rect.right > box.right + 0.5 || rect.right > 320.5) {
+              clipped.push(describeEl(el) + ':' + Math.round(rect.left) + '..' + Math.round(rect.right) + '/box:' + Math.round(box.left) + '..' + Math.round(box.right));
+            }
+          }
+          return clipped;
+        };
+
+        const bulkBar = document.querySelector('[data-history-bulk-bar]');
+        const bulkBox = bulkBar.getBoundingClientRect();
+        const bulkPaddingLeft = parseFloat(getComputedStyle(bulkBar).paddingLeft);
+        const bulkDocFits = document.documentElement.scrollWidth <= 320;
+        const bulkBarFits =
+          bulkPaddingLeft >= 15 &&
+          bulkBox.left >= -0.5 &&
+          bulkBox.right <= 320.5 &&
+          bulkBar.scrollWidth <= bulkBar.clientWidth + 1;
+        const bulkClippedSelectors = findClipped(bulkBar, 'form, input, select, button');
+
+        document.querySelector('[data-reading-history-more-filters]').click();
+        await waitFor(
+          () => Boolean(document.querySelector('[data-reading-history-shelf-browser-toggle]')),
+          "history shelf browser toggle",
+        );
+        document.querySelector('[data-reading-history-shelf-browser-toggle]').click();
+        await waitFor(
+          () => Boolean(document.querySelector('[data-shelf-browser-room="Living Room"]')),
+          "Living Room branch button",
+        );
+        document.querySelector('[data-shelf-browser-room="Living Room"]').click();
+        await waitFor(
+          () => Boolean(document.querySelector('[data-shelf-browser-rename-trigger="history"]')),
+          "history shelf rename trigger",
+        );
+        document.querySelector('[data-shelf-browser-rename-trigger="history"]').click();
+        await waitFor(
+          () => Boolean(document.querySelector('[data-shelf-browser-rename-form="history"]')),
+          "history shelf rename form",
+        );
+
+        const renameForm = document.querySelector('[data-shelf-browser-rename-form="history"]');
+        const renameBox = renameForm.getBoundingClientRect();
+        const renameDocFits = document.documentElement.scrollWidth <= 320;
+        const renameFormFits =
+          renameBox.left >= -0.5 &&
+          renameBox.right <= 320.5 &&
+          renameForm.scrollWidth <= renameForm.clientWidth + 1;
+        const renameClippedSelectors = findClipped(renameForm, 'label, input, button');
+        const saveRect = document.querySelector('[data-shelf-browser-rename-save="history"]').getBoundingClientRect();
+        const cancelRect = document.querySelector('[data-shelf-browser-rename-cancel="history"]').getBoundingClientRect();
+
+        return {
+          innerWidth: window.innerWidth,
+          bulkDocFits,
+          bulkBarFits,
+          bulkClippedSelectors,
+          renameDocFits,
+          renameFormFits,
+          renameClippedSelectors,
+          renameSaveVisible: saveRect.width > 0 && saveRect.right <= 320.5,
+          renameCancelVisible: cancelRect.width > 0 && cancelRect.right <= 320.5,
+        };
+      })()`);
+
+      expect(result.innerWidth).toBe(320);
+      expect(result.bulkDocFits).toBe(true);
+      expect(result.bulkBarFits).toBe(true);
+      expect(result.bulkClippedSelectors).toEqual([]);
+      expect(result.renameDocFits).toBe(true);
+      expect(result.renameFormFits).toBe(true);
+      expect(result.renameClippedSelectors).toEqual([]);
+      expect(result.renameSaveVisible).toBe(true);
+      expect(result.renameCancelVisible).toBe(true);
+    } finally {
+      await session.setViewport(1024, 900);
+    }
   });
 
 });

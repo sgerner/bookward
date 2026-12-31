@@ -1,8 +1,10 @@
 import { describe, expect, it } from "vitest";
 import {
+  applyOverdueCountDelta,
   formatLoanBadgeText,
   formatLoanDueText,
   getLoanUrgency,
+  isOverdueActiveLoan,
   isValidIsoDate,
   normalizeBookLoan,
   normalizeLoanLedgerResponse,
@@ -414,5 +416,127 @@ describe("book-loans helpers", () => {
       is_active: false,
       urgency: "normal",
     });
+  });
+
+  it("identifies active overdue loans and ready holds with expired pickup dates", () => {
+    const today = "2026-12-18";
+
+    expect(isOverdueActiveLoan(null, today)).toBe(false);
+    expect(isOverdueActiveLoan(undefined, today)).toBe(false);
+    expect(
+      isOverdueActiveLoan({ due_at: "2026-12-17", returned_at: null }, today),
+    ).toBe(true);
+    expect(
+      isOverdueActiveLoan(
+        { due_at: "2026-12-17", returned_at: "2026-12-17" },
+        today,
+      ),
+    ).toBe(false);
+    expect(
+      isOverdueActiveLoan({ due_at: "2026-12-18", returned_at: null }, today),
+    ).toBe(false);
+    expect(
+      isOverdueActiveLoan(
+        {
+          direction: "hold",
+          hold_status: "ready",
+          due_at: null,
+          pickup_expires_at: "2026-12-17",
+          returned_at: null,
+        },
+        today,
+      ),
+    ).toBe(true);
+    expect(
+      isOverdueActiveLoan(
+        {
+          direction: "hold",
+          hold_status: "ready",
+          due_at: null,
+          pickup_expires_at: "2026-12-17",
+          returned_at: "2026-12-18",
+        },
+        today,
+      ),
+    ).toBe(false);
+    expect(
+      isOverdueActiveLoan(
+        {
+          direction: "hold",
+          hold_status: "suspended",
+          due_at: null,
+          pickup_expires_at: "2026-12-17",
+          returned_at: null,
+        },
+        today,
+      ),
+    ).toBe(false);
+  });
+
+  it("applies overdue count deltas across loan lifecycle transitions and clamps at zero", () => {
+    const today = "2026-12-18";
+    const overdueLoan = {
+      direction: "lent" as const,
+      due_at: "2026-12-10",
+      returned_at: null,
+    };
+    const currentLoan = {
+      direction: "lent" as const,
+      due_at: "2026-12-28",
+      returned_at: null,
+    };
+    const expiredReadyHold = {
+      direction: "hold" as const,
+      hold_status: "ready" as const,
+      due_at: null,
+      pickup_expires_at: "2026-12-16",
+      returned_at: null,
+    };
+    const checkedOutBorrowedLoan = {
+      direction: "borrowed" as const,
+      due_at: "2027-01-05",
+      returned_at: null,
+    };
+
+    // Preserves null override when modal summary was never latched.
+    expect(applyOverdueCountDelta(null, null, overdueLoan, today)).toBeNull();
+    expect(applyOverdueCountDelta(null, overdueLoan, null, today)).toBeNull();
+
+    // Creating an overdue loan increments the count.
+    expect(applyOverdueCountDelta(2, null, overdueLoan, today)).toBe(3);
+
+    // Returning an overdue loan decrements the count.
+    expect(applyOverdueCountDelta(3, overdueLoan, null, today)).toBe(2);
+
+    // Extending an overdue loan's due date into the future decrements the count.
+    expect(applyOverdueCountDelta(2, overdueLoan, currentLoan, today)).toBe(1);
+
+    // Backdating a current loan to overdue increments the count.
+    expect(applyOverdueCountDelta(1, currentLoan, overdueLoan, today)).toBe(2);
+
+    // Checking out an expired ready hold into a non-overdue borrowed loan decrements the count.
+    expect(
+      applyOverdueCountDelta(2, expiredReadyHold, checkedOutBorrowedLoan, today),
+    ).toBe(1);
+
+    // Updating an already-overdue loan to another overdue loan leaves the count unchanged.
+    expect(
+      applyOverdueCountDelta(
+        2,
+        expiredReadyHold,
+        { direction: "borrowed", due_at: "2026-12-15", returned_at: null },
+        today,
+      ),
+    ).toBe(2);
+
+    // Non-overdue transitions leave the count unchanged.
+    expect(applyOverdueCountDelta(2, null, currentLoan, today)).toBe(2);
+    expect(applyOverdueCountDelta(2, currentLoan, null, today)).toBe(2);
+
+    // Clamps at zero if server state drifted below local delta.
+    expect(applyOverdueCountDelta(0, overdueLoan, null, today)).toBe(0);
+    expect(
+      applyOverdueCountDelta(0, expiredReadyHold, checkedOutBorrowedLoan, today),
+    ).toBe(0);
   });
 });

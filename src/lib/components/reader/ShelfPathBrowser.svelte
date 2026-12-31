@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { tick } from "svelte";
   import { Pencil, RefreshCw, X } from "@lucide/svelte";
   import InlineAlert from "#lib/components/InlineAlert.svelte";
   import { payloadErrorMessage } from "#lib/client-errors.js";
@@ -46,6 +47,8 @@
   let renameDraft = $state("");
   let renamePending = $state(false);
   let renameError = $state("");
+  let browserSection = $state<HTMLElement | null>(null);
+  let renameInput = $state<HTMLInputElement | null>(null);
 
   const tree = $derived(buildShelfLocationTree(shelfLocations));
 
@@ -142,23 +145,84 @@
     onSelectPath(SHELF_FILTER_UNASSIGNED, "branch");
   }
 
-  function clearSelection() {
+  function focusLostToBody(): boolean {
+    return !document.activeElement || document.activeElement === document.body;
+  }
+
+  async function focusInsideBrowser(
+    resolveTarget: () => HTMLElement | null | undefined,
+  ) {
+    await tick();
+    if (!focusLostToBody()) {
+      return;
+    }
+    resolveTarget()?.focus();
+  }
+
+  async function restoreRenameTriggerFocus() {
+    await focusInsideBrowser(
+      () =>
+        browserSection?.querySelector<HTMLElement>(
+          "[data-shelf-browser-rename-trigger]",
+        ) ??
+        browserSection?.querySelector<HTMLElement>(
+          "[data-shelf-browser-clear]",
+        ) ??
+        browserSection?.querySelector<HTMLElement>(
+          "[data-shelf-browser-room], [data-shelf-browser-unassigned]",
+        ),
+    );
+  }
+
+  async function focusFirstTreeControl() {
+    await focusInsideBrowser(
+      () =>
+        browserSection?.querySelector<HTMLElement>(
+          "[data-shelf-browser-room]",
+        ) ??
+        browserSection?.querySelector<HTMLElement>(
+          "[data-shelf-browser-unassigned]",
+        ),
+    );
+  }
+
+  async function clearSelection() {
     renameOpen = false;
     renameError = "";
     onSelectPath("", "substring");
+    await focusFirstTreeControl();
   }
 
-  function openRename() {
+  async function openRename() {
     if (!activeBranchPath) return;
     renameDraft = activeBranchPath;
     renameError = "";
     renameOpen = true;
+    await tick();
+    if (renameOpen) {
+      renameInput?.focus();
+    }
   }
 
-  function cancelRename() {
+  async function cancelRename() {
     if (renamePending) return;
     renameOpen = false;
     renameError = "";
+    await restoreRenameTriggerFocus();
+  }
+
+  function handleRenameKeydown(event: KeyboardEvent) {
+    if (
+      event.key !== "Escape" ||
+      event.isComposing ||
+      event.defaultPrevented ||
+      renamePending
+    ) {
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    void cancelRename();
   }
 
   async function submitRename(event: SubmitEvent) {
@@ -178,11 +242,13 @@
     if (nextPath === activeBranchPath) {
       renameOpen = false;
       renameError = "";
+      await restoreRenameTriggerFocus();
       return;
     }
 
     renamePending = true;
     renameError = "";
+    let renamed = false;
     try {
       const response = await fetch("/api/shelf-locations/rename", {
         method: "POST",
@@ -208,6 +274,7 @@
         );
       }
       renameOpen = false;
+      renamed = true;
       onRenamed?.({
         from_path: payload.from_path ?? activeBranchPath,
         to_path: payload.to_path ?? nextPath,
@@ -225,10 +292,14 @@
     } finally {
       renamePending = false;
     }
+    if (renamed) {
+      await restoreRenameTriggerFocus();
+    }
   }
 </script>
 
 <section
+  bind:this={browserSection}
   data-shelf-path-browser={scope}
   aria-label="Shelf browser"
   class="card mb-4 border border-surface-300-700 bg-surface-50-950 p-4"
@@ -248,7 +319,7 @@
           type="button"
           data-shelf-browser-rename-trigger={scope}
           class="btn btn-xs btn-reflow min-h-8 gap-1 preset-tonal-primary"
-          onclick={openRename}
+          onclick={() => void openRename()}
         >
           <Pencil size={13} aria-hidden="true" />
           <span>Rename</span>
@@ -259,7 +330,7 @@
           type="button"
           data-shelf-browser-clear={scope}
           class="btn btn-xs btn-reflow min-h-8 gap-1 preset-tonal-surface"
-          onclick={clearSelection}
+          onclick={() => void clearSelection()}
         >
           <X size={13} aria-hidden="true" />
           <span>Clear</span>
@@ -275,14 +346,17 @@
   </div>
 
   {#if renameOpen && canRenameActiveBranch}
+    <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
     <form
       data-shelf-browser-rename-form={scope}
       class="mb-3 flex flex-wrap items-end gap-2 rounded-container bg-surface-500/10 p-3"
+      onkeydown={handleRenameKeydown}
       onsubmit={(event) => void submitRename(event)}
     >
-      <label class="block min-w-[16rem] flex-1 text-xs font-medium text-surface-800-200">
+      <label class="block min-w-[min(100%,16rem)] flex-1 text-xs font-medium text-surface-800-200">
         <span>Rename “{activeBranchPath}” across your library</span>
         <input
+          bind:this={renameInput}
           type="text"
           data-shelf-browser-rename-input={scope}
           maxlength={MAX_SHELF_LOCATION_LENGTH}
@@ -292,7 +366,7 @@
           class="input mt-1 min-h-9 w-full rounded-lg px-2.5 py-1 text-xs"
         />
       </label>
-      <div class="flex items-center gap-2">
+      <div class="flex flex-wrap items-center gap-2">
         <button
           type="submit"
           data-shelf-browser-rename-save={scope}
@@ -310,7 +384,7 @@
           type="button"
           data-shelf-browser-rename-cancel={scope}
           class="btn btn-sm btn-reflow min-h-9 preset-tonal-surface"
-          onclick={cancelRename}
+          onclick={() => void cancelRename()}
         >
           Cancel
         </button>

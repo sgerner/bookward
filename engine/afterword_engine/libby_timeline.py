@@ -15,7 +15,12 @@ from .book_loans import (
     mark_active_loan_returned,
     upsert_active_loan,
 )
-from .database import GOODREADS_SHELF_NAMES
+from .database import (
+    GOODREADS_SHELF_NAMES,
+    candidate_defer_return_sql,
+    is_on_shortlist,
+    normalize_defer_return_status,
+)
 from .identity import book_identity, normalize_key
 from .isbn import isbn_parts, normalize_isbn_identifier
 from .publisher_metadata import normalize_publisher
@@ -776,19 +781,26 @@ _INACTIVE_CANDIDATE_STATUSES = frozenset({"hidden", "rejected", "dnf"})
 class _MatchedCandidate(TypedDict):
     id: int
     status: str
+    defer_return_status: str | None
     normalized_key: str
     is_exact_key: bool
 
 
-def _candidate_status_priority(status: str) -> int:
+def _candidate_status_priority(
+    status: str,
+    defer_return_status: str | None = None,
+) -> int:
     normalized = str(status or "").strip().casefold()
+    normalized_defer_return = normalize_defer_return_status(defer_return_status)
     if normalized in _SAVED_CANDIDATE_STATUSES:
         return 0
-    if normalized in _PROMOTABLE_CANDIDATE_STATUSES:
+    if is_on_shortlist(normalized, normalized_defer_return):
         return 1
+    if normalized in _PROMOTABLE_CANDIDATE_STATUSES:
+        return 2
     if normalized in _INACTIVE_CANDIDATE_STATUSES:
-        return 3
-    return 2
+        return 4
+    return 3
 
 
 def _find_matching_candidates(
@@ -801,8 +813,11 @@ def _find_matching_candidates(
     key = normalize_key(title, author)
     target_identity = book_identity(title, author)
     target_isbn13, target_isbn10 = isbn_parts(isbn)
+    defer_return_sql = candidate_defer_return_sql(con)
     rows = con.execute(
-        "SELECT id, title, author, isbn13, isbn10, status, normalized_key FROM candidates"
+        "SELECT c.id, c.title, c.author, c.isbn13, c.isbn10, c.status, "
+        f"{defer_return_sql} AS defer_return_status, c.normalized_key "
+        "FROM candidates c"
     ).fetchall()
     matches: list[_MatchedCandidate] = []
     for row in rows:
@@ -820,13 +835,16 @@ def _find_matching_candidates(
                 {
                     "id": int(row["id"]),
                     "status": str(row["status"] or "").strip().casefold(),
+                    "defer_return_status": normalize_defer_return_status(
+                        row["defer_return_status"]
+                    ),
                     "normalized_key": row_key,
                     "is_exact_key": is_exact_key,
                 }
             )
     matches.sort(
         key=lambda item: (
-            _candidate_status_priority(item["status"]),
+            _candidate_status_priority(item["status"], item["defer_return_status"]),
             0 if item["is_exact_key"] else 1,
             item["id"],
         )
@@ -1120,22 +1138,7 @@ def persist_imported_book_loans(
                 )
             else:
                 top_candidate = matching_candidates[0] if matching_candidates else None
-                exact_key_match = next(
-                    (cand for cand in matching_candidates if cand["is_exact_key"]),
-                    None,
-                )
-                if (
-                    top_candidate is not None
-                    and top_candidate["status"] in _SAVED_CANDIDATE_STATUSES
-                ):
-                    target_candidate_id = top_candidate["id"]
-                elif (
-                    top_candidate is not None
-                    and top_candidate["status"] in _PROMOTABLE_CANDIDATE_STATUSES
-                ):
-                    target_candidate_id = top_candidate["id"]
-                    _promote_candidate_to_saved(con, target_candidate_id)
-                elif exact_key_match is None:
+                if top_candidate is None:
                     target_candidate_id = _ensure_libby_candidate(
                         con,
                         title=title,
@@ -1146,10 +1149,17 @@ def persist_imported_book_loans(
                         acquisition_source=str(op.get("acquisition_source") or "Libby"),
                         loaned_at=loaned_at or "",
                     )
+                elif is_on_shortlist(
+                    top_candidate["status"], top_candidate["defer_return_status"]
+                ):
+                    target_candidate_id = top_candidate["id"]
+                elif top_candidate["status"] in _PROMOTABLE_CANDIDATE_STATUSES:
+                    target_candidate_id = top_candidate["id"]
+                    _promote_candidate_to_saved(con, target_candidate_id)
                 else:
-                    target_candidate_id = exact_key_match["id"]
+                    target_candidate_id = top_candidate["id"]
                     if (
-                        exact_key_match["status"] == "hidden"
+                        top_candidate["status"] == "hidden"
                         and not _is_candidate_user_dismissed(con, target_candidate_id)
                     ):
                         _promote_candidate_to_saved(con, target_candidate_id)

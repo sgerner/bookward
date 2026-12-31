@@ -1758,6 +1758,77 @@ describe("action state deltas across initial, paginated, and filtered slices", (
       "owned",
       "reread",
     ]);
+
+    const addedWithCountry = applyReadHistoryDelta({
+      history: [
+        {
+          id: 1,
+          title: "Dune",
+          author: "Frank Herbert",
+          rating: 5 as number | null,
+          read_at: "2026-01-01" as string | null,
+          country: "United States" as string | null,
+        },
+      ],
+      readCount: 1,
+      delta: {
+        id: 5,
+        candidate_id: 99,
+        title: "The Memory Police",
+        author: "Yoko Ogawa",
+        rating: 5,
+        read_at: "2026-12-01",
+        country: "Japan",
+      },
+    });
+    expect(addedWithCountry.history[0].country).toBe("Japan");
+
+    const updatedWithoutCountry = applyReadHistoryDelta({
+      history: addedWithCountry.history,
+      readCount: addedWithCountry.readCount,
+      delta: {
+        id: 5,
+        candidate_id: 99,
+        title: "The Memory Police",
+        author: "Yoko Ogawa",
+        rating: 4.5,
+        read_at: "2026-12-01",
+        already_present: true,
+      },
+    });
+    expect(updatedWithoutCountry.history[0].country).toBe("Japan");
+
+    const updatedWithNullCountry = applyReadHistoryDelta({
+      history: addedWithCountry.history,
+      readCount: addedWithCountry.readCount,
+      delta: {
+        id: 5,
+        candidate_id: 99,
+        title: "The Memory Police",
+        author: "Yoko Ogawa",
+        rating: 4.5,
+        read_at: "2026-12-01",
+        country: null,
+        already_present: true,
+      },
+    });
+    expect(updatedWithNullCountry.history[0].country).toBe("Japan");
+
+    const updatedWithNewCountry = applyReadHistoryDelta({
+      history: addedWithCountry.history,
+      readCount: addedWithCountry.readCount,
+      delta: {
+        id: 5,
+        candidate_id: 99,
+        title: "The Memory Police",
+        author: "Yoko Ogawa",
+        rating: 4.5,
+        read_at: "2026-12-01",
+        country: "United Kingdom",
+        already_present: true,
+      },
+    });
+    expect(updatedWithNewCountry.history[0].country).toBe("United Kingdom");
   });
 
   it("prunes absorbed reads, updates keeper metadata in place, handles missing keepers, and clamps readCount in applyMergedReadHistory", () => {

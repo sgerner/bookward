@@ -653,3 +653,407 @@ def test_remove_read_to_discover_restores_all_fourteen_metadata_fields(
         reconciled_meta = _fetch_candidate_metadata(c_hidden_reconciled)
         if reconciled_meta["status"] in {"recommended", "new"}:
             assert {k: reconciled_meta[k] for k in METADATA_COLUMNS} == expected_hidden_meta
+
+
+def _fetch_candidate_publisher_imprint(candidate_id: int) -> dict[str, object]:
+    with connect() as con:
+        row = con.execute(
+            "SELECT status, publisher, imprint FROM candidates WHERE id=?",
+            (candidate_id,),
+        ).fetchone()
+    assert row is not None
+    return {
+        "status": str(row["status"]),
+        "publisher": row["publisher"],
+        "imprint": row["imprint"],
+    }
+
+
+def test_remove_read_to_shortlist_restores_publisher_and_imprint_including_edits_and_clears(
+    tmp_path: Path, monkeypatch
+):
+    monkeypatch.setattr(settings, "db", str(tmp_path / "remove_read_pub_imp_shortlist.db"))
+    monkeypatch.setattr(settings, "backup_dir", "")
+
+    with TestClient(app) as client:
+        headers = authenticated_headers()
+        with connect() as con:
+            con.execute("DELETE FROM reads")
+            con.execute("DELETE FROM candidates")
+            source_id = int(con.execute("SELECT id FROM sources LIMIT 1").fetchone()["id"])
+
+            c_saved = int(
+                con.execute(
+                    "INSERT INTO candidates(title,author,description,source_url,source_id,status,normalized_key) "
+                    "VALUES('Piranesi','Susanna Clarke','Labyrinth house','https://example.test/piranesi-pub',?,'saved','piranesi::susanna clarke')",
+                    (source_id,),
+                ).lastrowid
+            )
+            con.execute(
+                "INSERT OR REPLACE INTO candidate_quality(candidate_id,quality_status,quality_score,flags_json) "
+                "VALUES(?,'accepted',0.91,'[]')",
+                (c_saved,),
+            )
+
+            c_imported = int(
+                con.execute(
+                    "INSERT INTO candidates(title,author,description,source_url,source_id,status,normalized_key) "
+                    "VALUES('The Dispossessed','Ursula K. Le Guin','Anarchist moon','https://example.test/dispossessed-pub',?,'imported','the dispossessed::ursula k. le guin')",
+                    (source_id,),
+                ).lastrowid
+            )
+            con.execute(
+                "INSERT OR REPLACE INTO candidate_quality(candidate_id,quality_status,quality_score,flags_json) "
+                "VALUES(?,'accepted',0.93,'[]')",
+                (c_imported,),
+            )
+            con.execute(
+                "INSERT INTO librarr_imports(candidate_id,idempotency_key,status) VALUES(?,'import-pub-key','complete')",
+                (c_imported,),
+            )
+
+            c_cleared = int(
+                con.execute(
+                    "INSERT INTO candidates(title,author,description,source_url,source_id,status,normalized_key,publisher,imprint) "
+                    "VALUES('The Memory Police','Yoko Ogawa','Disappearing objects','https://example.test/memory-pub',?,'saved','the memory police::yoko ogawa','Pantheon Books','Vintage International')",
+                    (source_id,),
+                ).lastrowid
+            )
+            con.execute(
+                "INSERT OR REPLACE INTO candidate_quality(candidate_id,quality_status,quality_score,flags_json) "
+                "VALUES(?,'accepted',0.9,'[]')",
+                (c_cleared,),
+            )
+            con.commit()
+
+        r_saved = client.post(
+            f"/api/recommendations/{c_saved}/read", json={"rating": 5}, headers=headers
+        ).json()["read_id"]
+        r_imported = client.post(
+            f"/api/recommendations/{c_imported}/read", json={"rating": 4}, headers=headers
+        ).json()["read_id"]
+        r_cleared = client.post(
+            f"/api/recommendations/{c_cleared}/read", json={"rating": 5}, headers=headers
+        ).json()["read_id"]
+
+        assert (
+            client.put(
+                f"/api/reading-history/{r_saved}",
+                json={
+                    "publisher": "  Bloomsbury   Publishing  ",
+                    "imprint": "  Bloomsbury   Trade ",
+                },
+                headers=headers,
+            ).status_code
+            == 200
+        )
+        # Store raw whitespace-padded values directly in reads to verify deletion-side normalization too.
+        with connect() as con:
+            con.execute(
+                "UPDATE reads SET publisher=?, imprint=? WHERE id=?",
+                ("  HarperCollins\tPublishers ", "   ", r_imported),
+            )
+            con.commit()
+
+        # Edit publisher and explicitly clear imprint on read before deleting.
+        assert (
+            client.put(
+                f"/api/reading-history/{r_cleared}",
+                json={"publisher": "", "imprint": None},
+                headers=headers,
+            ).status_code
+            == 200
+        )
+
+        del_saved = client.delete(
+            f"/api/reading-history/{r_saved}?target_status=shortlist", headers=headers
+        )
+        assert del_saved.status_code == 200
+        assert _fetch_candidate_publisher_imprint(c_saved) == {
+            "status": "saved",
+            "publisher": "Bloomsbury Publishing",
+            "imprint": "Bloomsbury Trade",
+        }
+
+        del_imported = client.delete(
+            f"/api/reading-history/{r_imported}?target_status=shortlist", headers=headers
+        )
+        assert del_imported.status_code == 200
+        assert _fetch_candidate_publisher_imprint(c_imported) == {
+            "status": "imported",
+            "publisher": "HarperCollins Publishers",
+            "imprint": None,
+        }
+
+        del_cleared = client.delete(
+            f"/api/reading-history/{r_cleared}?target_status=shortlist", headers=headers
+        )
+        assert del_cleared.status_code == 200
+        assert _fetch_candidate_publisher_imprint(c_cleared) == {
+            "status": "saved",
+            "publisher": None,
+            "imprint": None,
+        }
+
+
+def test_remove_read_merges_publisher_and_imprint_into_already_shortlisted_nondestructively(
+    tmp_path: Path, monkeypatch
+):
+    monkeypatch.setattr(settings, "db", str(tmp_path / "remove_read_pub_imp_merge.db"))
+    monkeypatch.setattr(settings, "backup_dir", "")
+
+    with TestClient(app) as client:
+        headers = authenticated_headers()
+        with connect() as con:
+            con.execute("DELETE FROM reads")
+            con.execute("DELETE FROM candidates")
+            source_id = int(con.execute("SELECT id FROM sources LIMIT 1").fetchone()["id"])
+
+            # Existing publisher must be preserved; blank imprint filled from deleted read.
+            c_keep_pub = int(
+                con.execute(
+                    "INSERT INTO candidates(title,author,description,source_url,source_id,status,normalized_key,publisher,imprint) "
+                    "VALUES('A Wizard of Earthsea','Ursula K. Le Guin','Archipelago magic','https://example.test/earthsea-pub',?,'saved','a wizard of earthsea::ursula k. le guin','Parnassus Press',NULL)",
+                    (source_id,),
+                ).lastrowid
+            )
+            con.execute(
+                "INSERT OR REPLACE INTO candidate_quality(candidate_id,quality_status,quality_score,flags_json) "
+                "VALUES(?,'accepted',0.91,'[]')",
+                (c_keep_pub,),
+            )
+            r_fill_imprint = int(
+                con.execute(
+                    "INSERT INTO reads(title,author,source,publisher,imprint) "
+                    "VALUES('A Wizard of Earthsea','Ursula K. Le Guin','goodreads_csv','Other Publisher','  Clarion   Books  ')"
+                ).lastrowid
+            )
+
+            # Blank publisher filled from deleted read; existing imprint preserved.
+            c_keep_imp = int(
+                con.execute(
+                    "INSERT INTO candidates(title,author,description,source_url,source_id,status,normalized_key,publisher,imprint) "
+                    "VALUES('The Left Hand of Darkness','Ursula K. Le Guin','Winter planet','https://example.test/left-hand-pub',?,'saved','the left hand of darkness::ursula k. le guin','   ','Ace Science Fiction')",
+                    (source_id,),
+                ).lastrowid
+            )
+            con.execute(
+                "INSERT OR REPLACE INTO candidate_quality(candidate_id,quality_status,quality_score,flags_json) "
+                "VALUES(?,'accepted',0.92,'[]')",
+                (c_keep_imp,),
+            )
+            r_fill_pub = int(
+                con.execute(
+                    "INSERT INTO reads(title,author,source,publisher,imprint) "
+                    "VALUES('The Left Hand of Darkness','Ursula K. Le Guin','goodreads_csv','  Ace   Books ','Other Imprint')"
+                ).lastrowid
+            )
+
+            # Whitespace-only read values must normalize to None and not clobber NULL.
+            c_blank = int(
+                con.execute(
+                    "INSERT INTO candidates(title,author,description,source_url,source_id,status,normalized_key,publisher,imprint) "
+                    "VALUES('The Tombs of Atuan','Ursula K. Le Guin','Labyrinth tombs','https://example.test/atuan-pub',?,'saved','the tombs of atuan::ursula k. le guin',NULL,NULL)",
+                    (source_id,),
+                ).lastrowid
+            )
+            con.execute(
+                "INSERT OR REPLACE INTO candidate_quality(candidate_id,quality_status,quality_score,flags_json) "
+                "VALUES(?,'accepted',0.9,'[]')",
+                (c_blank,),
+            )
+            r_whitespace = int(
+                con.execute(
+                    "INSERT INTO reads(title,author,source,publisher,imprint) "
+                    "VALUES('The Tombs of Atuan','Ursula K. Le Guin','goodreads_csv','   ','\t\n ')"
+                ).lastrowid
+            )
+            con.commit()
+
+        assert (
+            client.delete(
+                f"/api/reading-history/{r_fill_imprint}?target_status=shortlist",
+                headers=headers,
+            ).status_code
+            == 200
+        )
+        assert _fetch_candidate_publisher_imprint(c_keep_pub) == {
+            "status": "saved",
+            "publisher": "Parnassus Press",
+            "imprint": "Clarion Books",
+        }
+
+        assert (
+            client.delete(
+                f"/api/reading-history/{r_fill_pub}?target_status=shortlist",
+                headers=headers,
+            ).status_code
+            == 200
+        )
+        assert _fetch_candidate_publisher_imprint(c_keep_imp) == {
+            "status": "saved",
+            "publisher": "Ace Books",
+            "imprint": "Ace Science Fiction",
+        }
+
+        assert (
+            client.delete(
+                f"/api/reading-history/{r_whitespace}?target_status=shortlist",
+                headers=headers,
+            ).status_code
+            == 200
+        )
+        assert _fetch_candidate_publisher_imprint(c_blank) == {
+            "status": "saved",
+            "publisher": None,
+            "imprint": None,
+        }
+
+
+def test_remove_read_to_discover_restores_publisher_and_imprint(
+    tmp_path: Path, monkeypatch
+):
+    monkeypatch.setattr(settings, "db", str(tmp_path / "remove_read_pub_imp_discover.db"))
+    monkeypatch.setattr(settings, "backup_dir", "")
+
+    with TestClient(app) as client:
+        headers = authenticated_headers()
+        with connect() as con:
+            con.execute("DELETE FROM reads")
+            con.execute("DELETE FROM candidates")
+            source_id = int(con.execute("SELECT id FROM sources LIMIT 1").fetchone()["id"])
+
+            c_recommended = int(
+                con.execute(
+                    "INSERT INTO candidates(title,author,description,source_url,source_id,status,score,normalized_key) "
+                    "VALUES('Solaris','Stanislaw Lem','Ocean planet','https://example.test/solaris-pub',?,'recommended',85,'solaris::stanislaw lem')",
+                    (source_id,),
+                ).lastrowid
+            )
+            con.execute(
+                "INSERT OR REPLACE INTO candidate_quality(candidate_id,quality_status,quality_score,flags_json) "
+                "VALUES(?,'accepted',0.89,'[]')",
+                (c_recommended,),
+            )
+
+            c_new = int(
+                con.execute(
+                    "INSERT INTO candidates(title,author,description,source_url,source_id,status,score,normalized_key) "
+                    "VALUES('Invisible Cities','Italo Calvino','Imagined cities','https://example.test/cities-pub',?,'new',0,'invisible cities::italo calvino')",
+                    (source_id,),
+                ).lastrowid
+            )
+            con.execute(
+                "INSERT OR REPLACE INTO candidate_quality(candidate_id,quality_status,quality_score,flags_json) "
+                "VALUES(?,'accepted',0.86,'[]')",
+                (c_new,),
+            )
+
+            c_hidden_primary = int(
+                con.execute(
+                    "INSERT INTO candidates(title,author,description,source_url,source_id,status,score,isbn13,normalized_key) "
+                    "VALUES('Roadside Picnic','Arkady Strugatsky','The Zone','https://example.test/picnic-pub-1',?,'hidden',80,'9781613743416','roadside picnic::arkady strugatsky')",
+                    (source_id,),
+                ).lastrowid
+            )
+            con.execute(
+                "INSERT OR REPLACE INTO candidate_quality(candidate_id,quality_status,quality_score,flags_json) "
+                "VALUES(?,'accepted',0.9,'[]')",
+                (c_hidden_primary,),
+            )
+            c_hidden_reconciled = int(
+                con.execute(
+                    "INSERT INTO candidates(title,author,description,source_url,source_id,status,score,isbn13,normalized_key) "
+                    "VALUES('Roadside Picnic Deluxe','Arkady Strugatsky','The Zone alt edition','https://example.test/picnic-pub-2',?,'hidden',70,'9781613743416','roadside picnic deluxe::arkady strugatsky')",
+                    (source_id,),
+                ).lastrowid
+            )
+            con.execute(
+                "INSERT OR REPLACE INTO candidate_quality(candidate_id,quality_status,quality_score,flags_json) "
+                "VALUES(?,'accepted',0.85,'[]')",
+                (c_hidden_reconciled,),
+            )
+            r_hidden = int(
+                con.execute(
+                    "INSERT INTO reads(title,author,isbn,source,publisher,imprint) "
+                    "VALUES('Roadside Picnic','Arkady Strugatsky','9781613743416','manual','  Chicago Review   Press ','Rediscovered Classics')"
+                ).lastrowid
+            )
+            con.commit()
+
+        r_recommended = client.post(
+            f"/api/recommendations/{c_recommended}/read",
+            json={"rating": 5},
+            headers=headers,
+        ).json()["read_id"]
+        r_new = client.post(
+            f"/api/recommendations/{c_new}/read",
+            json={"rating": 4},
+            headers=headers,
+        ).json()["read_id"]
+
+        assert (
+            client.put(
+                f"/api/reading-history/{r_recommended}",
+                json={
+                    "publisher": "Faber & Faber",
+                    "imprint": "Faber Modern Classics",
+                },
+                headers=headers,
+            ).status_code
+            == 200
+        )
+        assert (
+            client.put(
+                f"/api/reading-history/{r_new}",
+                json={
+                    "publisher": "Harcourt Brace",
+                    "imprint": "Harvest Books",
+                },
+                headers=headers,
+            ).status_code
+            == 200
+        )
+
+        assert (
+            client.delete(
+                f"/api/reading-history/{r_recommended}?target_status=discover",
+                headers=headers,
+            ).status_code
+            == 200
+        )
+        assert _fetch_candidate_publisher_imprint(c_recommended) == {
+            "status": "recommended",
+            "publisher": "Faber & Faber",
+            "imprint": "Faber Modern Classics",
+        }
+
+        assert (
+            client.delete(
+                f"/api/reading-history/{r_new}?target_status=discover",
+                headers=headers,
+            ).status_code
+            == 200
+        )
+        assert _fetch_candidate_publisher_imprint(c_new) == {
+            "status": "new",
+            "publisher": "Harcourt Brace",
+            "imprint": "Harvest Books",
+        }
+
+        del_hidden = client.delete(
+            f"/api/reading-history/{r_hidden}?target_status=discover",
+            headers=headers,
+        )
+        assert del_hidden.status_code == 200
+
+        primary_meta = _fetch_candidate_publisher_imprint(c_hidden_primary)
+        assert primary_meta["status"] in {"recommended", "new"}
+        assert primary_meta["publisher"] == "Chicago Review Press"
+        assert primary_meta["imprint"] == "Rediscovered Classics"
+
+        reconciled_meta = _fetch_candidate_publisher_imprint(c_hidden_reconciled)
+        if reconciled_meta["status"] in {"recommended", "new"}:
+            assert reconciled_meta["publisher"] == "Chicago Review Press"
+            assert reconciled_meta["imprint"] == "Rediscovered Classics"
+

@@ -183,6 +183,7 @@
     normalizeContributorCredit,
   } from "#lib/reading-history-metadata.js";
   import {
+    applyOverdueCountDelta,
     isBorrowedOrLentLoan,
     getLoanUrgency,
     isLibraryHold,
@@ -549,6 +550,7 @@
     getSharedRatingSession,
     markCachedReadingHistoryMetadata,
     removeCachedReadingHistoryItem,
+    renameCachedReadingHistoryShelfLocation,
     transformCachedReadingHistoryTags,
   } from "#lib/components/reader/shared-rating-session.js";
   import type {
@@ -668,6 +670,9 @@
   let sliceHydrationGeneration = 0;
   let workspaceHistory = $state<PageHistoryItem[]>(untrack(() => data.history));
   let workspaceReadCount = $state<number>(untrack(() => data.readCount));
+  let workspaceReadCountries = $state<string[]>(
+    untrack(() => [...(data.read_countries ?? [])]),
+  );
   let workspaceSources = $state<PageSource[]>(untrack(() => data.sources));
   let workspaceProfile = $state<PageProfile>(untrack(() => data.profile));
   let workspaceReadingChallenges = $state<ReadingChallenge[]>(
@@ -1587,7 +1592,7 @@
   );
   const readCountriesForFilter = $derived.by(() => {
     const countries = new Set<string>();
-    for (const rawCountry of data.read_countries ?? []) {
+    for (const rawCountry of workspaceReadCountries) {
       const normalized = normalizeCountry(rawCountry);
       if (normalized) {
         countries.add(normalized.toLowerCase());
@@ -2503,6 +2508,9 @@
     () => data.history,
   );
   let previousDataReadCount: number | null = untrack(() => data.readCount);
+  let previousDataReadCountries: string[] | undefined = untrack(
+    () => data.read_countries,
+  );
   let previousDataSources: PageSource[] | null = untrack(() => data.sources);
   let previousDataProfile: PageProfile | null = untrack(() => data.profile);
   let previousDataBackupStatus: PageBackupStatus | null = untrack(
@@ -2887,6 +2895,11 @@
   }
 
   function handleLendingLedgerMutated(event: LendingLedgerMutationEvent) {
+    lendingLedgerOverdueOverride = applyOverdueCountDelta(
+      lendingLedgerOverdueOverride,
+      event.item,
+      event.activeLoan,
+    );
     if (event.candidateId !== null) {
       bookLoanOverrides = {
         ...bookLoanOverrides,
@@ -7354,10 +7367,20 @@
           payloadErrorMessage(payload, "Book loan could not be saved."),
         );
       }
+      const previousLoan =
+        book.id in bookLoanOverrides
+          ? bookLoanOverrides[book.id]
+          : (book.active_loan ?? null);
+      const nextLoan = normalizeBookLoan(payload.active_loan);
       bookLoanOverrides = {
         ...bookLoanOverrides,
-        [book.id]: normalizeBookLoan(payload.active_loan),
+        [book.id]: nextLoan,
       };
+      lendingLedgerOverdueOverride = applyOverdueCountDelta(
+        lendingLedgerOverdueOverride,
+        previousLoan,
+        nextLoan,
+      );
       return true;
     } catch (error) {
       if (isStale()) return false;
@@ -7411,10 +7434,19 @@
           ),
         );
       }
+      const previousLoan =
+        book.id in bookLoanOverrides
+          ? bookLoanOverrides[book.id]
+          : (book.active_loan ?? null);
       bookLoanOverrides = {
         ...bookLoanOverrides,
         [book.id]: null,
       };
+      lendingLedgerOverdueOverride = applyOverdueCountDelta(
+        lendingLedgerOverdueOverride,
+        previousLoan,
+        null,
+      );
       return true;
     } catch (error) {
       if (isStale()) return false;
@@ -7475,10 +7507,20 @@
           payloadErrorMessage(payload, "Library hold could not be checked out."),
         );
       }
+      const previousLoan =
+        book.id in bookLoanOverrides
+          ? bookLoanOverrides[book.id]
+          : (book.active_loan ?? null);
+      const nextLoan = normalizeBookLoan(payload.active_loan);
       bookLoanOverrides = {
         ...bookLoanOverrides,
-        [book.id]: normalizeBookLoan(payload.active_loan),
+        [book.id]: nextLoan,
       };
+      lendingLedgerOverdueOverride = applyOverdueCountDelta(
+        lendingLedgerOverdueOverride,
+        previousLoan,
+        nextLoan,
+      );
       return true;
     } catch (error) {
       if (isStale()) return false;
@@ -8905,26 +8947,67 @@
     savedShelfLocationFilterMode = mode;
   }
 
-  function handleShortlistShelfRenamed(result: ShelfRenameResult) {
+  function applyShelfRenameToWorkspace(
+    result: ShelfRenameResult,
+    options: { syncReadingHistoryCache?: boolean } = {},
+  ) {
     const nextShelfOverrides = { ...bookShelfAcquisitionOverrides };
-    let anyPatched = false;
-    for (const book of savedBooks) {
+    const nextCopyOverrides = { ...bookCopyOverrides };
+    let anyShelfPatched = false;
+    let anyCopyPatched = false;
+    for (const book of allBooks) {
       const rewritten = rewriteShelfLocationPrefix(
         book.shelf_location,
         result.from_path,
         result.to_path,
         result.include_descendants,
       );
-      if (rewritten.ok && rewritten.matched && rewritten.value !== book.shelf_location) {
+      if (
+        rewritten.ok &&
+        rewritten.matched &&
+        rewritten.value !== book.shelf_location
+      ) {
         nextShelfOverrides[book.id] = {
           ...(nextShelfOverrides[book.id] ?? {}),
           shelf_location: rewritten.value,
         };
-        anyPatched = true;
+        anyShelfPatched = true;
+      }
+      if (Array.isArray(book.copies) && book.copies.length > 0) {
+        let nextCopies: BookCopy[] | null = null;
+        for (let j = 0; j < book.copies.length; j += 1) {
+          const copy = book.copies[j];
+          const rewrittenCopy = rewriteShelfLocationPrefix(
+            copy.shelf_location,
+            result.from_path,
+            result.to_path,
+            result.include_descendants,
+          );
+          if (
+            rewrittenCopy.ok &&
+            rewrittenCopy.matched &&
+            rewrittenCopy.value !== copy.shelf_location
+          ) {
+            if (!nextCopies) {
+              nextCopies = book.copies.slice();
+            }
+            nextCopies[j] = {
+              ...copy,
+              shelf_location: rewrittenCopy.value,
+            };
+          }
+        }
+        if (nextCopies) {
+          nextCopyOverrides[book.id] = nextCopies;
+          anyCopyPatched = true;
+        }
       }
     }
-    if (anyPatched) {
+    if (anyShelfPatched) {
       bookShelfAcquisitionOverrides = nextShelfOverrides;
+    }
+    if (anyCopyPatched) {
+      bookCopyOverrides = nextCopyOverrides;
     }
     if (
       savedShelfLocationFilter.trim() &&
@@ -8940,9 +9023,58 @@
         savedShelfLocationFilter = rewrittenFilter.value;
       }
     }
+    let nextWorkspaceHistory: PageHistoryItem[] | null = null;
+    for (let i = 0; i < workspaceHistory.length; i += 1) {
+      const entry = workspaceHistory[i];
+      if (entry.shelf_location == null) continue;
+      const rewrittenHistory = rewriteShelfLocationPrefix(
+        entry.shelf_location,
+        result.from_path,
+        result.to_path,
+        result.include_descendants,
+      );
+      if (
+        rewrittenHistory.ok &&
+        rewrittenHistory.matched &&
+        rewrittenHistory.value !== entry.shelf_location
+      ) {
+        if (!nextWorkspaceHistory) {
+          nextWorkspaceHistory = workspaceHistory.slice();
+        }
+        nextWorkspaceHistory[i] = {
+          ...entry,
+          shelf_location: rewrittenHistory.value,
+        };
+      }
+    }
+    if (nextWorkspaceHistory) {
+      workspaceHistory = nextWorkspaceHistory;
+    }
+    if (options.syncReadingHistoryCache) {
+      renameCachedReadingHistoryShelfLocation(
+        readingHistoryCacheKey,
+        (current) => {
+          const rewritten = rewriteShelfLocationPrefix(
+            current,
+            result.from_path,
+            result.to_path,
+            result.include_descendants,
+          );
+          return rewritten.ok && rewritten.matched ? rewritten.value : current;
+        },
+      );
+    }
+  }
+
+  function handleShortlistShelfRenamed(result: ShelfRenameResult) {
+    applyShelfRenameToWorkspace(result, { syncReadingHistoryCache: true });
     announceActionSuccess(
       `Renamed “${result.from_path}” to “${result.to_path}” across ${result.total_updated} ${result.total_updated === 1 ? "record" : "records"}.`,
     );
+  }
+
+  function handleReadingHistoryShelfRenamed(result: ShelfRenameResult) {
+    applyShelfRenameToWorkspace(result, { syncReadingHistoryCache: false });
   }
 
   function submitShortlistBulkAddToList() {
@@ -12637,11 +12769,29 @@
           ? fallbackSnapshots?.get(candidateId) ??
             allBooks.find((item) => item.id === candidateId)
           : undefined) ?? markReadBook;
+      const resolvedCountry =
+        normalizeCountry(delta.read.country) ??
+        normalizeCountry(knownBook?.country);
       const resolvedRead: ReadHistoryDelta = {
         ...delta.read,
         title: delta.read.title || knownBook?.title || "",
         author: delta.read.author || knownBook?.author || "",
+        ...(resolvedCountry !== null
+          ? { country: resolvedCountry }
+          : delta.read.country !== undefined
+            ? { country: null }
+            : {}),
       };
+      if (
+        resolvedCountry &&
+        !workspaceReadCountries.some(
+          (existing) =>
+            normalizeCountry(existing)?.toLowerCase() ===
+            resolvedCountry.toLowerCase(),
+        )
+      ) {
+        workspaceReadCountries = [...workspaceReadCountries, resolvedCountry];
+      }
       if (resolvedRead.title) {
         const appliedRead = applyReadHistoryDelta({
           history: workspaceHistory,
@@ -14170,6 +14320,63 @@
   function handleHistoryItemRated(id: number, rating: number | null) {
     workspaceHistory = workspaceHistory.map((entry) =>
       entry.id === id ? { ...entry, rating } : entry,
+    );
+  }
+
+  function handleHistoryCountriesChanged(
+    updates: ReadonlyArray<{ id: number; country: string | null }>,
+  ) {
+    if (updates.length === 0) return;
+    const countryById = new Map<number, string | null>(
+      updates.map((entry) => [entry.id, normalizeCountry(entry.country)]),
+    );
+    workspaceHistory = workspaceHistory.map((entry) =>
+      countryById.has(entry.id)
+        ? { ...entry, country: countryById.get(entry.id) ?? null }
+        : entry,
+    );
+    const addedCountries: string[] = [];
+    for (const country of countryById.values()) {
+      if (
+        country &&
+        !workspaceReadCountries.some(
+          (existing) =>
+            normalizeCountry(existing)?.toLowerCase() === country.toLowerCase(),
+        ) &&
+        !addedCountries.some(
+          (existing) => existing.toLowerCase() === country.toLowerCase(),
+        )
+      ) {
+        addedCountries.push(country);
+      }
+    }
+    if (addedCountries.length > 0) {
+      workspaceReadCountries = [...workspaceReadCountries, ...addedCountries];
+    }
+    void runCoordinatedWorkspaceRefresh({ preserveReadingHistory: true });
+  }
+
+  function handleHistoryItemLoanChanged(
+    id: number,
+    activeLoan: BookLoan | null,
+    previousLoan?: BookLoan | null,
+  ) {
+    const existingEntry = workspaceHistory.find((entry) => entry.id === id) as
+      | { active_loan?: BookLoan | null }
+      | undefined;
+    const resolvedPreviousLoan =
+      previousLoan !== undefined
+        ? previousLoan
+        : (existingEntry?.active_loan ?? null);
+    if (existingEntry) {
+      workspaceHistory = workspaceHistory.map((entry) =>
+        entry.id === id ? { ...entry, active_loan: activeLoan } : entry,
+      );
+    }
+    lendingLedgerOverdueOverride = applyOverdueCountDelta(
+      lendingLedgerOverdueOverride,
+      resolvedPreviousLoan,
+      activeLoan,
     );
   }
 
@@ -17389,6 +17596,13 @@
     previousDataReadCount = nextReadCount;
     workspaceHistory = nextHistory;
     workspaceReadCount = nextReadCount;
+  });
+
+  $effect(() => {
+    const nextReadCountries = data.read_countries;
+    if (previousDataReadCountries === nextReadCountries) return;
+    previousDataReadCountries = nextReadCountries;
+    workspaceReadCountries = [...(nextReadCountries ?? [])];
   });
 
   $effect(() => {
@@ -20756,7 +20970,7 @@
               </div>
               <div class="flex flex-wrap items-end gap-2.5">
                 <form
-                  class="flex min-w-[16rem] flex-1 flex-wrap items-end gap-2 sm:flex-nowrap"
+                  class="flex min-w-[min(100%,16rem)] flex-1 flex-wrap items-end gap-2 sm:flex-nowrap"
                   onsubmit={(event) => {
                     event.preventDefault();
                     submitShortlistBulkAddTags();
@@ -20847,7 +21061,7 @@
                   }}
                 >
                   <div class="flex flex-wrap items-end gap-2">
-                    <label class="block min-w-[16rem] flex-1 text-xs font-medium text-surface-800-200">
+                    <label class="block min-w-[min(100%,16rem)] flex-1 text-xs font-medium text-surface-800-200">
                       <span>Move to shelf</span>
                       <input
                         type="text"
@@ -24321,7 +24535,10 @@
             {announceActionError}
             onHistoryItemRated={handleHistoryItemRated}
             onHistoryItemDateChanged={handleHistoryItemDateChanged}
+            onHistoryCountriesChanged={handleHistoryCountriesChanged}
+            onHistoryItemLoanChanged={handleHistoryItemLoanChanged}
             onDuplicatesMerged={handleDuplicatesMerged}
+            onShelfRenamed={handleReadingHistoryShelfRenamed}
             onRequestRemoveRead={openRemoveRead}
             onFindSimilar={(book) =>
               selectDiscoverSimilar({

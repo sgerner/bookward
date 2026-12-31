@@ -1761,6 +1761,58 @@ def test_read_identity_matches_skips_title_fallback_when_no_unknown_author_reads
     assert title_split_calls == 0
 
 
+def test_read_identity_disabling_unknown_author_read_title_wildcards():
+    reads = [
+        {"id": 1, "title": "Home", "author": "", "isbn": "9780374172541"},
+        {"id": 2, "title": "Work Only", "author": "", "openlibrary_work_id": "OL777W"},
+        {"id": 3, "title": "Piranesi", "author": "Susanna Clarke"},
+        {
+            "id": 4,
+            "title": "This Is How You Lose the Time War",
+            "author": "Amal El-Mohtar",
+            "additional_authors": "Max Gladstone",
+        },
+    ]
+    strict_index = ReadIdentityIndex.from_reads(
+        reads,
+        retain_rows=True,
+        allow_unknown_author_read_title_wildcards=False,
+    )
+    assert not strict_index.unknown_author_title_keys
+    assert not strict_index.unknown_author_exact_title_keys
+
+    # Authorless reads do not match named-author candidates on title alone.
+    for unrelated in (
+        {"title": "Home", "author": "Marilynne Robinson"},
+        {"title": "Home: A Novel", "author": "Toni Morrison"},
+        {"title": "Work Only", "author": "Someone Else"},
+    ):
+        cand_keys = book_row_exact_and_prefix_match_keys(unrelated)
+        assert strict_index.matches(unrelated) is False
+        assert strict_index.matches(unrelated, candidate_keys=cand_keys) is False
+        assert strict_index.matching_rows(unrelated) == []
+        assert strict_index.matching_rows(unrelated, candidate_keys=cand_keys) == []
+
+    # Authorless reads still match by verified ISBN, verified work ID, or authorless title.
+    positive_cases = [
+        ({"title": "Home", "author": "Marilynne Robinson", "isbn13": "9780374172541"}, 1),
+        ({"title": "Work Only", "author": "Someone Else", "openlibrary_work_id": "OL777W"}, 2),
+        ({"title": "Home", "author": ""}, 1),
+        ({"title": "Home", "author": "Unknown author"}, 1),
+        # Author-present exact, prefix, and co-author matching remain intact.
+        ({"title": "Piranesi: Special Edition", "author": "Susanna Clarke"}, 3),
+        ({"title": "This Is How You Lose the Time War", "author": "Max Gladstone"}, 4),
+    ]
+    for candidate, expected_read_id in positive_cases:
+        cand_keys = book_row_exact_and_prefix_match_keys(candidate)
+        assert strict_index.matches(candidate) is True, candidate
+        assert strict_index.matches(candidate, candidate_keys=cand_keys) is True, candidate
+        assert [r["id"] for r in strict_index.matching_rows(candidate)] == [expected_read_id]
+        assert [
+            r["id"] for r in strict_index.matching_rows(candidate, candidate_keys=cand_keys)
+        ] == [expected_read_id]
+
+
 def test_single_pass_per_row_parsing_across_serving_digest_scoring_and_quality(
     database, tmp_path, monkeypatch
 ):

@@ -4284,6 +4284,7 @@ export type ReadHistoryDelta = {
   review?: string;
   review_dimensions?: ReviewDimensions;
   tags?: string[];
+  country?: string | null;
   content_warnings?: string | null;
   already_present?: boolean;
 };
@@ -5378,6 +5379,7 @@ export function applyReadHistoryDelta<
           review?: string;
           review_dimensions?: ReviewDimensions;
           tags?: string[];
+          country?: string | null;
           content_warnings?: string | null;
         })
       : undefined;
@@ -5413,6 +5415,9 @@ export function applyReadHistoryDelta<
       : {}),
     ...(params.delta.tags !== undefined
       ? { tags: [...params.delta.tags] }
+      : {}),
+    ...(params.delta.country !== undefined
+      ? { country: params.delta.country ?? existingRecord?.country ?? null }
       : {}),
     ...(params.delta.content_warnings !== undefined
       ? { content_warnings: params.delta.content_warnings }

@@ -497,6 +497,34 @@ export function getLoanUrgency(
   return "normal";
 }
 
+type OverdueLoanCandidate = Pick<BookLoan, "due_at"> &
+  Partial<
+    Pick<
+      BookLoan,
+      "direction" | "hold_status" | "pickup_expires_at" | "returned_at"
+    >
+  >;
+
+export function isOverdueActiveLoan(
+  loan: OverdueLoanCandidate | null | undefined,
+  today: string = todayIsoDate(),
+): boolean {
+  if (!loan || loan.returned_at) return false;
+  return getLoanUrgency(loan, today) === "overdue";
+}
+
+export function applyOverdueCountDelta(
+  currentCount: number | null,
+  previousLoan: OverdueLoanCandidate | null | undefined,
+  nextLoan: OverdueLoanCandidate | null | undefined,
+  today: string = todayIsoDate(),
+): number | null {
+  if (currentCount === null) return null;
+  const wasOverdue = isOverdueActiveLoan(previousLoan, today) ? 1 : 0;
+  const isOverdue = isOverdueActiveLoan(nextLoan, today) ? 1 : 0;
+  return Math.max(0, currentCount - wasOverdue + isOverdue);
+}
+
 export function formatHoldStatusLabel(
   status: HoldStatus | null | undefined,
 ): string {

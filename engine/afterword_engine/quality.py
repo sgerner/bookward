@@ -4623,7 +4623,8 @@ def recover_stale_hidden_candidates(
     read_index = ReadIdentityIndex.from_reads(
         read_identity_rows_with_current_verified_work_ids(
             read_rows, read_metadata_rows
-        )
+        ),
+        allow_unknown_author_read_title_wildcards=False,
     )
     read_index = with_read_candidate_isbns(read_index, con)
 
@@ -4953,7 +4954,8 @@ def _dedupe_and_hide(
     read_index = ReadIdentityIndex.from_reads(
         read_identity_rows_with_current_verified_work_ids(
             read_rows, read_metadata_rows
-        )
+        ),
+        allow_unknown_author_read_title_wildcards=False,
     )
     read_index = with_read_candidate_isbns(read_index, con)
     _dedupe_checkpoint(
@@ -5422,7 +5424,10 @@ def reconcile_hidden_candidates(
             for enriched_read in read_identity_rows_with_current_verified_work_ids(
                 all_reads, rm_rows
             ):
-                single_read_index = ReadIdentityIndex.from_reads([enriched_read])
+                single_read_index = ReadIdentityIndex.from_reads(
+                    [enriched_read],
+                    allow_unknown_author_read_title_wildcards=False,
+                )
                 if any(
                     single_read_index.matches(cand, candidate_keys=ckeys)
                     for cand, ckeys in cand_keys_list
@@ -5431,7 +5436,12 @@ def reconcile_hidden_candidates(
                     scoped_read_rows.append(enriched_read)
 
     target_read_index = (
-        ReadIdentityIndex.from_reads(scoped_read_rows) if scoped_read_rows else None
+        ReadIdentityIndex.from_reads(
+            scoped_read_rows,
+            allow_unknown_author_read_title_wildcards=False,
+        )
+        if scoped_read_rows
+        else None
     )
     return _dedupe_and_hide(
         con,
