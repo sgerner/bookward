@@ -24180,7 +24180,7 @@ def _undo_feedback_in_connection(
             pause_undo_result["dnf_stopped_at"] = decision_prev_dnf_stopped_at
         return pause_undo_result
     if decision["action"] == "restore":
-        expected_statuses = {"recommended", "new"}
+        expected_statuses = {"recommended", "new", DORMANT_CHECK_STATUS}
         if (
             decision_prev_defer_until is not None
             and decision_prev_defer_return_status in {"saved", "imported"}

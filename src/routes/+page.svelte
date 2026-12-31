@@ -8010,7 +8010,8 @@
       activeView !== "saved" &&
       (shortlistSelectMode ||
         selectedShortlistIds.size > 0 ||
-        shortlistBulkUndoBanner)
+        shortlistBulkUndoBanner ||
+        shortlistBulkError)
     ) {
       shortlistSelectMode = false;
       selectedShortlistIds = new Set();
@@ -8112,6 +8113,7 @@
 
   function dismissShortlistBulkUndoBanner() {
     shortlistBulkUndoBanner = null;
+    shortlistBulkError = "";
   }
 
   async function applyShortlistBulkEdit(action: {
@@ -8203,7 +8205,17 @@
         bookFormatOverrides = nextFormats;
       }
 
-      if (listAddedCount > 0) {
+      const metadataChanged = changedItems.some(
+        (item) =>
+          JSON.stringify(item.tags) !== JSON.stringify(item.previous_tags) ||
+          Boolean(item.owned) !== Boolean(item.previous_owned) ||
+          normalizeBookFormat(item.book_format) !==
+            normalizeBookFormat(item.previous_book_format),
+      );
+      if (
+        listAddedCount > 0 ||
+        (metadataChanged && (customListsLoaded || shortlistPanel === "lists"))
+      ) {
         void loadCustomLists(true);
       }
 
@@ -8408,11 +8420,11 @@
         ? payload.positions
         : undefined;
 
-      applyActionDelta(
-        {
-          books: affectedIds.map((id) => {
-            const prev = fallbackSnapshots.get(id);
-            if (action === "maybe_later") {
+      if (action === "maybe_later") {
+        applyActionDelta(
+          {
+            books: affectedIds.map((id) => {
+              const prev = fallbackSnapshots.get(id);
               return {
                 id,
                 status: "maybe_later",
@@ -8421,20 +8433,12 @@
                 defer_return_status:
                   prev?.status === "imported" ? "imported" : "saved",
               };
-            }
-            return {
-              id,
-              status: "recommended",
-              shortlist_position: null,
-              defer_until: null,
-              defer_reason: null,
-              defer_return_status: null,
-            };
-          }),
-          ...(positions ? { shortlistPositions: positions } : {}),
-        },
-        fallbackSnapshots,
-      );
+            }),
+            ...(positions ? { shortlistPositions: positions } : {}),
+          },
+          fallbackSnapshots,
+        );
+      }
 
       selectedShortlistIds = new Set();
       shortlistBulkRemoveTag = "";
@@ -8452,6 +8456,14 @@
           decisions,
           fallbackSnapshots,
         };
+      }
+      if (action === "restore") {
+        await Promise.all([
+          reloadActiveWorkspace({ preserveReadingHistory: true }),
+          hydrateReadingChallengesIfNeeded({ force: true }),
+          loadCustomLists(true),
+        ]);
+        if (seq !== shortlistBulkRequestSeq) return;
       }
       announceActionSuccess(summaryMessage);
     } catch (error) {
@@ -8515,7 +8527,17 @@
           bookOwnedOverrides = nextOwned;
           bookFormatOverrides = nextFormats;
         }
-        if (Number(payload.list_removed_count ?? 0) > 0) {
+        const metadataRestored = items.some(
+          (item) =>
+            JSON.stringify(item.tags) !== JSON.stringify(item.previous_tags) ||
+            Boolean(item.owned) !== Boolean(item.previous_owned) ||
+            normalizeBookFormat(item.book_format) !==
+              normalizeBookFormat(item.previous_book_format),
+        );
+        if (
+          Number(payload.list_removed_count ?? 0) > 0 ||
+          (metadataRestored && (customListsLoaded || shortlistPanel === "lists"))
+        ) {
           void loadCustomLists(true);
         }
         shortlistBulkUndoBanner = null;
@@ -8532,15 +8554,6 @@
           }),
         });
         const payload = (await response.json().catch(() => ({}))) as {
-          items?: Array<{
-            id: number;
-            status: string;
-            shortlist_position?: number | null;
-            defer_until?: string | null;
-            defer_reason?: DeferReason | null;
-            defer_return_status?: string | null;
-          }>;
-          positions?: Array<{ id: number; shortlist_position: number | null }>;
           message?: string;
           detail?: string;
         };
@@ -8553,31 +8566,12 @@
             ),
           );
         }
-        const restoredItems = Array.isArray(payload.items) ? payload.items : [];
-        const positions = Array.isArray(payload.positions)
-          ? payload.positions
-          : undefined;
-        applyActionDelta(
-          {
-            books: restoredItems.map((item) => ({
-              id: item.id,
-              status: item.status,
-              ...(item.shortlist_position !== undefined
-                ? { shortlist_position: item.shortlist_position }
-                : {}),
-              defer_until: item.defer_until ?? null,
-              defer_reason: item.defer_reason ?? null,
-              defer_return_status:
-                item.defer_return_status === "saved" ||
-                item.defer_return_status === "imported" ||
-                item.defer_return_status === "recommended"
-                  ? item.defer_return_status
-                  : null,
-            })),
-            ...(positions ? { shortlistPositions: positions } : {}),
-          },
-          banner.fallbackSnapshots,
-        );
+        await Promise.all([
+          reloadActiveWorkspace({ preserveReadingHistory: true }),
+          hydrateReadingChallengesIfNeeded({ force: true }),
+          loadCustomLists(true),
+        ]);
+        if (seq !== shortlistBulkRequestSeq) return;
         shortlistBulkUndoBanner = null;
         announceActionSuccess("Restored previous shortlist books and positions.");
       }
@@ -19843,6 +19837,15 @@
                 </button>
               </div>
             </div>
+          {/if}
+          {#if !shortlistSelectMode && shortlistBulkError}
+            <p
+              class="mb-4 text-xs font-medium text-error-700-300"
+              role="alert"
+              data-shortlist-bulk-error
+            >
+              {shortlistBulkError}
+            </p>
           {/if}
           {#if shortlistSelectMode}
             <section
