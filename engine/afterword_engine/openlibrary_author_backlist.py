@@ -8,6 +8,7 @@ from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 import json
 import re
+import sqlite3
 from typing import Any
 from urllib.parse import urlencode
 
@@ -25,8 +26,18 @@ from .identity import (
     _folded_author_match_key,
     book_author_identity_keys,
     book_canonical_author_key,
+    book_openlibrary_work_id,
     folded_author_matches,
     normalize_key,
+)
+from .ingestion import (
+    load_verified_read_metadata_rows_in_connection,
+    read_identity_rows_with_current_verified_work_ids,
+    resolve_eligible_candidate_sources,
+)
+from .quality import (
+    _projected_verified_identity_row,
+    _quality_identity_projection,
 )
 
 OPEN_LIBRARY_SEARCH_URL = "https://openlibrary.org/search.json"
@@ -245,33 +256,59 @@ def _write_cache_entry(
                 )
 
 
+def _load_projected_reads(con) -> list[dict[str, Any]]:
+    read_rows = [
+        dict(item)
+        for item in con.execute(
+            "SELECT r.id, r.title, r.author, "
+            "COALESCE(r.additional_authors, '') AS additional_authors, "
+            "r.isbn, "
+            "COALESCE(r.openlibrary_work_id, '') AS openlibrary_work_id "
+            "FROM reads r "
+            "ORDER BY r.id"
+        ).fetchall()
+    ]
+    if not read_rows:
+        return []
+    try:
+        read_metadata_rows = load_verified_read_metadata_rows_in_connection(con)
+    except sqlite3.OperationalError as exc:
+        if "no such column" not in str(exc).casefold():
+            raise
+        read_metadata_rows = []
+    return read_identity_rows_with_current_verified_work_ids(
+        read_rows, read_metadata_rows
+    )
+
+
 def _collect_local_author_state(match_keys: set[str]) -> dict[str, Any]:
     """Load local reads, candidates, and verified Open Library work IDs for matching."""
     with connect() as con:
-        enriched_reads = [
-            dict(item)
-            for item in con.execute(
-                "SELECT r.id, r.title, r.author, "
-                "COALESCE(r.additional_authors, '') AS additional_authors, "
-                "r.isbn, "
-                "COALESCE(NULLIF(r.openlibrary_work_id, ''), m.verified_work_id, '') AS openlibrary_work_id "
-                "FROM reads r "
-                "LEFT JOIN read_metadata m ON m.read_id = r.id "
-                "ORDER BY r.id"
-            ).fetchall()
-        ]
+        enriched_reads = _load_projected_reads(con)
 
+        quality_projection = _quality_identity_projection(con)
         candidate_rows = [
-            dict(item)
+            _projected_verified_identity_row(dict(item))
             for item in con.execute(
                 "SELECT c.id, c.title, c.author, c.status, c.isbn13, c.isbn10, "
-                "COALESCE(q.openlibrary_work_id, '') AS openlibrary_work_id "
+                f"c.genres, {quality_projection} "
                 "FROM candidates c "
                 "LEFT JOIN candidate_quality q ON q.candidate_id = c.id "
                 "WHERE c.status IN ('saved', 'imported', 'recommended', 'rejected', 'maybe_later', 'dnf') "
                 "ORDER BY c.id"
             ).fetchall()
         ]
+        accepted_recommended = [
+            item
+            for item in candidate_rows
+            if item.get("status") == "recommended"
+            and str(item.get("quality_status") or "").strip().casefold() == "accepted"
+        ]
+        eligible_discover_sources = (
+            resolve_eligible_candidate_sources(accepted_recommended, con=con)
+            if accepted_recommended
+            else {}
+        )
 
     verified_work_ids: list[str] = []
     seen_work_ids: set[str] = set()
@@ -279,7 +316,7 @@ def _collect_local_author_state(match_keys: set[str]) -> dict[str, Any]:
     for item in enriched_reads:
         if not ReadIdentityIndex.matches_author_keys(item, match_keys):
             continue
-        wid = normalize_ol_work_id(item.get("openlibrary_work_id"))
+        wid = normalize_ol_work_id(book_openlibrary_work_id(item))
         if wid and wid not in seen_work_ids:
             seen_work_ids.add(wid)
             verified_work_ids.append(wid)
@@ -290,7 +327,7 @@ def _collect_local_author_state(match_keys: set[str]) -> dict[str, Any]:
         for item in candidate_rows:
             if not ReadIdentityIndex.matches_author_keys(item, match_keys):
                 continue
-            wid = normalize_ol_work_id(item.get("openlibrary_work_id"))
+            wid = normalize_ol_work_id(book_openlibrary_work_id(item))
             if wid and wid not in seen_work_ids:
                 seen_work_ids.add(wid)
                 verified_work_ids.append(wid)
@@ -301,7 +338,9 @@ def _collect_local_author_state(match_keys: set[str]) -> dict[str, Any]:
         item for item in candidate_rows if item.get("status") in ("saved", "imported")
     ]
     discover_rows = [
-        item for item in candidate_rows if item.get("status") == "recommended"
+        item
+        for item in accepted_recommended
+        if item.get("id") is not None and int(item["id"]) in eligible_discover_sources
     ]
     past_decision_rows = [
         item
@@ -736,31 +775,22 @@ def shortlist_author_backlist_work(
     )
 
     with transaction() as con:
-        enriched_reads = [
-            dict(item)
-            for item in con.execute(
-                "SELECT r.id, r.title, r.author, "
-                "COALESCE(r.additional_authors, '') AS additional_authors, "
-                "r.isbn, "
-                "COALESCE(NULLIF(r.openlibrary_work_id, ''), m.verified_work_id, '') AS openlibrary_work_id "
-                "FROM reads r "
-                "LEFT JOIN read_metadata m ON m.read_id = r.id"
-            ).fetchall()
-        ]
+        enriched_reads = _load_projected_reads(con)
         read_index = ReadIdentityIndex.from_reads(enriched_reads)
         if read_index.matches(probe):
             raise OpenLibraryBacklistConflictError(
                 "This book is already in your Reading History."
             )
 
+        quality_projection = _quality_identity_projection(con)
         existing_candidates = [
-            dict(item)
+            _projected_verified_identity_row(dict(item))
             for item in con.execute(
                 "SELECT c.id, c.title, c.author, c.status, c.isbn13, c.isbn10, "
-                "c.release_date, c.date_kind, c.source_url, "
-                "COALESCE(q.openlibrary_work_id, '') AS openlibrary_work_id "
+                f"c.release_date, c.date_kind, c.source_url, {quality_projection} "
                 "FROM candidates c "
                 "LEFT JOIN candidate_quality q ON q.candidate_id = c.id "
+                "WHERE LOWER(TRIM(COALESCE(q.quality_status, ''))) NOT IN ('rejected', 'quarantine') "
                 "ORDER BY CASE WHEN c.status IN ('saved', 'imported') THEN 0 "
                 "WHEN c.status = 'recommended' THEN 1 ELSE 2 END, c.id ASC"
             ).fetchall()
