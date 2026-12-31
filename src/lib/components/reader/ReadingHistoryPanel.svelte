@@ -477,6 +477,7 @@
     onHistoryItemRated,
     onHistoryItemDateChanged,
     onHistoryCountriesChanged = undefined,
+    onHistoryItemLoanChanged = undefined,
     onDuplicatesMerged = undefined,
     onShelfRenamed = undefined,
     onRequestRemoveRead,
@@ -544,6 +545,11 @@
     onHistoryItemDateChanged?: (id: number, patch: DateOverridePatch) => void;
     onHistoryCountriesChanged?: (
       updates: Array<{ id: number; country: string | null }>,
+    ) => void;
+    onHistoryItemLoanChanged?: (
+      id: number,
+      activeLoan: BookLoan | null,
+      previousLoan: BookLoan | null,
     ) => void;
     onDuplicatesMerged?: (result: MergeReadResponse) => void;
     onShelfRenamed?: (result: ShelfRenameResult) => void;
@@ -4046,10 +4052,12 @@
           payloadErrorMessage(payload, "Book loan could not be saved."),
         );
       }
+      const previousLoan = item.active_loan ?? null;
       const persistedLoan = normalizeBookLoan(payload.active_loan);
       markCachedReadingHistoryMetadata(requestCacheKey, item.id, {
         active_loan: persistedLoan,
       });
+      onHistoryItemLoanChanged?.(item.id, persistedLoan, previousLoan);
       announceActionSuccess(
         input.direction === "hold"
           ? `Recorded library hold for ${item.title} at ${input.counterparty}.`
@@ -4114,9 +4122,11 @@
           ),
         );
       }
+      const previousLoan = item.active_loan ?? null;
       markCachedReadingHistoryMetadata(requestCacheKey, item.id, {
         active_loan: null,
       });
+      onHistoryItemLoanChanged?.(item.id, null, previousLoan);
       announceActionSuccess(
         isLibraryHold(item.active_loan)
           ? `Canceled library hold for ${item.title}.`
@@ -4186,10 +4196,12 @@
           ),
         );
       }
+      const previousLoan = item.active_loan ?? null;
       const persistedLoan = normalizeBookLoan(payload.active_loan);
       markCachedReadingHistoryMetadata(requestCacheKey, item.id, {
         active_loan: persistedLoan,
       });
+      onHistoryItemLoanChanged?.(item.id, persistedLoan, previousLoan);
       announceActionSuccess(
         `Checked out library hold for ${item.title} as a borrowed loan.`,
       );
