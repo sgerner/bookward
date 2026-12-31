@@ -10883,13 +10883,13 @@ def _persist_imported_history(
         )
         _import_worker_batch_yield()
         attribute_read_outcomes(con)
+        if loan_operations:
+            _import_worker_batch_yield()
+            persist_imported_book_loans(con, loan_operations)
         from .quality import reconcile_hidden_candidates
 
         _import_worker_batch_yield()
         reconcile_hidden_candidates(con)
-        if loan_operations:
-            _import_worker_batch_yield()
-            persist_imported_book_loans(con, loan_operations)
         synced_shelves = {shelf: 0 for shelf in GOODREADS_SHELF_NAMES}
         shelf_sources = tuple(
             dict.fromkeys(
