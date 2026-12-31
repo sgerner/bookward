@@ -145,7 +145,12 @@ describe("AuthorBacklistModal Open Library backlist in Chromium", () => {
                   read_count: 1,
                   average_rating: 5,
                   upcoming_count: 0,
-                  counts: { read: 1, shortlist: 0, discover: 1, past_decisions: 0 },
+                  counts: {
+                    read: 1,
+                    shortlist: 0,
+                    discover: authorParam === "Ineligible Author" ? 0 : 1,
+                    past_decisions: 0,
+                  },
                   read: [
                     {
                       id: 11,
@@ -162,26 +167,29 @@ describe("AuthorBacklistModal Open Library backlist in Chromium", () => {
                     },
                   ],
                   shortlist: [],
-                  discover: [
-                    {
-                      id: 501,
-                      title: "The Lathe of Heaven",
-                      author: authorParam || "Ursula K. Le Guin",
-                      status: "recommended",
-                      release_date: "1971-01-01",
-                      date_kind: "publication",
-                      first_publication_year: 1971,
-                      release_status: "published",
-                      series_label: null,
-                      series_name: null,
-                      series_volume: null,
-                      series_continuation: false,
-                      score: 92,
-                      cover_url: null,
-                      source_name: "Feed A",
-                      recommendation_run_id: 1,
-                    },
-                  ],
+                  discover:
+                    authorParam === "Ineligible Author"
+                      ? []
+                      : [
+                          {
+                            id: 501,
+                            title: "The Lathe of Heaven",
+                            author: authorParam || "Ursula K. Le Guin",
+                            status: "recommended",
+                            release_date: "1971-01-01",
+                            date_kind: "publication",
+                            first_publication_year: 1971,
+                            release_status: "published",
+                            series_label: null,
+                            series_name: null,
+                            series_volume: null,
+                            series_continuation: false,
+                            score: 92,
+                            cover_url: null,
+                            source_name: "Feed A",
+                            recommendation_run_id: 1,
+                          },
+                        ],
                   past_decisions: [],
                 }),
                 { status: 200, headers: { "content-type": "application/json" } },
@@ -205,6 +213,38 @@ describe("AuthorBacklistModal Open Library backlist in Chromium", () => {
                 return new Response(
                   JSON.stringify({ message: "Open Library could not be reached right now." }),
                   { status: 502, headers: { "content-type": "application/json" } },
+                );
+              }
+
+              if (authorParam === "Ineligible Author") {
+                return new Response(
+                  JSON.stringify({
+                    status: "ok",
+                    author: authorParam,
+                    canonical_key: authorParam.toLowerCase(),
+                    ol_author_id: "OL31356A",
+                    ol_author_name: authorParam,
+                    resolution_source: "author_search",
+                    total_works: 1,
+                    offset: 0,
+                    limit: 20,
+                    has_more: false,
+                    next_offset: null,
+                    cached: false,
+                    unread_count: 1,
+                    works: [
+                      {
+                        work_id: "/works/OL59860W",
+                        title: "The Lathe of Heaven",
+                        author: authorParam,
+                        first_publication_year: 1971,
+                        openlibrary_url: "https://openlibrary.org/works/OL59860W",
+                        local_status: "unread",
+                        local_candidate_id: null,
+                      },
+                    ],
+                  }),
+                  { status: 200, headers: { "content-type": "application/json" } },
                 );
               }
 
@@ -600,6 +640,56 @@ describe("AuthorBacklistModal Open Library backlist in Chromium", () => {
       requests: [],
       hasBacklistSection: false,
     });
+  });
+
+  it("preserves the backlist unread state when undo restores an ineligible Discover candidate", async () => {
+    await session.evaluate(`
+      window.__olBacklistHost.openModal("Ineligible Author", "author");
+    `);
+    await waitFor(
+      `document.querySelector('[data-author-backlist-work-id="/works/OL59860W"]')?.getAttribute('data-author-backlist-status') === 'unread' && document.querySelector('[data-author-backlist-shortlist="/works/OL59860W"]') !== null`,
+    );
+
+    await session.evaluate(`
+      window.__olBacklistTest.setNextShortlistOverride({ previous_status: "recommended", candidate_id: 501 });
+      document.querySelector('[data-author-backlist-shortlist="/works/OL59860W"]')?.click();
+    `);
+    await waitFor(
+      `document.querySelector('[data-author-backlist-undo="/works/OL59860W"]') !== null`,
+    );
+
+    await session.evaluate(`
+      document.querySelector('[data-author-backlist-undo="/works/OL59860W"]')?.click();
+    `);
+    await waitFor(
+      `document.querySelector('[data-author-backlist-work-id="/works/OL59860W"]')?.getAttribute('data-author-backlist-status') === 'unread' && document.querySelector('[data-author-backlist-shortlist="/works/OL59860W"]') !== null && document.querySelector('[data-author-backlist-undo="/works/OL59860W"]') === null && !document.querySelector('[data-author-bucket="discover"]')?.textContent?.includes('The Lathe of Heaven')`,
+    );
+  });
+
+  it("keeps a filtered Discover candidate hidden after external undo", async () => {
+    await session.evaluate(`
+      window.__olBacklistHost.clearShortlistCallbacks();
+      window.__olBacklistHost.openModal("Ineligible Author", "author");
+    `);
+    await waitFor(
+      `document.querySelector('[data-author-backlist-work-id="/works/OL59860W"]')?.getAttribute('data-author-backlist-status') === 'unread' && document.querySelector('[data-author-backlist-shortlist="/works/OL59860W"]') !== null`,
+    );
+
+    // The author summary omits this ineligible recommended candidate.
+    await session.evaluate(`
+      window.__olBacklistTest.setNextShortlistOverride({ previous_status: "recommended", candidate_id: 501 });
+      document.querySelector('[data-author-backlist-shortlist="/works/OL59860W"]')?.click();
+    `);
+    await waitFor(
+      `document.querySelector('[data-author-backlist-undo="/works/OL59860W"]') !== null`,
+    );
+
+    await session.evaluate(`
+      window.__olBacklistHost.emitExternalUndo([{ id: 501, status: "recommended" }]);
+    `);
+    await waitFor(
+      `document.querySelector('[data-author-backlist-work-id="/works/OL59860W"]')?.getAttribute('data-author-backlist-status') === 'unread' && document.querySelector('[data-author-backlist-shortlist="/works/OL59860W"]') !== null && document.querySelector('[data-author-bucket="discover"]')?.textContent?.includes('The Lathe of Heaven') !== true && document.querySelector('[data-author-backlist-undo="/works/OL59860W"]') === null`,
+    );
   });
 
   it("synchronizes open modal buckets when an external sticky-toast undo restores Discover or Past Decisions", async () => {

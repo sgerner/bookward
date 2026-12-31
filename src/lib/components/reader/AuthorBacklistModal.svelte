@@ -418,7 +418,14 @@
     recent: RecentlyShortlistedWork,
     restoredStatus: string,
   ) {
-    const nextLocalStatus = mapRestoredStatusToLocalStatus(restoredStatus);
+    // A recommended candidate excluded by source filters was never visible in Discover.
+    const hiddenFromDiscover =
+      restoredStatus === "recommended" &&
+      recent.previousLocalStatus === "unread" &&
+      !recent.previousCandidate;
+    const nextLocalStatus = hiddenFromDiscover
+      ? "unread"
+      : mapRestoredStatusToLocalStatus(restoredStatus);
     const nextLocalCandidateId =
       nextLocalStatus === "unread" ? null : recent.candidateId;
     backlistWorks = backlistWorks.map((item) =>
