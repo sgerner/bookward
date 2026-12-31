@@ -704,13 +704,31 @@ export function renameCachedReadingHistoryShelfLocation(
     const item = entry.items[i];
     const currentShelf = item.shelf_location ?? null;
     const nextShelf = rewrite(currentShelf) ?? null;
-    if (nextShelf === currentShelf) continue;
+    const shelfChanged = nextShelf !== currentShelf;
+    let nextCopies: NonNullable<ReadingHistoryItem["copies"]> | null = null;
+    if (Array.isArray(item.copies) && item.copies.length > 0) {
+      for (let j = 0; j < item.copies.length; j += 1) {
+        const copy = item.copies[j];
+        const currentCopyShelf = copy.shelf_location ?? null;
+        const nextCopyShelf = rewrite(currentCopyShelf) ?? null;
+        if (nextCopyShelf === currentCopyShelf) continue;
+        if (!nextCopies) {
+          nextCopies = item.copies.slice();
+        }
+        nextCopies[j] = {
+          ...copy,
+          shelf_location: nextCopyShelf,
+        };
+      }
+    }
+    if (!shelfChanged && !nextCopies) continue;
     if (!nextItems) {
       nextItems = entry.items.slice();
     }
     nextItems[i] = {
       ...item,
-      shelf_location: nextShelf,
+      ...(shelfChanged ? { shelf_location: nextShelf } : {}),
+      ...(nextCopies ? { copies: nextCopies } : {}),
     };
   }
   if (!nextItems) return false;

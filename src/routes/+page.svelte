@@ -549,6 +549,7 @@
     getSharedRatingSession,
     markCachedReadingHistoryMetadata,
     removeCachedReadingHistoryItem,
+    renameCachedReadingHistoryShelfLocation,
     transformCachedReadingHistoryTags,
   } from "#lib/components/reader/shared-rating-session.js";
   import type {
@@ -8911,26 +8912,67 @@
     savedShelfLocationFilterMode = mode;
   }
 
-  function handleShortlistShelfRenamed(result: ShelfRenameResult) {
+  function applyShelfRenameToWorkspace(
+    result: ShelfRenameResult,
+    options: { syncReadingHistoryCache?: boolean } = {},
+  ) {
     const nextShelfOverrides = { ...bookShelfAcquisitionOverrides };
-    let anyPatched = false;
-    for (const book of savedBooks) {
+    const nextCopyOverrides = { ...bookCopyOverrides };
+    let anyShelfPatched = false;
+    let anyCopyPatched = false;
+    for (const book of allBooks) {
       const rewritten = rewriteShelfLocationPrefix(
         book.shelf_location,
         result.from_path,
         result.to_path,
         result.include_descendants,
       );
-      if (rewritten.ok && rewritten.matched && rewritten.value !== book.shelf_location) {
+      if (
+        rewritten.ok &&
+        rewritten.matched &&
+        rewritten.value !== book.shelf_location
+      ) {
         nextShelfOverrides[book.id] = {
           ...(nextShelfOverrides[book.id] ?? {}),
           shelf_location: rewritten.value,
         };
-        anyPatched = true;
+        anyShelfPatched = true;
+      }
+      if (Array.isArray(book.copies) && book.copies.length > 0) {
+        let nextCopies: BookCopy[] | null = null;
+        for (let j = 0; j < book.copies.length; j += 1) {
+          const copy = book.copies[j];
+          const rewrittenCopy = rewriteShelfLocationPrefix(
+            copy.shelf_location,
+            result.from_path,
+            result.to_path,
+            result.include_descendants,
+          );
+          if (
+            rewrittenCopy.ok &&
+            rewrittenCopy.matched &&
+            rewrittenCopy.value !== copy.shelf_location
+          ) {
+            if (!nextCopies) {
+              nextCopies = book.copies.slice();
+            }
+            nextCopies[j] = {
+              ...copy,
+              shelf_location: rewrittenCopy.value,
+            };
+          }
+        }
+        if (nextCopies) {
+          nextCopyOverrides[book.id] = nextCopies;
+          anyCopyPatched = true;
+        }
       }
     }
-    if (anyPatched) {
+    if (anyShelfPatched) {
       bookShelfAcquisitionOverrides = nextShelfOverrides;
+    }
+    if (anyCopyPatched) {
+      bookCopyOverrides = nextCopyOverrides;
     }
     if (
       savedShelfLocationFilter.trim() &&
@@ -8946,9 +8988,58 @@
         savedShelfLocationFilter = rewrittenFilter.value;
       }
     }
+    let nextWorkspaceHistory: PageHistoryItem[] | null = null;
+    for (let i = 0; i < workspaceHistory.length; i += 1) {
+      const entry = workspaceHistory[i];
+      if (entry.shelf_location == null) continue;
+      const rewrittenHistory = rewriteShelfLocationPrefix(
+        entry.shelf_location,
+        result.from_path,
+        result.to_path,
+        result.include_descendants,
+      );
+      if (
+        rewrittenHistory.ok &&
+        rewrittenHistory.matched &&
+        rewrittenHistory.value !== entry.shelf_location
+      ) {
+        if (!nextWorkspaceHistory) {
+          nextWorkspaceHistory = workspaceHistory.slice();
+        }
+        nextWorkspaceHistory[i] = {
+          ...entry,
+          shelf_location: rewrittenHistory.value,
+        };
+      }
+    }
+    if (nextWorkspaceHistory) {
+      workspaceHistory = nextWorkspaceHistory;
+    }
+    if (options.syncReadingHistoryCache) {
+      renameCachedReadingHistoryShelfLocation(
+        readingHistoryCacheKey,
+        (current) => {
+          const rewritten = rewriteShelfLocationPrefix(
+            current,
+            result.from_path,
+            result.to_path,
+            result.include_descendants,
+          );
+          return rewritten.ok && rewritten.matched ? rewritten.value : current;
+        },
+      );
+    }
+  }
+
+  function handleShortlistShelfRenamed(result: ShelfRenameResult) {
+    applyShelfRenameToWorkspace(result, { syncReadingHistoryCache: true });
     announceActionSuccess(
       `Renamed “${result.from_path}” to “${result.to_path}” across ${result.total_updated} ${result.total_updated === 1 ? "record" : "records"}.`,
     );
+  }
+
+  function handleReadingHistoryShelfRenamed(result: ShelfRenameResult) {
+    applyShelfRenameToWorkspace(result, { syncReadingHistoryCache: false });
   }
 
   function submitShortlistBulkAddToList() {
@@ -24387,6 +24478,7 @@
             onHistoryItemDateChanged={handleHistoryItemDateChanged}
             onHistoryCountriesChanged={handleHistoryCountriesChanged}
             onDuplicatesMerged={handleDuplicatesMerged}
+            onShelfRenamed={handleReadingHistoryShelfRenamed}
             onRequestRemoveRead={openRemoveRead}
             onFindSimilar={(book) =>
               selectDiscoverSimilar({
