@@ -2177,4 +2177,3 @@ def test_export_library_markdown_zip_flat_collision_and_year_fallback_sanitizati
             assert ".." not in name
         assert "Frank Herbert - Dune.md" in names
         assert "Frank Herbert - Dune-2.md" in names
-

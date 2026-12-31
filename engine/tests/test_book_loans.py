@@ -1529,4 +1529,3 @@ def test_loans_api_and_v1_endpoints_filter_validate_and_reflect_mutations(
         assert after_returned["total"] == 1
         assert after_returned["items"][0]["book_title"] == "The Overstory"
         assert after_returned["items"][0]["returned_at"] is not None
-

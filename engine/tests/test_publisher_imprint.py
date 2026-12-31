@@ -66,7 +66,7 @@ def test_publisher_and_imprint_validation_helpers():
         validate_imprint_input("B" * (MAX_IMPRINT_LENGTH + 1))
 
 
-def test_migration_108_adds_publisher_and_imprint_columns(database: Path):
+def test_migration_109_adds_publisher_and_imprint_columns(database: Path):
     with connect() as con:
         applied = {
             r["version"]

@@ -567,4 +567,3 @@ def test_mark_read_persists_completion_review_dimensions_on_first_read_and_rerea
             ).fetchone()
             assert comp_row is not None
             assert comp_row["review_dimensions"] is None
-

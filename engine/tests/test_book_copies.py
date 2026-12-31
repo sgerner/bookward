@@ -1542,4 +1542,3 @@ def test_delimited_shelf_path_parsing_formatting_and_prefix_rewriting():
             "Office > Tall Case",
             "Study > " + "Z" * 108,
         )
-

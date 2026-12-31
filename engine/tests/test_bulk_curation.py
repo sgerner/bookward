@@ -1038,4 +1038,3 @@ def test_shelf_locations_rename_atomic_prefix_and_rollback_on_overflow(
                 ).fetchone()[0]
                 == "Study > Tall Case > Shelf 2"
             )
-
