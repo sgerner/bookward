@@ -8,10 +8,22 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from .database import connect, transaction, validate_reading_goal_year
+from .database import (
+    candidate_defer_return_sql,
+    candidate_on_shortlist_sql,
+    connect,
+    is_on_shortlist,
+    transaction,
+    validate_reading_goal_year,
+)
 from .identity import ReadIdentityIndex
+from .ingestion import (
+    load_verified_read_metadata_rows_in_connection,
+    read_identity_rows_with_current_verified_work_ids,
+)
 from .isbn import canonical_isbn
 from .openlibrary_author_backlist import normalize_ol_work_id
+from .quality import _projected_verified_identity_row, _quality_identity_projection
 
 MAX_CHALLENGE_TITLE_LENGTH = 120
 MAX_CHALLENGE_DESCRIPTION_LENGTH = 500
@@ -425,27 +437,40 @@ def fetch_active_challenge_prompts_by_candidate_ids(
 
 def _build_checklist_match_context(con: sqlite3.Connection) -> _ChecklistMatchContext:
     """Build ReadIdentityIndex over reads and active candidates once per list call."""
-    read_rows = [
+    raw_read_rows = [
         dict(item)
         for item in con.execute(
             "SELECT r.id, r.title, r.author, "
             "COALESCE(r.additional_authors, '') AS additional_authors, "
             "r.isbn, r.rating, r.read_at, r.owned, "
-            "COALESCE(NULLIF(r.openlibrary_work_id, ''), m.verified_work_id, '') "
-            "AS openlibrary_work_id "
+            "COALESCE(r.openlibrary_work_id, '') AS openlibrary_work_id "
             "FROM reads r "
-            "LEFT JOIN read_metadata m ON m.read_id = r.id "
             "ORDER BY r.id ASC"
         ).fetchall()
     ]
+    if raw_read_rows:
+        try:
+            read_metadata_rows = load_verified_read_metadata_rows_in_connection(con)
+        except sqlite3.OperationalError as exc:
+            if "no such column" not in str(exc).casefold():
+                raise
+            read_metadata_rows = []
+        read_rows = read_identity_rows_with_current_verified_work_ids(
+            raw_read_rows, read_metadata_rows
+        )
+    else:
+        read_rows = []
+
+    quality_projection = _quality_identity_projection(con)
+    shortlist_predicate = candidate_on_shortlist_sql(con, "c")
     candidate_rows = [
-        dict(item)
+        _projected_verified_identity_row(dict(item))
         for item in con.execute(
             "SELECT c.id, c.title, c.author, c.status, c.isbn13, c.isbn10, c.owned, "
-            "COALESCE(q.openlibrary_work_id, '') AS openlibrary_work_id "
+            f"{quality_projection} "
             "FROM candidates c "
             "LEFT JOIN candidate_quality q ON q.candidate_id = c.id "
-            "WHERE c.status IN ('saved', 'imported') "
+            f"WHERE {shortlist_predicate} "
             "ORDER BY c.id ASC"
         ).fetchall()
     ]
@@ -484,10 +509,15 @@ def _serialize_prompt_row(
     raw_candidate_id = row["candidate_id"]
     raw_read_id = row["read_id"]
     candidate_status = str(row["candidate_status"] or "")
+    candidate_defer_return_status = (
+        row["candidate_defer_return_status"]
+        if "candidate_defer_return_status" in row.keys()
+        else None
+    )
     has_active_shortlist_candidate = (
         raw_candidate_id is not None
         and row["candidate_title"] is not None
-        and candidate_status in ("saved", "imported")
+        and is_on_shortlist(candidate_status, candidate_defer_return_status)
     )
     candidate_id = int(raw_candidate_id) if has_active_shortlist_candidate else None
     read_id = (
@@ -691,12 +721,15 @@ def list_reading_challenges(
         )
 
         placeholders = ",".join("?" for _ in challenge_ids)
+        defer_return_expr = candidate_defer_return_sql(con)
         prompt_rows = con.execute(
             "SELECT p.id, p.challenge_id, p.title, p.position, p.is_free_space, "
             "p.target_title, p.target_author, p.target_isbn, p.target_work_id, "
             "p.candidate_id, p.read_id, p.created_at, p.updated_at, "
             "c.title AS candidate_title, c.author AS candidate_author, "
-            "c.status AS candidate_status, c.owned AS candidate_owned, "
+            "c.status AS candidate_status, "
+            f"{defer_return_expr} AS candidate_defer_return_status, "
+            "c.owned AS candidate_owned, "
             "r.title AS read_title, r.author AS read_author, r.rating AS read_rating, "
             "r.read_at AS read_at, r.owned AS read_owned "
             "FROM reading_challenge_prompts p "
@@ -820,13 +853,16 @@ def _get_prompt_by_id(
     challenge_id: int,
     prompt_id: int,
 ) -> dict[str, Any]:
+    defer_return_expr = candidate_defer_return_sql(con)
     row = con.execute(
         "SELECT p.id, p.challenge_id, p.title, p.position, p.is_free_space, "
         "p.target_title, p.target_author, p.target_isbn, p.target_work_id, "
         "p.candidate_id, p.read_id, p.created_at, p.updated_at, "
         "ch.layout_mode AS challenge_layout_mode, ch.grid_size AS challenge_grid_size, "
         "c.title AS candidate_title, c.author AS candidate_author, "
-        "c.status AS candidate_status, c.owned AS candidate_owned, "
+        "c.status AS candidate_status, "
+        f"{defer_return_expr} AS candidate_defer_return_status, "
+        "c.owned AS candidate_owned, "
         "r.title AS read_title, r.author AS read_author, r.rating AS read_rating, "
         "r.read_at AS read_at, r.owned AS read_owned "
         "FROM reading_challenge_prompts p "

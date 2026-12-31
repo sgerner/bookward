@@ -1755,12 +1755,23 @@ def test_checklist_auto_matching_owned_and_manual_override(client: TestClient) -
         con.execute("UPDATE reads SET owned = 1 WHERE id = ?", (r1,))
 
     # Read #2: matches by read_metadata.verified_work_id, owned via active book_copies
+    from afterword_engine.identity import read_metadata_identity_hash
+
     r2 = _insert_read("Different Edition Title", "Frank Herbert", rating=4.5)
+    r2_hash = read_metadata_identity_hash(
+        {
+            "title": "Different Edition Title",
+            "author": "Frank Herbert",
+            "isbn": "",
+            "openlibrary_work_id": "",
+        }
+    )
     with transaction() as con:
         con.execute(
-            "INSERT INTO read_metadata (read_id, verified_work_id, identity_hash) "
-            "VALUES (?, ?, ?)",
-            (r2, "/works/OL893415W", "test-hash-r2"),
+            "INSERT INTO read_metadata "
+            "(read_id, verified_work_id, identity_provider, identity_provider_id, identity_hash) "
+            "VALUES (?, ?, 'openlibrary', ?, ?)",
+            (r2, "/works/OL893415W", "/works/OL893415W", r2_hash),
         )
         con.execute(
             "INSERT INTO book_copies (read_id, is_primary, book_format) VALUES (?, 1, 'print')",
@@ -1955,6 +1966,190 @@ def test_checklist_one_click_shortlist_deduplication_and_export(
     assert exp_hyp["status"] == "planned"
     assert exp_hyp["owned"] is False
     assert exp_hyp["planned_book"]["title"] == "Hyperion"
+
+
+def test_checklist_ignores_stale_read_metadata_and_quarantined_quality_work_ids(
+    client: TestClient,
+) -> None:
+    headers = authenticated_headers()
+
+    # Read with a stale read_metadata.identity_hash pointing to Dune's work ID
+    stale_read_id = _insert_read("Completely Unrelated Read", "Someone Else", rating=4.0)
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO read_metadata "
+            "(read_id, verified_work_id, identity_provider, identity_provider_id, identity_hash) "
+            "VALUES (?, '/works/OL893415W', 'openlibrary', '/works/OL893415W', 'stale-hash')",
+            (stale_read_id,),
+        )
+
+    # Shortlisted candidate with a quarantined candidate_quality work ID pointing to Hyperion
+    quarantined_cand_id = _insert_candidate(
+        "Unrelated Shortlist Entry",
+        "Another Author",
+        status="saved",
+    )
+    # Shortlisted candidate with an accepted candidate_quality work ID pointing to Neuromancer
+    accepted_cand_id = _insert_candidate(
+        "Neuromancer Collector Edition",
+        "W. Gibson",
+        status="saved",
+    )
+    with transaction() as con:
+        con.execute(
+            "INSERT OR REPLACE INTO candidate_quality "
+            "(candidate_id, quality_status, openlibrary_work_id, work_id, provider, provider_id) "
+            "VALUES (?, 'quarantine', '/works/OL1963268W', '/works/OL1963268W', "
+            "'openlibrary', '/works/OL1963268W')",
+            (quarantined_cand_id,),
+        )
+        con.execute(
+            "INSERT OR REPLACE INTO candidate_quality "
+            "(candidate_id, quality_status, openlibrary_work_id, work_id, provider, provider_id) "
+            "VALUES (?, 'accepted', '/works/OL27258W', '/works/OL27258W', "
+            "'openlibrary', '/works/OL27258W')",
+            (accepted_cand_id,),
+        )
+
+    create_resp = client.post(
+        "/api/challenges",
+        headers=headers,
+        json={
+            "title": "Identity Hygiene Checklist",
+            "layout_mode": "checklist",
+            "prompts": [
+                {
+                    "title": "Dune",
+                    "target_title": "Dune",
+                    "target_author": "Frank Herbert",
+                    "target_work_id": "/works/OL893415W",
+                },
+                {
+                    "title": "Hyperion",
+                    "target_title": "Hyperion",
+                    "target_author": "Dan Simmons",
+                    "target_work_id": "/works/OL1963268W",
+                },
+                {
+                    "title": "Neuromancer",
+                    "target_title": "Neuromancer",
+                    "target_author": "William Gibson",
+                    "target_work_id": "/works/OL27258W",
+                },
+            ],
+        },
+    )
+    assert create_resp.status_code == 201, create_resp.text
+    ch = create_resp.json()["challenge"]
+    by_title = {p["target_title"]: p for p in ch["prompts"]}
+
+    assert by_title["Dune"]["status"] == "missing"
+    assert by_title["Dune"]["completed"] is False
+    assert by_title["Dune"]["completed_book"] is None
+
+    assert by_title["Hyperion"]["status"] == "missing"
+    assert by_title["Hyperion"]["planned_book"] is None
+
+    assert by_title["Neuromancer"]["status"] == "planned"
+    assert by_title["Neuromancer"]["match_source"] == "auto"
+    assert by_title["Neuromancer"]["planned_book"]["id"] == accepted_cand_id
+
+
+def test_checklist_and_manual_prompts_treat_snoozed_shortlist_as_planned(
+    client: TestClient,
+) -> None:
+    headers = authenticated_headers()
+
+    snoozed_auto_id = _insert_candidate("The Dispossessed", "Ursula K. Le Guin", status="saved")
+    snoozed_manual_id = _insert_candidate("Solaris", "Stanislaw Lem", status="saved")
+    non_shortlist_deferred_id = _insert_candidate(
+        "Rendezvous with Rama",
+        "Arthur C. Clarke",
+        status="recommended",
+    )
+
+    with transaction() as con:
+        con.execute(
+            "UPDATE candidates SET status = 'maybe_later', defer_return_status = 'saved' "
+            "WHERE id = ?",
+            (snoozed_auto_id,),
+        )
+        con.execute(
+            "UPDATE candidates SET status = 'maybe_later', defer_return_status = 'recommended' "
+            "WHERE id = ?",
+            (non_shortlist_deferred_id,),
+        )
+
+    create_resp = client.post(
+        "/api/challenges",
+        headers=headers,
+        json={
+            "title": "Snoozed Shortlist Checklist",
+            "layout_mode": "checklist",
+            "prompts": [
+                "The Dispossessed - Ursula K. Le Guin",
+                "Solaris - Stanislaw Lem",
+                "Rendezvous with Rama - Arthur C. Clarke",
+            ],
+        },
+    )
+    assert create_resp.status_code == 201, create_resp.text
+    ch = create_resp.json()["challenge"]
+    by_title = {p["target_title"]: p for p in ch["prompts"]}
+
+    # Auto-matched snoozed shortlist book reports as planned
+    assert by_title["The Dispossessed"]["status"] == "planned"
+    assert by_title["The Dispossessed"]["match_source"] == "auto"
+    assert by_title["The Dispossessed"]["planned_book"]["id"] == snoozed_auto_id
+    assert by_title["The Dispossessed"]["planned_book"]["status"] == "maybe_later"
+
+    # Non-shortlist deferred book (defer_return_status='recommended') remains missing
+    assert by_title["Rendezvous with Rama"]["status"] == "missing"
+    assert by_title["Rendezvous with Rama"]["planned_book"] is None
+
+    # Manually link Solaris while active on shortlist, then snooze it off the shortlist
+    solaris_prompt_id = by_title["Solaris"]["id"]
+    link_resp = client.patch(
+        f"/api/challenges/{ch['id']}/prompts/{solaris_prompt_id}",
+        headers=headers,
+        json={"candidate_id": snoozed_manual_id},
+    )
+    assert link_resp.status_code == 200, link_resp.text
+
+    with transaction() as con:
+        con.execute(
+            "UPDATE candidates SET status = 'maybe_later', defer_return_status = 'saved' "
+            "WHERE id = ?",
+            (snoozed_manual_id,),
+        )
+
+    # list_reading_challenges preserves planned status for manually linked snoozed shortlist book
+    list_resp = client.get("/api/challenges", headers=headers)
+    assert list_resp.status_code == 200, list_resp.text
+    listed = next(item for item in list_resp.json()["challenges"] if item["id"] == ch["id"])
+    assert listed["planned_prompts"] == 2
+    assert listed["missing_prompts"] == 1
+    listed_solaris = next(p for p in listed["prompts"] if p["id"] == solaris_prompt_id)
+    assert listed_solaris["status"] == "planned"
+    assert listed_solaris["match_source"] == "manual"
+    assert listed_solaris["candidate_id"] == snoozed_manual_id
+    assert listed_solaris["planned_book"]["id"] == snoozed_manual_id
+    assert listed_solaris["planned_book"]["status"] == "maybe_later"
+
+    # Single-prompt read via _get_prompt_by_id (exercised by PATCH) also reports planned
+    patch_resp = client.patch(
+        f"/api/challenges/{ch['id']}/prompts/{solaris_prompt_id}",
+        headers=headers,
+        json={"title": "Solaris"},
+    )
+    assert patch_resp.status_code == 200, patch_resp.text
+    patched_solaris = patch_resp.json()["prompt"]
+    assert patched_solaris["status"] == "planned"
+    assert patched_solaris["match_source"] == "manual"
+    assert patched_solaris["candidate_id"] == snoozed_manual_id
+    assert patched_solaris["planned_book"]["id"] == snoozed_manual_id
+    assert patched_solaris["planned_book"]["status"] == "maybe_later"
+
 
 
 
