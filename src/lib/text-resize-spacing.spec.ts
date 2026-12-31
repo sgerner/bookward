@@ -933,9 +933,20 @@ describe("WCAG 1.4.4 resize text and 1.4.12 text spacing reflow", () => {
             await cdp.eval(
               `document.getElementById('mode-override').textContent = ${JSON.stringify(cssMode)}`,
             );
-            // Trigger resize so ThemePicker's real $effect syncBounds listener updates inline top/maxHeight
-            await cdp.eval("window.dispatchEvent(new Event('resize'))");
-            await new Promise((r) => setTimeout(r, 30));
+            // Wait for any finite CSS transitions inside <header> triggered by the font-size override
+            // to settle, then trigger resize and wait two frames so ThemePicker's $effect syncBounds
+            // listener updates inline top/maxHeight against the settled header height.
+            await cdp.eval(`(async () => {
+              const header = document.querySelector('header');
+              if (header && typeof header.getAnimations === 'function') {
+                const finite = header
+                  .getAnimations({ subtree: true })
+                  .filter((a) => a.effect?.getTiming().iterations !== Infinity);
+                await Promise.all(finite.map((a) => a.finished.catch(() => {})));
+              }
+              window.dispatchEvent(new Event('resize'));
+              await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+            })()`);
 
             const pickerMetrics = await cdp.eval<{
               isOpen: boolean;
