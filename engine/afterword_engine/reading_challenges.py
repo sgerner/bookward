@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import re
 import sqlite3
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -24,8 +23,7 @@ MAX_PROMPTS_PER_CHALLENGE = 200
 VALID_LAYOUT_MODES = ("list", "bingo", "checklist")
 VALID_BINGO_GRID_SIZES = (3, 4, 5)
 
-_CHECKLIST_DASH_SPLIT_RE = re.compile(r"\s+[-–—]\s+")
-_CHECKLIST_BY_SPLIT_RE = re.compile(r"\s+by\s+", re.IGNORECASE)
+_CHECKLIST_DASH_TOKENS = frozenset({"-", "–", "—"})
 
 
 @dataclass(slots=True)
@@ -130,29 +128,22 @@ def _validate_layout_mode(raw: object) -> str:
 
 def parse_checklist_book_line(raw: str) -> tuple[str, str | None]:
     """Parse a pasted checklist line ('Title | Author', 'Title - Author', or 'Title by Author')."""
-    text = " ".join(raw.split())
-    if not text:
+    tokens = raw.split()
+    if not tokens:
         return "", None
+    text = " ".join(tokens)
     if "|" in text:
         left, right = text.split("|", 1)
         left_clean = left.strip()
         right_clean = right.strip()
         if left_clean and right_clean:
             return left_clean, right_clean
-    dash_matches = list(_CHECKLIST_DASH_SPLIT_RE.finditer(text))
-    if dash_matches:
-        match = dash_matches[-1]
-        left_clean = text[: match.start()].strip()
-        right_clean = text[match.end() :].strip()
-        if left_clean and right_clean:
-            return left_clean, right_clean
-    by_matches = list(_CHECKLIST_BY_SPLIT_RE.finditer(text))
-    if by_matches:
-        match = by_matches[-1]
-        left_clean = text[: match.start()].strip()
-        right_clean = text[match.end() :].strip()
-        if left_clean and right_clean:
-            return left_clean, right_clean
+    for idx in range(len(tokens) - 2, 0, -1):
+        if tokens[idx] in _CHECKLIST_DASH_TOKENS:
+            return " ".join(tokens[:idx]), " ".join(tokens[idx + 1 :])
+    for idx in range(len(tokens) - 2, 0, -1):
+        if tokens[idx].lower() == "by":
+            return " ".join(tokens[:idx]), " ".join(tokens[idx + 1 :])
     return text, None
 
 

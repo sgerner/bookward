@@ -1668,6 +1668,21 @@ def test_checklist_line_parsing_and_structured_prompts(client: TestClient) -> No
         "A Memory Called Empire",
         "Arkady Martine",
     )
+    assert parse_checklist_book_line("Stand by Me BY Stephen King") == (
+        "Stand by Me",
+        "Stephen King",
+    )
+    assert parse_checklist_book_line("Part I - The Beginning — Ursula K. Le Guin") == (
+        "Part I - The Beginning",
+        "Ursula K. Le Guin",
+    )
+    assert parse_checklist_book_line("İstanbul by Orhan Pamuk") == (
+        "İstanbul",
+        "Orhan Pamuk",
+    )
+    assert parse_checklist_book_line("- Leading Dash") == ("- Leading Dash", None)
+    assert parse_checklist_book_line("Trailing Dash -") == ("Trailing Dash -", None)
+    assert parse_checklist_book_line("\t" * 20000 + "Dune") == ("Dune", None)
     assert parse_checklist_book_line("Dune") == ("Dune", None)
 
     headers = authenticated_headers()
