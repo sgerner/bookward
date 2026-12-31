@@ -1,4 +1,8 @@
 import { MAX_COUNTRY_LENGTH, MAX_ORIGINAL_LANGUAGE_LENGTH } from "./world-coverage.js";
+import {
+  MAX_IMPRINT_LENGTH,
+  MAX_PUBLISHER_LENGTH,
+} from "./publisher-metadata.js";
 import { MAX_SETTING_FACET_LENGTH } from "./setting-facets.js";
 import {
   clientFetchErrorMessage,
@@ -272,6 +276,12 @@ export type UrlViewState = {
   country?: string;
   discoverCountry?: string;
   savedCountry?: string;
+  publisher?: string;
+  discoverPublisher?: string;
+  savedPublisher?: string;
+  imprint?: string;
+  discoverImprint?: string;
+  savedImprint?: string;
   countryFamiliarity?: CountryFamiliarity;
   discoverCountryFamiliarity?: CountryFamiliarity;
   savedCountryFamiliarity?: CountryFamiliarity;
@@ -990,6 +1000,8 @@ export function buildDiscoverFilterKey(params: {
   translatedOnly?: boolean | null;
   originalLanguage?: string | null;
   country?: string | null;
+  publisher?: string | null;
+  imprint?: string | null;
   countryFamiliarity?: CountryFamiliarity | string | null;
   settingPlace?: string | null;
   settingPeriod?: string | null;
@@ -1029,6 +1041,8 @@ export function buildDiscoverFilterKey(params: {
   const translatedKey = params.translatedOnly ? "1" : "";
   const languageKey = (params.originalLanguage ?? "").trim().toLowerCase();
   const countryKey = (params.country ?? "").trim().toLowerCase();
+  const publisherKey = (params.publisher ?? "").trim().toLowerCase();
+  const imprintKey = (params.imprint ?? "").trim().toLowerCase();
   const countryFamiliarityKey =
     readCountryFamiliarity(params.countryFamiliarity) !== "all"
       ? readCountryFamiliarity(params.countryFamiliarity)
@@ -1038,6 +1052,10 @@ export function buildDiscoverFilterKey(params: {
   const worldSuffix =
     translatedKey || languageKey || countryKey || countryFamiliarityKey
       ? `\u0000${translatedKey}\u0000${languageKey}\u0000${countryKey}${countryFamiliarityKey ? `\u0000cf:${countryFamiliarityKey}` : ""}`
+      : "";
+  const publisherSuffix =
+    publisherKey || imprintKey
+      ? `\u0000pub:${publisherKey}\u0000imp:${imprintKey}`
       : "";
   const settingSuffix =
     settingPlaceKey || settingPeriodKey
@@ -1052,7 +1070,7 @@ export function buildDiscoverFilterKey(params: {
     moodsKey || paceKey || strictnessKey
       ? `\u0000m:${moodsKey}\u0000p:${paceKey}\u0000ms:${strictnessKey}`
       : "";
-  const baseKey = `${search}\u0000${genre}\u0000${sourceId}\u0000${similar}\u0000${excludeKey}\u0000${yearKey}\u0000${lengthKey}\u0000${seriesKey}\u0000${authorFamiliarityKey}\u0000${releaseStatusKey}\u0000${awardKey}\u0000${honorLevelKey}\u0000${sortKey}\u0000${ownedKey}\u0000${formatKey}${worldSuffix}${settingSuffix}${moodSuffix}`;
+  const baseKey = `${search}\u0000${genre}\u0000${sourceId}\u0000${similar}\u0000${excludeKey}\u0000${yearKey}\u0000${lengthKey}\u0000${seriesKey}\u0000${authorFamiliarityKey}\u0000${releaseStatusKey}\u0000${awardKey}\u0000${honorLevelKey}\u0000${sortKey}\u0000${ownedKey}\u0000${formatKey}${worldSuffix}${publisherSuffix}${settingSuffix}${moodSuffix}`;
   const loanSuffix = `${params.onLoanOnly ? "\u0000loan" : ""}${params.onHoldOnly ? "\u0000hold" : ""}${challengeKey ? `\u0000ch:${challengeKey}` : ""}`;
   return search && searchMode === "semantic"
     ? `${baseKey}${loanSuffix}\u0000semantic`
@@ -1238,6 +1256,12 @@ export function readUrlViewState(
   const country = supportsViewFilters
     ? (url.searchParams.get("country")?.trim() ?? "").slice(0, MAX_COUNTRY_LENGTH)
     : "";
+  const publisher = supportsViewFilters
+    ? (url.searchParams.get("publisher")?.trim() ?? "").slice(0, MAX_PUBLISHER_LENGTH)
+    : "";
+  const imprint = supportsViewFilters
+    ? (url.searchParams.get("imprint")?.trim() ?? "").slice(0, MAX_IMPRINT_LENGTH)
+    : "";
   const countryFamiliarity: CountryFamiliarity = supportsViewFilters
     ? readCountryFamiliarity(url.searchParams.get("country_familiarity"))
     : "all";
@@ -1296,6 +1320,8 @@ export function readUrlViewState(
     ...(translatedOnly ? { translatedOnly } : {}),
     ...(originalLanguage ? { originalLanguage } : {}),
     ...(country ? { country } : {}),
+    ...(publisher ? { publisher } : {}),
+    ...(imprint ? { imprint } : {}),
     ...(countryFamiliarity !== "all" ? { countryFamiliarity } : {}),
     ...(settingPlace ? { settingPlace } : {}),
     ...(settingPeriod ? { settingPeriod } : {}),
@@ -1345,6 +1371,8 @@ export function buildViewUrl(
     translatedOnly?: boolean;
     originalLanguage?: string;
     country?: string;
+    publisher?: string;
+    imprint?: string;
     countryFamiliarity?: CountryFamiliarity;
     settingPlace?: string;
     settingPeriod?: string;
@@ -1583,6 +1611,8 @@ export function buildViewUrl(
     "translated_only",
     "original_language",
     "country",
+    "publisher",
+    "imprint",
     "country_familiarity",
     "setting_place",
     "setting_period",
@@ -1597,6 +1627,10 @@ export function buildViewUrl(
     }
     const country = next.country?.trim();
     if (country) url.searchParams.set("country", country);
+    const publisher = next.publisher?.trim();
+    if (publisher) url.searchParams.set("publisher", publisher);
+    const imprint = next.imprint?.trim();
+    if (imprint) url.searchParams.set("imprint", imprint);
     const normalizedCountryFamiliarity = readCountryFamiliarity(
       next.countryFamiliarity,
     );
@@ -1710,6 +1744,8 @@ export function buildActiveWorkspaceReloadUrl(params: {
   translatedOnly?: boolean;
   originalLanguage?: string;
   country?: string;
+  publisher?: string;
+  imprint?: string;
   countryFamiliarity?: CountryFamiliarity;
   settingPlace?: string;
   settingPeriod?: string;
@@ -1755,6 +1791,8 @@ export function buildActiveWorkspaceReloadUrl(params: {
     translatedOnly: params.translatedOnly,
     originalLanguage: params.originalLanguage,
     country: params.country,
+    publisher: params.publisher,
+    imprint: params.imprint,
     countryFamiliarity: params.countryFamiliarity,
     settingPlace: params.settingPlace,
     settingPeriod: params.settingPeriod,
@@ -2006,6 +2044,8 @@ export function createUrlNavigationController(
         const translatedKey = `${worldPrefix}TranslatedOnly` as const;
         const languageKey = `${worldPrefix}OriginalLanguage` as const;
         const countryKey = `${worldPrefix}Country` as const;
+        const publisherKey = `${worldPrefix}Publisher` as const;
+        const imprintKey = `${worldPrefix}Imprint` as const;
         const settingPlaceKey = `${worldPrefix}SettingPlace` as const;
         const settingPeriodKey = `${worldPrefix}SettingPeriod` as const;
         const nextTranslatedOnly = Boolean(nextUrlState.translatedOnly);
@@ -2020,6 +2060,14 @@ export function createUrlNavigationController(
         const nextCountry = nextUrlState.country ?? "";
         if ((previous[countryKey] ?? "").trim() !== nextCountry) {
           options.setState({ [countryKey]: nextCountry });
+        }
+        const nextPublisher = nextUrlState.publisher ?? "";
+        if ((previous[publisherKey] ?? "").trim() !== nextPublisher) {
+          options.setState({ [publisherKey]: nextPublisher });
+        }
+        const nextImprint = nextUrlState.imprint ?? "";
+        if ((previous[imprintKey] ?? "").trim() !== nextImprint) {
+          options.setState({ [imprintKey]: nextImprint });
         }
         const nextSettingPlace = nextUrlState.settingPlace ?? "";
         if ((previous[settingPlaceKey] ?? "").trim() !== nextSettingPlace) {
@@ -2471,6 +2519,8 @@ export function createUrlNavigationController(
           translatedOnly: keepWorld && Boolean(current.discoverTranslatedOnly),
           originalLanguage: keepWorld ? current.discoverOriginalLanguage : "",
           country: keepWorld ? current.discoverCountry : "",
+          publisher: keepWorld ? current.discoverPublisher : "",
+          imprint: keepWorld ? current.discoverImprint : "",
           countryFamiliarity: keepWorld
             ? readCountryFamiliarity(
                 current.discoverCountryFamiliarity ?? current.countryFamiliarity,
@@ -2668,6 +2718,8 @@ export function createUrlNavigationController(
           translatedOnly: keepWorld && Boolean(current.discoverTranslatedOnly),
           originalLanguage: keepWorld ? current.discoverOriginalLanguage : "",
           country: keepWorld ? current.discoverCountry : "",
+          publisher: keepWorld ? current.discoverPublisher : "",
+          imprint: keepWorld ? current.discoverImprint : "",
           countryFamiliarity: keepWorld
             ? readCountryFamiliarity(
                 current.discoverCountryFamiliarity ?? current.countryFamiliarity,
@@ -2910,6 +2962,10 @@ export function createUrlNavigationController(
               : current.discoverOriginalLanguage,
           country:
             view === "saved" ? current.savedCountry : current.discoverCountry,
+          publisher:
+            view === "saved" ? current.savedPublisher : current.discoverPublisher,
+          imprint:
+            view === "saved" ? current.savedImprint : current.discoverImprint,
           countryFamiliarity:
             view === "discover" && !keepDigestMode
               ? readCountryFamiliarity(current.discoverCountryFamiliarity)
@@ -3024,6 +3080,8 @@ export function createUrlNavigationController(
           ? { discoverOriginalLanguage: "" }
           : {}),
         ...(current.discoverCountry !== undefined ? { discoverCountry: "" } : {}),
+        ...(current.discoverPublisher !== undefined ? { discoverPublisher: "" } : {}),
+        ...(current.discoverImprint !== undefined ? { discoverImprint: "" } : {}),
         ...(current.discoverCountryFamiliarity !== undefined
           ? { discoverCountryFamiliarity: "all" }
           : {}),
@@ -3183,6 +3241,8 @@ export type PagedRecommendationsQuery = {
   translatedOnly?: boolean;
   originalLanguage?: string | null;
   country?: string | null;
+  publisher?: string | null;
+  imprint?: string | null;
   countryFamiliarity?: CountryFamiliarity;
   settingPlace?: string | null;
   settingPeriod?: string | null;
@@ -3340,6 +3400,14 @@ export function buildRecommendationsSearchParams(
   const country = query.country?.trim();
   if (country) {
     params.set("country", country);
+  }
+  const publisher = query.publisher?.trim();
+  if (publisher) {
+    params.set("publisher", publisher);
+  }
+  const imprint = query.imprint?.trim();
+  if (imprint) {
+    params.set("imprint", imprint);
   }
   const countryFamiliarity = readCountryFamiliarity(query.countryFamiliarity);
   if (countryFamiliarity !== "all") {

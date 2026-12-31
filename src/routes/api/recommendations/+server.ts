@@ -19,6 +19,10 @@ import {
   normalizeMoods,
 } from "#lib/mood-pace.js";
 import { MAX_SETTING_FACET_LENGTH } from "#lib/setting-facets.js";
+import {
+  MAX_IMPRINT_LENGTH,
+  MAX_PUBLISHER_LENGTH,
+} from "#lib/publisher-metadata.js";
 import { validateSimilarSeeds } from "#lib/similar-seeds.js";
 import { z } from "zod";
 
@@ -271,6 +275,8 @@ const querySchema = z
     ),
     original_language: z.string().trim().max(100).optional(),
     country: z.string().trim().max(100).optional(),
+    publisher: z.string().trim().max(MAX_PUBLISHER_LENGTH).optional(),
+    imprint: z.string().trim().max(MAX_IMPRINT_LENGTH).optional(),
     country_familiarity: z
       .enum(["all", "new_countries", "read_countries"], {
         message:
@@ -511,6 +517,12 @@ export const GET: RequestHandler = async ({ url }) => {
   }
   if (parsed.data.country) {
     params.set("country", parsed.data.country);
+  }
+  if (parsed.data.publisher) {
+    params.set("publisher", parsed.data.publisher);
+  }
+  if (parsed.data.imprint) {
+    params.set("imprint", parsed.data.imprint);
   }
   if (
     parsed.data.country_familiarity &&

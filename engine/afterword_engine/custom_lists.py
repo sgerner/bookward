@@ -25,6 +25,7 @@ from .personal_tags import (
     replace_personal_tag,
 )
 from .publication_year_metadata import attach_publication_years
+from .publisher_metadata import normalize_imprint, normalize_publisher
 
 MAX_CUSTOM_LIST_NAME_LENGTH = 80
 MAX_CUSTOM_LIST_DESCRIPTION_LENGTH = 500
@@ -355,6 +356,8 @@ def _serialize_smart_candidate(
         "isbn10": isbn10,
         "isbn": isbn,
         "book_format": book_format,
+        "publisher": normalize_publisher(row.get("publisher")),
+        "imprint": normalize_imprint(row.get("imprint")),
         "created_at": str(row.get("created_at") or ""),
         "updated_at": str(row.get("updated_at") or ""),
     }
@@ -411,6 +414,8 @@ def _serialize_smart_read(
         "isbn10": isbn10,
         "isbn": isbn,
         "book_format": book_format,
+        "publisher": normalize_publisher(row.get("publisher")),
+        "imprint": normalize_imprint(row.get("imprint")),
         "created_at": created_at,
         "updated_at": created_at,
     }
@@ -496,7 +501,7 @@ def _query_smart_list_candidates_in_connection(
     if full_columns:
         base_columns = (
             "c.id, c.title, c.author, c.status, c.cover_url, c.isbn13, c.isbn10, "
-            "c.book_format, c.tags, c.owned, c.score, c.release_date, c.date_kind, "
+            "c.book_format, c.publisher, c.imprint, c.tags, c.owned, c.score, c.release_date, c.date_kind, "
             "c.created_at, c.updated_at"
         )
     else:
@@ -938,6 +943,12 @@ def _serialize_item_row(row: sqlite3.Row) -> dict[str, Any]:
         row["read_book_format"] if is_read else row["candidate_book_format"]
     )
     book_format = str(raw_format or "").strip().lower() or None
+    raw_publisher = (
+        row["read_publisher"] if is_read else row["candidate_publisher"]
+    )
+    raw_imprint = (
+        row["read_imprint"] if is_read else row["candidate_imprint"]
+    )
     return {
         "id": int(row["id"]),
         "list_id": int(row["list_id"]),
@@ -958,6 +969,8 @@ def _serialize_item_row(row: sqlite3.Row) -> dict[str, Any]:
         "isbn10": isbn10,
         "isbn": isbn,
         "book_format": book_format,
+        "publisher": normalize_publisher(raw_publisher),
+        "imprint": normalize_imprint(raw_imprint),
         "created_at": str(row["created_at"] or ""),
         "updated_at": str(row["updated_at"] or ""),
     }
@@ -987,9 +1000,11 @@ def get_custom_list_detail_in_connection(
             "c.status AS candidate_status, c.cover_url AS candidate_cover_url, "
             "c.isbn13 AS candidate_isbn13, c.isbn10 AS candidate_isbn10, "
             "c.book_format AS candidate_book_format, "
+            "c.publisher AS candidate_publisher, c.imprint AS candidate_imprint, "
             "r.title AS read_title, r.author AS read_author, "
             "r.rating AS read_rating, r.read_at AS read_at, "
-            "r.isbn AS read_isbn, r.book_format AS read_book_format "
+            "r.isbn AS read_isbn, r.book_format AS read_book_format, "
+            "r.publisher AS read_publisher, r.imprint AS read_imprint "
             "FROM custom_list_items i "
             "LEFT JOIN candidates c ON c.id = i.candidate_id "
             "LEFT JOIN reads r ON r.id = i.read_id "

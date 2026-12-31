@@ -242,6 +242,12 @@
     parseOriginalLanguagePayload,
   } from "#lib/world-coverage.js";
   import {
+    MAX_IMPRINT_LENGTH,
+    MAX_PUBLISHER_LENGTH,
+    normalizeImprint,
+    normalizePublisher,
+  } from "#lib/publisher-metadata.js";
+  import {
     MISSING_METADATA_FIELD_OPTIONS,
     computeMetadataCompletenessSummary,
     matchesMissingMetadataFilter,
@@ -843,6 +849,8 @@
     readingHistoryConditionFilter = "";
     readingHistoryAcquisitionSourceFilter = "";
     readingHistoryRecommendedByFilter = "";
+    readingHistoryPublisherFilter = "";
+    readingHistoryImprintFilter = "";
     readingHistoryOnLoanOnly = false;
     readingHistoryOnHoldOnly = false;
     readingHistoryMissingFilter = "";
@@ -1027,6 +1035,8 @@
   let readingHistoryConditionFilter = $state("");
   let readingHistoryAcquisitionSourceFilter = $state("");
   let readingHistoryRecommendedByFilter = $state("");
+  let readingHistoryPublisherFilter = $state("");
+  let readingHistoryImprintFilter = $state("");
   let readingHistoryOnLoanOnly = $state(false);
   let readingHistoryOnHoldOnly = $state(false);
   let readingHistoryPaceFilter = $state<BookPaceFilter>("");
@@ -3613,6 +3623,8 @@
       translator?: string | null;
       original_language?: string | null;
       country?: string | null;
+      publisher?: string | null;
+      imprint?: string | null;
       audio_minutes?: number | null;
       recommended_by?: string | null;
       shelf_location?: string | null;
@@ -3659,6 +3671,8 @@
           translator?: string | null;
           original_language?: string | null;
           country?: string | null;
+          publisher?: string | null;
+          imprint?: string | null;
           audio_minutes?: number | null;
           recommended_by?: string | null;
           shelf_location?: string | null;
@@ -3724,6 +3738,18 @@
           : patch.country !== undefined
             ? normalizeCountry(patch.country)
             : normalizeCountry(item.country);
+      const persistedPublisher =
+        payload.item && "publisher" in payload.item
+          ? normalizePublisher(payload.item.publisher)
+          : patch.publisher !== undefined
+            ? normalizePublisher(patch.publisher)
+            : normalizePublisher(item.publisher);
+      const persistedImprint =
+        payload.item && "imprint" in payload.item
+          ? normalizeImprint(payload.item.imprint)
+          : patch.imprint !== undefined
+            ? normalizeImprint(patch.imprint)
+            : normalizeImprint(item.imprint);
       const persistedAudioMinutes =
         payload.item && "audio_minutes" in payload.item
           ? normalizeAudioMinutes(payload.item.audio_minutes)
@@ -3812,6 +3838,8 @@
         translator: persistedTranslator,
         original_language: persistedOriginalLanguage,
         country: persistedCountry,
+        publisher: persistedPublisher,
+        imprint: persistedImprint,
         audio_minutes: persistedAudioMinutes,
         recommended_by: persistedRecommendedBy,
         shelf_location: persistedShelfLocation,
@@ -3912,6 +3940,18 @@
           persistedCountry
             ? `Updated country for ${item.title} to ${persistedCountry}.`
             : `Cleared country for ${item.title}.`,
+        );
+      } else if (patch.publisher !== undefined) {
+        announceActionSuccess(
+          persistedPublisher
+            ? `Updated publisher for ${item.title} to ${persistedPublisher}.`
+            : `Cleared publisher for ${item.title}.`,
+        );
+      } else if (patch.imprint !== undefined) {
+        announceActionSuccess(
+          persistedImprint
+            ? `Updated imprint for ${item.title} to ${persistedImprint}.`
+            : `Cleared imprint for ${item.title}.`,
         );
       } else if (patch.audio_minutes !== undefined) {
         announceActionSuccess(
@@ -5433,7 +5473,9 @@
         readingHistoryInventoryFilter !== "all" ||
         readingHistoryConditionFilter ||
         readingHistoryAcquisitionSourceFilter.trim() ||
-        readingHistoryRecommendedByFilter.trim(),
+        readingHistoryRecommendedByFilter.trim() ||
+        readingHistoryPublisherFilter.trim() ||
+        readingHistoryImprintFilter.trim(),
     ),
   );
 
@@ -5588,6 +5630,16 @@
       synchronizedReadingHistory.map((item) => item.recommended_by),
     ),
   );
+  const readingHistoryPublishers = $derived(
+    collectDistinctMetadataValues(
+      synchronizedReadingHistory.map((item) => item.publisher),
+    ),
+  );
+  const readingHistoryImprints = $derived(
+    collectDistinctMetadataValues(
+      synchronizedReadingHistory.map((item) => item.imprint),
+    ),
+  );
   const readingHistorySettingPlaceOptions = $derived(
     collectSettingFacetOptions(
       synchronizedReadingHistory.map((item) => item.setting_places),
@@ -5652,6 +5704,14 @@
         matchesMetadataFilter(
           item.recommended_by,
           readingHistoryRecommendedByFilter,
+        ) &&
+        matchesMetadataFilter(
+          item.publisher,
+          readingHistoryPublisherFilter,
+        ) &&
+        matchesMetadataFilter(
+          item.imprint,
+          readingHistoryImprintFilter,
         ) &&
         ((!readingHistoryOnLoanOnly && !readingHistoryOnHoldOnly) ||
           (readingHistoryOnLoanOnly &&
@@ -8915,6 +8975,56 @@
         <option value="lcc">Library of Congress (LCC)</option>
         <option value="call_number">Call number</option>
       </LabeledSelect>
+      <label class="block min-w-0 text-xs font-medium text-surface-800-200 sm:w-40">
+        <span>Publisher</span>
+        <input
+          type="search"
+          data-reading-history-publisher-filter
+          list="reading-history-publishers"
+          aria-label="Filter read books by publisher"
+          placeholder="All publishers"
+          maxlength={MAX_PUBLISHER_LENGTH}
+          bind:value={readingHistoryPublisherFilter}
+          oninput={() => (immediate = false)}
+          class={`input mt-1 min-h-11 w-full rounded-lg px-2.5 py-1 text-xs ${
+            readingHistoryPublisherFilter.trim()
+              ? "ring-1 ring-primary-500/60 preset-tonal-primary"
+              : "preset-tonal-surface"
+          }`}
+        />
+      </label>
+      <label class="block min-w-0 text-xs font-medium text-surface-800-200 sm:w-40">
+        <span>Imprint</span>
+        <input
+          type="search"
+          data-reading-history-imprint-filter
+          list="reading-history-imprints"
+          aria-label="Filter read books by imprint"
+          placeholder="All imprints"
+          maxlength={MAX_IMPRINT_LENGTH}
+          bind:value={readingHistoryImprintFilter}
+          oninput={() => (immediate = false)}
+          class={`input mt-1 min-h-11 w-full rounded-lg px-2.5 py-1 text-xs ${
+            readingHistoryImprintFilter.trim()
+              ? "ring-1 ring-primary-500/60 preset-tonal-primary"
+              : "preset-tonal-surface"
+          }`}
+        />
+      </label>
+      {#if readingHistoryPublisherFilter.trim() || readingHistoryImprintFilter.trim()}
+        <button
+          type="button"
+          data-clear-reading-history-publisher-imprint
+          class="btn btn-sm btn-reflow min-h-11 shrink-0 preset-tonal-surface"
+          onclick={() => {
+            readingHistoryPublisherFilter = "";
+            readingHistoryImprintFilter = "";
+            immediate = false;
+          }}
+        >
+          <X size={14} aria-hidden="true" /> Clear filter
+        </button>
+      {/if}
       <button
         type="button"
         data-reading-history-more-filters
@@ -8997,6 +9107,16 @@
       <datalist id="reading-history-recommenders">
         {#each readingHistoryRecommenders as recommender (recommender)}
           <option value={recommender}></option>
+        {/each}
+      </datalist>
+      <datalist id="reading-history-publishers">
+        {#each readingHistoryPublishers as publisher (publisher)}
+          <option value={publisher}></option>
+        {/each}
+      </datalist>
+      <datalist id="reading-history-imprints">
+        {#each readingHistoryImprints as imprint (imprint)}
+          <option value={imprint}></option>
         {/each}
       </datalist>
       <datalist id="reading-history-languages">
@@ -9542,7 +9662,7 @@
           <X size={14} aria-hidden="true" /> Clear filters from Stats
         </button>
       {/if}
-      {#if readingHistoryOwnedOnly || readingHistoryFormatFilter || readingHistoryOnLoanOnly || readingHistoryOnHoldOnly || readingHistoryInventoryFilter !== "all" || Boolean(readingHistoryConditionFilter) || readingHistoryShelfFilter.trim() || readingHistoryAcquisitionSourceFilter.trim() || readingHistoryRecommendedByFilter.trim() || readingHistoryPaceFilter || readingHistoryMoodFilters.length > 0 || readingHistoryMissingFilter !== "" || Boolean(readingHistorySettingPlaceFilter) || Boolean(readingHistorySettingPeriodFilter)}
+      {#if readingHistoryOwnedOnly || readingHistoryFormatFilter || readingHistoryOnLoanOnly || readingHistoryOnHoldOnly || readingHistoryInventoryFilter !== "all" || Boolean(readingHistoryConditionFilter) || readingHistoryShelfFilter.trim() || readingHistoryAcquisitionSourceFilter.trim() || readingHistoryRecommendedByFilter.trim() || readingHistoryPublisherFilter.trim() || readingHistoryImprintFilter.trim() || readingHistoryPaceFilter || readingHistoryMoodFilters.length > 0 || readingHistoryMissingFilter !== "" || Boolean(readingHistorySettingPlaceFilter) || Boolean(readingHistorySettingPeriodFilter)}
         <button
           type="button"
           data-clear-reading-history-owned-format
@@ -9555,6 +9675,8 @@
             readingHistoryConditionFilter = "";
             readingHistoryAcquisitionSourceFilter = "";
             readingHistoryRecommendedByFilter = "";
+            readingHistoryPublisherFilter = "";
+            readingHistoryImprintFilter = "";
             readingHistoryOnLoanOnly = false;
             readingHistoryOnHoldOnly = false;
             readingHistoryPaceFilter = "";
@@ -11038,6 +11160,11 @@
                   {/each}
                 </div>
               {/if}
+              {#if item.publisher || item.imprint}
+                <p class="text-reflow mt-0.5 text-xs text-surface-700-300" data-read-publisher-imprint={item.id}>
+                  {#if item.publisher}<span>{item.publisher}</span>{/if}{#if item.publisher && item.imprint}<span aria-hidden="true"> · </span>{/if}{#if item.imprint}<span>{item.imprint}</span>{/if}
+                </p>
+              {/if}
               {#if item.original_language || item.country}
                 <p class="text-reflow mt-0.5 text-xs text-surface-700-300" data-read-world-origin={item.id}>
                   {#if item.original_language}<span>{item.original_language}</span>{/if}{#if item.original_language && item.country}<span aria-hidden="true"> · </span>{/if}{#if item.country}<span>{item.country}</span>{/if}
@@ -11658,6 +11785,56 @@
                   );
                   if (nextVal === normalizeRecommendedBy(item.recommended_by)) return;
                   void persistReadOwnedAndFormat(item, { recommended_by: nextVal });
+                }}
+                onkeydown={(event) => {
+                  if (event.key === "Enter") {
+                    event.preventDefault();
+                    (event.currentTarget as HTMLInputElement).blur();
+                  }
+                }}
+                class="input min-h-9 rounded-lg px-2.5 py-1 text-xs preset-tonal-surface"
+              />
+            </div>
+            <div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              <input
+                type="text"
+                list="reading-history-publishers"
+                data-read-publisher-input={item.id}
+                aria-label={`Publisher for ${item.title}`}
+                placeholder="Publisher…"
+                maxlength={MAX_PUBLISHER_LENGTH}
+                disabled={readMetaPending}
+                value={item.publisher ?? ""}
+                onchange={(event) => {
+                  const inputEl = event.currentTarget as HTMLInputElement;
+                  const nextVal = normalizePublisher(inputEl.value);
+                  inputEl.value = nextVal ?? "";
+                  if (nextVal === normalizePublisher(item.publisher)) return;
+                  void persistReadOwnedAndFormat(item, { publisher: nextVal });
+                }}
+                onkeydown={(event) => {
+                  if (event.key === "Enter") {
+                    event.preventDefault();
+                    (event.currentTarget as HTMLInputElement).blur();
+                  }
+                }}
+                class="input min-h-9 rounded-lg px-2.5 py-1 text-xs preset-tonal-surface"
+              />
+              <input
+                type="text"
+                list="reading-history-imprints"
+                data-read-imprint-input={item.id}
+                aria-label={`Imprint for ${item.title}`}
+                placeholder="Imprint…"
+                maxlength={MAX_IMPRINT_LENGTH}
+                disabled={readMetaPending}
+                value={item.imprint ?? ""}
+                onchange={(event) => {
+                  const inputEl = event.currentTarget as HTMLInputElement;
+                  const nextVal = normalizeImprint(inputEl.value);
+                  inputEl.value = nextVal ?? "";
+                  if (nextVal === normalizeImprint(item.imprint)) return;
+                  void persistReadOwnedAndFormat(item, { imprint: nextVal });
                 }}
                 onkeydown={(event) => {
                   if (event.key === "Enter") {

@@ -393,6 +393,12 @@
     normalizeOriginalLanguage,
   } from "#lib/world-coverage.js";
   import {
+    MAX_IMPRINT_LENGTH,
+    MAX_PUBLISHER_LENGTH,
+    normalizeImprint,
+    normalizePublisher,
+  } from "#lib/publisher-metadata.js";
+  import {
     MISSING_METADATA_FIELD_OPTIONS,
     computeMetadataCompletenessSummary,
     matchesMissingMetadataFilter,
@@ -1378,6 +1384,10 @@
     initialWorldFilters("discover")?.originalLanguage ?? "",
   );
   let discoverCountry = $state(initialWorldFilters("discover")?.country ?? "");
+  let discoverPublisher = $state(
+    initialWorldFilters("discover")?.publisher ?? "",
+  );
+  let discoverImprint = $state(initialWorldFilters("discover")?.imprint ?? "");
   let discoverCountryFamiliarity = $state<CountryFamiliarity>(
     readCountryFamiliarity(initialWorldFilters("discover")?.countryFamiliarity),
   );
@@ -1394,6 +1404,8 @@
     initialWorldFilters("saved")?.originalLanguage ?? "",
   );
   let savedCountry = $state(initialWorldFilters("saved")?.country ?? "");
+  let savedPublisher = $state(initialWorldFilters("saved")?.publisher ?? "");
+  let savedImprint = $state(initialWorldFilters("saved")?.imprint ?? "");
   let savedCountryFamiliarity = $state<CountryFamiliarity>(
     readCountryFamiliarity(initialWorldFilters("saved")?.countryFamiliarity),
   );
@@ -1412,6 +1424,36 @@
       }
     }
     return countries;
+  });
+  const bookPublisherOptions = $derived.by(() => {
+    const seen = new Map<string, string>();
+    const sources: Array<{ publisher?: string | null }> = [
+      ...unfilteredDiscoverBooks,
+      ...filteredDiscoverBooks,
+      ...savedBooks,
+    ];
+    for (const item of sources) {
+      const normalized = normalizePublisher(item.publisher);
+      if (normalized && !seen.has(normalized.toLowerCase())) {
+        seen.set(normalized.toLowerCase(), normalized);
+      }
+    }
+    return [...seen.values()].sort((a, b) => a.localeCompare(b));
+  });
+  const bookImprintOptions = $derived.by(() => {
+    const seen = new Map<string, string>();
+    const sources: Array<{ imprint?: string | null }> = [
+      ...unfilteredDiscoverBooks,
+      ...filteredDiscoverBooks,
+      ...savedBooks,
+    ];
+    for (const item of sources) {
+      const normalized = normalizeImprint(item.imprint);
+      if (normalized && !seen.has(normalized.toLowerCase())) {
+        seen.set(normalized.toLowerCase(), normalized);
+      }
+    }
+    return [...seen.values()].sort((a, b) => a.localeCompare(b));
   });
   let savedSettingPlace = $state(
     initialWorldFilters("saved")?.settingPlace ?? "",
@@ -1506,6 +1548,8 @@
         savedTranslatedOnly ||
         savedOriginalLanguage !== "" ||
         savedCountry !== "" ||
+        savedPublisher !== "" ||
+        savedImprint !== "" ||
         savedCountryFamiliarity !== "all",
       setting: savedSettingPlace !== "" || savedSettingPeriod !== "",
       pace: savedPace !== "",
@@ -1787,6 +1831,8 @@
     translated_only?: boolean | null;
     original_language?: string | null;
     country?: string | null;
+    publisher?: string | null;
+    imprint?: string | null;
     country_familiarity?: CountryFamiliarity | null;
     moods?: readonly BookMood[] | null;
     pace?: BookPaceFilter | null;
@@ -1828,6 +1874,8 @@
       translatedOnly: slice.translated_only ?? false,
       originalLanguage: slice.original_language ?? "",
       country: slice.country ?? "",
+      publisher: slice.publisher ?? "",
+      imprint: slice.imprint ?? "",
       countryFamiliarity:
         countryFamiliarity !== "all" ? countryFamiliarity : "",
       moods: slice.moods ?? [],
@@ -1860,6 +1908,8 @@
         translatedOnly: initialUrlState.translatedOnly ?? false,
         originalLanguage: initialUrlState.originalLanguage ?? "",
         country: initialUrlState.country ?? "",
+        publisher: initialUrlState.publisher ?? "",
+        imprint: initialUrlState.imprint ?? "",
         countryFamiliarity: initialDiscoverCountryFamiliarityKey,
         moods: initialDiscoverMoods,
         pace: initialDiscoverPace,
@@ -1893,6 +1943,8 @@
       translatedOnly: initialUrlState.translatedOnly ?? false,
       originalLanguage: initialUrlState.originalLanguage ?? "",
       country: initialUrlState.country ?? "",
+      publisher: initialUrlState.publisher ?? "",
+      imprint: initialUrlState.imprint ?? "",
       countryFamiliarity: initialDiscoverCountryFamiliarityKey,
       moods: initialDiscoverMoods,
       pace: initialDiscoverPace,
@@ -2063,6 +2115,8 @@
     discoverOriginalLanguage.trim(),
   );
   let previousDiscoverFilterCountry = untrack(() => discoverCountry.trim());
+  let previousDiscoverFilterPublisher = untrack(() => discoverPublisher.trim());
+  let previousDiscoverFilterImprint = untrack(() => discoverImprint.trim());
   let previousDiscoverFilterCountryFamiliarity: CountryFamiliarity = untrack(
     () => discoverCountryFamiliarity,
   );
@@ -2404,6 +2458,8 @@
   let bookTranslatorOverrides = $state<Record<number, string | null>>({});
   let bookOriginalLanguageOverrides = $state<Record<number, string | null>>({});
   let bookCountryOverrides = $state<Record<number, string | null>>({});
+  let bookPublisherOverrides = $state<Record<number, string | null>>({});
+  let bookImprintOverrides = $state<Record<number, string | null>>({});
   let bookAudioMinutesOverrides = $state<Record<number, number | null>>({});
   let bookRecommendedByOverrides = $state<Record<number, string | null>>({});
   let bookShelfAcquisitionOverrides = $state<
@@ -3499,6 +3555,10 @@
           : targetView === "saved"
             ? savedCountry
             : discoverCountry,
+      publisher:
+        targetView === "saved" ? savedPublisher : discoverPublisher,
+      imprint:
+        targetView === "saved" ? savedImprint : discoverImprint,
       countryFamiliarity:
         overrides &&
         "countryFamiliarity" in overrides &&
@@ -4136,7 +4196,7 @@
       matchesSeriesMode &&
       matchesAuthorFamiliarity &&
       (!query ||
-        `${book.title} ${book.author} ${book.narrator ?? ""} ${book.translator ?? ""} ${book.original_language ?? ""} ${book.country ?? ""} ${(book.setting_places ?? []).join(" ")} ${(book.setting_periods ?? []).join(" ")} ${book.recommended_by ?? ""} ${book.series_label ?? ""} ${book.series_name ?? ""} ${book.genres.join(" ")} ${tags.join(" ")} ${book.synopsis} ${book.note ?? ""} ${book.shelf_location ?? ""} ${book.acquisition_source ?? ""}`
+        `${book.title} ${book.author} ${book.narrator ?? ""} ${book.translator ?? ""} ${book.original_language ?? ""} ${book.country ?? ""} ${book.publisher ?? ""} ${book.imprint ?? ""} ${(book.setting_places ?? []).join(" ")} ${(book.setting_periods ?? []).join(" ")} ${book.recommended_by ?? ""} ${book.series_label ?? ""} ${book.series_name ?? ""} ${book.genres.join(" ")} ${tags.join(" ")} ${book.synopsis} ${book.note ?? ""} ${book.shelf_location ?? ""} ${book.acquisition_source ?? ""}`
           .toLowerCase()
           .includes(query)) &&
       (includedGenres.length === 0 ||
@@ -4191,6 +4251,14 @@
       book.id in bookCountryOverrides
         ? bookCountryOverrides[book.id]
         : undefined;
+    const publisherOverride =
+      book.id in bookPublisherOverrides
+        ? bookPublisherOverrides[book.id]
+        : undefined;
+    const imprintOverride =
+      book.id in bookImprintOverrides
+        ? bookImprintOverrides[book.id]
+        : undefined;
     const audioMinutesOverride =
       book.id in bookAudioMinutesOverrides
         ? bookAudioMinutesOverrides[book.id]
@@ -4243,6 +4311,8 @@
       translatorOverride === undefined &&
       originalLanguageOverride === undefined &&
       countryOverride === undefined &&
+      publisherOverride === undefined &&
+      imprintOverride === undefined &&
       audioMinutesOverride === undefined &&
       recommendedByOverride === undefined &&
       shelfAcquisitionOverride === undefined &&
@@ -4281,6 +4351,12 @@
               : {}),
             ...(countryOverride !== undefined
               ? { country: countryOverride }
+              : {}),
+            ...(publisherOverride !== undefined
+              ? { publisher: publisherOverride }
+              : {}),
+            ...(imprintOverride !== undefined
+              ? { imprint: imprintOverride }
               : {}),
             ...(audioMinutesOverride !== undefined
               ? { audio_minutes: audioMinutesOverride }
@@ -4361,6 +4437,14 @@
       book.id in bookCountryOverrides
         ? bookCountryOverrides[book.id]
         : undefined;
+    const slicePublisherOverride =
+      book.id in bookPublisherOverrides
+        ? bookPublisherOverrides[book.id]
+        : undefined;
+    const sliceImprintOverride =
+      book.id in bookImprintOverrides
+        ? bookImprintOverrides[book.id]
+        : undefined;
     const audioMinutesOverride =
       book.id in bookAudioMinutesOverrides
         ? bookAudioMinutesOverrides[book.id]
@@ -4413,6 +4497,8 @@
       sliceTranslatorOverride === undefined &&
       sliceOriginalLanguageOverride === undefined &&
       sliceCountryOverride === undefined &&
+      slicePublisherOverride === undefined &&
+      sliceImprintOverride === undefined &&
       audioMinutesOverride === undefined &&
       recommendedByOverride === undefined &&
       shelfAcquisitionOverride === undefined &&
@@ -4451,6 +4537,12 @@
               : {}),
             ...(sliceCountryOverride !== undefined
               ? { country: sliceCountryOverride }
+              : {}),
+            ...(slicePublisherOverride !== undefined
+              ? { publisher: slicePublisherOverride }
+              : {}),
+            ...(sliceImprintOverride !== undefined
+              ? { imprint: sliceImprintOverride }
               : {}),
             ...(audioMinutesOverride !== undefined
               ? { audio_minutes: audioMinutesOverride }
@@ -4568,6 +4660,8 @@
     bookTranslatorOverrides = {};
     bookOriginalLanguageOverrides = {};
     bookCountryOverrides = {};
+    bookPublisherOverrides = {};
+    bookImprintOverrides = {};
     bookAudioMinutesOverrides = {};
     bookRecommendedByOverrides = {};
     bookShelfAcquisitionOverrides = {};
@@ -5836,6 +5930,8 @@
           discoverTranslatedOnly ||
           discoverOriginalLanguage.trim() !== "" ||
           discoverCountry.trim() !== "" ||
+          discoverPublisher.trim() !== "" ||
+          discoverImprint.trim() !== "" ||
           discoverCountryFamiliarity !== "all" ||
           discoverSettingPlace.trim() !== "" ||
           discoverSettingPeriod.trim() !== "" ||
@@ -5863,6 +5959,8 @@
       translatedOnly: discoverTranslatedOnly,
       originalLanguage: discoverOriginalLanguage,
       country: discoverCountry,
+      publisher: discoverPublisher,
+      imprint: discoverImprint,
       countryFamiliarity:
         discoverCountryFamiliarity !== "all" ? discoverCountryFamiliarity : "",
       settingPlace: discoverSettingPlace,
@@ -6142,6 +6240,8 @@
       translatedOnly: savedTranslatedOnly,
       originalLanguage: savedOriginalLanguage,
       country: savedCountry,
+      publisher: savedPublisher,
+      imprint: savedImprint,
       countryFamiliarity:
         savedCountryFamiliarity !== "all" ? savedCountryFamiliarity : "",
       settingPlace: savedSettingPlace,
@@ -6332,6 +6432,8 @@
             countryFamiliarity: savedCountryFamiliarity,
             readCountries: readCountriesForFilter,
           }) &&
+          matchesMetadataFilter(book.publisher, savedPublisher) &&
+          matchesMetadataFilter(book.imprint, savedImprint) &&
           matchesSettingPlaceFilter(book.setting_places, savedSettingPlace) &&
           matchesSettingPeriodFilter(book.setting_periods, savedSettingPeriod),
         );
@@ -6395,6 +6497,8 @@
               countryFamiliarity: savedCountryFamiliarity,
               readCountries: readCountriesForFilter,
             }) &&
+            matchesMetadataFilter(book.publisher, savedPublisher) &&
+            matchesMetadataFilter(book.imprint, savedImprint) &&
             matchesSettingPlaceFilter(book.setting_places, savedSettingPlace) &&
             matchesSettingPeriodFilter(book.setting_periods, savedSettingPeriod),
         ),
@@ -6510,6 +6614,8 @@
         savedTranslatedOnly ||
         savedOriginalLanguage.trim() !== "" ||
         savedCountry.trim() !== "" ||
+        savedPublisher.trim() !== "" ||
+        savedImprint.trim() !== "" ||
         savedCountryFamiliarity !== "all" ||
         savedSettingPlace.trim() !== "" ||
         savedSettingPeriod.trim() !== "" ||
@@ -6558,6 +6664,8 @@
       translator?: string | null;
       original_language?: string | null;
       country?: string | null;
+      publisher?: string | null;
+      imprint?: string | null;
       audio_minutes?: number | null;
       recommended_by?: string | null;
       shelf_location?: string | null;
@@ -6590,6 +6698,10 @@
     const prevOriginalLanguageOverride = bookOriginalLanguageOverrides[book.id];
     const hadCountryOverride = book.id in bookCountryOverrides;
     const prevCountryOverride = bookCountryOverrides[book.id];
+    const hadPublisherOverride = book.id in bookPublisherOverrides;
+    const prevPublisherOverride = bookPublisherOverrides[book.id];
+    const hadImprintOverride = book.id in bookImprintOverrides;
+    const prevImprintOverride = bookImprintOverrides[book.id];
     const hadAudioMinutesOverride = book.id in bookAudioMinutesOverrides;
     const prevAudioMinutesOverride = bookAudioMinutesOverrides[book.id];
     const hadRecommendedByOverride = book.id in bookRecommendedByOverrides;
@@ -6650,6 +6762,18 @@
       bookCountryOverrides = {
         ...bookCountryOverrides,
         [book.id]: patch.country,
+      };
+    }
+    if (patch.publisher !== undefined) {
+      bookPublisherOverrides = {
+        ...bookPublisherOverrides,
+        [book.id]: patch.publisher,
+      };
+    }
+    if (patch.imprint !== undefined) {
+      bookImprintOverrides = {
+        ...bookImprintOverrides,
+        [book.id]: patch.imprint,
       };
     }
     if (patch.audio_minutes !== undefined) {
@@ -6728,6 +6852,8 @@
         translator?: string | null;
         original_language?: string | null;
         country?: string | null;
+        publisher?: string | null;
+        imprint?: string | null;
         audio_minutes?: number | null;
         recommended_by?: string | null;
         shelf_location?: string | null;
@@ -6788,6 +6914,18 @@
         bookCountryOverrides = {
           ...bookCountryOverrides,
           [book.id]: normalizeCountry(payload.country),
+        };
+      }
+      if ("publisher" in payload) {
+        bookPublisherOverrides = {
+          ...bookPublisherOverrides,
+          [book.id]: normalizePublisher(payload.publisher),
+        };
+      }
+      if ("imprint" in payload) {
+        bookImprintOverrides = {
+          ...bookImprintOverrides,
+          [book.id]: normalizeImprint(payload.imprint),
         };
       }
       if ("audio_minutes" in payload) {
@@ -6932,6 +7070,18 @@
         if (hadCountryOverride) rolledBack[book.id] = prevCountryOverride;
         else delete rolledBack[book.id];
         bookCountryOverrides = rolledBack;
+      }
+      if (patch.publisher !== undefined) {
+        const rolledBack = { ...bookPublisherOverrides };
+        if (hadPublisherOverride) rolledBack[book.id] = prevPublisherOverride;
+        else delete rolledBack[book.id];
+        bookPublisherOverrides = rolledBack;
+      }
+      if (patch.imprint !== undefined) {
+        const rolledBack = { ...bookImprintOverrides };
+        if (hadImprintOverride) rolledBack[book.id] = prevImprintOverride;
+        else delete rolledBack[book.id];
+        bookImprintOverrides = rolledBack;
       }
       if (patch.audio_minutes !== undefined) {
         const rolledBack = { ...bookAudioMinutesOverrides };
@@ -9159,6 +9309,8 @@
     discoverTranslatedOnly = false;
     discoverOriginalLanguage = "";
     discoverCountry = "";
+    discoverPublisher = "";
+    discoverImprint = "";
     discoverCountryFamiliarity = "all";
     discoverSettingPlace = "";
     discoverSettingPeriod = "";
@@ -9254,6 +9406,8 @@
         savedTranslatedOnly = false;
         savedOriginalLanguage = "";
         savedCountry = "";
+        savedPublisher = "";
+        savedImprint = "";
         savedCountryFamiliarity = "all";
       },
       setting: () => {
@@ -9311,6 +9465,8 @@
         savedTranslatedOnly ||
         savedOriginalLanguage !== "" ||
         savedCountry !== "" ||
+        savedPublisher !== "" ||
+        savedImprint !== "" ||
         savedCountryFamiliarity !== "all" ||
         savedSettingPlace !== "" ||
         savedSettingPeriod !== "";
@@ -9345,6 +9501,8 @@
       savedTranslatedOnly = false;
       savedOriginalLanguage = "";
       savedCountry = "";
+      savedPublisher = "";
+      savedImprint = "";
       savedCountryFamiliarity = "all";
       savedMissingMetadata = "";
       savedSettingPlace = "";
@@ -9395,12 +9553,16 @@
       discoverTranslatedOnly ||
       discoverOriginalLanguage !== "" ||
       discoverCountry !== "" ||
+      discoverPublisher !== "" ||
+      discoverImprint !== "" ||
       discoverCountryFamiliarity !== "all" ||
       discoverSettingPlace !== "" ||
       discoverSettingPeriod !== "";
     discoverTranslatedOnly = false;
     discoverOriginalLanguage = "";
     discoverCountry = "";
+    discoverPublisher = "";
+    discoverImprint = "";
     discoverCountryFamiliarity = "all";
     discoverSettingPlace = "";
     discoverSettingPeriod = "";
@@ -9849,6 +10011,8 @@
       originalLanguage:
         activeView === "saved" ? savedOriginalLanguage : discoverOriginalLanguage,
       country: activeView === "saved" ? savedCountry : discoverCountry,
+      publisher: activeView === "saved" ? savedPublisher : discoverPublisher,
+      imprint: activeView === "saved" ? savedImprint : discoverImprint,
       countryFamiliarity:
         activeView === "saved"
           ? savedCountryFamiliarity
@@ -10307,6 +10471,10 @@
         savedOriginalLanguage,
         discoverCountry,
         savedCountry,
+        discoverPublisher,
+        savedPublisher,
+        discoverImprint,
+        savedImprint,
         discoverCountryFamiliarity,
         savedCountryFamiliarity,
         countryFamiliarity:
@@ -10475,6 +10643,18 @@
         discoverCountry = patch.discoverCountry;
       }
       if (patch.savedCountry !== undefined) savedCountry = patch.savedCountry;
+      if (patch.discoverPublisher !== undefined) {
+        discoverPublisher = patch.discoverPublisher;
+      }
+      if (patch.savedPublisher !== undefined) {
+        savedPublisher = patch.savedPublisher;
+      }
+      if (patch.discoverImprint !== undefined) {
+        discoverImprint = patch.discoverImprint;
+      }
+      if (patch.savedImprint !== undefined) {
+        savedImprint = patch.savedImprint;
+      }
       if (patch.discoverCountryFamiliarity !== undefined) {
         discoverCountryFamiliarity = readCountryFamiliarity(
           patch.discoverCountryFamiliarity,
@@ -15084,6 +15264,8 @@
       translatedOnly: discoverTranslatedOnly,
       originalLanguage: discoverOriginalLanguage,
       country: discoverCountry,
+      publisher: discoverPublisher,
+      imprint: discoverImprint,
       countryFamiliarity: discoverCountryFamiliarity,
       settingPlace: discoverSettingPlace,
       settingPeriod: discoverSettingPeriod,
@@ -15149,6 +15331,8 @@
           countryFamiliarity: discoverCountryFamiliarity,
           readCountries: readCountriesForFilter,
         }) &&
+        matchesMetadataFilter(candidate.publisher, discoverPublisher) &&
+        matchesMetadataFilter(candidate.imprint, discoverImprint) &&
         matchesSettingPlaceFilter(
           candidate.setting_places,
           discoverSettingPlace,
@@ -15254,6 +15438,8 @@
     selectedSimilarToCandidates: readonly number[] = [],
     selectedNotSimilarToReads: readonly number[] = [],
     selectedNotSimilarToCandidates: readonly number[] = [],
+    selectedPublisher = "",
+    selectedImprint = "",
   ) {
     await discoverSession.fetchInitialFiltered(
       key,
@@ -15287,6 +15473,8 @@
       selectedSimilarToCandidates,
       selectedNotSimilarToReads,
       selectedNotSimilarToCandidates,
+      selectedPublisher,
+      selectedImprint,
     );
   }
 
@@ -15633,6 +15821,8 @@
     translatedOnly: boolean;
     originalLanguage: string;
     country: string;
+    publisher: string;
+    imprint: string;
     countryFamiliarity: CountryFamiliarity;
     settingPlace: string;
     settingPeriod: string;
@@ -15660,6 +15850,8 @@
       translatedOnly: savedTranslatedOnly,
       originalLanguage: savedOriginalLanguage.trim(),
       country: savedCountry.trim(),
+      publisher: savedPublisher.trim(),
+      imprint: savedImprint.trim(),
       countryFamiliarity: savedCountryFamiliarity,
       settingPlace: savedSettingPlace.trim(),
       settingPeriod: savedSettingPeriod.trim(),
@@ -15708,6 +15900,8 @@
       ...(snapshot.originalLanguage
         ? { originalLanguage: snapshot.originalLanguage }
         : {}),
+      ...(snapshot.publisher ? { publisher: snapshot.publisher } : {}),
+      ...(snapshot.imprint ? { imprint: snapshot.imprint } : {}),
       ...(snapshot.country ? { country: snapshot.country } : {}),
       ...(snapshot.countryFamiliarity !== "all"
         ? { countryFamiliarity: snapshot.countryFamiliarity }
@@ -17120,6 +17314,8 @@
     const selectedTranslatedOnly = discoverTranslatedOnly;
     const selectedOriginalLanguage = discoverOriginalLanguage.trim();
     const selectedCountry = discoverCountry.trim();
+    const selectedPublisher = discoverPublisher.trim();
+    const selectedImprint = discoverImprint.trim();
     const selectedCountryFamiliarity = discoverCountryFamiliarity;
     const selectedSettingPlace = discoverSettingPlace.trim();
     const selectedSettingPeriod = discoverSettingPeriod.trim();
@@ -17168,6 +17364,8 @@
       previousDiscoverFilterTranslatedOnly = selectedTranslatedOnly;
       previousDiscoverFilterOriginalLanguage = selectedOriginalLanguage;
       previousDiscoverFilterCountry = selectedCountry;
+      previousDiscoverFilterPublisher = selectedPublisher;
+      previousDiscoverFilterImprint = selectedImprint;
       previousDiscoverFilterCountryFamiliarity = selectedCountryFamiliarity;
       previousDiscoverFilterSettingPlace = selectedSettingPlace;
       previousDiscoverFilterSettingPeriod = selectedSettingPeriod;
@@ -17240,6 +17438,9 @@
     const originalLanguageChanged =
       previousDiscoverFilterOriginalLanguage !== selectedOriginalLanguage;
     const countryChanged = previousDiscoverFilterCountry !== selectedCountry;
+    const publisherChanged =
+      previousDiscoverFilterPublisher !== selectedPublisher;
+    const imprintChanged = previousDiscoverFilterImprint !== selectedImprint;
     const countryFamiliarityChanged =
       previousDiscoverFilterCountryFamiliarity !== selectedCountryFamiliarity;
     const settingPlaceChanged =
@@ -17261,6 +17462,8 @@
     previousDiscoverFilterTranslatedOnly = selectedTranslatedOnly;
     previousDiscoverFilterOriginalLanguage = selectedOriginalLanguage;
     previousDiscoverFilterCountry = selectedCountry;
+    previousDiscoverFilterPublisher = selectedPublisher;
+    previousDiscoverFilterImprint = selectedImprint;
     previousDiscoverFilterCountryFamiliarity = selectedCountryFamiliarity;
     previousDiscoverFilterSettingPlace = selectedSettingPlace;
     previousDiscoverFilterSettingPeriod = selectedSettingPeriod;
@@ -17296,6 +17499,8 @@
         selectedGenres.length === 0 &&
         !originalLanguageChanged &&
         !countryChanged &&
+        !publisherChanged &&
+        !imprintChanged &&
         (selectedSourceId !== null ||
           selectedSimilarKey !== "" ||
           selectedExcludeKey !== "" ||
@@ -17308,6 +17513,8 @@
           selectedTranslatedOnly ||
           selectedOriginalLanguage !== "" ||
           selectedCountry !== "" ||
+          selectedPublisher !== "" ||
+          selectedImprint !== "" ||
           selectedCountryFamiliarity !== "all" ||
           selectedSettingPlace !== "" ||
           selectedSettingPeriod !== "" ||
@@ -17351,6 +17558,8 @@
         selectedSimilarToCandidates,
         selectedNotSimilarToReads,
         selectedNotSimilarToCandidates,
+        selectedPublisher,
+        selectedImprint,
       );
       return;
     }
@@ -17388,6 +17597,8 @@
         selectedSimilarToCandidates,
         selectedNotSimilarToReads,
         selectedNotSimilarToCandidates,
+        selectedPublisher,
+        selectedImprint,
       );
     }, delay);
     return () => {
@@ -17898,6 +18109,8 @@
             savedTranslatedOnly ||
             savedOriginalLanguage.trim() !== "" ||
             savedCountry.trim() !== "" ||
+            savedPublisher.trim() !== "" ||
+            savedImprint.trim() !== "" ||
             savedCountryFamiliarity !== "all" ||
             savedMissingMetadata !== "" ||
             savedSettingPlace.trim() !== "" ||
@@ -17920,6 +18133,8 @@
             discoverTranslatedOnly ||
             discoverOriginalLanguage.trim() !== "" ||
             discoverCountry.trim() !== "" ||
+            discoverPublisher.trim() !== "" ||
+            discoverImprint.trim() !== "" ||
             discoverCountryFamiliarity !== "all" ||
             discoverSettingPlace.trim() !== "" ||
             discoverSettingPeriod.trim() !== "" ||
@@ -19048,6 +19263,75 @@
                   <option value="new_countries">New countries</option>
                   <option value="read_countries">Read countries</option>
                 </LabeledSelect>
+                <label class="block min-w-0 text-xs font-medium text-surface-700-300 sm:w-44">
+                  <span>Publisher</span>
+                  <input
+                    type="search"
+                    data-publisher-filter
+                    list="bookward-publishers"
+                    aria-label={view === "saved" ? "Filter shortlist by publisher" : "Filter recommendations by publisher"}
+                    placeholder="Publisher…"
+                    value={view === "saved" ? savedPublisher : discoverPublisher}
+                    oninput={(event) => {
+                      const nextVal = (event.currentTarget as HTMLInputElement).value;
+                      if (view === "saved") {
+                        savedPublisher = nextVal;
+                      } else {
+                        discoverPublisher = nextVal;
+                      }
+                      syncViewFilterUrl(view);
+                    }}
+                    class={`input mt-1 min-h-11 w-full rounded-lg px-2.5 py-1 text-xs ${
+                      (view === "saved" ? savedPublisher : discoverPublisher).trim()
+                        ? "ring-1 ring-primary-500/60 preset-tonal-primary"
+                        : "preset-tonal-surface"
+                    }`}
+                  />
+                </label>
+                <label class="block min-w-0 text-xs font-medium text-surface-700-300 sm:w-44">
+                  <span>Imprint</span>
+                  <input
+                    type="search"
+                    data-imprint-filter
+                    list="bookward-imprints"
+                    aria-label={view === "saved" ? "Filter shortlist by imprint" : "Filter recommendations by imprint"}
+                    placeholder="Imprint…"
+                    value={view === "saved" ? savedImprint : discoverImprint}
+                    oninput={(event) => {
+                      const nextVal = (event.currentTarget as HTMLInputElement).value;
+                      if (view === "saved") {
+                        savedImprint = nextVal;
+                      } else {
+                        discoverImprint = nextVal;
+                      }
+                      syncViewFilterUrl(view);
+                    }}
+                    class={`input mt-1 min-h-11 w-full rounded-lg px-2.5 py-1 text-xs ${
+                      (view === "saved" ? savedImprint : discoverImprint).trim()
+                        ? "ring-1 ring-primary-500/60 preset-tonal-primary"
+                        : "preset-tonal-surface"
+                    }`}
+                  />
+                </label>
+                {#if (view === "saved" ? savedPublisher : discoverPublisher).trim() || (view === "saved" ? savedImprint : discoverImprint).trim()}
+                  <button
+                    type="button"
+                    data-clear-publisher-imprint-filter
+                    class="focus-ring btn btn-sm btn-reflow min-h-11 shrink-0 preset-tonal-surface"
+                    onclick={() => {
+                      if (view === "saved") {
+                        savedPublisher = "";
+                        savedImprint = "";
+                      } else {
+                        discoverPublisher = "";
+                        discoverImprint = "";
+                      }
+                      syncViewFilterUrl(view);
+                    }}
+                  >
+                    Clear publisher/imprint
+                  </button>
+                {/if}
               {/if}
         {/snippet}
         {#snippet settingFilters()}
@@ -19159,6 +19443,16 @@
                 <datalist id="bookward-countries">
                   {#each COMMON_COUNTRY_OPTIONS as country (country)}
                     <option value={country}></option>
+                  {/each}
+                </datalist>
+                <datalist id="bookward-publishers">
+                  {#each bookPublisherOptions as publisher (publisher)}
+                    <option value={publisher}></option>
+                  {/each}
+                </datalist>
+                <datalist id="bookward-imprints">
+                  {#each bookImprintOptions as imprint (imprint)}
+                    <option value={imprint}></option>
                   {/each}
                 </datalist>
         {/snippet}
@@ -21523,6 +21817,11 @@
                       {/each}
                     </div>
                   {/if}
+                  {#if book.publisher || book.imprint}
+                    <div class="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-surface-700-300" data-book-publisher-imprint={book.id}>
+                      {#if book.publisher}<span>{book.publisher}</span>{/if}{#if book.publisher && book.imprint}<span aria-hidden="true"> · </span>{/if}{#if book.imprint}<span>{book.imprint}</span>{/if}
+                    </div>
+                  {/if}
                   {#if book.original_language || book.country}
                     <div class="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-surface-700-300" data-book-world-origin={book.id}>
                       {#if book.original_language}<span>{book.original_language}</span>{/if}{#if book.original_language && book.country}<span aria-hidden="true"> · </span>{/if}{#if book.country}<span>{book.country}</span>{/if}
@@ -23405,6 +23704,62 @@
                           );
                           if (nextVal === normalizeRecommendedBy(book.recommended_by)) return;
                           void updateBookOwnedAndFormat(book, { recommended_by: nextVal });
+                        }}
+                        onkeydown={(event) => {
+                          if (event.key === "Enter") {
+                            event.preventDefault();
+                            (event.currentTarget as HTMLInputElement).blur();
+                          }
+                        }}
+                        class="input mt-1 w-full min-h-9 rounded-lg px-2.5 py-1 text-xs preset-tonal-surface"
+                      />
+                    </label>
+                  </div>
+                  <div class="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <label class="block min-w-0 text-xs font-medium text-surface-700-300">
+                      <span>Publisher</span>
+                      <input
+                        type="text"
+                        list="bookward-publishers"
+                        data-book-publisher-input={book.id}
+                        aria-label={`Publisher for ${book.title}`}
+                        placeholder="e.g. Fitzcarraldo Editions"
+                        maxlength={MAX_PUBLISHER_LENGTH}
+                        disabled={bookMetaPending}
+                        value={book.publisher ?? ""}
+                        onchange={(event) => {
+                          const inputEl = event.currentTarget as HTMLInputElement;
+                          const nextVal = normalizePublisher(inputEl.value);
+                          inputEl.value = nextVal ?? "";
+                          if (nextVal === normalizePublisher(book.publisher)) return;
+                          void updateBookOwnedAndFormat(book, { publisher: nextVal });
+                        }}
+                        onkeydown={(event) => {
+                          if (event.key === "Enter") {
+                            event.preventDefault();
+                            (event.currentTarget as HTMLInputElement).blur();
+                          }
+                        }}
+                        class="input mt-1 w-full min-h-9 rounded-lg px-2.5 py-1 text-xs preset-tonal-surface"
+                      />
+                    </label>
+                    <label class="block min-w-0 text-xs font-medium text-surface-700-300">
+                      <span>Imprint</span>
+                      <input
+                        type="text"
+                        list="bookward-imprints"
+                        data-book-imprint-input={book.id}
+                        aria-label={`Imprint for ${book.title}`}
+                        placeholder="e.g. Fitzcarraldo Essays"
+                        maxlength={MAX_IMPRINT_LENGTH}
+                        disabled={bookMetaPending}
+                        value={book.imprint ?? ""}
+                        onchange={(event) => {
+                          const inputEl = event.currentTarget as HTMLInputElement;
+                          const nextVal = normalizeImprint(inputEl.value);
+                          inputEl.value = nextVal ?? "";
+                          if (nextVal === normalizeImprint(book.imprint)) return;
+                          void updateBookOwnedAndFormat(book, { imprint: nextVal });
                         }}
                         onkeydown={(event) => {
                           if (event.key === "Enter") {

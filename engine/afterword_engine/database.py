@@ -240,6 +240,7 @@ READ_COMPLETION_METADATA_MIGRATION_VERSION = 105
 DNF_STOPPED_AT_MIGRATION_VERSION = 106
 OPENLIBRARY_AUTHOR_BACKLIST_CACHE_MIGRATION_VERSION = 107
 READING_CHALLENGES_CHECKLIST_MIGRATION_VERSION = 108
+PUBLISHER_IMPRINT_MIGRATION_VERSION = 109
 CALIBRE_DB_EPUB_SHELF_SOURCES_MIGRATION_MARKER = (
     "-- DYNAMIC_CALIBRE_DB_EPUB_SHELF_SOURCES_V94"
 )
@@ -3911,6 +3912,15 @@ MIGRATIONS = [
             ON reading_challenge_prompts(candidate_id);
         CREATE INDEX IF NOT EXISTS idx_reading_challenge_prompts_read
             ON reading_challenge_prompts(read_id);
+        """,
+    ),
+    (
+        PUBLISHER_IMPRINT_MIGRATION_VERSION,
+        """
+        ALTER TABLE reads ADD COLUMN publisher TEXT;
+        ALTER TABLE reads ADD COLUMN imprint TEXT;
+        ALTER TABLE candidates ADD COLUMN publisher TEXT;
+        ALTER TABLE candidates ADD COLUMN imprint TEXT;
         """,
     ),
 ]

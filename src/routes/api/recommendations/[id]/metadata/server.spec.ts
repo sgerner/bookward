@@ -7,7 +7,7 @@ vi.mock("#lib/server/engine.js", () => ({
 
 import { CANDIDATE_ID_VALIDATION_MESSAGE } from "#lib/reading-history-reviews.js";
 import { engine, engineStatus } from "#lib/server/engine.js";
-import { PUT } from "./+server";
+import { PATCH, PUT } from "./+server";
 
 const mockedEngine = vi.mocked(engine);
 const mockedEngineStatus = vi.mocked(engineStatus);
@@ -55,6 +55,8 @@ describe("PUT /api/recommendations/[id]/metadata proxy", () => {
       translator: null,
       original_language: null,
       country: null,
+      publisher: null,
+      imprint: null,
       shelf_location: null,
       acquisition_source: null,
       acquired_at: null,
@@ -108,6 +110,8 @@ describe("PUT /api/recommendations/[id]/metadata proxy", () => {
       translator: "Ken Liu",
       original_language: null,
       country: null,
+      publisher: null,
+      imprint: null,
       shelf_location: null,
       acquisition_source: null,
       acquired_at: null,
@@ -123,6 +127,45 @@ describe("PUT /api/recommendations/[id]/metadata proxy", () => {
       status: "saved",
       job_id: null,
     });
+  });
+
+  it("supports PUT and PATCH for publisher and imprint with trimming, clearing, and length validation", async () => {
+    mockedEngine.mockReset();
+    mockedEngine.mockResolvedValueOnce({
+      id: 14,
+      owned: false,
+      book_format: null,
+      publisher: "Fitzcarraldo Editions",
+      imprint: "Fitzcarraldo Essays",
+      status: "saved",
+      job_id: null,
+    });
+
+    const patchResp = await PATCH(
+      makeEvent("14", {
+        publisher: "  Fitzcarraldo   Editions ",
+        imprint: " Fitzcarraldo\nEssays ",
+      }),
+    );
+    expect(patchResp.status).toBe(200);
+    expect(mockedEngine).toHaveBeenCalledWith(
+      "/api/recommendations/14/metadata",
+      {
+        method: "PUT",
+        body: JSON.stringify({
+          publisher: "Fitzcarraldo Editions",
+          imprint: "Fitzcarraldo Essays",
+        }),
+      },
+    );
+    const patchBody = await patchResp.json();
+    expect(patchBody.publisher).toBe("Fitzcarraldo Editions");
+    expect(patchBody.imprint).toBe("Fitzcarraldo Essays");
+
+    const invalidResp = await PUT(
+      makeEvent("14", { publisher: "x".repeat(301) }),
+    );
+    expect(invalidResp.status).toBe(400);
   });
 
   it("forwards shelf_location and acquisition metadata updates and clears blanks to null", async () => {
@@ -169,6 +212,8 @@ describe("PUT /api/recommendations/[id]/metadata proxy", () => {
       translator: null,
       original_language: null,
       country: null,
+      publisher: null,
+      imprint: null,
       shelf_location: "Living Room – Shelf B",
       acquisition_source: "Powell's",
       acquired_at: "2025-11",

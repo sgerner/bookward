@@ -17,6 +17,10 @@ import {
   type SavedFilterPreset,
 } from "#lib/filter-presets.js";
 import { MAX_COUNTRY_LENGTH, MAX_ORIGINAL_LANGUAGE_LENGTH } from "#lib/world-coverage.js";
+import {
+  MAX_IMPRINT_LENGTH,
+  MAX_PUBLISHER_LENGTH,
+} from "#lib/publisher-metadata.js";
 import { MAX_SETTING_FACET_LENGTH } from "#lib/setting-facets.js";
 import {
   hasAnySimilarSeeds,
@@ -781,6 +785,12 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
   const requestedDiscoverCountry = isDiscoverFilterEligible
     ? (url.searchParams.get("country")?.trim() ?? "").slice(0, MAX_COUNTRY_LENGTH)
     : "";
+  const requestedDiscoverPublisher = isDiscoverFilterEligible
+    ? (url.searchParams.get("publisher")?.trim() ?? "").slice(0, MAX_PUBLISHER_LENGTH)
+    : "";
+  const requestedDiscoverImprint = isDiscoverFilterEligible
+    ? (url.searchParams.get("imprint")?.trim() ?? "").slice(0, MAX_IMPRINT_LENGTH)
+    : "";
   const requestedDiscoverCountryFamiliarity: CountryFamiliarity =
     isDiscoverFilterEligible
       ? readCountryFamiliarity(url.searchParams.get("country_familiarity"))
@@ -832,6 +842,8 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
     requestedDiscoverTranslatedOnly ||
     requestedDiscoverOriginalLanguage !== "" ||
     requestedDiscoverCountry !== "" ||
+    requestedDiscoverPublisher !== "" ||
+    requestedDiscoverImprint !== "" ||
     requestedDiscoverCountryFamiliarity !== "all" ||
     requestedDiscoverSettingPlace !== "" ||
     requestedDiscoverSettingPeriod !== "" ||
@@ -923,6 +935,12 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
         }
         if (requestedDiscoverCountry) {
           params.set("country", requestedDiscoverCountry);
+        }
+        if (requestedDiscoverPublisher) {
+          params.set("publisher", requestedDiscoverPublisher);
+        }
+        if (requestedDiscoverImprint) {
+          params.set("imprint", requestedDiscoverImprint);
         }
         if (requestedDiscoverCountryFamiliarity !== "all") {
           params.set(
@@ -1213,6 +1231,8 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
     translated_only: boolean;
     original_language: string;
     country: string;
+    publisher: string;
+    imprint: string;
     country_familiarity: CountryFamiliarity;
     setting_place: string;
     setting_period: string;
@@ -1260,6 +1280,8 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
             translated_only: requestedDiscoverTranslatedOnly,
             original_language: requestedDiscoverOriginalLanguage,
             country: requestedDiscoverCountry,
+            publisher: requestedDiscoverPublisher,
+            imprint: requestedDiscoverImprint,
             country_familiarity: requestedDiscoverCountryFamiliarity,
             setting_place: requestedDiscoverSettingPlace,
             setting_period: requestedDiscoverSettingPeriod,
@@ -1308,6 +1330,8 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
             translated_only: requestedDiscoverTranslatedOnly,
             original_language: requestedDiscoverOriginalLanguage,
             country: requestedDiscoverCountry,
+            publisher: requestedDiscoverPublisher,
+            imprint: requestedDiscoverImprint,
             country_familiarity: requestedDiscoverCountryFamiliarity,
             setting_place: requestedDiscoverSettingPlace,
             setting_period: requestedDiscoverSettingPeriod,
@@ -1361,6 +1385,8 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
     translated_only: boolean;
     original_language: string;
     country: string;
+    publisher: string;
+    imprint: string;
     country_familiarity: CountryFamiliarity;
     setting_place: string;
     setting_period: string;
@@ -1412,6 +1438,8 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
       translated_only: requestedDiscoverTranslatedOnly,
       original_language: requestedDiscoverOriginalLanguage,
       country: requestedDiscoverCountry,
+      publisher: requestedDiscoverPublisher,
+      imprint: requestedDiscoverImprint,
       country_familiarity: requestedDiscoverCountryFamiliarity,
       setting_place: requestedDiscoverSettingPlace,
       setting_period: requestedDiscoverSettingPeriod,
@@ -1444,6 +1472,8 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
     translated_only: boolean;
     original_language: string;
     country: string;
+    publisher: string;
+    imprint: string;
     country_familiarity: CountryFamiliarity;
     setting_place: string;
     setting_period: string;
@@ -1490,6 +1520,8 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
       translated_only: requestedDiscoverTranslatedOnly,
       original_language: requestedDiscoverOriginalLanguage,
       country: requestedDiscoverCountry,
+      publisher: requestedDiscoverPublisher,
+      imprint: requestedDiscoverImprint,
       country_familiarity: requestedDiscoverCountryFamiliarity,
       setting_place: requestedDiscoverSettingPlace,
       setting_period: requestedDiscoverSettingPeriod,
@@ -1520,6 +1552,8 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
     translated_only?: boolean;
     original_language?: string;
     country?: string;
+    publisher?: string;
+    imprint?: string;
     country_familiarity?: CountryFamiliarity;
     setting_place?: string;
     setting_period?: string;

@@ -247,6 +247,8 @@ export function matchesReadingHistorySearch(
     translator?: string | null;
     original_language?: string | null;
     country?: string | null;
+    publisher?: string | null;
+    imprint?: string | null;
     isbn?: string | null;
     review?: string | null;
     source: string;
@@ -271,7 +273,7 @@ export function matchesReadingHistorySearch(
     : "";
   const tagsText = (item.tags ?? []).join(" ");
   const haystack = normalizeTextKey(
-    `${item.title} ${contributors} ${item.additional_authors ?? ""} ${item.narrator ?? ""} ${item.translator ?? ""} ${item.original_language ?? ""} ${item.country ?? ""} ${item.source} ${sourceLabel} ${sourceProvider} ${item.isbn ?? ""} ${item.review ?? ""} ${tagsText} ${item.shelf_location ?? ""} ${item.acquisition_source ?? ""} ${item.recommended_by ?? ""}`,
+    `${item.title} ${contributors} ${item.additional_authors ?? ""} ${item.narrator ?? ""} ${item.translator ?? ""} ${item.original_language ?? ""} ${item.country ?? ""} ${item.publisher ?? ""} ${item.imprint ?? ""} ${item.source} ${sourceLabel} ${sourceProvider} ${item.isbn ?? ""} ${item.review ?? ""} ${tagsText} ${item.shelf_location ?? ""} ${item.acquisition_source ?? ""} ${item.recommended_by ?? ""}`,
   );
   if (haystack.includes(normalizedQuery)) {
     return true;

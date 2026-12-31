@@ -40,6 +40,7 @@ from .covers import (
     METADATA_SETTING_PLACE_LIMIT,
     normalize_setting_facets,
 )
+from .publisher_metadata import normalize_imprint, normalize_publisher
 from .world_coverage import (
     is_translated_book,
     normalize_country,
@@ -577,6 +578,8 @@ def _matches_recommendation_filter(
     book_format: str | None = None,
     narrator: str | None = None,
     translator: str | None = None,
+    publisher: str | None = None,
+    imprint: str | None = None,
     translated_only: bool = False,
     original_language: str | None = None,
     country: str | None = None,
@@ -614,6 +617,8 @@ def _matches_recommendation_filter(
     clean_book_format = _normalize_book_format_filter(book_format)
     narrator_norm = (normalize_contributor_credit(narrator) or "").casefold()
     translator_norm = (normalize_contributor_credit(translator) or "").casefold()
+    publisher_norm = (normalize_publisher(publisher) or "").casefold()
+    imprint_norm = (normalize_imprint(imprint) or "").casefold()
     award_norm = (award or "").strip().casefold()
     clean_honor_level = normalize_honor_level_filter(honor_level)
     clean_moods = normalize_moods(list(moods or ()))
@@ -645,6 +650,8 @@ def _matches_recommendation_filter(
         and clean_book_format is None
         and not narrator_norm
         and not translator_norm
+        and not publisher_norm
+        and not imprint_norm
         and not translated_only
         and not original_language_norm
         and not country_norm
@@ -696,6 +703,14 @@ def _matches_recommendation_filter(
             normalize_contributor_credit(item.get("translator")) or ""
         ).casefold()
         if translator_norm not in item_translator:
+            return False
+    if publisher_norm:
+        item_publisher = (normalize_publisher(item.get("publisher")) or "").casefold()
+        if publisher_norm not in item_publisher:
+            return False
+    if imprint_norm:
+        item_imprint = (normalize_imprint(item.get("imprint")) or "").casefold()
+        if imprint_norm not in item_imprint:
             return False
     if on_loan_only or on_hold_only:
         active_loan = item.get("active_loan")
@@ -883,6 +898,7 @@ def _matches_recommendation_filter(
         haystack = (
             f"{item.get('title', '')} {item.get('author', '')} "
             f"{item.get('narrator') or ''} {item.get('translator') or ''} "
+            f"{item.get('publisher') or ''} {item.get('imprint') or ''} "
             f"{item.get('original_language') or ''} {item.get('country') or ''} "
             f"{' '.join(setting_places)} {' '.join(setting_periods)} "
             f"{series_label} {series_name} "

@@ -98,17 +98,16 @@ def test_bibtex_parser_handles_entry_types_braces_quotes_multiline_comments_and_
     assert preview["tagged_books"] == 1
     assert preview["unique_tags"] == 3
 
-    assert preview["preview_only_fields"] == ["publication_year", "publisher"]
+    assert preview["preview_only_fields"] == ["publication_year"]
 
     items_by_title = {item["title"]: item for item in preview["items"]}
     piranesi = items_by_title["Piranesi"]
     assert piranesi["author"] == "Susanna Clarke"
     assert piranesi["isbn"] == "9781635575637"
     assert "publication_year" not in piranesi
-    assert "publisher" not in piranesi
+    assert piranesi["publisher"] == "Bloomsbury Publishing"
     assert piranesi["preview_only"] == {
         "publication_year": 2020,
-        "publisher": "Bloomsbury Publishing",
     }
     assert piranesi["original_language"] == "English"
     assert piranesi["tags"] == ["fantasy", "labyrinth", "speculative fiction"]
@@ -116,9 +115,9 @@ def test_bibtex_parser_handles_entry_types_braces_quotes_multiline_comments_and_
     good_omens = items_by_title["The Good Omens of London"]
     assert good_omens["author"] == "Terry Pratchett"
     assert good_omens["translator"] == "Emily Wilson, Emily St. John Mandel"
+    assert good_omens["publisher"] == "Workman Publishing"
     assert good_omens["preview_only"] == {
         "publication_year": 1990,
-        "publisher": "Workman Publishing",
     }
     assert good_omens["original_language"] == "English"
 
@@ -163,7 +162,7 @@ def test_ris_parser_handles_repeated_tags_aliases_multiline_and_crlf():
     assert preview["tagged_books"] == 1
     assert preview["unique_tags"] == 2
 
-    assert preview["preview_only_fields"] == ["publication_year", "publisher"]
+    assert preview["preview_only_fields"] == ["publication_year"]
 
     items_by_title = {item["title"]: item for item in preview["items"]}
     cities = items_by_title["Invisible Cities"]
@@ -172,19 +171,18 @@ def test_ris_parser_handles_repeated_tags_aliases_multiline_and_crlf():
     assert "translator" not in cities
     assert cities["isbn"] == "9780156453806"
     assert "publication_year" not in cities
-    assert "publisher" not in cities
+    assert cities["publisher"] == "Giulio Einaudi Editore"
     assert cities["preview_only"] == {
         "publication_year": 1972,
-        "publisher": "Giulio Einaudi Editore",
     }
     assert cities["original_language"] == "Italian"
     assert cities["tags"] == ["surrealism", "urban fiction"]
 
     dispossessed = items_by_title["The Dispossessed"]
     assert dispossessed["author"] == "Ursula K. Le Guin"
+    assert dispossessed["publisher"] == "Harper & Row"
     assert dispossessed["preview_only"] == {
         "publication_year": 1974,
-        "publisher": "Harper & Row",
     }
     assert dispossessed["isbn"] == "9780061054884"
 
@@ -297,12 +295,11 @@ def test_api_preview_and_commit_bibtex_and_ris_with_duplicates_and_skips(databas
         assert preview_body["tagged_books"] == 1
         assert preview_body["items"][0]["isbn"] == "9780441172719"
         assert "publication_year" not in preview_body["items"][0]
-        assert "publisher" not in preview_body["items"][0]
+        assert preview_body["items"][0]["publisher"] == "Chilton Books"
         assert preview_body["items"][0]["preview_only"] == {
             "publication_year": 1965,
-            "publisher": "Chilton Books",
         }
-        assert preview_body["preview_only_fields"] == ["publication_year", "publisher"]
+        assert preview_body["preview_only_fields"] == ["publication_year"]
         # Preview must be stateless
         assert row("SELECT COUNT(*) count FROM reads")["count"] == before
 
@@ -505,7 +502,7 @@ def test_bibtex_small_budget_accepts_ordinary_zotero_records(
     preview = preview_csv(zotero_bib, filename="zotero.bib")
     assert preview["source"] == BIBTEX_SOURCE
     assert preview["ready_to_import"] == 2
-    assert preview["preview_only_fields"] == ["publication_year", "publisher"]
+    assert preview["preview_only_fields"] == ["publication_year"]
 
     res = import_csv(zotero_bib, include_diagnostics=True, filename="zotero.bib")
     assert res["imported"] == 2
