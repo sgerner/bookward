@@ -668,6 +668,9 @@
   let sliceHydrationGeneration = 0;
   let workspaceHistory = $state<PageHistoryItem[]>(untrack(() => data.history));
   let workspaceReadCount = $state<number>(untrack(() => data.readCount));
+  let workspaceReadCountries = $state<string[]>(
+    untrack(() => [...(data.read_countries ?? [])]),
+  );
   let workspaceSources = $state<PageSource[]>(untrack(() => data.sources));
   let workspaceProfile = $state<PageProfile>(untrack(() => data.profile));
   let workspaceReadingChallenges = $state<ReadingChallenge[]>(
@@ -1587,7 +1590,7 @@
   );
   const readCountriesForFilter = $derived.by(() => {
     const countries = new Set<string>();
-    for (const rawCountry of data.read_countries ?? []) {
+    for (const rawCountry of workspaceReadCountries) {
       const normalized = normalizeCountry(rawCountry);
       if (normalized) {
         countries.add(normalized.toLowerCase());
@@ -2503,6 +2506,9 @@
     () => data.history,
   );
   let previousDataReadCount: number | null = untrack(() => data.readCount);
+  let previousDataReadCountries: string[] | undefined = untrack(
+    () => data.read_countries,
+  );
   let previousDataSources: PageSource[] | null = untrack(() => data.sources);
   let previousDataProfile: PageProfile | null = untrack(() => data.profile);
   let previousDataBackupStatus: PageBackupStatus | null = untrack(
@@ -12637,11 +12643,29 @@
           ? fallbackSnapshots?.get(candidateId) ??
             allBooks.find((item) => item.id === candidateId)
           : undefined) ?? markReadBook;
+      const resolvedCountry =
+        normalizeCountry(delta.read.country) ??
+        normalizeCountry(knownBook?.country);
       const resolvedRead: ReadHistoryDelta = {
         ...delta.read,
         title: delta.read.title || knownBook?.title || "",
         author: delta.read.author || knownBook?.author || "",
+        ...(resolvedCountry !== null
+          ? { country: resolvedCountry }
+          : delta.read.country !== undefined
+            ? { country: null }
+            : {}),
       };
+      if (
+        resolvedCountry &&
+        !workspaceReadCountries.some(
+          (existing) =>
+            normalizeCountry(existing)?.toLowerCase() ===
+            resolvedCountry.toLowerCase(),
+        )
+      ) {
+        workspaceReadCountries = [...workspaceReadCountries, resolvedCountry];
+      }
       if (resolvedRead.title) {
         const appliedRead = applyReadHistoryDelta({
           history: workspaceHistory,
@@ -14171,6 +14195,39 @@
     workspaceHistory = workspaceHistory.map((entry) =>
       entry.id === id ? { ...entry, rating } : entry,
     );
+  }
+
+  function handleHistoryCountriesChanged(
+    updates: ReadonlyArray<{ id: number; country: string | null }>,
+  ) {
+    if (updates.length === 0) return;
+    const countryById = new Map<number, string | null>(
+      updates.map((entry) => [entry.id, normalizeCountry(entry.country)]),
+    );
+    workspaceHistory = workspaceHistory.map((entry) =>
+      countryById.has(entry.id)
+        ? { ...entry, country: countryById.get(entry.id) ?? null }
+        : entry,
+    );
+    const addedCountries: string[] = [];
+    for (const country of countryById.values()) {
+      if (
+        country &&
+        !workspaceReadCountries.some(
+          (existing) =>
+            normalizeCountry(existing)?.toLowerCase() === country.toLowerCase(),
+        ) &&
+        !addedCountries.some(
+          (existing) => existing.toLowerCase() === country.toLowerCase(),
+        )
+      ) {
+        addedCountries.push(country);
+      }
+    }
+    if (addedCountries.length > 0) {
+      workspaceReadCountries = [...workspaceReadCountries, ...addedCountries];
+    }
+    void runCoordinatedWorkspaceRefresh({ preserveReadingHistory: true });
   }
 
   function handleHistoryItemDateChanged(id: number, patch: DateOverridePatch) {
@@ -17389,6 +17446,13 @@
     previousDataReadCount = nextReadCount;
     workspaceHistory = nextHistory;
     workspaceReadCount = nextReadCount;
+  });
+
+  $effect(() => {
+    const nextReadCountries = data.read_countries;
+    if (previousDataReadCountries === nextReadCountries) return;
+    previousDataReadCountries = nextReadCountries;
+    workspaceReadCountries = [...(nextReadCountries ?? [])];
   });
 
   $effect(() => {
@@ -24321,6 +24385,7 @@
             {announceActionError}
             onHistoryItemRated={handleHistoryItemRated}
             onHistoryItemDateChanged={handleHistoryItemDateChanged}
+            onHistoryCountriesChanged={handleHistoryCountriesChanged}
             onDuplicatesMerged={handleDuplicatesMerged}
             onRequestRemoveRead={openRemoveRead}
             onFindSimilar={(book) =>
