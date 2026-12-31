@@ -7,7 +7,7 @@ import re
 import sqlite3
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import UTC, date, datetime, timedelta
-from typing import Any
+from typing import Any, TypedDict
 
 from .book_format import normalize_book_format
 from .book_loans import (
@@ -18,6 +18,7 @@ from .book_loans import (
 from .database import GOODREADS_SHELF_NAMES
 from .identity import book_identity, normalize_key
 from .isbn import isbn_parts, normalize_isbn_identifier
+from .publisher_metadata import normalize_publisher
 from .shelf_acquisition import normalize_acquisition_source
 
 LIBBY_TIMELINE_SOURCE = "libby_timeline"
@@ -258,6 +259,29 @@ def format_libby_acquisition_source(library: str) -> str:
 def _format_libby_counterparty(library: str) -> str:
     source = format_libby_acquisition_source(library)
     return source[:MAX_LOAN_COUNTERPARTY_LENGTH]
+
+
+def _normalize_libby_counterparty(value: str) -> str:
+    return _WS_RE.sub(" ", (value or "")).strip().casefold()
+
+
+def _libby_counterparty_matches_return(
+    active_counterparty: str,
+    closed_counterparties: Sequence[str],
+) -> bool:
+    normalized_active = _normalize_libby_counterparty(active_counterparty)
+    if "libby" not in normalized_active:
+        return False
+    normalized_closed = [
+        _normalize_libby_counterparty(cp)
+        for cp in closed_counterparties
+        if str(cp or "").strip()
+    ]
+    if not normalized_closed:
+        return True
+    if normalized_active == "libby" or "libby" in normalized_closed:
+        return True
+    return normalized_active in normalized_closed
 
 
 def _libby_work_key(title: str, author: str) -> tuple[str, ...]:
@@ -522,56 +546,85 @@ def _fold_libby_events(
             events[0]["author"],
         )
         isbn = next((ev["isbn"] for ev in events if ev["isbn"]), "")
+        book_publisher = normalize_publisher(
+            next((ev["publisher"] for ev in events if ev["publisher"]), None)
+        )
         book_format = next((ev["book_format"] for ev in reversed(events) if ev["book_format"]), None)
-        latest_library = next((ev["library"] for ev in reversed(events) if ev["library"]), "")
 
         by_library: dict[str, list[dict[str, Any]]] = {}
         for ev in events:
-            by_library.setdefault(ev["library"].casefold(), []).append(ev)
+            lib_key = _format_libby_counterparty(ev["library"]).casefold()
+            by_library.setdefault(lib_key, []).append(ev)
 
-        # Determine active loan / hold status from the latest chronological event for this book.
-        latest_event = events[-1]
-        latest_act = latest_event["activity"]
-        latest_lib = latest_event["library"] or latest_library
-        counterparty = _format_libby_counterparty(latest_lib)
-        acq_source = format_libby_acquisition_source(latest_lib)
+        # Classify each library's latest state independently before merging across libraries.
+        active_loan_states: list[dict[str, Any]] = []
+        active_hold_states: list[dict[str, Any]] = []
+        closed_states: list[dict[str, Any]] = []
 
-        returned_on = None
-        if latest_act in {"returned", "canceled_hold"}:
-            returned_on = latest_event["iso_date"]
-        elif latest_act in {"borrowed", "renewed"} and _libby_loan_due(latest_event) < _today():
-            # Libby need not log a return when a loan simply lapses.
-            returned_on = _libby_loan_due(latest_event).isoformat()
-
-        if returned_on is not None:
-            # A return says nothing about reading, so it only closes the loan:
-            # no read, read date, completion or shelf entry.
-            loan_operations.append(
-                {
-                    "action": "return",
-                    "returned_at": returned_on,
-                    "title": title,
-                    "author": author,
-                    "isbn": isbn,
-                }
+        for lib_events in by_library.values():
+            lib_latest = lib_events[-1]
+            lib_act = lib_latest["activity"]
+            lib_name = next((ev["library"] for ev in reversed(lib_events) if ev["library"]), "")
+            lib_counterparty = _format_libby_counterparty(lib_name)
+            lib_acq_source = format_libby_acquisition_source(lib_name)
+            lib_format = (
+                next((ev["book_format"] for ev in reversed(lib_events) if ev["book_format"]), None)
+                or book_format
             )
-            if latest_act != "canceled_hold":
-                skipped += 1
-                _append_diagnostic(
-                    skip_reasons,
-                    row_number=latest_event["row_number"],
-                    title=title,
-                    reason=LIBBY_RETURNED_SKIP_REASON,
+
+            lib_returned_on: str | None = None
+            if lib_act in {"returned", "canceled_hold"}:
+                lib_returned_on = lib_latest["iso_date"]
+            elif lib_act in {"borrowed", "renewed"} and _libby_loan_due(lib_latest) < _today():
+                # Libby need not log a return when a loan simply lapses.
+                lib_returned_on = _libby_loan_due(lib_latest).isoformat()
+
+            if lib_returned_on is not None:
+                closed_states.append(
+                    {
+                        "latest_event": lib_latest,
+                        "counterparty": lib_counterparty,
+                        "acquisition_source": lib_acq_source,
+                        "book_format": lib_format,
+                        "returned_on": lib_returned_on,
+                        "is_returned_loan": lib_act != "canceled_hold",
+                    }
                 )
-        elif latest_act in {"borrowed", "renewed"}:
-            # Find the start of the active borrow cycle at this library.
-            active_borrow_date = latest_event["iso_date"]
-            for ev in reversed(by_library.get(latest_event["library"].casefold(), events)):
-                if ev["activity"] == "borrowed":
-                    active_borrow_date = ev["iso_date"]
-                    break
-                if ev["activity"] == "returned":
-                    break
+            elif lib_act in {"borrowed", "renewed"}:
+                # Find the start of the active borrow cycle at this library.
+                active_borrow_date = lib_latest["iso_date"]
+                for ev in reversed(lib_events):
+                    if ev["activity"] == "borrowed":
+                        active_borrow_date = ev["iso_date"]
+                        break
+                    if ev["activity"] == "returned":
+                        break
+                active_loan_states.append(
+                    {
+                        "latest_event": lib_latest,
+                        "counterparty": lib_counterparty,
+                        "acquisition_source": lib_acq_source,
+                        "book_format": lib_format,
+                        "active_borrow_date": active_borrow_date,
+                    }
+                )
+            elif lib_act == "hold":
+                active_hold_states.append(
+                    {
+                        "latest_event": lib_latest,
+                        "counterparty": lib_counterparty,
+                        "acquisition_source": lib_acq_source,
+                        "book_format": lib_format,
+                        "hold_date": lib_latest["iso_date"],
+                    }
+                )
+
+        def _state_recency(state: Mapping[str, Any]) -> tuple[datetime, int]:
+            ev = state["latest_event"]
+            return (ev["dt_utc"], ev["row_number"])
+
+        if active_loan_states:
+            winner = max(active_loan_states, key=_state_recency)
             shelf_rows.append(
                 (
                     "currently-reading",
@@ -579,10 +632,10 @@ def _fold_libby_events(
                     author,
                     "",
                     isbn or None,
-                    active_borrow_date,
+                    winner["active_borrow_date"],
                     "",
                     0,
-                    book_format,
+                    winner["book_format"],
                 )
             )
             shelf_counts["currently-reading"] += 1
@@ -590,19 +643,20 @@ def _fold_libby_events(
                 {
                     "action": "upsert",
                     "direction": "borrowed",
-                    "counterparty": counterparty,
-                    "loaned_at": active_borrow_date,
+                    "counterparty": winner["counterparty"],
+                    "loaned_at": winner["active_borrow_date"],
                     "hold_status": None,
                     "title": title,
                     "author": author,
                     "isbn": isbn,
-                    "book_format": book_format,
-                    "acquisition_source": acq_source,
+                    "publisher": book_publisher,
+                    "book_format": winner["book_format"],
+                    "acquisition_source": winner["acquisition_source"],
                 }
             )
             active_loans += 1
-        elif latest_act == "hold":
-            hold_date = latest_event["iso_date"]
+        elif active_hold_states:
+            winner = max(active_hold_states, key=_state_recency)
             shelf_rows.append(
                 (
                     "to-read",
@@ -610,10 +664,10 @@ def _fold_libby_events(
                     author,
                     "",
                     isbn or None,
-                    hold_date,
+                    winner["hold_date"],
                     "",
                     0,
-                    book_format,
+                    winner["book_format"],
                 )
             )
             shelf_counts["to-read"] += 1
@@ -621,17 +675,48 @@ def _fold_libby_events(
                 {
                     "action": "upsert",
                     "direction": "hold",
-                    "counterparty": counterparty,
-                    "loaned_at": hold_date,
+                    "counterparty": winner["counterparty"],
+                    "loaned_at": winner["hold_date"],
                     "hold_status": "waiting",
                     "title": title,
                     "author": author,
                     "isbn": isbn,
-                    "book_format": book_format,
-                    "acquisition_source": acq_source,
+                    "publisher": book_publisher,
+                    "book_format": winner["book_format"],
+                    "acquisition_source": winner["acquisition_source"],
                 }
             )
             active_holds += 1
+        elif closed_states:
+            winner = max(closed_states, key=_state_recency)
+            closed_counterparties = list(
+                dict.fromkeys(state["counterparty"] for state in closed_states)
+            )
+            # A return says nothing about reading, so it only closes the loan:
+            # no read, read date, completion or shelf entry.
+            loan_operations.append(
+                {
+                    "action": "return",
+                    "returned_at": winner["returned_on"],
+                    "title": title,
+                    "author": author,
+                    "isbn": isbn,
+                    "counterparty": winner["counterparty"],
+                    "counterparties": closed_counterparties,
+                }
+            )
+            returned_loan_states = [
+                state for state in closed_states if state["is_returned_loan"]
+            ]
+            if returned_loan_states:
+                returned_winner = max(returned_loan_states, key=_state_recency)
+                skipped += 1
+                _append_diagnostic(
+                    skip_reasons,
+                    row_number=returned_winner["latest_event"]["row_number"],
+                    title=title,
+                    reason=LIBBY_RETURNED_SKIP_REASON,
+                )
 
     return {
         "source": LIBBY_TIMELINE_SOURCE,
@@ -683,6 +768,72 @@ def _find_matching_read_id(
     return None
 
 
+_SAVED_CANDIDATE_STATUSES = frozenset({"saved", "imported"})
+_PROMOTABLE_CANDIDATE_STATUSES = frozenset({"recommended", "new"})
+_INACTIVE_CANDIDATE_STATUSES = frozenset({"hidden", "rejected", "dnf"})
+
+
+class _MatchedCandidate(TypedDict):
+    id: int
+    status: str
+    normalized_key: str
+    is_exact_key: bool
+
+
+def _candidate_status_priority(status: str) -> int:
+    normalized = str(status or "").strip().casefold()
+    if normalized in _SAVED_CANDIDATE_STATUSES:
+        return 0
+    if normalized in _PROMOTABLE_CANDIDATE_STATUSES:
+        return 1
+    if normalized in _INACTIVE_CANDIDATE_STATUSES:
+        return 3
+    return 2
+
+
+def _find_matching_candidates(
+    con: sqlite3.Connection,
+    *,
+    title: str,
+    author: str,
+    isbn: str,
+) -> list[_MatchedCandidate]:
+    key = normalize_key(title, author)
+    target_identity = book_identity(title, author)
+    target_isbn13, target_isbn10 = isbn_parts(isbn)
+    rows = con.execute(
+        "SELECT id, title, author, isbn13, isbn10, status, normalized_key FROM candidates"
+    ).fetchall()
+    matches: list[_MatchedCandidate] = []
+    for row in rows:
+        row_key = str(row["normalized_key"] or "")
+        is_exact_key = row_key == key
+        matched = is_exact_key or book_identity(row["title"], row["author"]) == target_identity
+        if not matched and (target_isbn13 or target_isbn10):
+            row_isbn13, row_isbn10 = isbn_parts(row["isbn13"], row["isbn10"])
+            matched = bool(
+                (target_isbn13 and row_isbn13 == target_isbn13)
+                or (target_isbn10 and row_isbn10 == target_isbn10)
+            )
+        if matched:
+            matches.append(
+                {
+                    "id": int(row["id"]),
+                    "status": str(row["status"] or "").strip().casefold(),
+                    "normalized_key": row_key,
+                    "is_exact_key": is_exact_key,
+                }
+            )
+    matches.sort(
+        key=lambda item: (
+            _candidate_status_priority(item["status"]),
+            0 if item["is_exact_key"] else 1,
+            item["id"],
+        )
+    )
+    return matches
+
+
 def _find_matching_candidate_id(
     con: sqlite3.Connection,
     *,
@@ -690,26 +841,66 @@ def _find_matching_candidate_id(
     author: str,
     isbn: str,
 ) -> int | None:
-    key = normalize_key(title, author)
-    exact = con.execute(
-        "SELECT id FROM candidates WHERE normalized_key=?",
-        (key,),
-    ).fetchone()
-    if exact is not None:
-        return int(exact["id"])
-    target_identity = book_identity(title, author)
-    target_isbn13, target_isbn10 = isbn_parts(isbn)
-    rows = con.execute("SELECT id, title, author, isbn13, isbn10 FROM candidates").fetchall()
-    for row in rows:
-        if book_identity(row["title"], row["author"]) == target_identity:
-            return int(row["id"])
-        if target_isbn13 or target_isbn10:
-            row_isbn13, row_isbn10 = isbn_parts(row["isbn13"], row["isbn10"])
-            if (target_isbn13 and row_isbn13 == target_isbn13) or (
-                target_isbn10 and row_isbn10 == target_isbn10
-            ):
-                return int(row["id"])
-    return None
+    matches = _find_matching_candidates(con, title=title, author=author, isbn=isbn)
+    return matches[0]["id"] if matches else None
+
+
+def _is_candidate_user_dismissed(con: sqlite3.Connection, candidate_id: int) -> bool:
+    from .quality import _HIDDEN_USER_DISMISSAL_GUARD_SQL
+
+    try:
+        not_dismissed = con.execute(
+            f"SELECT 1 FROM candidates c WHERE c.id=? AND ({_HIDDEN_USER_DISMISSAL_GUARD_SQL})",
+            (int(candidate_id),),
+        ).fetchone()
+        return not_dismissed is None
+    except sqlite3.OperationalError:
+        try:
+            latest = con.execute(
+                "SELECT action FROM feedback WHERE candidate_id=? ORDER BY id DESC LIMIT 1",
+                (int(candidate_id),),
+            ).fetchone()
+        except sqlite3.OperationalError:
+            return False
+        return latest is not None and str(latest["action"] or "").strip().casefold() in {
+            "reject",
+            "maybe_later",
+            "dnf",
+        }
+
+
+def _promote_candidate_to_saved(con: sqlite3.Connection, candidate_id: int) -> None:
+    con.execute(
+        "UPDATE candidates SET status='saved', updated_at=CURRENT_TIMESTAMP WHERE id=?",
+        (int(candidate_id),),
+    )
+
+
+def _fetch_active_loans(
+    con: sqlite3.Connection,
+    *,
+    read_id: int | None,
+    candidate_ids: Sequence[int],
+) -> list[sqlite3.Row]:
+    clauses: list[str] = []
+    params: list[int] = []
+    if read_id is not None:
+        clauses.append("read_id=?")
+        params.append(int(read_id))
+    unique_cids = list(dict.fromkeys(int(cid) for cid in candidate_ids))
+    if unique_cids:
+        marks = ",".join("?" for _ in unique_cids)
+        clauses.append(f"candidate_id IN ({marks})")
+        params.extend(unique_cids)
+    if not clauses:
+        return []
+    return con.execute(
+        "SELECT id, read_id, candidate_id, counterparty, loaned_at, note "
+        "FROM book_loans "
+        f"WHERE returned_at IS NULL AND ({' OR '.join(clauses)}) "
+        "ORDER BY id",
+        params,
+    ).fetchall()
 
 
 def _ensure_libby_candidate(
@@ -718,6 +909,7 @@ def _ensure_libby_candidate(
     title: str,
     author: str,
     isbn: str,
+    publisher: str | None = None,
     book_format: str | None,
     acquisition_source: str,
     loaned_at: str,
@@ -758,6 +950,10 @@ def _ensure_libby_candidate(
     if "book_format" in cand_cols and book_format:
         cols.append("book_format")
         vals.append(book_format)
+    clean_publisher = normalize_publisher(publisher)
+    if "publisher" in cand_cols and clean_publisher:
+        cols.append("publisher")
+        vals.append(clean_publisher)
     if "acquisition_source" in cand_cols and acquisition_source:
         cols.append("acquisition_source")
         vals.append(acquisition_source)
@@ -778,6 +974,7 @@ def _existing_active_loan_note(
     *,
     read_id: int | None = None,
     candidate_id: int | None = None,
+    candidate_ids: Sequence[int] = (),
 ) -> str:
     if read_id is not None:
         row = con.execute(
@@ -786,10 +983,17 @@ def _existing_active_loan_note(
         ).fetchone()
         if row is not None and str(row["note"] or "").strip():
             return str(row["note"])
+    ordered_cids: list[int] = []
     if candidate_id is not None:
+        ordered_cids.append(int(candidate_id))
+    for cid in candidate_ids:
+        int_cid = int(cid)
+        if int_cid not in ordered_cids:
+            ordered_cids.append(int_cid)
+    for cid in ordered_cids:
         row = con.execute(
             "SELECT note FROM book_loans WHERE candidate_id=? AND returned_at IS NULL",
-            (int(candidate_id),),
+            (cid,),
         ).fetchone()
         if row is not None and str(row["note"] or "").strip():
             return str(row["note"])
@@ -824,15 +1028,18 @@ def persist_imported_book_loans(
             continue
 
         read_id = _find_matching_read_id(con, title=title, author=author, isbn=isbn)
-        candidate_id = _find_matching_candidate_id(con, title=title, author=author, isbn=isbn)
+        matching_candidates = _find_matching_candidates(
+            con, title=title, author=author, isbn=isbn
+        )
+        candidate_ids = [cand["id"] for cand in matching_candidates]
 
         # Never overwrite or close a loan the user recorded themselves, or one
         # newer than this (possibly stale) export.
-        active = con.execute(
-            "SELECT counterparty, loaned_at FROM book_loans "
-            "WHERE returned_at IS NULL AND (read_id=? OR candidate_id=?)",
-            (read_id, candidate_id),
-        ).fetchall()
+        active = _fetch_active_loans(
+            con,
+            read_id=read_id,
+            candidate_ids=candidate_ids,
+        )
         event_date = str(op.get("returned_at") or op.get("loaned_at") or "")
         if any(
             "libby" not in str(loan["counterparty"]).casefold()
@@ -843,10 +1050,27 @@ def persist_imported_book_loans(
 
         if action == "return":
             returned_at = str(op.get("returned_at") or "").strip() or None
-            if read_id is not None:
-                mark_active_loan_returned(con, read_id=read_id, returned_at=returned_at)
-            if candidate_id is not None:
-                mark_active_loan_returned(con, candidate_id=candidate_id, returned_at=returned_at)
+            raw_closed = op.get("counterparties")
+            if isinstance(raw_closed, Sequence) and not isinstance(raw_closed, (str, bytes)):
+                closed_counterparties = [str(cp) for cp in raw_closed if str(cp or "").strip()]
+            elif op.get("counterparty"):
+                closed_counterparties = [str(op["counterparty"])]
+            else:
+                closed_counterparties = []
+            for loan in active:
+                if not _libby_counterparty_matches_return(
+                    str(loan["counterparty"] or ""),
+                    closed_counterparties,
+                ):
+                    continue
+                if loan["read_id"] is not None:
+                    mark_active_loan_returned(
+                        con, read_id=int(loan["read_id"]), returned_at=returned_at
+                    )
+                elif loan["candidate_id"] is not None:
+                    mark_active_loan_returned(
+                        con, candidate_id=int(loan["candidate_id"]), returned_at=returned_at
+                    )
             continue
 
         if action == "upsert":
@@ -854,24 +1078,36 @@ def persist_imported_book_loans(
             counterparty = str(op.get("counterparty") or "Libby")
             loaned_at = str(op.get("loaned_at") or "").strip() or None
             hold_status = op.get("hold_status")
+            clean_publisher = normalize_publisher(op.get("publisher"))
             preserved_note = _existing_active_loan_note(
                 con,
                 read_id=read_id,
-                candidate_id=candidate_id,
+                candidate_ids=candidate_ids,
             )
 
             if read_id is not None:
-                # If a prior active loan was attached only to the candidate, close it before
-                # attaching to the read so there are never duplicate active loans for the book.
-                if candidate_id is not None:
+                if clean_publisher:
+                    read_cols = {
+                        str(col[1])
+                        for col in con.execute("PRAGMA table_info(reads)").fetchall()
+                    }
+                    if "publisher" in read_cols:
+                        con.execute(
+                            "UPDATE reads SET publisher=? "
+                            "WHERE id=? AND (publisher IS NULL OR TRIM(publisher)='')",
+                            (clean_publisher, read_id),
+                        )
+                # If a prior active loan was attached only to any sibling candidate, close it
+                # before attaching to the read so there are never duplicate active loans.
+                for cid in candidate_ids:
                     cand_only = con.execute(
                         "SELECT id FROM book_loans "
                         "WHERE candidate_id=? AND read_id IS NULL AND returned_at IS NULL",
-                        (int(candidate_id),),
+                        (int(cid),),
                     ).fetchone()
                     if cand_only is not None:
                         mark_active_loan_returned(
-                            con, candidate_id=candidate_id, returned_at=loaned_at
+                            con, candidate_id=cid, returned_at=loaned_at
                         )
                 upsert_active_loan(
                     con,
@@ -883,19 +1119,61 @@ def persist_imported_book_loans(
                     hold_status=str(hold_status) if hold_status is not None else None,
                 )
             else:
-                if candidate_id is None:
-                    candidate_id = _ensure_libby_candidate(
+                top_candidate = matching_candidates[0] if matching_candidates else None
+                exact_key_match = next(
+                    (cand for cand in matching_candidates if cand["is_exact_key"]),
+                    None,
+                )
+                if (
+                    top_candidate is not None
+                    and top_candidate["status"] in _SAVED_CANDIDATE_STATUSES
+                ):
+                    target_candidate_id = top_candidate["id"]
+                elif (
+                    top_candidate is not None
+                    and top_candidate["status"] in _PROMOTABLE_CANDIDATE_STATUSES
+                ):
+                    target_candidate_id = top_candidate["id"]
+                    _promote_candidate_to_saved(con, target_candidate_id)
+                elif exact_key_match is None:
+                    target_candidate_id = _ensure_libby_candidate(
                         con,
                         title=title,
                         author=author,
                         isbn=isbn,
+                        publisher=clean_publisher,
                         book_format=op.get("book_format"),
                         acquisition_source=str(op.get("acquisition_source") or "Libby"),
                         loaned_at=loaned_at or "",
                     )
+                else:
+                    target_candidate_id = exact_key_match["id"]
+                    if (
+                        exact_key_match["status"] == "hidden"
+                        and not _is_candidate_user_dismissed(con, target_candidate_id)
+                    ):
+                        _promote_candidate_to_saved(con, target_candidate_id)
+
+                if clean_publisher:
+                    cand_cols = {
+                        str(col[1])
+                        for col in con.execute("PRAGMA table_info(candidates)").fetchall()
+                    }
+                    if "publisher" in cand_cols:
+                        con.execute(
+                            "UPDATE candidates SET publisher=? "
+                            "WHERE id=? AND (publisher IS NULL OR TRIM(publisher)='')",
+                            (clean_publisher, target_candidate_id),
+                        )
+
+                for cid in candidate_ids:
+                    if cid != target_candidate_id:
+                        mark_active_loan_returned(
+                            con, candidate_id=cid, returned_at=loaned_at
+                        )
                 upsert_active_loan(
                     con,
-                    candidate_id=candidate_id,
+                    candidate_id=target_candidate_id,
                     direction=direction,
                     counterparty=counterparty,
                     loaned_at=loaned_at,

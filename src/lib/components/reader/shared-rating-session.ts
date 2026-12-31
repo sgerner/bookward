@@ -376,6 +376,8 @@ export function markCachedReadingHistoryMetadata(
     translator?: string | null;
     original_language?: string | null;
     country?: string | null;
+    publisher?: string | null;
+    imprint?: string | null;
     audio_minutes?: number | null;
     shelf_location?: string | null;
     acquisition_source?: string | null;
@@ -424,6 +426,12 @@ export function markCachedReadingHistoryMetadata(
         : (item.original_language ?? null);
     const nextCountry =
       patch.country !== undefined ? patch.country : (item.country ?? null);
+    const nextPublisher =
+      patch.publisher !== undefined
+        ? patch.publisher
+        : (item.publisher ?? null);
+    const nextImprint =
+      patch.imprint !== undefined ? patch.imprint : (item.imprint ?? null);
     const nextAudioMinutes =
       patch.audio_minutes !== undefined
         ? patch.audio_minutes
@@ -535,6 +543,8 @@ export function markCachedReadingHistoryMetadata(
       (item.translator ?? null) === nextTranslator &&
       (item.original_language ?? null) === nextOriginalLanguage &&
       (item.country ?? null) === nextCountry &&
+      (item.publisher ?? null) === nextPublisher &&
+      (item.imprint ?? null) === nextImprint &&
       (item.audio_minutes ?? null) === nextAudioMinutes &&
       (item.shelf_location ?? null) === nextShelfLocation &&
       (item.acquisition_source ?? null) === nextAcquisitionSource &&
@@ -569,6 +579,8 @@ export function markCachedReadingHistoryMetadata(
       translator: nextTranslator,
       original_language: nextOriginalLanguage,
       country: nextCountry,
+      publisher: nextPublisher,
+      imprint: nextImprint,
       audio_minutes: nextAudioMinutes,
       shelf_location: nextShelfLocation,
       acquisition_source: nextAcquisitionSource,
@@ -602,6 +614,7 @@ export type BulkReadingHistoryCachePatch = {
   exclude_from_recommendations?: boolean;
   original_language?: string | null;
   country?: string | null;
+  shelf_location?: string | null;
   source?: string;
 };
 
@@ -639,12 +652,18 @@ export function patchCachedReadingHistoryBulk(
     const currentCountry = item.country ?? null;
     const nextCountry =
       patch.country !== undefined ? patch.country : currentCountry;
+    const currentShelfLocation = item.shelf_location ?? null;
+    const nextShelfLocation =
+      patch.shelf_location !== undefined
+        ? patch.shelf_location
+        : currentShelfLocation;
     const nextSource = patch.source !== undefined ? patch.source : item.source;
     if (
       tagsEqual &&
       currentExcluded === nextExcluded &&
       currentOriginalLanguage === nextOriginalLanguage &&
       currentCountry === nextCountry &&
+      currentShelfLocation === nextShelfLocation &&
       item.source === nextSource
     ) {
       continue;
@@ -662,7 +681,36 @@ export function patchCachedReadingHistoryBulk(
         ? { original_language: patch.original_language }
         : {}),
       ...(patch.country !== undefined ? { country: patch.country } : {}),
+      ...(patch.shelf_location !== undefined
+        ? { shelf_location: patch.shelf_location }
+        : {}),
       ...(patch.source !== undefined ? { source: patch.source } : {}),
+    };
+  }
+  if (!nextItems) return false;
+  entry.items = nextItems;
+  notifyCachedReadingHistoryItems(cacheKey);
+  return true;
+}
+
+export function renameCachedReadingHistoryShelfLocation(
+  cacheKey: object,
+  rewrite: (current: string | null | undefined) => string | null | undefined,
+): boolean {
+  const entry = readingHistoryCache.get(cacheKey);
+  if (!entry || entry.items.length === 0) return false;
+  let nextItems: ReadingHistoryItem[] | null = null;
+  for (let i = 0; i < entry.items.length; i += 1) {
+    const item = entry.items[i];
+    const currentShelf = item.shelf_location ?? null;
+    const nextShelf = rewrite(currentShelf) ?? null;
+    if (nextShelf === currentShelf) continue;
+    if (!nextItems) {
+      nextItems = entry.items.slice();
+    }
+    nextItems[i] = {
+      ...item,
+      shelf_location: nextShelf,
     };
   }
   if (!nextItems) return false;

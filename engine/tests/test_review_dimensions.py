@@ -224,13 +224,19 @@ def test_mark_read_and_reading_history_review_dimensions_api(database: str) -> N
         }
         read_id = created["read_id"]
 
-        # GET /api/reading-history returns normalized review_dimensions map
+        # GET /api/reading-history returns normalized review_dimensions map on read and completion
         history_resp = client.get("/api/reading-history", headers=headers)
         assert history_resp.status_code == 200
         history_items = history_resp.json()
         entry = next(item for item in history_items if item["id"] == read_id)
         assert entry["rating"] is None
         assert entry["review_dimensions"] == {
+            "characters": 4.5,
+            "writing": 4.75,
+            "atmosphere": 5,
+        }
+        assert len(entry["completions"]) == 1
+        assert entry["completions"][0]["review_dimensions"] == {
             "characters": 4.5,
             "writing": 4.75,
             "atmosphere": 5,
@@ -402,3 +408,162 @@ def test_library_export_json_and_markdown_include_review_dimensions(
     quick_md = next(content for content in md_files.values() if "Quick Read" in content)
     assert "review_dimensions:" not in quick_md
     assert "## Review Breakdown" not in quick_md
+
+
+def test_mark_read_persists_completion_review_dimensions_on_first_read_and_rereads(
+    database: str,
+) -> None:
+    headers = authenticated_headers()
+    cand_id = _insert_candidate("A Wizard of Earthsea", "Ursula K. Le Guin")
+    plain_cand_id = _insert_candidate("The Tombs of Atuan", "Ursula K. Le Guin")
+
+    with TestClient(app) as client:
+        # 1. First read with review_dimensions persists scores on read_completions
+        first_resp = client.post(
+            f"/api/recommendations/{cand_id}/read",
+            headers=headers,
+            json={
+                "read_at": "2025-01-10",
+                "review": "First readthrough.",
+                "review_dimensions": {
+                    "plot": 4.5,
+                    "writing": 5,
+                    "atmosphere": 4.25,
+                },
+            },
+        )
+        assert first_resp.status_code == 200, first_resp.text
+        read_id = first_resp.json()["read_id"]
+
+        history_resp = client.get("/api/reading-history", headers=headers)
+        assert history_resp.status_code == 200
+        entry = next(item for item in history_resp.json() if item["id"] == read_id)
+        assert len(entry["completions"]) == 1
+        first_completion = entry["completions"][0]
+        assert first_completion["review_dimensions"] == {
+            "plot": 4.5,
+            "writing": 5,
+            "atmosphere": 4.25,
+        }
+
+        export_payload = build_library_export_payload()
+        exported_entry = next(
+            item for item in export_payload["reads"] if item["title"] == "A Wizard of Earthsea"
+        )
+        assert exported_entry["completions"][0]["review_dimensions"] == {
+            "plot": 4.5,
+            "writing": 5,
+            "atmosphere": 4.25,
+        }
+
+        # 2. Single-dimension completion edit preserves existing scores instead of wiping them
+        updated_dims = {**first_completion["review_dimensions"], "plot": 4.75}
+        edit_resp = client.put(
+            f"/api/reading-history/{read_id}/completions/{first_completion['id']}",
+            headers=headers,
+            json={"review_dimensions": updated_dims},
+        )
+        assert edit_resp.status_code == 200, edit_resp.text
+        edited_item = edit_resp.json()["item"]
+        assert edited_item["review_dimensions"] == {
+            "plot": 4.75,
+            "writing": 5,
+            "atmosphere": 4.25,
+        }
+        assert edited_item["completions"][0]["review_dimensions"] == {
+            "plot": 4.75,
+            "writing": 5,
+            "atmosphere": 4.25,
+        }
+
+        # 3. Reread without sending review_dimensions carries parent scores onto the new completion
+        reread_same_resp = client.post(
+            f"/api/recommendations/{cand_id}/read",
+            headers=headers,
+            json={
+                "read_at": "2025-06-15",
+                "review": "Second readthrough.",
+            },
+        )
+        assert reread_same_resp.status_code == 200, reread_same_resp.text
+        assert reread_same_resp.json()["read_id"] == read_id
+
+        history_after_reread_same = client.get("/api/reading-history", headers=headers)
+        assert history_after_reread_same.status_code == 200
+        entry_after_same = next(
+            item for item in history_after_reread_same.json() if item["id"] == read_id
+        )
+        assert len(entry_after_same["completions"]) == 2
+        by_date_same = {
+            comp["read_at"][:10]: comp for comp in entry_after_same["completions"]
+        }
+        assert by_date_same["2025-01-10"]["review_dimensions"] == {
+            "plot": 4.75,
+            "writing": 5,
+            "atmosphere": 4.25,
+        }
+        assert by_date_same["2025-06-15"]["review_dimensions"] == {
+            "plot": 4.75,
+            "writing": 5,
+            "atmosphere": 4.25,
+        }
+
+        # 4. Reread with new review_dimensions stores new scores on new completion and keeps prior ones
+        reread_new_resp = client.post(
+            f"/api/recommendations/{cand_id}/read",
+            headers=headers,
+            json={
+                "read_at": "2026-01-20",
+                "review": "Third readthrough.",
+                "review_dimensions": {
+                    "plot": 5,
+                    "characters": 4.5,
+                },
+            },
+        )
+        assert reread_new_resp.status_code == 200, reread_new_resp.text
+        assert reread_new_resp.json()["read_id"] == read_id
+
+        history_after_reread_new = client.get("/api/reading-history", headers=headers)
+        assert history_after_reread_new.status_code == 200
+        entry_after_new = next(
+            item for item in history_after_reread_new.json() if item["id"] == read_id
+        )
+        assert entry_after_new["review_dimensions"] == {
+            "plot": 5,
+            "characters": 4.5,
+        }
+        assert len(entry_after_new["completions"]) == 3
+        by_date_new = {
+            comp["read_at"][:10]: comp for comp in entry_after_new["completions"]
+        }
+        assert by_date_new["2026-01-20"]["review_dimensions"] == {
+            "plot": 5,
+            "characters": 4.5,
+        }
+        assert by_date_new["2025-06-15"]["review_dimensions"] == {
+            "plot": 4.75,
+            "writing": 5,
+            "atmosphere": 4.25,
+        }
+        assert by_date_new["2025-01-10"]["review_dimensions"] == {
+            "plot": 4.75,
+            "writing": 5,
+            "atmosphere": 4.25,
+        }
+
+        # 5. First read without review_dimensions stores NULL on read_completions
+        plain_resp = client.post(
+            f"/api/recommendations/{plain_cand_id}/read",
+            headers=headers,
+            json={"read_at": "2025-02-01", "rating": 4},
+        )
+        assert plain_resp.status_code == 200, plain_resp.text
+        plain_read_id = plain_resp.json()["read_id"]
+        with connect() as con:
+            comp_row = con.execute(
+                "SELECT review_dimensions FROM read_completions WHERE read_id=?",
+                (plain_read_id,),
+            ).fetchone()
+            assert comp_row is not None
+            assert comp_row["review_dimensions"] is None

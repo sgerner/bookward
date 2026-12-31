@@ -5,10 +5,14 @@ import {
   getLoanUrgency,
   isValidIsoDate,
   normalizeBookLoan,
+  normalizeLoanLedgerResponse,
   parseBookHoldCheckoutPayload,
   parseBookLoanPayload,
+  parseLoanDirectionFilter,
+  parseLoanStatusFilter,
   parseOnHoldFlagQuery,
   parseOnLoanFlagQuery,
+  parseOverdueOnlyQuery,
 } from "./book-loans.js";
 import { buildViewUrl, readUrlViewState } from "./page-state.js";
 
@@ -343,5 +347,72 @@ describe("book-loans helpers", () => {
       onHoldOnly: true,
     });
     expect(discoverUrl.searchParams.has("on_hold_only")).toBe(false);
+  });
+
+  it("parses lending ledger query filters and normalizes ledger responses", () => {
+    expect(parseLoanStatusFilter(null)).toEqual({ ok: true, value: "active" });
+    expect(parseLoanStatusFilter("RETURNED")).toEqual({
+      ok: true,
+      value: "returned",
+    });
+    expect(parseLoanStatusFilter("all")).toEqual({ ok: true, value: "all" });
+    expect(parseLoanStatusFilter("bogus").ok).toBe(false);
+
+    expect(parseLoanDirectionFilter("")).toEqual({ ok: true, value: null });
+    expect(parseLoanDirectionFilter("Hold")).toEqual({
+      ok: true,
+      value: "hold",
+    });
+    expect(parseLoanDirectionFilter("other").ok).toBe(false);
+
+    expect(parseOverdueOnlyQuery(undefined)).toEqual({ ok: true, value: false });
+    expect(parseOverdueOnlyQuery("true")).toEqual({ ok: true, value: true });
+    expect(parseOverdueOnlyQuery("0")).toEqual({ ok: true, value: false });
+    expect(parseOverdueOnlyQuery("maybe").ok).toBe(false);
+
+    const normalized = normalizeLoanLedgerResponse({
+      items: [
+        {
+          id: 9,
+          candidate_id: null,
+          read_id: null,
+          direction: "lent",
+          counterparty: "Maya Chen",
+          loaned_at: "2026-10-01",
+          due_at: null,
+          returned_at: "2026-10-15",
+          note: "Returned intact",
+          book_title: "",
+          book_author: "",
+          book_scope: "orphaned",
+          target_view: null,
+        },
+      ],
+      summary: {
+        active_lent: 1,
+        active_borrowed: 2,
+        active_holds: 1,
+        overdue: 1,
+        due_soon: 1,
+        returned: 4,
+      },
+      counterparties: [
+        { counterparty: "Maya Chen", active_count: 1, total_count: 2 },
+        { counterparty: "   ", active_count: 0, total_count: 1 },
+      ],
+    });
+    expect(normalized.total).toBe(1);
+    expect(normalized.summary.active_total).toBe(4);
+    expect(normalized.counterparties).toEqual([
+      { counterparty: "Maya Chen", active_count: 1, total_count: 2 },
+    ]);
+    expect(normalized.items[0]).toMatchObject({
+      id: 9,
+      book_title: "Deleted book",
+      book_scope: "orphaned",
+      target_view: null,
+      is_active: false,
+      urgency: "normal",
+    });
   });
 });

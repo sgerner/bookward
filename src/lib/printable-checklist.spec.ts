@@ -53,6 +53,8 @@ function makePageBook(overrides: Partial<PageBook> = {}): PageBook {
     book_format: "print",
     narrator: null,
     translator: null,
+    publisher: null,
+    imprint: null,
     audio_minutes: null,
     shelf_location: "Bedroom shelf",
     acquisition_source: "Independent shop",

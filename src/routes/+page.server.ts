@@ -17,6 +17,10 @@ import {
   type SavedFilterPreset,
 } from "#lib/filter-presets.js";
 import { MAX_COUNTRY_LENGTH, MAX_ORIGINAL_LANGUAGE_LENGTH } from "#lib/world-coverage.js";
+import {
+  MAX_IMPRINT_LENGTH,
+  MAX_PUBLISHER_LENGTH,
+} from "#lib/publisher-metadata.js";
 import { MAX_SETTING_FACET_LENGTH } from "#lib/setting-facets.js";
 import {
   hasAnySimilarSeeds,
@@ -781,6 +785,12 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
   const requestedDiscoverCountry = isDiscoverFilterEligible
     ? (url.searchParams.get("country")?.trim() ?? "").slice(0, MAX_COUNTRY_LENGTH)
     : "";
+  const requestedDiscoverPublisher = isDiscoverFilterEligible
+    ? (url.searchParams.get("publisher")?.trim() ?? "").slice(0, MAX_PUBLISHER_LENGTH)
+    : "";
+  const requestedDiscoverImprint = isDiscoverFilterEligible
+    ? (url.searchParams.get("imprint")?.trim() ?? "").slice(0, MAX_IMPRINT_LENGTH)
+    : "";
   const requestedDiscoverCountryFamiliarity: CountryFamiliarity =
     isDiscoverFilterEligible
       ? readCountryFamiliarity(url.searchParams.get("country_familiarity"))
@@ -832,6 +842,8 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
     requestedDiscoverTranslatedOnly ||
     requestedDiscoverOriginalLanguage !== "" ||
     requestedDiscoverCountry !== "" ||
+    requestedDiscoverPublisher !== "" ||
+    requestedDiscoverImprint !== "" ||
     requestedDiscoverCountryFamiliarity !== "all" ||
     requestedDiscoverSettingPlace !== "" ||
     requestedDiscoverSettingPeriod !== "" ||
@@ -923,6 +935,12 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
         }
         if (requestedDiscoverCountry) {
           params.set("country", requestedDiscoverCountry);
+        }
+        if (requestedDiscoverPublisher) {
+          params.set("publisher", requestedDiscoverPublisher);
+        }
+        if (requestedDiscoverImprint) {
+          params.set("imprint", requestedDiscoverImprint);
         }
         if (requestedDiscoverCountryFamiliarity !== "all") {
           params.set(
@@ -1213,6 +1231,8 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
     translated_only: boolean;
     original_language: string;
     country: string;
+    publisher: string;
+    imprint: string;
     country_familiarity: CountryFamiliarity;
     setting_place: string;
     setting_period: string;
@@ -1260,6 +1280,8 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
             translated_only: requestedDiscoverTranslatedOnly,
             original_language: requestedDiscoverOriginalLanguage,
             country: requestedDiscoverCountry,
+            publisher: requestedDiscoverPublisher,
+            imprint: requestedDiscoverImprint,
             country_familiarity: requestedDiscoverCountryFamiliarity,
             setting_place: requestedDiscoverSettingPlace,
             setting_period: requestedDiscoverSettingPeriod,
@@ -1308,6 +1330,8 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
             translated_only: requestedDiscoverTranslatedOnly,
             original_language: requestedDiscoverOriginalLanguage,
             country: requestedDiscoverCountry,
+            publisher: requestedDiscoverPublisher,
+            imprint: requestedDiscoverImprint,
             country_familiarity: requestedDiscoverCountryFamiliarity,
             setting_place: requestedDiscoverSettingPlace,
             setting_period: requestedDiscoverSettingPeriod,
@@ -1361,6 +1385,8 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
     translated_only: boolean;
     original_language: string;
     country: string;
+    publisher: string;
+    imprint: string;
     country_familiarity: CountryFamiliarity;
     setting_place: string;
     setting_period: string;
@@ -1412,6 +1438,8 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
       translated_only: requestedDiscoverTranslatedOnly,
       original_language: requestedDiscoverOriginalLanguage,
       country: requestedDiscoverCountry,
+      publisher: requestedDiscoverPublisher,
+      imprint: requestedDiscoverImprint,
       country_familiarity: requestedDiscoverCountryFamiliarity,
       setting_place: requestedDiscoverSettingPlace,
       setting_period: requestedDiscoverSettingPeriod,
@@ -1444,6 +1472,8 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
     translated_only: boolean;
     original_language: string;
     country: string;
+    publisher: string;
+    imprint: string;
     country_familiarity: CountryFamiliarity;
     setting_place: string;
     setting_period: string;
@@ -1490,6 +1520,8 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
       translated_only: requestedDiscoverTranslatedOnly,
       original_language: requestedDiscoverOriginalLanguage,
       country: requestedDiscoverCountry,
+      publisher: requestedDiscoverPublisher,
+      imprint: requestedDiscoverImprint,
       country_familiarity: requestedDiscoverCountryFamiliarity,
       setting_place: requestedDiscoverSettingPlace,
       setting_period: requestedDiscoverSettingPeriod,
@@ -1520,6 +1552,8 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
     translated_only?: boolean;
     original_language?: string;
     country?: string;
+    publisher?: string;
+    imprint?: string;
     country_familiarity?: CountryFamiliarity;
     setting_place?: string;
     setting_period?: string;
@@ -1979,8 +2013,20 @@ type CsvEngineResponse = {
 
 type CsvPreviewEngineResponse = {
   source?: string;
+  needs_column_mapping?: boolean;
+  detected_headers?: unknown[];
+  sample_columns?: Array<{
+    header?: unknown;
+    samples?: unknown[];
+    suggested_field?: unknown;
+  }>;
+  suggested_column_map?: Record<string, unknown>;
+  applied_column_map?: Record<string, unknown>;
   total_rows?: number;
   ready_to_import?: number;
+  matched_existing?: number;
+  matched_by_id?: number;
+  new_books?: number;
   shelves?: SyncedShelves;
   shelf_items?: number;
   active_loans?: number;
@@ -2059,8 +2105,22 @@ async function handleCsvPreview(request: Request) {
     return fail(400, { message: "Use the local EPUB or OPF picker to extract metadata first." });
   if (file.size > GOODREADS_CSV_MAX_BYTES)
     return fail(413, { message: GOODREADS_CSV_LIMIT_MESSAGE });
+  const rawColumnMap = String(incoming.get("column_map") ?? "").trim();
+  const rawConflictMode = String(incoming.get("conflict_mode") ?? "").trim();
+  const conflictMode = z
+    .enum(["merge", "fill_missing", "replace"])
+    .safeParse(rawConflictMode || "merge");
+  if (!conflictMode.success) {
+    return fail(400, { message: "Invalid conflict handling mode." });
+  }
   const body = new FormData();
   body.set("file", file, file.name);
+  if (rawColumnMap) {
+    body.set("column_map", rawColumnMap);
+  }
+  if (rawConflictMode) {
+    body.set("conflict_mode", conflictMode.data);
+  }
   try {
     const result = await engine<CsvPreviewEngineResponse>(
       "/api/import/csv/preview",
@@ -2069,12 +2129,61 @@ async function handleCsvPreview(request: Request) {
     );
     const source = String(result.source ?? "goodreads_csv");
     const provider = formatReadingSourceProvider(source);
+    const needsColumnMapping = Boolean(result.needs_column_mapping);
+    const detectedHeaders = Array.isArray(result.detected_headers)
+      ? result.detected_headers
+          .map((header) => String(header ?? "").trim())
+          .filter(Boolean)
+          .slice(0, 100)
+      : [];
+    const sampleColumns = Array.isArray(result.sample_columns)
+      ? result.sample_columns.slice(0, 100).flatMap((col) => {
+          const header = String(col?.header ?? "").trim();
+          if (!header) return [];
+          const samples = Array.isArray(col?.samples)
+            ? col.samples
+                .map((sample) => String(sample ?? "").trim())
+                .filter(Boolean)
+                .slice(0, 3)
+            : [];
+          const suggestedField = String(col?.suggested_field ?? "").trim();
+          return [{ header, samples, suggestedField }];
+        })
+      : [];
+    const normalizeColumnMapRecord = (
+      raw?: Record<string, unknown> | null,
+    ): Record<string, string> => {
+      if (!raw || typeof raw !== "object") return {};
+      const out: Record<string, string> = {};
+      for (const [key, val] of Object.entries(raw)) {
+        const cleanedKey = key.trim();
+        const cleanedVal = String(val ?? "").trim();
+        if (cleanedKey && cleanedVal) {
+          out[cleanedKey] = cleanedVal;
+        }
+      }
+      return out;
+    };
+    const suggestedColumnMap = normalizeColumnMapRecord(result.suggested_column_map);
+    const appliedColumnMap = normalizeColumnMapRecord(result.applied_column_map);
     const shelves = normalizeCsvShelves(result.shelves);
     const shelfItems =
       typeof result.shelf_items === "number"
         ? Math.max(0, Math.trunc(result.shelf_items))
         : shelves["to-read"] + shelves["currently-reading"] + shelves["did-not-finish"];
     const readyToImport = Math.max(0, Math.trunc(Number(result.ready_to_import ?? 0) || 0));
+    const matchedExisting = Math.max(
+      0,
+      Math.trunc(Number(result.matched_existing ?? 0) || 0),
+    );
+    const matchedById = Math.max(
+      0,
+      Math.trunc(Number(result.matched_by_id ?? 0) || 0),
+    );
+    const newBooks =
+      typeof result.new_books === "number"
+        ? Math.max(0, Math.trunc(result.new_books))
+        : Math.max(0, readyToImport - matchedExisting);
     const totalRows = Math.max(0, Math.trunc(Number(result.total_rows ?? readyToImport) || 0));
     const activeLoans = Math.max(
       0,
@@ -2142,10 +2251,12 @@ async function handleCsvPreview(request: Request) {
     const skipReasons = normalizeCsvDiagnosticRows(result.skip_reasons);
     const invalidRatingRows = normalizeCsvDiagnosticRows(result.invalid_rating_rows);
     const duplicateRows = normalizeCsvDiagnosticRows(result.duplicate_rows);
-    const summaryParts = [
-      `Detected ${provider}`,
-      `${readyToImport} book${readyToImport === 1 ? "" : "s"} ready`,
-    ];
+    const summaryParts = [`Detected ${provider}`];
+    if (source !== "libby_timeline" || readyToImport > 0) {
+      summaryParts.push(
+        `${readyToImport} book${readyToImport === 1 ? "" : "s"} ready`,
+      );
+    }
     if (shelfItems > 0) {
       summaryParts.push(`${shelfItems} shelf item${shelfItems === 1 ? "" : "s"}`);
     }
@@ -2170,12 +2281,22 @@ async function handleCsvPreview(request: Request) {
       );
     }
     return {
-      message: `${summaryParts.join(" · ")}.`,
+      message: needsColumnMapping
+        ? `Detected ${detectedHeaders.length} column${detectedHeaders.length === 1 ? "" : "s"} — map your CSV columns below and preview again.`
+        : `${summaryParts.join(" · ")}.`,
       csvPreview: {
         source,
         provider,
+        ...(needsColumnMapping ? { needsColumnMapping: true } : {}),
+        ...(detectedHeaders.length > 0 ? { detectedHeaders } : {}),
+        ...(sampleColumns.length > 0 ? { sampleColumns } : {}),
+        ...(Object.keys(suggestedColumnMap).length > 0 ? { suggestedColumnMap } : {}),
+        ...(Object.keys(appliedColumnMap).length > 0 ? { appliedColumnMap } : {}),
         totalRows,
         readyToImport,
+        ...(matchedExisting > 0 ? { matchedExisting } : {}),
+        ...(matchedById > 0 ? { matchedById } : {}),
+        ...(matchedExisting > 0 ? { newBooks } : {}),
         shelves,
         shelfItems,
         ...(activeLoans > 0 ? { activeLoans } : {}),
@@ -2237,10 +2358,24 @@ async function handleCsvImport(request: Request) {
   if (!invalidRatingMode.success) {
     return fail(400, { message: "Invalid rating handling mode." });
   }
+  const rawColumnMap = String(incoming.get("column_map") ?? "").trim();
+  const rawConflictMode = String(incoming.get("conflict_mode") ?? "").trim();
+  const conflictMode = z
+    .enum(["merge", "fill_missing", "replace"])
+    .safeParse(rawConflictMode || "merge");
+  if (!conflictMode.success) {
+    return fail(400, { message: "Invalid conflict handling mode." });
+  }
   const body = new FormData();
   body.set("file", file, file.name);
   if (rawInvalidRatingMode) {
     body.set("invalid_rating_mode", invalidRatingMode.data);
+  }
+  if (rawColumnMap) {
+    body.set("column_map", rawColumnMap);
+  }
+  if (rawConflictMode) {
+    body.set("conflict_mode", conflictMode.data);
   }
   try {
     const result = await engine<CsvEngineResponse>(
@@ -2248,17 +2383,44 @@ async function handleCsvImport(request: Request) {
       { method: "POST", body, signal: request.signal },
       120_000,
     );
+    const source = String(result.source ?? "goodreads_csv");
     const provider = formatReadingSourceProvider(result.source);
     const noun = result.imported === 1 ? "book" : "books";
     const shelfSummary = formatSyncedShelvesSummary(
       result.shelves,
       result.shelf_items,
     );
-    const importSummary = shelfSummary
-      ? result.imported === 0
-        ? `Synced ${shelfSummary} from ${provider}`
-        : `Imported ${result.imported} ${noun} and synced ${shelfSummary} from ${provider}`
-      : `Imported ${result.imported} ${noun} from ${provider}`;
+    const activeLoans = Math.max(
+      0,
+      Math.trunc(Number(result.active_loans ?? 0) || 0),
+    );
+    const activeHolds = Math.max(
+      0,
+      Math.trunc(Number(result.active_holds ?? 0) || 0),
+    );
+    const libbySummaryParts: string[] = [];
+    if (activeLoans > 0) {
+      libbySummaryParts.push(
+        `${activeLoans} active loan${activeLoans === 1 ? "" : "s"}`,
+      );
+    }
+    if (activeHolds > 0) {
+      libbySummaryParts.push(
+        `${activeHolds} active hold${activeHolds === 1 ? "" : "s"}`,
+      );
+    }
+    const importSummary =
+      source === "libby_timeline" && result.imported === 0
+        ? libbySummaryParts.length > 0
+          ? `Synced ${libbySummaryParts.join(" and ")} from ${provider}`
+          : shelfSummary
+            ? `Synced ${shelfSummary} from ${provider}`
+            : "Synced Libby timeline"
+        : shelfSummary
+          ? result.imported === 0
+            ? `Synced ${shelfSummary} from ${provider}`
+            : `Imported ${result.imported} ${noun} and synced ${shelfSummary} from ${provider}`
+          : `Imported ${result.imported} ${noun} from ${provider}`;
     const hasDiagnostics =
       typeof result.total_rows === "number" ||
       typeof result.active_loans === "number" ||
@@ -2278,14 +2440,6 @@ async function handleCsvImport(request: Request) {
               : shelves["to-read"] +
                 shelves["currently-reading"] +
                 shelves["did-not-finish"];
-          const activeLoans = Math.max(
-            0,
-            Math.trunc(Number(result.active_loans ?? 0) || 0),
-          );
-          const activeHolds = Math.max(
-            0,
-            Math.trunc(Number(result.active_holds ?? 0) || 0),
-          );
           const duplicatesMerged = Math.max(
             0,
             Math.trunc(Number(result.duplicates_merged ?? 0) || 0),
@@ -2315,7 +2469,7 @@ async function handleCsvImport(request: Request) {
           );
           return {
             imported: Math.max(0, Math.trunc(Number(result.imported ?? 0) || 0)),
-            source: String(result.source ?? "goodreads_csv"),
+            source,
             provider,
             totalRows: Math.max(
               0,
@@ -6252,13 +6406,25 @@ export const actions: Actions = {
     if (!titleCheck.ok) {
       return fail(400, { message: titleCheck.error });
     }
+    const payload: Record<string, unknown> = { title: titleCheck.title };
+    for (const field of [
+      "target_title",
+      "target_author",
+      "target_isbn",
+      "target_work_id",
+    ] as const) {
+      if (data.has(field)) {
+        const value = String(data.get(field) ?? "").trim();
+        if (value) payload[field] = value;
+      }
+    }
     try {
       const saved = await engine<{
         challenges?: unknown;
         shortlist_books?: unknown;
       }>(`/api/challenges/${challengeId.data}/prompts`, {
         method: "POST",
-        body: JSON.stringify({ title: titleCheck.title }),
+        body: JSON.stringify(payload),
       });
       return {
         message: `Added prompt "${titleCheck.title}".`,
@@ -6315,6 +6481,17 @@ export const actions: Actions = {
     if (data.has("is_free_space")) {
       const rawFree = String(data.get("is_free_space") ?? "").trim().toLowerCase();
       payload.is_free_space = rawFree === "1" || rawFree === "true" || rawFree === "on";
+    }
+    for (const field of [
+      "target_title",
+      "target_author",
+      "target_isbn",
+      "target_work_id",
+    ] as const) {
+      if (data.has(field)) {
+        const value = String(data.get(field) ?? "").trim();
+        payload[field] = value || null;
+      }
     }
     try {
       const saved = await engine<{
@@ -6398,6 +6575,42 @@ export const actions: Actions = {
       });
       return {
         message: "Removed challenge prompt.",
+        delta: {
+          readingChallenges: normalizeReadingChallenges(saved?.challenges ?? []),
+          challengeShortlistBooks: normalizeChallengeShortlistOptions(
+            saved?.shortlist_books ?? [],
+          ),
+        },
+      };
+    } catch (error) {
+      return fail(engineStatus(error), { message: message(error) });
+    }
+  },
+  shortlistChallengePrompt: async ({ request }) => {
+    const data = await request.formData();
+    const challengeId = idSchema.safeParse(data.get("challenge_id"));
+    const promptId = idSchema.safeParse(data.get("prompt_id"));
+    if (!challengeId.success || !promptId.success) {
+      return fail(400, { message: "Choose a valid checklist item." });
+    }
+    try {
+      const saved = await engine<{
+        prompt?: { title?: string; target_title?: string | null };
+        already_shortlisted?: boolean;
+        challenges?: unknown;
+        shortlist_books?: unknown;
+      }>(
+        `/api/challenges/${challengeId.data}/prompts/${promptId.data}/shortlist`,
+        {
+          method: "POST",
+        },
+      );
+      const bookLabel =
+        saved?.prompt?.target_title || saved?.prompt?.title || "Book";
+      return {
+        message: saved?.already_shortlisted
+          ? `Linked "${bookLabel}" from Shortlist.`
+          : `Added "${bookLabel}" to Shortlist.`,
         delta: {
           readingChallenges: normalizeReadingChallenges(saved?.challenges ?? []),
           challengeShortlistBooks: normalizeChallengeShortlistOptions(

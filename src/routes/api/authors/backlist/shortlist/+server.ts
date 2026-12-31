@@ -6,6 +6,8 @@ export type AuthorBacklistShortlistResponse = {
   candidate: AuthorSummaryCandidateItem;
   already_shortlisted: boolean;
   work_id: string;
+  decision_id?: number;
+  previous_status?: string;
 };
 
 const errorMessage = (error: unknown) =>

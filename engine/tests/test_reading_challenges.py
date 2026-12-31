@@ -1568,4 +1568,393 @@ def test_shortlist_recommendations_challenge_filter_and_prompt_enrichment(
     assert "The Salt Observatory" not in feed.text
 
 
+def test_migration_108_upgrades_checklist_schema_and_preserves_existing_challenges(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from afterword_engine.database import (
+        OPENLIBRARY_AUTHOR_BACKLIST_CACHE_MIGRATION_VERSION,
+        READING_CHALLENGES_CHECKLIST_MIGRATION_VERSION,
+    )
+
+    db_path = tmp_path / "upgrade-107-to-108.db"
+    monkeypatch.setattr(settings, "db", str(db_path))
+    monkeypatch.setattr(settings, "backup_dir", "")
+
+    full_migrations = list(MIGRATIONS)
+    monkeypatch.setattr(
+        db_module,
+        "MIGRATIONS",
+        [
+            entry
+            for entry in full_migrations
+            if entry[0] <= OPENLIBRARY_AUTHOR_BACKLIST_CACHE_MIGRATION_VERSION
+        ],
+    )
+    initialize(seed_demo=False)
+
+    with transaction() as con:
+        cur = con.execute(
+            "INSERT INTO reading_challenges (title, year, layout_mode) "
+            "VALUES ('Existing List', '2026', 'list')"
+        )
+        list_id = int(cur.lastrowid or 0)
+        con.execute(
+            "INSERT INTO reading_challenge_prompts (challenge_id, title, position) "
+            "VALUES (?, 'A debut novel', 0)",
+            (list_id,),
+        )
+        cur2 = con.execute(
+            "INSERT INTO reading_challenges (title, layout_mode, grid_size, free_center) "
+            "VALUES ('Existing Bingo', 'bingo', 3, 1)"
+        )
+        bingo_id = int(cur2.lastrowid or 0)
+        con.execute(
+            "INSERT INTO reading_challenge_prompts "
+            "(challenge_id, title, position, is_free_space) "
+            "VALUES (?, 'Free Space', 4, 1)",
+            (bingo_id,),
+        )
+
+    monkeypatch.setattr(db_module, "MIGRATIONS", full_migrations)
+    initialize(seed_demo=False)
+
+    with connect() as upgraded:
+        versions = {
+            int(row["version"])
+            for row in upgraded.execute("SELECT version FROM schema_migrations").fetchall()
+        }
+        assert READING_CHALLENGES_CHECKLIST_MIGRATION_VERSION in versions
+        assert upgraded.execute("PRAGMA foreign_key_check").fetchall() == []
+
+        challenges = upgraded.execute(
+            "SELECT id, title, layout_mode FROM reading_challenges ORDER BY id ASC"
+        ).fetchall()
+        assert [(int(r["id"]), r["title"], r["layout_mode"]) for r in challenges] == [
+            (list_id, "Existing List", "list"),
+            (bingo_id, "Existing Bingo", "bingo"),
+        ]
+        prompts = upgraded.execute(
+            "SELECT challenge_id, title, target_title, target_author, target_isbn, target_work_id "
+            "FROM reading_challenge_prompts ORDER BY id ASC"
+        ).fetchall()
+        assert len(prompts) == 2
+        assert prompts[0]["title"] == "A debut novel"
+        assert prompts[0]["target_title"] is None
+
+        upgraded.execute(
+            "INSERT INTO reading_challenges (title, layout_mode) "
+            "VALUES ('Canon Checklist', 'checklist')"
+        )
+        upgraded.commit()
+
+
+def test_checklist_line_parsing_and_structured_prompts(client: TestClient) -> None:
+    from afterword_engine.reading_challenges import parse_checklist_book_line
+
+    assert parse_checklist_book_line("The Left Hand of Darkness | Ursula K. Le Guin") == (
+        "The Left Hand of Darkness",
+        "Ursula K. Le Guin",
+    )
+    assert parse_checklist_book_line("The Three-Body Problem - Cixin Liu") == (
+        "The Three-Body Problem",
+        "Cixin Liu",
+    )
+    assert parse_checklist_book_line("Hyperion — Dan Simmons") == (
+        "Hyperion",
+        "Dan Simmons",
+    )
+    assert parse_checklist_book_line("A Memory Called Empire by Arkady Martine") == (
+        "A Memory Called Empire",
+        "Arkady Martine",
+    )
+    assert parse_checklist_book_line("Stand by Me BY Stephen King") == (
+        "Stand by Me",
+        "Stephen King",
+    )
+    assert parse_checklist_book_line("Part I - The Beginning — Ursula K. Le Guin") == (
+        "Part I - The Beginning",
+        "Ursula K. Le Guin",
+    )
+    assert parse_checklist_book_line("İstanbul by Orhan Pamuk") == (
+        "İstanbul",
+        "Orhan Pamuk",
+    )
+    assert parse_checklist_book_line("- Leading Dash") == ("- Leading Dash", None)
+    assert parse_checklist_book_line("Trailing Dash -") == ("Trailing Dash -", None)
+    assert parse_checklist_book_line("\t" * 20000 + "Dune") == ("Dune", None)
+    assert parse_checklist_book_line("Dune") == ("Dune", None)
+
+    headers = authenticated_headers()
+    resp = client.post(
+        "/api/challenges",
+        headers=headers,
+        json={
+            "title": "Hugo Essentials",
+            "layout_mode": "checklist",
+            "prompts": [
+                "The Left Hand of Darkness | Ursula K. Le Guin",
+                "The Three-Body Problem - Cixin Liu",
+                "Hyperion by Dan Simmons",
+                {
+                    "title": "Ancillary Justice",
+                    "target_title": "Ancillary Justice",
+                    "target_author": "Ann Leckie",
+                    "target_isbn": "978-0-316-24662-0",
+                    "target_work_id": "OL16813499W",
+                },
+            ],
+        },
+    )
+    assert resp.status_code == 201, resp.text
+    ch = resp.json()["challenge"]
+    assert ch["layout_mode"] == "checklist"
+    assert ch["total_prompts"] == 4
+    assert ch["missing_prompts"] == 4
+    assert [(p["title"], p["target_title"], p["target_author"]) for p in ch["prompts"]] == [
+        ("The Left Hand of Darkness", "The Left Hand of Darkness", "Ursula K. Le Guin"),
+        ("The Three-Body Problem", "The Three-Body Problem", "Cixin Liu"),
+        ("Hyperion", "Hyperion", "Dan Simmons"),
+        ("Ancillary Justice", "Ancillary Justice", "Ann Leckie"),
+    ]
+    assert ch["prompts"][3]["target_isbn"] == "9780316246620"
+    assert ch["prompts"][3]["target_work_id"] == "/works/OL16813499W"
+
+    # Inline add via Title - Author parses target_title and target_author
+    add_resp = client.post(
+        f"/api/challenges/{ch['id']}/prompts",
+        headers=headers,
+        json={"title": "The Stone Sky - N. K. Jemisin"},
+    )
+    assert add_resp.status_code == 201, add_resp.text
+    added = add_resp.json()["prompt"]
+    assert added["title"] == "The Stone Sky"
+    assert added["target_title"] == "The Stone Sky"
+    assert added["target_author"] == "N. K. Jemisin"
+    assert added["status"] == "missing"
+
+    # Inline edit parses updated Title - Author
+    patch_resp = client.patch(
+        f"/api/challenges/{ch['id']}/prompts/{added['id']}",
+        headers=headers,
+        json={"title": "The Obelisk Gate | N. K. Jemisin"},
+    )
+    assert patch_resp.status_code == 200, patch_resp.text
+    edited = patch_resp.json()["prompt"]
+    assert edited["title"] == "The Obelisk Gate"
+    assert edited["target_title"] == "The Obelisk Gate"
+    assert edited["target_author"] == "N. K. Jemisin"
+
+
+def test_checklist_auto_matching_owned_and_manual_override(client: TestClient) -> None:
+    headers = authenticated_headers()
+
+    # Read #1: matches by title + author, owned via reads.owned = 1
+    r1 = _insert_read("The Left Hand of Darkness", "Ursula K. Le Guin", rating=5.0)
+    with transaction() as con:
+        con.execute("UPDATE reads SET owned = 1 WHERE id = ?", (r1,))
+
+    # Read #2: matches by read_metadata.verified_work_id, owned via active book_copies
+    r2 = _insert_read("Different Edition Title", "Frank Herbert", rating=4.5)
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO read_metadata (read_id, verified_work_id, identity_hash) "
+            "VALUES (?, ?, ?)",
+            (r2, "/works/OL893415W", "test-hash-r2"),
+        )
+        con.execute(
+            "INSERT INTO book_copies (read_id, is_primary, book_format) VALUES (?, 1, 'print')",
+            (r2,),
+        )
+
+    # Read #3: matches by title + author, only has a deaccessioned copy (should NOT count as owned)
+    r3 = _insert_read("Neuromancer", "William Gibson", rating=4.0)
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO book_copies (read_id, is_primary, disposition_status) "
+            "VALUES (?, 1, 'donated')",
+            (r3,),
+        )
+
+    # Shortlisted candidate: owned via candidates.owned = 1
+    c1 = _insert_candidate("The Dispossessed", "Ursula K. Le Guin", status="saved")
+    with transaction() as con:
+        con.execute("UPDATE candidates SET owned = 1 WHERE id = ?", (c1,))
+
+    # Another read for manual override of a translated edition
+    translated_read = _insert_read("Le Problème à trois corps", "Cixin Liu", rating=5.0)
+
+    create_resp = client.post(
+        "/api/challenges",
+        headers=headers,
+        json={
+            "title": "Hugo Canon",
+            "layout_mode": "checklist",
+            "prompts": [
+                "The Left Hand of Darkness | Ursula K. Le Guin",
+                {
+                    "title": "Dune",
+                    "target_title": "Dune",
+                    "target_author": "Frank Herbert",
+                    "target_work_id": "/works/OL893415W",
+                },
+                "Neuromancer - William Gibson",
+                "The Dispossessed - Ursula K. Le Guin",
+                "The Three-Body Problem - Cixin Liu",
+                "Hyperion - Dan Simmons",
+            ],
+        },
+    )
+    assert create_resp.status_code == 201, create_resp.text
+    ch = create_resp.json()["challenge"]
+
+    assert ch["total_prompts"] == 6
+    assert ch["completed_prompts"] == 3
+    assert ch["planned_prompts"] == 1
+    assert ch["missing_prompts"] == 2
+    assert ch["owned_prompts"] == 3
+
+    by_title = {p["target_title"]: p for p in ch["prompts"]}
+    assert by_title["The Left Hand of Darkness"]["status"] == "completed"
+    assert by_title["The Left Hand of Darkness"]["owned"] is True
+    assert by_title["The Left Hand of Darkness"]["match_source"] == "auto"
+    assert by_title["The Left Hand of Darkness"]["completed_book"]["id"] == r1
+
+    assert by_title["Dune"]["status"] == "completed"
+    assert by_title["Dune"]["owned"] is True
+    assert by_title["Dune"]["completed_book"]["id"] == r2
+
+    assert by_title["Neuromancer"]["status"] == "completed"
+    assert by_title["Neuromancer"]["owned"] is False
+
+    assert by_title["The Dispossessed"]["status"] == "planned"
+    assert by_title["The Dispossessed"]["owned"] is True
+    assert by_title["The Dispossessed"]["planned_book"]["id"] == c1
+
+    assert by_title["The Three-Body Problem"]["status"] == "missing"
+    assert by_title["Hyperion"]["status"] == "missing"
+
+    # Manual override: link translated_read to "The Three-Body Problem"
+    tbp_id = by_title["The Three-Body Problem"]["id"]
+    override_resp = client.patch(
+        f"/api/challenges/{ch['id']}/prompts/{tbp_id}",
+        headers=headers,
+        json={"read_id": translated_read},
+    )
+    assert override_resp.status_code == 200, override_resp.text
+    updated_prompt = override_resp.json()["prompt"]
+    assert updated_prompt["status"] == "completed"
+    assert updated_prompt["match_source"] == "manual"
+    assert updated_prompt["read_id"] == translated_read
+    assert updated_prompt["completed_book"]["title"] == "Le Problème à trois corps"
+
+    # Manual override: linking candidate_id on an auto-matched read overrides auto-match
+    neuro_id = by_title["Neuromancer"]["id"]
+    cand_override = client.patch(
+        f"/api/challenges/{ch['id']}/prompts/{neuro_id}",
+        headers=headers,
+        json={"candidate_id": c1},
+    )
+    assert cand_override.status_code == 200, cand_override.text
+    overridden = cand_override.json()["prompt"]
+    assert overridden["status"] == "planned"
+    assert overridden["completed"] is False
+    assert overridden["match_source"] == "manual"
+    assert overridden["candidate_id"] == c1
+
+
+def test_checklist_one_click_shortlist_deduplication_and_export(
+    client: TestClient,
+) -> None:
+    from afterword_engine.reading_challenges import build_challenges_export_payload
+
+    headers = authenticated_headers()
+
+    _insert_read("Dune", "Frank Herbert", rating=5.0)
+    existing_rec = _insert_candidate("A Memory Called Empire", "Arkady Martine", status="recommended")
+
+    ch = client.post(
+        "/api/challenges",
+        headers=headers,
+        json={
+            "title": "Sci-Fi Checklist",
+            "layout_mode": "checklist",
+            "prompts": [
+                "Dune - Frank Herbert",
+                "Hyperion - Dan Simmons",
+                "A Memory Called Empire - Arkady Martine",
+            ],
+        },
+    ).json()["challenge"]
+    by_title = {p["target_title"]: p for p in ch["prompts"]}
+
+    # 1. Shortlist missing book -> creates candidate, saves to shortlist, binds candidate_id
+    hyp_id = by_title["Hyperion"]["id"]
+    s1 = client.post(
+        f"/api/challenges/{ch['id']}/prompts/{hyp_id}/shortlist",
+        headers=headers,
+    )
+    assert s1.status_code == 200, s1.text
+    body1 = s1.json()
+    assert body1["already_shortlisted"] is False
+    assert body1["prompt"]["status"] == "planned"
+    assert body1["prompt"]["candidate_id"] == body1["candidate_id"]
+    assert body1["challenges"][0]["planned_prompts"] == 1
+    assert body1["challenges"][0]["missing_prompts"] == 1
+
+    # Calling shortlist again on the same prompt reuses the candidate without duplicating
+    s1_again = client.post(
+        f"/api/challenges/{ch['id']}/prompts/{hyp_id}/shortlist",
+        headers=headers,
+    )
+    assert s1_again.status_code == 200, s1_again.text
+    assert s1_again.json()["candidate_id"] == body1["candidate_id"]
+    assert s1_again.json()["already_shortlisted"] is True
+
+    with connect() as con:
+        hyp_count = con.execute(
+            "SELECT COUNT(*) AS cnt FROM candidates WHERE title = 'Hyperion'"
+        ).fetchone()["cnt"]
+        assert int(hyp_count) == 1
+
+    # 2. Shortlist missing book that already exists as a 'recommended' candidate -> reuses row
+    amce_id = by_title["A Memory Called Empire"]["id"]
+    s2 = client.post(
+        f"/api/challenges/{ch['id']}/prompts/{amce_id}/shortlist",
+        headers=headers,
+    )
+    assert s2.status_code == 200, s2.text
+    assert s2.json()["candidate_id"] == existing_rec
+    assert s2.json()["prompt"]["status"] == "planned"
+    with connect() as con:
+        amce_count = con.execute(
+            "SELECT COUNT(*) AS cnt FROM candidates WHERE title = 'A Memory Called Empire'"
+        ).fetchone()["cnt"]
+        assert int(amce_count) == 1
+
+    # 3. Shortlist book already in Reading History -> 409 Conflict
+    dune_id = by_title["Dune"]["id"]
+    s3 = client.post(
+        f"/api/challenges/{ch['id']}/prompts/{dune_id}/shortlist",
+        headers=headers,
+    )
+    assert s3.status_code == 409
+
+    # 4. Export serialization includes target work metadata and checklist counts
+    with connect() as con:
+        exported = build_challenges_export_payload(con)
+    assert len(exported) == 1
+    exp_ch = exported[0]
+    assert exp_ch["layout_mode"] == "checklist"
+    assert exp_ch["completed_prompts"] == 1
+    assert exp_ch["planned_prompts"] == 2
+    assert exp_ch["missing_prompts"] == 0
+    assert exp_ch["owned_prompts"] == 0
+    exp_hyp = next(p for p in exp_ch["prompts"] if p["target_title"] == "Hyperion")
+    assert exp_hyp["target_author"] == "Dan Simmons"
+    assert exp_hyp["status"] == "planned"
+    assert exp_hyp["owned"] is False
+    assert exp_hyp["planned_book"]["title"] == "Hyperion"
+
+
 

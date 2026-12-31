@@ -212,6 +212,7 @@ describe("page actions", () => {
       "genre_groups",
       "genres",
       "id",
+      "imprint",
       "inventory_status",
       "is_standalone",
       "isbn10",
@@ -232,6 +233,7 @@ describe("page actions", () => {
       "preview_url",
       "published_kind",
       "published_on",
+      "publisher",
       "purchase_price",
       "quality_status",
       "reason",
@@ -395,6 +397,8 @@ describe("page actions", () => {
         translator: null,
         original_language: null,
         country: null,
+        publisher: null,
+        imprint: null,
         setting_places: [],
         setting_periods: [],
         shelf_location: null,
@@ -471,6 +475,8 @@ describe("page actions", () => {
         translator: null,
         original_language: null,
         country: null,
+        publisher: null,
+        imprint: null,
         setting_places: [],
         setting_periods: [],
         shelf_location: null,
@@ -6363,6 +6369,217 @@ describe("page actions", () => {
     });
   });
 
+  it("omits 0 books ready in Libby Timeline previews for active-loan and return-only exports", async () => {
+    const returnedReason =
+      "Returned loan: Libby doesn't record whether it was finished";
+    const cases = [
+      {
+        payload: {
+          source: "libby_timeline",
+          total_rows: 4,
+          ready_to_import: 0,
+          shelves: { "to-read": 1, "currently-reading": 2, "did-not-finish": 0 },
+          shelf_items: 3,
+          active_loans: 2,
+          active_holds: 1,
+          duplicates_merged: 0,
+          skipped: 1,
+          invalid_ratings: 0,
+          importable_invalid_ratings: 0,
+          unique_tags: 0,
+          tagged_books: 0,
+          items: [],
+          skip_reasons: [
+            {
+              row_number: 4,
+              title: "Piranesi",
+              reason: returnedReason,
+            },
+          ],
+          invalid_rating_rows: [],
+          duplicate_rows: [],
+        },
+        expectedMessage:
+          "Detected Libby · 3 shelf items · 2 active loans · 1 active hold.",
+      },
+      {
+        payload: {
+          source: "libby_timeline",
+          total_rows: 2,
+          ready_to_import: 0,
+          shelves: { "to-read": 0, "currently-reading": 0, "did-not-finish": 0 },
+          shelf_items: 0,
+          active_loans: 0,
+          active_holds: 0,
+          duplicates_merged: 0,
+          skipped: 2,
+          invalid_ratings: 0,
+          importable_invalid_ratings: 0,
+          unique_tags: 0,
+          tagged_books: 0,
+          items: [],
+          skip_reasons: [
+            {
+              row_number: 1,
+              title: "Piranesi",
+              reason: returnedReason,
+            },
+            {
+              row_number: 2,
+              title: "The Dispossessed",
+              reason: returnedReason,
+            },
+          ],
+          invalid_rating_rows: [],
+          duplicate_rows: [],
+        },
+        expectedMessage: "Detected Libby.",
+      },
+    ];
+
+    for (const item of cases) {
+      const fetchMock = vi.fn().mockResolvedValue(
+        new Response(JSON.stringify(item.payload), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      );
+      vi.stubGlobal("fetch", fetchMock);
+      const body = new FormData();
+      body.set(
+        "file",
+        new File([JSON.stringify({ version: 1, timeline: [] })], "libbytimeline-activities.json", {
+          type: "application/json",
+        }),
+      );
+      const result = await actions.previewCsv!({
+        request: new Request("http://afterword.test", { method: "POST", body }),
+      } as never);
+      expect(result).toMatchObject({
+        message: item.expectedMessage,
+        csvPreview: {
+          source: "libby_timeline",
+          provider: "Libby",
+          readyToImport: 0,
+        },
+      });
+    }
+  });
+
+  it("formats Libby Timeline import summaries for active loans, return-only, and unsupported activities", async () => {
+    const returnedReason =
+      "Returned loan: Libby doesn't record whether it was finished";
+    const cases = [
+      {
+        payload: {
+          imported: 0,
+          source: "libby_timeline",
+          total_rows: 4,
+          shelves: { "to-read": 1, "currently-reading": 2, "did-not-finish": 0 },
+          shelf_items: 3,
+          active_loans: 2,
+          active_holds: 1,
+          duplicates_merged: 0,
+          skipped: 1,
+          invalid_ratings: 0,
+          skip_reasons: [
+            {
+              row_number: 4,
+              title: "Piranesi",
+              reason: returnedReason,
+            },
+          ],
+          invalid_rating_rows: [],
+          duplicate_rows: [],
+        },
+        expectedMessage: "Synced 2 active loans and 1 active hold from Libby.",
+        expectedSkipReason: returnedReason,
+      },
+      {
+        payload: {
+          imported: 0,
+          source: "libby_timeline",
+          total_rows: 1,
+          shelves: { "to-read": 0, "currently-reading": 0, "did-not-finish": 0 },
+          shelf_items: 0,
+          active_loans: 0,
+          active_holds: 0,
+          duplicates_merged: 0,
+          skipped: 1,
+          invalid_ratings: 0,
+          skip_reasons: [
+            {
+              row_number: 1,
+              title: "Piranesi",
+              reason: returnedReason,
+            },
+          ],
+          invalid_rating_rows: [],
+          duplicate_rows: [],
+        },
+        expectedMessage: "Synced Libby timeline.",
+        expectedSkipReason: returnedReason,
+      },
+      {
+        payload: {
+          imported: 0,
+          source: "libby_timeline",
+          total_rows: 1,
+          shelves: { "to-read": 0, "currently-reading": 0, "did-not-finish": 0 },
+          shelf_items: 0,
+          active_loans: 0,
+          active_holds: 0,
+          duplicates_merged: 0,
+          skipped: 1,
+          invalid_ratings: 0,
+          skip_reasons: [
+            {
+              row_number: 1,
+              title: "Sampled Book",
+              reason: "Unsupported activity type: Sampled",
+            },
+          ],
+          invalid_rating_rows: [],
+          duplicate_rows: [],
+        },
+        expectedMessage: "Synced Libby timeline.",
+        expectedSkipReason: "Unsupported activity type: Sampled",
+      },
+    ];
+
+    for (const item of cases) {
+      const fetchMock = vi.fn().mockResolvedValue(
+        new Response(JSON.stringify(item.payload), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      );
+      vi.stubGlobal("fetch", fetchMock);
+      const body = new FormData();
+      body.set(
+        "file",
+        new File([JSON.stringify({ version: 1, timeline: [] })], "libbytimeline-activities.json", {
+          type: "application/json",
+        }),
+      );
+      const result = await actions.importCsv!({
+        request: new Request("http://afterword.test", { method: "POST", body }),
+      } as never);
+      expect(result).toMatchObject({
+        message: item.expectedMessage,
+        reloadWorkspace: true,
+        csvImport: {
+          source: "libby_timeline",
+          imported: 0,
+          skipped: 1,
+          skipReasons: [
+            expect.objectContaining({ reason: item.expectedSkipReason }),
+          ],
+        },
+      });
+    }
+  });
+
   async function advanceCsvJobTimers<T>(pending: T | Promise<T>, ms: number): Promise<T> {
     const promise = Promise.resolve(pending);
     let settled = false;
@@ -9111,6 +9328,201 @@ describe("page actions", () => {
       uniqueTags: 14,
       taggedBooks: 96,
     });
+  });
+
+  it("forwards column_map and conflict_mode on previewCsv and importCsv and normalizes column mapping metadata", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            source: "custom_csv",
+            needs_column_mapping: true,
+            detected_headers: ["Book Name", "Creator", "My Score"],
+            sample_columns: [
+              {
+                header: "Book Name",
+                samples: ["The Left Hand of Darkness", "Piranesi"],
+                suggested_field: "title",
+              },
+              {
+                header: "Creator",
+                samples: ["Ursula K. Le Guin", "Susanna Clarke"],
+                suggested_field: "author",
+              },
+              {
+                header: "My Score",
+                samples: ["5", "4.5"],
+                suggested_field: "rating",
+              },
+            ],
+            suggested_column_map: {
+              "Book Name": "title",
+              Creator: "author",
+              "My Score": "rating",
+            },
+            total_rows: 2,
+            ready_to_import: 0,
+            matched_existing: 0,
+            matched_by_id: 0,
+            new_books: 0,
+            shelves: {},
+            shelf_items: 0,
+            duplicates_merged: 0,
+            skipped: 0,
+            invalid_ratings: 0,
+            importable_invalid_ratings: 0,
+            items: [],
+            skip_reasons: [],
+            invalid_rating_rows: [],
+            duplicate_rows: [],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            source: "custom_csv",
+            needs_column_mapping: false,
+            detected_headers: ["Book Name", "Creator", "My Score"],
+            sample_columns: [
+              {
+                header: "Book Name",
+                samples: ["The Left Hand of Darkness", "Piranesi"],
+                suggested_field: "title",
+              },
+            ],
+            applied_column_map: { "Book Name": "title", "My Score": "rating" },
+            total_rows: 2,
+            ready_to_import: 2,
+            matched_existing: 1,
+            matched_by_id: 1,
+            new_books: 1,
+            shelves: {},
+            shelf_items: 0,
+            duplicates_merged: 0,
+            skipped: 0,
+            invalid_ratings: 0,
+            importable_invalid_ratings: 0,
+            items: [{ title: "The Left Hand of Darkness", author: "", rating: 5 }],
+            skip_reasons: [],
+            invalid_rating_rows: [],
+            duplicate_rows: [],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            imported: 2,
+            source: "custom_csv",
+            shelves: {},
+            shelf_items: 0,
+            job_id: "job-csv-mapped",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    // 1. Preview unrecognized headers
+    const rawPreviewBody = new FormData();
+    rawPreviewBody.set(
+      "file",
+      new File(["Book Name,Creator,My Score\nPiranesi,Susanna Clarke,5\n"], "libib.csv", {
+        type: "text/csv",
+      }),
+    );
+    const firstPreview = (await actions.previewCsv!({
+      request: new Request("http://afterword.test", { method: "POST", body: rawPreviewBody }),
+    } as never)) as {
+      csvPreview: {
+        needsColumnMapping?: boolean;
+        detectedHeaders?: string[];
+        sampleColumns?: Array<{ header: string; samples: string[]; suggestedField: string }>;
+        suggestedColumnMap?: Record<string, string>;
+      };
+    };
+    expect(firstPreview.csvPreview.needsColumnMapping).toBe(true);
+    expect(firstPreview.csvPreview.detectedHeaders).toEqual(["Book Name", "Creator", "My Score"]);
+    expect(firstPreview.csvPreview.sampleColumns?.[0]).toEqual({
+      header: "Book Name",
+      samples: ["The Left Hand of Darkness", "Piranesi"],
+      suggestedField: "title",
+    });
+    expect(firstPreview.csvPreview.suggestedColumnMap).toEqual({
+      "Book Name": "title",
+      Creator: "author",
+      "My Score": "rating",
+    });
+
+    // 2. Preview with column_map and conflict_mode forwarded
+    const columnMapJson = JSON.stringify({ "Book Name": "title", "My Score": "rating" });
+    const mappedPreviewBody = new FormData();
+    mappedPreviewBody.set(
+      "file",
+      new File(["Book Name,Creator,My Score\nPiranesi,Susanna Clarke,5\n"], "libib.csv", {
+        type: "text/csv",
+      }),
+    );
+    mappedPreviewBody.set("column_map", columnMapJson);
+    mappedPreviewBody.set("conflict_mode", "replace");
+    const secondPreview = (await actions.previewCsv!({
+      request: new Request("http://afterword.test", {
+        method: "POST",
+        body: mappedPreviewBody,
+      }),
+    } as never)) as {
+      csvPreview: {
+        readyToImport: number;
+        matchedExisting?: number;
+        matchedById?: number;
+        newBooks?: number;
+        appliedColumnMap?: Record<string, string>;
+      };
+    };
+    const forwardedPreviewForm = fetchMock.mock.calls[1][1]?.body as FormData;
+    expect(forwardedPreviewForm.get("column_map")).toBe(columnMapJson);
+    expect(forwardedPreviewForm.get("conflict_mode")).toBe("replace");
+    expect(secondPreview.csvPreview).toMatchObject({
+      readyToImport: 2,
+      matchedExisting: 1,
+      matchedById: 1,
+      newBooks: 1,
+      appliedColumnMap: { "Book Name": "title", "My Score": "rating" },
+    });
+
+    // 3. Import with column_map and conflict_mode forwarded
+    const importBody = new FormData();
+    importBody.set(
+      "file",
+      new File(["Book Name,Creator,My Score\nPiranesi,Susanna Clarke,5\n"], "libib.csv", {
+        type: "text/csv",
+      }),
+    );
+    importBody.set("column_map", columnMapJson);
+    importBody.set("conflict_mode", "fill_missing");
+    await actions.importCsv!({
+      request: new Request("http://afterword.test", { method: "POST", body: importBody }),
+    } as never);
+    const forwardedImportForm = fetchMock.mock.calls[2][1]?.body as FormData;
+    expect(forwardedImportForm.get("column_map")).toBe(columnMapJson);
+    expect(forwardedImportForm.get("conflict_mode")).toBe("fill_missing");
+
+    // 4. Reject invalid conflict_mode before calling engine
+    const badBody = new FormData();
+    badBody.set(
+      "file",
+      new File(["Title,Author\nDune,Frank Herbert\n"], "books.csv", { type: "text/csv" }),
+    );
+    badBody.set("conflict_mode", "overwrite_everything");
+    const badRes = (await actions.importCsv!({
+      request: new Request("http://afterword.test", { method: "POST", body: badBody }),
+    } as never)) as { status: number; data: { message: string } };
+    expect(badRes.status).toBe(400);
+    expect(badRes.data.message).toBe("Invalid conflict handling mode.");
   });
 
   it("includes synced shelf counts in connectGoodreads RSS notices when imported is 0 or mixed", async () => {

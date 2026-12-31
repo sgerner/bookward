@@ -760,6 +760,8 @@ def test_reading_history_attributes_rank_score_only_to_bounded_impressions_with_
         "translator",
         "original_language",
         "country",
+        "publisher",
+        "imprint",
         "isbn",
         "rating",
         "read_at",

@@ -20,7 +20,25 @@ describe("AuthorBacklistModal Open Library backlist in Chromium", () => {
             let role = $state<ProfileRole>("author");
             let author = $state("Ursula K. Le Guin");
             let authorKey = $state<string | null>("ursula k. le guin");
-            let shortlistCallbacks: Array<{ id: number; title: string; already: boolean }> = [];
+            let externalUndoSeq = 0;
+            let externalUndoEvent = $state<{
+              seq: number;
+              items: Array<{ id: number; status: string }>;
+            } | null>(null);
+            let shortlistCallbacks: Array<{
+              id: number;
+              title: string;
+              already: boolean;
+              decision_id?: number;
+              previous_status?: string;
+              work_id?: string;
+            }> = [];
+            let undoneCallbacks: Array<{
+              candidateId: number;
+              decisionId: number;
+              workId: string;
+              restoredStatus: string;
+            }> = [];
 
             function openModal(nextAuthor: string, nextRole: ProfileRole = "author") {
               role = nextRole;
@@ -35,6 +53,16 @@ describe("AuthorBacklistModal Open Library backlist in Chromium", () => {
                 open = false;
               },
               getShortlistCallbacks: () => shortlistCallbacks,
+              clearShortlistCallbacks: () => {
+                shortlistCallbacks = [];
+              },
+              getUndoneCallbacks: () => undoneCallbacks,
+              clearUndoneCallbacks: () => {
+                undoneCallbacks = [];
+              },
+              emitExternalUndo: (items: Array<{ id: number; status: string }>) => {
+                externalUndoEvent = { seq: ++externalUndoSeq, items };
+              },
             };
           </script>
 
@@ -44,10 +72,31 @@ describe("AuthorBacklistModal Open Library backlist in Chromium", () => {
               {role}
               {author}
               {authorKey}
-              onShortlistWorkAdded={(candidate, alreadyShortlisted) => {
+              {externalUndoEvent}
+              onShortlistWorkAdded={(candidate, alreadyShortlisted, meta) => {
                 shortlistCallbacks = [
                   ...shortlistCallbacks,
-                  { id: candidate.id, title: candidate.title, already: alreadyShortlisted },
+                  {
+                    id: candidate.id,
+                    title: candidate.title,
+                    already: alreadyShortlisted,
+                    ...(meta?.decision_id !== undefined ? { decision_id: meta.decision_id } : {}),
+                    ...(meta?.previous_status !== undefined
+                      ? { previous_status: meta.previous_status }
+                      : {}),
+                    ...(meta?.work_id !== undefined ? { work_id: meta.work_id } : {}),
+                  },
+                ];
+              }}
+              onShortlistWorkUndone={(result) => {
+                undoneCallbacks = [
+                  ...undoneCallbacks,
+                  {
+                    candidateId: result.candidateId,
+                    decisionId: result.decisionId,
+                    workId: result.workId,
+                    restoredStatus: result.restoredStatus,
+                  },
                 ];
               }}
               onClose={() => {
@@ -62,6 +111,13 @@ describe("AuthorBacklistModal Open Library backlist in Chromium", () => {
 
           const backlistRequests: string[] = [];
           const shortlistPosts: Array<Record<string, unknown>> = [];
+          const bulkUndoPosts: Array<Record<string, unknown>> = [];
+          const decisionStatusMap = new Map<number, string>();
+          let nextShortlistOverride: {
+            already_shortlisted?: boolean;
+            previous_status?: string;
+            candidate_id?: number;
+          } | null = null;
           let failFirstErrorAuthor = true;
           let holdAsyncBacklist = false;
           let releaseAsyncBacklist: (() => void) | null = null;
@@ -89,7 +145,12 @@ describe("AuthorBacklistModal Open Library backlist in Chromium", () => {
                   read_count: 1,
                   average_rating: 5,
                   upcoming_count: 0,
-                  counts: { read: 1, shortlist: 0, discover: 1, past_decisions: 0 },
+                  counts: {
+                    read: 1,
+                    shortlist: 0,
+                    discover: authorParam === "Ineligible Author" ? 0 : 1,
+                    past_decisions: 0,
+                  },
                   read: [
                     {
                       id: 11,
@@ -106,26 +167,29 @@ describe("AuthorBacklistModal Open Library backlist in Chromium", () => {
                     },
                   ],
                   shortlist: [],
-                  discover: [
-                    {
-                      id: 501,
-                      title: "The Lathe of Heaven",
-                      author: authorParam || "Ursula K. Le Guin",
-                      status: "recommended",
-                      release_date: "1971-01-01",
-                      date_kind: "publication",
-                      first_publication_year: 1971,
-                      release_status: "published",
-                      series_label: null,
-                      series_name: null,
-                      series_volume: null,
-                      series_continuation: false,
-                      score: 92,
-                      cover_url: null,
-                      source_name: "Feed A",
-                      recommendation_run_id: 1,
-                    },
-                  ],
+                  discover:
+                    authorParam === "Ineligible Author"
+                      ? []
+                      : [
+                          {
+                            id: 501,
+                            title: "The Lathe of Heaven",
+                            author: authorParam || "Ursula K. Le Guin",
+                            status: "recommended",
+                            release_date: "1971-01-01",
+                            date_kind: "publication",
+                            first_publication_year: 1971,
+                            release_status: "published",
+                            series_label: null,
+                            series_name: null,
+                            series_volume: null,
+                            series_continuation: false,
+                            score: 92,
+                            cover_url: null,
+                            source_name: "Feed A",
+                            recommendation_run_id: 1,
+                          },
+                        ],
                   past_decisions: [],
                 }),
                 { status: 200, headers: { "content-type": "application/json" } },
@@ -149,6 +213,38 @@ describe("AuthorBacklistModal Open Library backlist in Chromium", () => {
                 return new Response(
                   JSON.stringify({ message: "Open Library could not be reached right now." }),
                   { status: 502, headers: { "content-type": "application/json" } },
+                );
+              }
+
+              if (authorParam === "Ineligible Author") {
+                return new Response(
+                  JSON.stringify({
+                    status: "ok",
+                    author: authorParam,
+                    canonical_key: authorParam.toLowerCase(),
+                    ol_author_id: "OL31356A",
+                    ol_author_name: authorParam,
+                    resolution_source: "author_search",
+                    total_works: 1,
+                    offset: 0,
+                    limit: 20,
+                    has_more: false,
+                    next_offset: null,
+                    cached: false,
+                    unread_count: 1,
+                    works: [
+                      {
+                        work_id: "/works/OL59860W",
+                        title: "The Lathe of Heaven",
+                        author: authorParam,
+                        first_publication_year: 1971,
+                        openlibrary_url: "https://openlibrary.org/works/OL59860W",
+                        local_status: "unread",
+                        local_candidate_id: null,
+                      },
+                    ],
+                  }),
+                  { status: 200, headers: { "content-type": "application/json" } },
                 );
               }
 
@@ -227,10 +323,19 @@ describe("AuthorBacklistModal Open Library backlist in Chromium", () => {
             if (url.pathname === "/api/authors/backlist/shortlist" && init?.method === "POST") {
               const payload = JSON.parse(String(init.body ?? "{}")) as Record<string, unknown>;
               shortlistPosts.push(payload);
+              const override = nextShortlistOverride;
+              nextShortlistOverride = null;
+              const alreadyShortlisted = Boolean(override?.already_shortlisted);
+              const previousStatus = override?.previous_status ?? "new";
+              const candidateId = override?.candidate_id ?? 900 + shortlistPosts.length;
+              const decisionId = 7000 + shortlistPosts.length;
+              if (!alreadyShortlisted) {
+                decisionStatusMap.set(decisionId, previousStatus);
+              }
               return new Response(
                 JSON.stringify({
                   candidate: {
-                    id: 900 + shortlistPosts.length,
+                    id: candidateId,
                     title: String(payload.title ?? ""),
                     author: String(payload.author ?? ""),
                     status: "saved",
@@ -252,9 +357,27 @@ describe("AuthorBacklistModal Open Library backlist in Chromium", () => {
                     source_name: "Open Library · Author backlist",
                     recommendation_run_id: null,
                   },
-                  already_shortlisted: false,
+                  already_shortlisted: alreadyShortlisted,
                   work_id: String(payload.work_id ?? ""),
+                  ...(!alreadyShortlisted
+                    ? { decision_id: decisionId, previous_status: previousStatus }
+                    : {}),
                 }),
+                { status: 200, headers: { "content-type": "application/json" } },
+              );
+            }
+
+            if (url.pathname === "/api/recommendations/bulk-undo" && init?.method === "POST") {
+              const payload = JSON.parse(String(init.body ?? "{}")) as {
+                decisions?: Array<{ id: number; decision_id: number }>;
+              };
+              bulkUndoPosts.push(payload as Record<string, unknown>);
+              const items = (payload.decisions ?? []).map((entry) => ({
+                id: entry.id,
+                status: decisionStatusMap.get(entry.decision_id) ?? "new",
+              }));
+              return new Response(
+                JSON.stringify({ undone: items.length, items }),
                 { status: 200, headers: { "content-type": "application/json" } },
               );
             }
@@ -268,6 +391,17 @@ describe("AuthorBacklistModal Open Library backlist in Chromium", () => {
               backlistRequests.length = 0;
             },
             getShortlistPosts: () => [...shortlistPosts],
+            getBulkUndoPosts: () => [...bulkUndoPosts],
+            clearBulkUndoPosts: () => {
+              bulkUndoPosts.length = 0;
+            },
+            setNextShortlistOverride: (override: {
+              already_shortlisted?: boolean;
+              previous_status?: string;
+              candidate_id?: number;
+            } | null) => {
+              nextShortlistOverride = override;
+            },
             setHoldAsyncBacklist: (value: boolean) => {
               holdAsyncBacklist = value;
             },
@@ -352,15 +486,82 @@ describe("AuthorBacklistModal Open Library backlist in Chromium", () => {
 
     const afterShortlist = await session.evaluate<{
       unreadCount: string | null;
-      callbacks: Array<{ id: number; title: string; already: boolean }>;
+      hasUndoBtn: boolean;
+      callbacks: Array<{
+        id: number;
+        title: string;
+        already: boolean;
+        decision_id?: number;
+        previous_status?: string;
+        work_id?: string;
+      }>;
     }>(`(() => ({
       unreadCount: document.querySelector('[data-author-backlist-unread-count]')?.textContent?.trim() ?? null,
+      hasUndoBtn: document.querySelector('[data-author-backlist-undo="/works/OL59870W"]') !== null,
       callbacks: window.__olBacklistHost.getShortlistCallbacks(),
     }))()`);
     expect(afterShortlist.unreadCount).toBe("0");
+    expect(afterShortlist.hasUndoBtn).toBe(true);
     expect(afterShortlist.callbacks).toEqual([
-      { id: 901, title: "A Wizard of Earthsea", already: false },
+      {
+        id: 901,
+        title: "A Wizard of Earthsea",
+        already: false,
+        decision_id: 7001,
+        previous_status: "new",
+        work_id: "/works/OL59870W",
+      },
     ]);
+
+    // Click inline Undo on A Wizard of Earthsea and verify it reverts to unread and leaves summary.shortlist.
+    await session.evaluate(`
+      document.querySelector('[data-author-backlist-undo="/works/OL59870W"]')?.click();
+    `);
+    await waitFor(
+      `document.querySelector('[data-author-backlist-shortlist="/works/OL59870W"]') !== null && document.querySelector('[data-author-backlist-undo="/works/OL59870W"]') === null`,
+    );
+    const afterInlineUndo = await session.evaluate<{
+      unreadCount: string | null;
+      shortlistContainsEarthsea: boolean;
+      undoPosts: Array<Record<string, unknown>>;
+      undoneCallbacks: Array<{
+        candidateId: number;
+        decisionId: number;
+        workId: string;
+        restoredStatus: string;
+      }>;
+    }>(`(() => ({
+      unreadCount: document.querySelector('[data-author-backlist-unread-count]')?.textContent?.trim() ?? null,
+      shortlistContainsEarthsea: Boolean(document.querySelector('[data-author-bucket="shortlist"]')?.textContent?.includes('A Wizard of Earthsea')),
+      undoPosts: window.__olBacklistTest.getBulkUndoPosts(),
+      undoneCallbacks: window.__olBacklistHost.getUndoneCallbacks(),
+    }))()`);
+    expect(afterInlineUndo.unreadCount).toBe("1");
+    expect(afterInlineUndo.shortlistContainsEarthsea).toBe(false);
+    expect(afterInlineUndo.undoPosts).toEqual([
+      { decisions: [{ id: 901, decision_id: 7001 }] },
+    ]);
+    expect(afterInlineUndo.undoneCallbacks).toEqual([
+      {
+        candidateId: 901,
+        decisionId: 7001,
+        workId: "/works/OL59870W",
+        restoredStatus: "new",
+      },
+    ]);
+
+    // Shortlist again with already_shortlisted=true and verify no Undo button is shown.
+    await session.evaluate(`
+      window.__olBacklistTest.setNextShortlistOverride({ already_shortlisted: true, candidate_id: 901 });
+      document.querySelector('[data-author-backlist-shortlist="/works/OL59870W"]')?.click();
+    `);
+    await waitFor(
+      `document.querySelector('[data-author-backlist-work-id="/works/OL59870W"] [data-author-backlist-local-badge="shortlist"]') !== null`,
+    );
+    const alreadyShortlistedHasUndo = await session.evaluate<boolean>(
+      `document.querySelector('[data-author-backlist-undo="/works/OL59870W"]') !== null`,
+    );
+    expect(alreadyShortlistedHasUndo).toBe(false);
 
     // Click Load more works and verify page 2 appends.
     await session.evaluate(`
@@ -439,5 +640,109 @@ describe("AuthorBacklistModal Open Library backlist in Chromium", () => {
       requests: [],
       hasBacklistSection: false,
     });
+  });
+
+  it("preserves the backlist unread state when undo restores an ineligible Discover candidate", async () => {
+    await session.evaluate(`
+      window.__olBacklistHost.openModal("Ineligible Author", "author");
+    `);
+    await waitFor(
+      `document.querySelector('[data-author-backlist-work-id="/works/OL59860W"]')?.getAttribute('data-author-backlist-status') === 'unread' && document.querySelector('[data-author-backlist-shortlist="/works/OL59860W"]') !== null`,
+    );
+
+    await session.evaluate(`
+      window.__olBacklistTest.setNextShortlistOverride({ previous_status: "recommended", candidate_id: 501 });
+      document.querySelector('[data-author-backlist-shortlist="/works/OL59860W"]')?.click();
+    `);
+    await waitFor(
+      `document.querySelector('[data-author-backlist-undo="/works/OL59860W"]') !== null`,
+    );
+
+    await session.evaluate(`
+      document.querySelector('[data-author-backlist-undo="/works/OL59860W"]')?.click();
+    `);
+    await waitFor(
+      `document.querySelector('[data-author-backlist-work-id="/works/OL59860W"]')?.getAttribute('data-author-backlist-status') === 'unread' && document.querySelector('[data-author-backlist-shortlist="/works/OL59860W"]') !== null && document.querySelector('[data-author-backlist-undo="/works/OL59860W"]') === null && !document.querySelector('[data-author-bucket="discover"]')?.textContent?.includes('The Lathe of Heaven')`,
+    );
+  });
+
+  it("keeps a filtered Discover candidate hidden after external undo", async () => {
+    await session.evaluate(`
+      window.__olBacklistHost.clearShortlistCallbacks();
+      window.__olBacklistHost.openModal("Ineligible Author", "author");
+    `);
+    await waitFor(
+      `document.querySelector('[data-author-backlist-work-id="/works/OL59860W"]')?.getAttribute('data-author-backlist-status') === 'unread' && document.querySelector('[data-author-backlist-shortlist="/works/OL59860W"]') !== null`,
+    );
+
+    // The author summary omits this ineligible recommended candidate.
+    await session.evaluate(`
+      window.__olBacklistTest.setNextShortlistOverride({ previous_status: "recommended", candidate_id: 501 });
+      document.querySelector('[data-author-backlist-shortlist="/works/OL59860W"]')?.click();
+    `);
+    await waitFor(
+      `document.querySelector('[data-author-backlist-undo="/works/OL59860W"]') !== null`,
+    );
+
+    await session.evaluate(`
+      window.__olBacklistHost.emitExternalUndo([{ id: 501, status: "recommended" }]);
+    `);
+    await waitFor(
+      `document.querySelector('[data-author-backlist-work-id="/works/OL59860W"]')?.getAttribute('data-author-backlist-status') === 'unread' && document.querySelector('[data-author-backlist-shortlist="/works/OL59860W"]') !== null && document.querySelector('[data-author-bucket="discover"]')?.textContent?.includes('The Lathe of Heaven') !== true && document.querySelector('[data-author-backlist-undo="/works/OL59860W"]') === null`,
+    );
+  });
+
+  it("synchronizes open modal buckets when an external sticky-toast undo restores Discover or Past Decisions", async () => {
+    await session.evaluate(`
+      window.__olBacklistHost.clearShortlistCallbacks();
+      window.__olBacklistHost.openModal("Ursula K. Le Guin", "author");
+    `);
+    await waitFor(
+      `document.querySelector('[data-author-backlist-shortlist="/works/OL59870W"]') !== null`,
+    );
+
+    // Simulate shortlisting a candidate that previously lived in Discover (id 501).
+    await session.evaluate(`
+      window.__olBacklistTest.setNextShortlistOverride({ previous_status: "recommended", candidate_id: 501 });
+      document.querySelector('[data-author-backlist-shortlist="/works/OL59870W"]')?.click();
+    `);
+    await waitFor(
+      `document.querySelector('[data-author-backlist-undo="/works/OL59870W"]') !== null && !document.querySelector('[data-author-bucket="discover"]')?.textContent?.includes('The Lathe of Heaven')`,
+    );
+
+    // Simulate clicking Undo in the sticky toast stack -> emits externalUndoEvent with status "recommended".
+    await session.evaluate(`
+      window.__olBacklistHost.emitExternalUndo([{ id: 501, status: "recommended" }]);
+    `);
+    await waitFor(
+      `document.querySelector('[data-author-bucket="discover"]')?.textContent?.includes('The Lathe of Heaven') && document.querySelector('[data-author-backlist-work-id="/works/OL59870W"] [data-author-backlist-local-badge="discover"]') !== null && document.querySelector('[data-author-backlist-undo="/works/OL59870W"]') === null`,
+    );
+
+    // Also test external undo restoring a Past Decisions status ("maybe_later").
+    await session.evaluate(`
+      window.__olBacklistHost.closeModal();
+    `);
+    await waitFor(
+      `document.querySelector('[data-author-backlist-modal="author"]') === null`,
+    );
+    await session.evaluate(`
+      window.__olBacklistHost.openModal("Ursula K. Le Guin", "author");
+    `);
+    await waitFor(
+      `document.querySelector('[data-author-backlist-shortlist="/works/OL59870W"]') !== null`,
+    );
+    await session.evaluate(`
+      window.__olBacklistTest.setNextShortlistOverride({ previous_status: "maybe_later", candidate_id: 602 });
+      document.querySelector('[data-author-backlist-shortlist="/works/OL59870W"]')?.click();
+    `);
+    await waitFor(
+      `document.querySelector('[data-author-backlist-undo="/works/OL59870W"]') !== null`,
+    );
+    await session.evaluate(`
+      window.__olBacklistHost.emitExternalUndo([{ id: 602, status: "maybe_later" }]);
+    `);
+    await waitFor(
+      `document.querySelector('[data-author-bucket="past_decisions"]')?.textContent?.includes('A Wizard of Earthsea') && document.querySelector('[data-author-backlist-work-id="/works/OL59870W"] [data-author-backlist-local-badge="past_decisions"]') !== null && document.querySelector('[data-author-backlist-undo="/works/OL59870W"]') === null`,
+    );
   });
 });

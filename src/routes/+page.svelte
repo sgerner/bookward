@@ -39,6 +39,7 @@
     Printer,
     RefreshCw,
     RotateCcwClock,
+    ArrowLeftRight,
     Search,
     Settings2,
     Shuffle,
@@ -183,11 +184,14 @@
   } from "#lib/reading-history-metadata.js";
   import {
     isBorrowedOrLentLoan,
+    getLoanUrgency,
     isLibraryHold,
     normalizeBookLoan,
     type BookHoldCheckoutInput,
     type BookLoan,
     type BookLoanInput,
+    type LoanLedgerItem,
+    type LoanLedgerSummary,
   } from "#lib/book-loans.js";
   import BookLoanControls from "#lib/components/reader/BookLoanControls.svelte";
   import BookAwardControls from "#lib/components/reader/BookAwardControls.svelte";
@@ -246,11 +250,14 @@
     COPY_CONDITION_LABELS,
     COPY_CONDITION_VALUES,
     MAX_RECOMMENDED_BY_LENGTH,
+    MAX_SHELF_LOCATION_LENGTH,
+    SHELF_FILTER_UNASSIGNED,
     collectDistinctMetadataValues,
     computeShelfAuditSummary,
     matchesCopyConditionFilter,
     matchesInventoryStatusFilter,
     matchesMetadataFilter,
+    matchesShelfLocationFilter,
     normalizeAcquiredAt,
     normalizeAcquisitionSource,
     normalizeCopyCondition,
@@ -259,11 +266,17 @@
     normalizePurchasePrice,
     normalizeRecommendedBy,
     normalizeShelfLocation,
+    parseShelfLocationPath,
+    parseShelfLocationPayload,
+    rewriteShelfLocationPrefix,
     type CopyCondition,
     type InventoryStatus,
     type InventoryStatusFilter,
     type ShelfAcquisitionMetadata,
   } from "#lib/shelf-acquisition.js";
+  import ShelfPathBrowser, {
+    type ShelfRenameResult,
+  } from "#lib/components/reader/ShelfPathBrowser.svelte";
   import {
     splitContributorCredit,
     buildFollowedAuthorKeySet,
@@ -379,6 +392,12 @@
     normalizeCountry,
     normalizeOriginalLanguage,
   } from "#lib/world-coverage.js";
+  import {
+    MAX_IMPRINT_LENGTH,
+    MAX_PUBLISHER_LENGTH,
+    normalizeImprint,
+    normalizePublisher,
+  } from "#lib/publisher-metadata.js";
   import {
     MISSING_METADATA_FIELD_OPTIONS,
     computeMetadataCompletenessSummary,
@@ -528,6 +547,7 @@
   import type { MergeReadResponse } from "#lib/reading-history-duplicates.js";
   import {
     getSharedRatingSession,
+    markCachedReadingHistoryMetadata,
     removeCachedReadingHistoryItem,
     transformCachedReadingHistoryTags,
   } from "#lib/components/reader/shared-rating-session.js";
@@ -548,6 +568,8 @@
   import type AuthorBacklistModalType from "#lib/components/reader/AuthorBacklistModal.svelte";
   import type { ProfileRole } from "./api/authors/summary/+server.js";
   import type LibrarrModalType from "#lib/components/reader/LibrarrModal.svelte";
+  import type LendingLedgerModalType from "#lib/components/reader/LendingLedgerModal.svelte";
+  import type { LendingLedgerMutationEvent } from "#lib/components/reader/LendingLedgerModal.svelte";
   import type LibrarySearchModalType from "#lib/components/reader/LibrarySearchModal.svelte";
   import type MarkReadModalType from "#lib/components/reader/MarkReadModal.svelte";
   import type ReadingHistoryPanelType from "#lib/components/reader/ReadingHistoryPanel.svelte";
@@ -803,6 +825,7 @@
   let MarkReadModalComponent = $state<typeof MarkReadModalType | null>(null);
   let AuthorBacklistModalComponent = $state<typeof AuthorBacklistModalType | null>(null);
   let LibrarrModalComponent = $state<typeof LibrarrModalType | null>(null);
+  let LendingLedgerModalComponent = $state<typeof LendingLedgerModalType | null>(null);
   let LibrarySearchModalComponent = $state<typeof LibrarySearchModalType | null>(null);
   let RemoveReadModalComponent = $state<typeof RemoveReadModalType | null>(null);
   type AuthorModalTarget = { author: string; key?: string | null; role: ProfileRole };
@@ -820,6 +843,7 @@
   let markReadModalPromise: Promise<typeof MarkReadModalType> | null = null;
   let authorBacklistModalPromise: Promise<typeof AuthorBacklistModalType> | null = null;
   let librarrModalPromise: Promise<typeof LibrarrModalType> | null = null;
+  let lendingLedgerModalPromise: Promise<typeof LendingLedgerModalType> | null = null;
   let librarySearchModalPromise: Promise<typeof LibrarySearchModalType> | null = null;
 
   function loadSourcesView() {
@@ -925,6 +949,182 @@
         throw error;
       });
     return authorBacklistModalPromise;
+  }
+
+  const unknownBacklistShortlistIds = new Set<number>();
+  let backlistExternalUndoSeq = 0;
+  let backlistExternalUndo = $state<{
+    seq: number;
+    items: Array<{ id: number; status: string }>;
+  } | null>(null);
+
+  function handleBacklistShortlistAdded(
+    candidate: { id: number; title: string; status: string },
+    alreadyShortlisted: boolean,
+    meta?: {
+      decision_id?: number;
+      previous_status?: string;
+      work_id: string;
+    },
+  ) {
+    if (alreadyShortlisted) return;
+    const id = candidate.id;
+    const existingBook = allBooks.find((item) => item.id === id);
+    if (existingBook && existingBook.status !== "read") {
+      const discoverIndex = additionalDiscoverBooks.findIndex((item) => item.id === id);
+      const discoverViewIndex = unfilteredDiscoverBooks.findIndex((item) => item.id === id);
+      const filteredDiscoverIndex = filteredDiscoverBooks.findIndex((item) => item.id === id);
+      const filteredDiscoverKey =
+        filteredDiscoverIndex >= 0 ? filteredDiscoverLoadedKey : "";
+      const decisionIndex = additionalDecisionBooks.findIndex((item) => item.id === id);
+      const decisionViewIndex = unfilteredDecisionBooks.findIndex((item) => item.id === id);
+      const queriedDecisionIndex = queriedDecisionBooks.findIndex((item) => item.id === id);
+      const queriedDecisionKey = queriedDecisionLoadedKey;
+      const sliceRunIds = captureSliceRunIds(id);
+      undoBookSnapshots.set(id, {
+        book: { ...existingBook, recommendation_run_id: "" },
+        previousStatus: meta?.previous_status ?? existingBook.status,
+        sliceRunIds,
+        discoverIndex,
+        discoverViewIndex,
+        filteredDiscoverIndex,
+        filteredDiscoverKey,
+        decisionIndex,
+        decisionViewIndex,
+        queriedDecisionIndex,
+        queriedDecisionKey,
+      });
+    }
+    const nextStatus = candidate.status || "saved";
+    const unknownIds = commitBookStatusDeltas([
+      {
+        id,
+        status: nextStatus,
+        defer_until: null,
+        defer_reason: null,
+        defer_return_status: null,
+        dnf_reason: null,
+        affects_taste: null,
+      },
+    ]);
+    if (unknownIds.includes(id)) {
+      unknownBacklistShortlistIds.add(id);
+      if (hydratedSlices.saved) {
+        hydratedSlices = { ...hydratedSlices, saved: false };
+      }
+      if (meta?.previous_status === "recommended" && hydratedSlices.discover) {
+        hydratedSlices = { ...hydratedSlices, discover: false };
+      }
+      if (
+        (meta?.previous_status === "rejected" ||
+          meta?.previous_status === "maybe_later" ||
+          meta?.previous_status === "dnf") &&
+        hydratedSlices.decisions
+      ) {
+        hydratedSlices = { ...hydratedSlices, decisions: false };
+      }
+    }
+    if (
+      typeof meta?.decision_id === "number" &&
+      Number.isInteger(meta.decision_id) &&
+      meta.decision_id > 0
+    ) {
+      notifications.applyForm({
+        message: `Added ${candidate.title} to Shortlist`,
+        undo_decisions: [{ id, decision_id: meta.decision_id }],
+        undo_label: "shortlisting this book",
+        profileId: data.user?.profile_id ?? undefined,
+      });
+    }
+  }
+
+  function handleBacklistShortlistUndone(result: {
+    candidateId: number;
+    decisionId: number;
+    workId: string;
+    restoredStatus: string;
+    deltaBook?: Record<string, unknown>;
+  }) {
+    const { candidateId, decisionId, restoredStatus, deltaBook } = result;
+    notifications.clearUndoKey(`undo-${decisionId}`);
+    const snapshot = undoBookSnapshots.get(candidateId);
+    const sliceRunIds = new Map<number, SliceRecommendationRunIds>();
+    if (snapshot) {
+      sliceRunIds.set(candidateId, snapshot.sliceRunIds);
+    }
+    const deltaPatch: BookStatusDelta = {
+      id: candidateId,
+      status: restoredStatus,
+    };
+    if (deltaBook) {
+      if ("shortlist_position" in deltaBook) {
+        const rawPos = deltaBook.shortlist_position;
+        deltaPatch.shortlist_position =
+          typeof rawPos === "number" && Number.isInteger(rawPos) && rawPos > 0
+            ? rawPos
+            : null;
+      }
+      if ("dnf_reason" in deltaBook) {
+        deltaPatch.dnf_reason = normalizeDnfReason(deltaBook.dnf_reason);
+      }
+      if ("affects_taste" in deltaBook) {
+        deltaPatch.affects_taste =
+          typeof deltaBook.affects_taste === "boolean"
+            ? deltaBook.affects_taste
+            : null;
+      }
+      if ("dnf_stopped_at" in deltaBook) {
+        deltaPatch.dnf_stopped_at =
+          typeof deltaBook.dnf_stopped_at === "string" &&
+          deltaBook.dnf_stopped_at.trim()
+            ? deltaBook.dnf_stopped_at.trim()
+            : null;
+      }
+      if ("defer_until" in deltaBook) {
+        deltaPatch.defer_until =
+          typeof deltaBook.defer_until === "string" && deltaBook.defer_until.trim()
+            ? deltaBook.defer_until.trim()
+            : null;
+      }
+      if ("defer_reason" in deltaBook) {
+        deltaPatch.defer_reason = normalizeDeferReason(deltaBook.defer_reason);
+      }
+      if ("defer_return_status" in deltaBook) {
+        const rawReturn =
+          typeof deltaBook.defer_return_status === "string"
+            ? deltaBook.defer_return_status.trim()
+            : "";
+        deltaPatch.defer_return_status =
+          rawReturn === "recommended" ||
+          rawReturn === "saved" ||
+          rawReturn === "imported"
+            ? rawReturn
+            : null;
+      }
+    }
+    const unknownIds = commitBookStatusDeltas([deltaPatch], undefined, {
+      sliceRunIds,
+    });
+    undoBookSnapshots.delete(candidateId);
+    if (unknownIds.includes(candidateId)) {
+      if (
+        unknownBacklistShortlistIds.delete(candidateId) &&
+        !isShortlistBookStatus(restoredStatus)
+      ) {
+        workspaceShortlistCount = Math.max(0, workspaceShortlistCount - 1);
+      }
+      if (restoredStatus === "recommended" && hydratedSlices.discover) {
+        hydratedSlices = { ...hydratedSlices, discover: false };
+      }
+      if (
+        (restoredStatus === "rejected" ||
+          restoredStatus === "maybe_later" ||
+          restoredStatus === "dnf") &&
+        hydratedSlices.decisions
+      ) {
+        hydratedSlices = { ...hydratedSlices, decisions: false };
+      }
+    }
   }
 
   function openAuthorBacklistModal(
@@ -1360,6 +1560,10 @@
     initialWorldFilters("discover")?.originalLanguage ?? "",
   );
   let discoverCountry = $state(initialWorldFilters("discover")?.country ?? "");
+  let discoverPublisher = $state(
+    initialWorldFilters("discover")?.publisher ?? "",
+  );
+  let discoverImprint = $state(initialWorldFilters("discover")?.imprint ?? "");
   let discoverCountryFamiliarity = $state<CountryFamiliarity>(
     readCountryFamiliarity(initialWorldFilters("discover")?.countryFamiliarity),
   );
@@ -1376,6 +1580,8 @@
     initialWorldFilters("saved")?.originalLanguage ?? "",
   );
   let savedCountry = $state(initialWorldFilters("saved")?.country ?? "");
+  let savedPublisher = $state(initialWorldFilters("saved")?.publisher ?? "");
+  let savedImprint = $state(initialWorldFilters("saved")?.imprint ?? "");
   let savedCountryFamiliarity = $state<CountryFamiliarity>(
     readCountryFamiliarity(initialWorldFilters("saved")?.countryFamiliarity),
   );
@@ -1394,6 +1600,36 @@
       }
     }
     return countries;
+  });
+  const bookPublisherOptions = $derived.by(() => {
+    const seen = new Map<string, string>();
+    const sources: Array<{ publisher?: string | null }> = [
+      ...unfilteredDiscoverBooks,
+      ...filteredDiscoverBooks,
+      ...savedBooks,
+    ];
+    for (const item of sources) {
+      const normalized = normalizePublisher(item.publisher);
+      if (normalized && !seen.has(normalized.toLowerCase())) {
+        seen.set(normalized.toLowerCase(), normalized);
+      }
+    }
+    return [...seen.values()].sort((a, b) => a.localeCompare(b));
+  });
+  const bookImprintOptions = $derived.by(() => {
+    const seen = new Map<string, string>();
+    const sources: Array<{ imprint?: string | null }> = [
+      ...unfilteredDiscoverBooks,
+      ...filteredDiscoverBooks,
+      ...savedBooks,
+    ];
+    for (const item of sources) {
+      const normalized = normalizeImprint(item.imprint);
+      if (normalized && !seen.has(normalized.toLowerCase())) {
+        seen.set(normalized.toLowerCase(), normalized);
+      }
+    }
+    return [...seen.values()].sort((a, b) => a.localeCompare(b));
   });
   let savedSettingPlace = $state(
     initialWorldFilters("saved")?.settingPlace ?? "",
@@ -1452,6 +1688,10 @@
       : undefined,
   );
   let savedShelfLocationFilter = $state("");
+  let savedShelfLocationFilterMode = $state<"substring" | "branch">(
+    "substring",
+  );
+  let shortlistShelfBrowserOpen = $state(false);
   let savedInventoryStatusFilter = $state<InventoryStatusFilter>("all");
   let savedCopyConditionFilter = $state("");
   let savedAcquisitionSourceFilter = $state("");
@@ -1484,6 +1724,8 @@
         savedTranslatedOnly ||
         savedOriginalLanguage !== "" ||
         savedCountry !== "" ||
+        savedPublisher !== "" ||
+        savedImprint !== "" ||
         savedCountryFamiliarity !== "all",
       setting: savedSettingPlace !== "" || savedSettingPeriod !== "",
       pace: savedPace !== "",
@@ -1765,6 +2007,8 @@
     translated_only?: boolean | null;
     original_language?: string | null;
     country?: string | null;
+    publisher?: string | null;
+    imprint?: string | null;
     country_familiarity?: CountryFamiliarity | null;
     moods?: readonly BookMood[] | null;
     pace?: BookPaceFilter | null;
@@ -1806,6 +2050,8 @@
       translatedOnly: slice.translated_only ?? false,
       originalLanguage: slice.original_language ?? "",
       country: slice.country ?? "",
+      publisher: slice.publisher ?? "",
+      imprint: slice.imprint ?? "",
       countryFamiliarity:
         countryFamiliarity !== "all" ? countryFamiliarity : "",
       moods: slice.moods ?? [],
@@ -1838,6 +2084,8 @@
         translatedOnly: initialUrlState.translatedOnly ?? false,
         originalLanguage: initialUrlState.originalLanguage ?? "",
         country: initialUrlState.country ?? "",
+        publisher: initialUrlState.publisher ?? "",
+        imprint: initialUrlState.imprint ?? "",
         countryFamiliarity: initialDiscoverCountryFamiliarityKey,
         moods: initialDiscoverMoods,
         pace: initialDiscoverPace,
@@ -1871,6 +2119,8 @@
       translatedOnly: initialUrlState.translatedOnly ?? false,
       originalLanguage: initialUrlState.originalLanguage ?? "",
       country: initialUrlState.country ?? "",
+      publisher: initialUrlState.publisher ?? "",
+      imprint: initialUrlState.imprint ?? "",
       countryFamiliarity: initialDiscoverCountryFamiliarityKey,
       moods: initialDiscoverMoods,
       pace: initialDiscoverPace,
@@ -2041,6 +2291,8 @@
     discoverOriginalLanguage.trim(),
   );
   let previousDiscoverFilterCountry = untrack(() => discoverCountry.trim());
+  let previousDiscoverFilterPublisher = untrack(() => discoverPublisher.trim());
+  let previousDiscoverFilterImprint = untrack(() => discoverImprint.trim());
   let previousDiscoverFilterCountryFamiliarity: CountryFamiliarity = untrack(
     () => discoverCountryFamiliarity,
   );
@@ -2295,6 +2547,7 @@
   let shortlistBulkTagInput = $state("");
   let shortlistBulkRemoveTag = $state("");
   let shortlistBulkFormatValue = $state<"" | BookFormat | "__clear__">("");
+  let shortlistBulkShelfLocation = $state("");
   let shortlistBulkListId = $state("");
   let shortlistBulkSnoozeMonths = $state<SnoozeMonths>(
     untrack(() => normalizeSnoozeMonths(data.profile?.snooze_months)),
@@ -2381,6 +2634,8 @@
   let bookTranslatorOverrides = $state<Record<number, string | null>>({});
   let bookOriginalLanguageOverrides = $state<Record<number, string | null>>({});
   let bookCountryOverrides = $state<Record<number, string | null>>({});
+  let bookPublisherOverrides = $state<Record<number, string | null>>({});
+  let bookImprintOverrides = $state<Record<number, string | null>>({});
   let bookAudioMinutesOverrides = $state<Record<number, number | null>>({});
   let bookRecommendedByOverrides = $state<Record<number, string | null>>({});
   let bookShelfAcquisitionOverrides = $state<
@@ -2573,6 +2828,126 @@
     selectedCustomListId = listId;
     shortlistPanel = "lists";
     void loadCustomLists(true);
+  }
+
+  let lendingLedgerOpen = $state(false);
+  let lendingLedgerOpener = $state.raw<Element | null>(null);
+  let lendingLedgerOpenRequestId = 0;
+  let lendingLedgerOverdueOverride = $state<number | null>(null);
+
+  function loadLendingLedgerModal() {
+    if (LendingLedgerModalComponent) {
+      return Promise.resolve(LendingLedgerModalComponent);
+    }
+    lendingLedgerModalPromise ??= import(
+      "#lib/components/reader/LendingLedgerModal.svelte"
+    )
+      .then((mod) => {
+        LendingLedgerModalComponent = mod.default;
+        return mod.default;
+      })
+      .catch((error) => {
+        lendingLedgerModalPromise = null;
+        throw error;
+      });
+    return lendingLedgerModalPromise;
+  }
+
+  function openLendingLedger(opener?: Element | null) {
+    if (restoreFenced) return;
+    const resolvedOpener =
+      opener ?? (typeof document !== "undefined" ? document.activeElement : null);
+    const requestId = ++lendingLedgerOpenRequestId;
+    if (LendingLedgerModalComponent) {
+      lendingLedgerOpener = resolvedOpener;
+      lendingLedgerOpen = true;
+      return;
+    }
+    void loadLendingLedgerModal()
+      .then(() => {
+        if (requestId !== lendingLedgerOpenRequestId || restoreFenced) return;
+        lendingLedgerOpener = resolvedOpener;
+        lendingLedgerOpen = true;
+      })
+      .catch(() => {
+        if (requestId !== lendingLedgerOpenRequestId) return;
+        lendingLedgerOpen = false;
+        lendingLedgerOpener = null;
+        announceActionError("Lending ledger could not be loaded.");
+      });
+  }
+
+  function closeLendingLedger() {
+    lendingLedgerOpenRequestId += 1;
+    lendingLedgerOpen = false;
+  }
+
+  function handleLendingLedgerSummaryLoaded(summary: LoanLedgerSummary) {
+    lendingLedgerOverdueOverride = summary.overdue;
+  }
+
+  function handleLendingLedgerMutated(event: LendingLedgerMutationEvent) {
+    if (event.candidateId !== null) {
+      bookLoanOverrides = {
+        ...bookLoanOverrides,
+        [event.candidateId]: event.activeLoan,
+      };
+    }
+    if (event.readId !== null) {
+      markCachedReadingHistoryMetadata(readingHistoryCacheKey, event.readId, {
+        active_loan: event.activeLoan,
+      });
+      if (workspaceHistory.some((entry) => entry.id === event.readId)) {
+        workspaceHistory = workspaceHistory.map((entry) =>
+          entry.id === event.readId
+            ? { ...entry, active_loan: event.activeLoan }
+            : entry,
+        );
+      }
+    }
+  }
+
+  function handleLendingLedgerSelectBook(item: LoanLedgerItem) {
+    const opener = lendingLedgerOpener;
+    flushSync(() => {
+      lendingLedgerOpen = false;
+    });
+
+    if (item.book_scope === "history" && item.read_id !== null) {
+      focusReadId = item.read_id;
+      go("decisions", "read");
+      focusLibrarySearchDestination(
+        ["[data-view-heading]", "#main-content"],
+        opener,
+      );
+      return;
+    }
+
+    if (item.candidate_id !== null) {
+      const targetView = item.target_view ?? "saved";
+      clearFiltersForView(targetView);
+      if (targetView === "decisions") {
+        const decisionTab =
+          item.candidate_status === "dnf"
+            ? "dnf"
+            : item.candidate_status === "rejected"
+              ? "rejected"
+              : "all";
+        go("decisions", decisionTab);
+      } else {
+        go(targetView);
+      }
+      if (detailsBooks.some((book) => book.id === item.candidate_id)) {
+        void openBookDetails(item.candidate_id, opener);
+      } else {
+        pendingQuickJumpCandidate = {
+          candidateId: item.candidate_id,
+          targetView,
+          fallbackTitle: item.book_title.trim(),
+          opener,
+        };
+      }
+    }
   }
 
   let librarySearchOpen = $state(false);
@@ -3356,6 +3731,10 @@
           : targetView === "saved"
             ? savedCountry
             : discoverCountry,
+      publisher:
+        targetView === "saved" ? savedPublisher : discoverPublisher,
+      imprint:
+        targetView === "saved" ? savedImprint : discoverImprint,
       countryFamiliarity:
         overrides &&
         "countryFamiliarity" in overrides &&
@@ -3993,7 +4372,7 @@
       matchesSeriesMode &&
       matchesAuthorFamiliarity &&
       (!query ||
-        `${book.title} ${book.author} ${book.narrator ?? ""} ${book.translator ?? ""} ${book.original_language ?? ""} ${book.country ?? ""} ${(book.setting_places ?? []).join(" ")} ${(book.setting_periods ?? []).join(" ")} ${book.recommended_by ?? ""} ${book.series_label ?? ""} ${book.series_name ?? ""} ${book.genres.join(" ")} ${tags.join(" ")} ${book.synopsis} ${book.note ?? ""} ${book.shelf_location ?? ""} ${book.acquisition_source ?? ""}`
+        `${book.title} ${book.author} ${book.narrator ?? ""} ${book.translator ?? ""} ${book.original_language ?? ""} ${book.country ?? ""} ${book.publisher ?? ""} ${book.imprint ?? ""} ${(book.setting_places ?? []).join(" ")} ${(book.setting_periods ?? []).join(" ")} ${book.recommended_by ?? ""} ${book.series_label ?? ""} ${book.series_name ?? ""} ${book.genres.join(" ")} ${tags.join(" ")} ${book.synopsis} ${book.note ?? ""} ${book.shelf_location ?? ""} ${book.acquisition_source ?? ""}`
           .toLowerCase()
           .includes(query)) &&
       (includedGenres.length === 0 ||
@@ -4048,6 +4427,14 @@
       book.id in bookCountryOverrides
         ? bookCountryOverrides[book.id]
         : undefined;
+    const publisherOverride =
+      book.id in bookPublisherOverrides
+        ? bookPublisherOverrides[book.id]
+        : undefined;
+    const imprintOverride =
+      book.id in bookImprintOverrides
+        ? bookImprintOverrides[book.id]
+        : undefined;
     const audioMinutesOverride =
       book.id in bookAudioMinutesOverrides
         ? bookAudioMinutesOverrides[book.id]
@@ -4100,6 +4487,8 @@
       translatorOverride === undefined &&
       originalLanguageOverride === undefined &&
       countryOverride === undefined &&
+      publisherOverride === undefined &&
+      imprintOverride === undefined &&
       audioMinutesOverride === undefined &&
       recommendedByOverride === undefined &&
       shelfAcquisitionOverride === undefined &&
@@ -4138,6 +4527,12 @@
               : {}),
             ...(countryOverride !== undefined
               ? { country: countryOverride }
+              : {}),
+            ...(publisherOverride !== undefined
+              ? { publisher: publisherOverride }
+              : {}),
+            ...(imprintOverride !== undefined
+              ? { imprint: imprintOverride }
               : {}),
             ...(audioMinutesOverride !== undefined
               ? { audio_minutes: audioMinutesOverride }
@@ -4218,6 +4613,14 @@
       book.id in bookCountryOverrides
         ? bookCountryOverrides[book.id]
         : undefined;
+    const slicePublisherOverride =
+      book.id in bookPublisherOverrides
+        ? bookPublisherOverrides[book.id]
+        : undefined;
+    const sliceImprintOverride =
+      book.id in bookImprintOverrides
+        ? bookImprintOverrides[book.id]
+        : undefined;
     const audioMinutesOverride =
       book.id in bookAudioMinutesOverrides
         ? bookAudioMinutesOverrides[book.id]
@@ -4270,6 +4673,8 @@
       sliceTranslatorOverride === undefined &&
       sliceOriginalLanguageOverride === undefined &&
       sliceCountryOverride === undefined &&
+      slicePublisherOverride === undefined &&
+      sliceImprintOverride === undefined &&
       audioMinutesOverride === undefined &&
       recommendedByOverride === undefined &&
       shelfAcquisitionOverride === undefined &&
@@ -4308,6 +4713,12 @@
               : {}),
             ...(sliceCountryOverride !== undefined
               ? { country: sliceCountryOverride }
+              : {}),
+            ...(slicePublisherOverride !== undefined
+              ? { publisher: slicePublisherOverride }
+              : {}),
+            ...(sliceImprintOverride !== undefined
+              ? { imprint: sliceImprintOverride }
               : {}),
             ...(audioMinutesOverride !== undefined
               ? { audio_minutes: audioMinutesOverride }
@@ -4425,6 +4836,8 @@
     bookTranslatorOverrides = {};
     bookOriginalLanguageOverrides = {};
     bookCountryOverrides = {};
+    bookPublisherOverrides = {};
+    bookImprintOverrides = {};
     bookAudioMinutesOverrides = {};
     bookRecommendedByOverrides = {};
     bookShelfAcquisitionOverrides = {};
@@ -4441,6 +4854,7 @@
     dnfDraftStoppedAt = "";
     dnfRevisitLaterOnly = false;
     bookLoanOverrides = {};
+    lendingLedgerOverdueOverride = null;
     bookAwardOverrides = {};
     bookComponentOverrides = {};
     bookCompanionLinkOverrides = {};
@@ -5692,6 +6106,8 @@
           discoverTranslatedOnly ||
           discoverOriginalLanguage.trim() !== "" ||
           discoverCountry.trim() !== "" ||
+          discoverPublisher.trim() !== "" ||
+          discoverImprint.trim() !== "" ||
           discoverCountryFamiliarity !== "all" ||
           discoverSettingPlace.trim() !== "" ||
           discoverSettingPeriod.trim() !== "" ||
@@ -5719,6 +6135,8 @@
       translatedOnly: discoverTranslatedOnly,
       originalLanguage: discoverOriginalLanguage,
       country: discoverCountry,
+      publisher: discoverPublisher,
+      imprint: discoverImprint,
       countryFamiliarity:
         discoverCountryFamiliarity !== "all" ? discoverCountryFamiliarity : "",
       settingPlace: discoverSettingPlace,
@@ -5930,6 +6348,33 @@
   const savedBooks = $derived(
     allBooks.filter(isOnActiveShortlist),
   );
+
+  const overdueLoanCount = $derived.by(() => {
+    if (lendingLedgerOverdueOverride !== null) {
+      return lendingLedgerOverdueOverride;
+    }
+    const seenLoanIds = new Set<number>();
+    let count = 0;
+    for (const book of allBooks) {
+      const loan = book.active_loan;
+      if (!loan || loan.returned_at) continue;
+      if (loan.id > 0) {
+        if (seenLoanIds.has(loan.id)) continue;
+        seenLoanIds.add(loan.id);
+      }
+      if (getLoanUrgency(loan) === "overdue") count += 1;
+    }
+    for (const entry of workspaceHistory) {
+      const loan = (entry as { active_loan?: BookLoan | null }).active_loan;
+      if (!loan || loan.returned_at) continue;
+      if (loan.id > 0) {
+        if (seenLoanIds.has(loan.id)) continue;
+        seenLoanIds.add(loan.id);
+      }
+      if (getLoanUrgency(loan) === "overdue") count += 1;
+    }
+    return count;
+  });
   const shortlistTotalCount = $derived(
     computeShortlistTotalCount({
       hydratedSaved: hydratedSlices.saved,
@@ -5971,6 +6416,8 @@
       translatedOnly: savedTranslatedOnly,
       originalLanguage: savedOriginalLanguage,
       country: savedCountry,
+      publisher: savedPublisher,
+      imprint: savedImprint,
       countryFamiliarity:
         savedCountryFamiliarity !== "all" ? savedCountryFamiliarity : "",
       settingPlace: savedSettingPlace,
@@ -6038,6 +6485,25 @@
   const shortlistShelfLocations = $derived(
     collectDistinctMetadataValues(savedBooks.map((book) => book.shelf_location)),
   );
+  const shortlistAllShelfValues = $derived(
+    savedBooks.map((book) => book.shelf_location),
+  );
+  const shortlistShelfBranchCount = $derived.by(() => {
+    const trimmed = savedShelfLocationFilter.trim();
+    if (!trimmed) return savedBooks.length;
+    return savedBooks.filter((book) =>
+      matchesShelfLocationFilter(
+        book.shelf_location,
+        trimmed,
+        savedShelfLocationFilterMode,
+      ),
+    ).length;
+  });
+  const shortlistBulkShelfQuickChips = $derived.by(() => {
+    const parsed = parseShelfLocationPath(shortlistBulkShelfLocation);
+    if (parsed.length > 0) return parsed;
+    return shortlistShelfLocations.slice(0, 3);
+  });
   const shortlistAcquisitionSources = $derived(
     collectDistinctMetadataValues(
       savedBooks.map((book) => book.acquisition_source),
@@ -6113,7 +6579,11 @@
           ),
         )
         .filter((book) =>
-          matchesMetadataFilter(book.shelf_location, savedShelfLocationFilter),
+          matchesShelfLocationFilter(
+            book.shelf_location,
+            savedShelfLocationFilter,
+            savedShelfLocationFilterMode,
+          ),
         )
         .filter((book) =>
           matchesCopyConditionFilter(
@@ -6138,6 +6608,8 @@
             countryFamiliarity: savedCountryFamiliarity,
             readCountries: readCountriesForFilter,
           }) &&
+          matchesMetadataFilter(book.publisher, savedPublisher) &&
+          matchesMetadataFilter(book.imprint, savedImprint) &&
           matchesSettingPlaceFilter(book.setting_places, savedSettingPlace) &&
           matchesSettingPeriodFilter(book.setting_periods, savedSettingPeriod),
         );
@@ -6179,7 +6651,11 @@
               activeChallengePromptsForShortlistBook(book),
               savedChallengeFilter,
             ) &&
-            matchesMetadataFilter(book.shelf_location, savedShelfLocationFilter) &&
+            matchesShelfLocationFilter(
+              book.shelf_location,
+              savedShelfLocationFilter,
+              savedShelfLocationFilterMode,
+            ) &&
             matchesCopyConditionFilter(
               book.copy_condition,
               savedCopyConditionFilter,
@@ -6197,6 +6673,8 @@
               countryFamiliarity: savedCountryFamiliarity,
               readCountries: readCountriesForFilter,
             }) &&
+            matchesMetadataFilter(book.publisher, savedPublisher) &&
+            matchesMetadataFilter(book.imprint, savedImprint) &&
             matchesSettingPlaceFilter(book.setting_places, savedSettingPlace) &&
             matchesSettingPeriodFilter(book.setting_periods, savedSettingPeriod),
         ),
@@ -6312,6 +6790,8 @@
         savedTranslatedOnly ||
         savedOriginalLanguage.trim() !== "" ||
         savedCountry.trim() !== "" ||
+        savedPublisher.trim() !== "" ||
+        savedImprint.trim() !== "" ||
         savedCountryFamiliarity !== "all" ||
         savedSettingPlace.trim() !== "" ||
         savedSettingPeriod.trim() !== "" ||
@@ -6360,6 +6840,8 @@
       translator?: string | null;
       original_language?: string | null;
       country?: string | null;
+      publisher?: string | null;
+      imprint?: string | null;
       audio_minutes?: number | null;
       recommended_by?: string | null;
       shelf_location?: string | null;
@@ -6392,6 +6874,10 @@
     const prevOriginalLanguageOverride = bookOriginalLanguageOverrides[book.id];
     const hadCountryOverride = book.id in bookCountryOverrides;
     const prevCountryOverride = bookCountryOverrides[book.id];
+    const hadPublisherOverride = book.id in bookPublisherOverrides;
+    const prevPublisherOverride = bookPublisherOverrides[book.id];
+    const hadImprintOverride = book.id in bookImprintOverrides;
+    const prevImprintOverride = bookImprintOverrides[book.id];
     const hadAudioMinutesOverride = book.id in bookAudioMinutesOverrides;
     const prevAudioMinutesOverride = bookAudioMinutesOverrides[book.id];
     const hadRecommendedByOverride = book.id in bookRecommendedByOverrides;
@@ -6452,6 +6938,18 @@
       bookCountryOverrides = {
         ...bookCountryOverrides,
         [book.id]: patch.country,
+      };
+    }
+    if (patch.publisher !== undefined) {
+      bookPublisherOverrides = {
+        ...bookPublisherOverrides,
+        [book.id]: patch.publisher,
+      };
+    }
+    if (patch.imprint !== undefined) {
+      bookImprintOverrides = {
+        ...bookImprintOverrides,
+        [book.id]: patch.imprint,
       };
     }
     if (patch.audio_minutes !== undefined) {
@@ -6530,6 +7028,8 @@
         translator?: string | null;
         original_language?: string | null;
         country?: string | null;
+        publisher?: string | null;
+        imprint?: string | null;
         audio_minutes?: number | null;
         recommended_by?: string | null;
         shelf_location?: string | null;
@@ -6590,6 +7090,18 @@
         bookCountryOverrides = {
           ...bookCountryOverrides,
           [book.id]: normalizeCountry(payload.country),
+        };
+      }
+      if ("publisher" in payload) {
+        bookPublisherOverrides = {
+          ...bookPublisherOverrides,
+          [book.id]: normalizePublisher(payload.publisher),
+        };
+      }
+      if ("imprint" in payload) {
+        bookImprintOverrides = {
+          ...bookImprintOverrides,
+          [book.id]: normalizeImprint(payload.imprint),
         };
       }
       if ("audio_minutes" in payload) {
@@ -6734,6 +7246,18 @@
         if (hadCountryOverride) rolledBack[book.id] = prevCountryOverride;
         else delete rolledBack[book.id];
         bookCountryOverrides = rolledBack;
+      }
+      if (patch.publisher !== undefined) {
+        const rolledBack = { ...bookPublisherOverrides };
+        if (hadPublisherOverride) rolledBack[book.id] = prevPublisherOverride;
+        else delete rolledBack[book.id];
+        bookPublisherOverrides = rolledBack;
+      }
+      if (patch.imprint !== undefined) {
+        const rolledBack = { ...bookImprintOverrides };
+        if (hadImprintOverride) rolledBack[book.id] = prevImprintOverride;
+        else delete rolledBack[book.id];
+        bookImprintOverrides = rolledBack;
       }
       if (patch.audio_minutes !== undefined) {
         const rolledBack = { ...bookAudioMinutesOverrides };
@@ -8010,7 +8534,8 @@
       activeView !== "saved" &&
       (shortlistSelectMode ||
         selectedShortlistIds.size > 0 ||
-        shortlistBulkUndoBanner)
+        shortlistBulkUndoBanner ||
+        shortlistBulkError)
     ) {
       shortlistSelectMode = false;
       selectedShortlistIds = new Set();
@@ -8033,6 +8558,7 @@
     shortlistBulkTagInput = "";
     shortlistBulkRemoveTag = "";
     shortlistBulkFormatValue = "";
+    shortlistBulkShelfLocation = "";
     shortlistBulkListId = "";
     shortlistBulkError = "";
     if (!customListsLoaded) {
@@ -8056,6 +8582,7 @@
     shortlistBulkTagInput = "";
     shortlistBulkRemoveTag = "";
     shortlistBulkFormatValue = "";
+    shortlistBulkShelfLocation = "";
     shortlistBulkListId = "";
     shortlistBulkError = "";
     if (hadFocusInside) {
@@ -8112,6 +8639,7 @@
 
   function dismissShortlistBulkUndoBanner() {
     shortlistBulkUndoBanner = null;
+    shortlistBulkError = "";
   }
 
   async function applyShortlistBulkEdit(action: {
@@ -8119,6 +8647,7 @@
     removeTags?: string[];
     owned?: boolean;
     bookFormat?: BookFormat | null;
+    shelfLocation?: string | null;
     addToListId?: number;
     addToListName?: string;
   }) {
@@ -8135,6 +8664,10 @@
       action,
       "bookFormat",
     );
+    const hasShelfLocation = Object.prototype.hasOwnProperty.call(
+      action,
+      "shelfLocation",
+    );
     const hasAddToList =
       typeof action.addToListId === "number" &&
       Number.isInteger(action.addToListId) &&
@@ -8144,6 +8677,7 @@
       !removeTags.length &&
       !hasOwned &&
       !hasBookFormat &&
+      !hasShelfLocation &&
       !hasAddToList
     ) {
       return;
@@ -8166,6 +8700,9 @@
           remove_tags: removeTags,
           ...(hasOwned ? { owned: action.owned } : {}),
           ...(hasBookFormat ? { book_format: action.bookFormat ?? null } : {}),
+          ...(hasShelfLocation
+            ? { shelf_location: action.shelfLocation ?? null }
+            : {}),
           ...(hasAddToList ? { add_to_list_id: action.addToListId } : {}),
         }),
       });
@@ -8193,23 +8730,42 @@
         const nextTags = { ...bookTagsOverrides };
         const nextOwned = { ...bookOwnedOverrides };
         const nextFormats = { ...bookFormatOverrides };
+        const nextShelfOverrides = { ...bookShelfAcquisitionOverrides };
         for (const item of changedItems) {
           nextTags[item.id] = item.tags;
           nextOwned[item.id] = Boolean(item.owned);
           nextFormats[item.id] = normalizeBookFormat(item.book_format);
+          if (item.shelf_location !== undefined) {
+            nextShelfOverrides[item.id] = {
+              ...(nextShelfOverrides[item.id] ?? {}),
+              shelf_location: normalizeShelfLocation(item.shelf_location),
+            };
+          }
         }
         bookTagsOverrides = nextTags;
         bookOwnedOverrides = nextOwned;
         bookFormatOverrides = nextFormats;
+        bookShelfAcquisitionOverrides = nextShelfOverrides;
       }
 
-      if (listAddedCount > 0) {
+      const metadataChanged = changedItems.some(
+        (item) =>
+          JSON.stringify(item.tags) !== JSON.stringify(item.previous_tags) ||
+          Boolean(item.owned) !== Boolean(item.previous_owned) ||
+          normalizeBookFormat(item.book_format) !==
+            normalizeBookFormat(item.previous_book_format),
+      );
+      if (
+        listAddedCount > 0 ||
+        (metadataChanged && (customListsLoaded || shortlistPanel === "lists"))
+      ) {
         void loadCustomLists(true);
       }
 
       if (addTags.length > 0) shortlistBulkTagInput = "";
       if (removeTags.length > 0) shortlistBulkRemoveTag = "";
       if (hasBookFormat) shortlistBulkFormatValue = "";
+      if (hasShelfLocation) shortlistBulkShelfLocation = "";
       if (hasAddToList) shortlistBulkListId = "";
 
       const restoreItems: BulkCandidateRestoreItem[] = changedItems.map(
@@ -8218,6 +8774,13 @@
           tags: item.previous_tags,
           owned: item.previous_owned,
           book_format: normalizeBookFormat(item.previous_book_format),
+          ...(hasShelfLocation
+            ? {
+                shelf_location: normalizeShelfLocation(
+                  item.previous_shelf_location,
+                ),
+              }
+            : {}),
           ...(item.added_to_list_id !== null
             ? { remove_from_list_id: item.added_to_list_id }
             : {}),
@@ -8253,6 +8816,10 @@
         summaryMessage = fmtLabel
           ? `Set format to ${fmtLabel} on ${updatedCount} ${updatedCount === 1 ? "book" : "books"}.`
           : `Cleared book format on ${updatedCount} ${updatedCount === 1 ? "book" : "books"}.`;
+      } else if (hasShelfLocation) {
+        summaryMessage = action.shelfLocation
+          ? `Moved ${updatedCount} ${updatedCount === 1 ? "book" : "books"} to “${action.shelfLocation}”.`
+          : `Cleared shelf location on ${updatedCount} ${updatedCount === 1 ? "book" : "books"}.`;
       } else {
         summaryMessage = `Updated ${updatedCount} shortlist ${updatedCount === 1 ? "book" : "books"}.`;
       }
@@ -8311,6 +8878,71 @@
         ? null
         : shortlistBulkFormatValue;
     void applyShortlistBulkEdit({ bookFormat: nextFormat });
+  }
+
+  function submitShortlistBulkShelfLocation() {
+    const parsed = parseShelfLocationPayload(shortlistBulkShelfLocation);
+    if (!parsed.ok) {
+      shortlistBulkError = parsed.message;
+      return;
+    }
+    if (!parsed.value) {
+      shortlistBulkError = "Enter a shelf path to move selected books.";
+      return;
+    }
+    void applyShortlistBulkEdit({ shelfLocation: parsed.value });
+  }
+
+  function submitShortlistBulkClearShelfLocation() {
+    void applyShortlistBulkEdit({ shelfLocation: null });
+  }
+
+  function handleShortlistShelfSelect(
+    nextPath: string,
+    mode: "branch" | "substring",
+  ) {
+    savedShelfLocationFilter = nextPath;
+    savedShelfLocationFilterMode = mode;
+  }
+
+  function handleShortlistShelfRenamed(result: ShelfRenameResult) {
+    const nextShelfOverrides = { ...bookShelfAcquisitionOverrides };
+    let anyPatched = false;
+    for (const book of savedBooks) {
+      const rewritten = rewriteShelfLocationPrefix(
+        book.shelf_location,
+        result.from_path,
+        result.to_path,
+        result.include_descendants,
+      );
+      if (rewritten.ok && rewritten.matched && rewritten.value !== book.shelf_location) {
+        nextShelfOverrides[book.id] = {
+          ...(nextShelfOverrides[book.id] ?? {}),
+          shelf_location: rewritten.value,
+        };
+        anyPatched = true;
+      }
+    }
+    if (anyPatched) {
+      bookShelfAcquisitionOverrides = nextShelfOverrides;
+    }
+    if (
+      savedShelfLocationFilter.trim() &&
+      savedShelfLocationFilter !== SHELF_FILTER_UNASSIGNED
+    ) {
+      const rewrittenFilter = rewriteShelfLocationPrefix(
+        savedShelfLocationFilter,
+        result.from_path,
+        result.to_path,
+        result.include_descendants,
+      );
+      if (rewrittenFilter.ok && rewrittenFilter.matched && rewrittenFilter.value) {
+        savedShelfLocationFilter = rewrittenFilter.value;
+      }
+    }
+    announceActionSuccess(
+      `Renamed “${result.from_path}” to “${result.to_path}” across ${result.total_updated} ${result.total_updated === 1 ? "record" : "records"}.`,
+    );
   }
 
   function submitShortlistBulkAddToList() {
@@ -8408,11 +9040,11 @@
         ? payload.positions
         : undefined;
 
-      applyActionDelta(
-        {
-          books: affectedIds.map((id) => {
-            const prev = fallbackSnapshots.get(id);
-            if (action === "maybe_later") {
+      if (action === "maybe_later") {
+        applyActionDelta(
+          {
+            books: affectedIds.map((id) => {
+              const prev = fallbackSnapshots.get(id);
               return {
                 id,
                 status: "maybe_later",
@@ -8421,20 +9053,12 @@
                 defer_return_status:
                   prev?.status === "imported" ? "imported" : "saved",
               };
-            }
-            return {
-              id,
-              status: "recommended",
-              shortlist_position: null,
-              defer_until: null,
-              defer_reason: null,
-              defer_return_status: null,
-            };
-          }),
-          ...(positions ? { shortlistPositions: positions } : {}),
-        },
-        fallbackSnapshots,
-      );
+            }),
+            ...(positions ? { shortlistPositions: positions } : {}),
+          },
+          fallbackSnapshots,
+        );
+      }
 
       selectedShortlistIds = new Set();
       shortlistBulkRemoveTag = "";
@@ -8452,6 +9076,14 @@
           decisions,
           fallbackSnapshots,
         };
+      }
+      if (action === "restore") {
+        await Promise.all([
+          reloadActiveWorkspace({ preserveReadingHistory: true }),
+          hydrateReadingChallengesIfNeeded({ force: true }),
+          loadCustomLists(true),
+        ]);
+        if (seq !== shortlistBulkRequestSeq) return;
       }
       announceActionSuccess(summaryMessage);
     } catch (error) {
@@ -8506,16 +9138,34 @@
           const nextTags = { ...bookTagsOverrides };
           const nextOwned = { ...bookOwnedOverrides };
           const nextFormats = { ...bookFormatOverrides };
+          const nextShelfOverrides = { ...bookShelfAcquisitionOverrides };
           for (const item of items) {
             nextTags[item.id] = item.tags;
             nextOwned[item.id] = Boolean(item.owned);
             nextFormats[item.id] = normalizeBookFormat(item.book_format);
+            if (item.shelf_location !== undefined) {
+              nextShelfOverrides[item.id] = {
+                ...(nextShelfOverrides[item.id] ?? {}),
+                shelf_location: normalizeShelfLocation(item.shelf_location),
+              };
+            }
           }
           bookTagsOverrides = nextTags;
           bookOwnedOverrides = nextOwned;
           bookFormatOverrides = nextFormats;
+          bookShelfAcquisitionOverrides = nextShelfOverrides;
         }
-        if (Number(payload.list_removed_count ?? 0) > 0) {
+        const metadataRestored = items.some(
+          (item) =>
+            JSON.stringify(item.tags) !== JSON.stringify(item.previous_tags) ||
+            Boolean(item.owned) !== Boolean(item.previous_owned) ||
+            normalizeBookFormat(item.book_format) !==
+              normalizeBookFormat(item.previous_book_format),
+        );
+        if (
+          Number(payload.list_removed_count ?? 0) > 0 ||
+          (metadataRestored && (customListsLoaded || shortlistPanel === "lists"))
+        ) {
           void loadCustomLists(true);
         }
         shortlistBulkUndoBanner = null;
@@ -8532,15 +9182,6 @@
           }),
         });
         const payload = (await response.json().catch(() => ({}))) as {
-          items?: Array<{
-            id: number;
-            status: string;
-            shortlist_position?: number | null;
-            defer_until?: string | null;
-            defer_reason?: DeferReason | null;
-            defer_return_status?: string | null;
-          }>;
-          positions?: Array<{ id: number; shortlist_position: number | null }>;
           message?: string;
           detail?: string;
         };
@@ -8553,31 +9194,12 @@
             ),
           );
         }
-        const restoredItems = Array.isArray(payload.items) ? payload.items : [];
-        const positions = Array.isArray(payload.positions)
-          ? payload.positions
-          : undefined;
-        applyActionDelta(
-          {
-            books: restoredItems.map((item) => ({
-              id: item.id,
-              status: item.status,
-              ...(item.shortlist_position !== undefined
-                ? { shortlist_position: item.shortlist_position }
-                : {}),
-              defer_until: item.defer_until ?? null,
-              defer_reason: item.defer_reason ?? null,
-              defer_return_status:
-                item.defer_return_status === "saved" ||
-                item.defer_return_status === "imported" ||
-                item.defer_return_status === "recommended"
-                  ? item.defer_return_status
-                  : null,
-            })),
-            ...(positions ? { shortlistPositions: positions } : {}),
-          },
-          banner.fallbackSnapshots,
-        );
+        await Promise.all([
+          reloadActiveWorkspace({ preserveReadingHistory: true }),
+          hydrateReadingChallengesIfNeeded({ force: true }),
+          loadCustomLists(true),
+        ]);
+        if (seq !== shortlistBulkRequestSeq) return;
         shortlistBulkUndoBanner = null;
         announceActionSuccess("Restored previous shortlist books and positions.");
       }
@@ -8863,6 +9485,8 @@
     discoverTranslatedOnly = false;
     discoverOriginalLanguage = "";
     discoverCountry = "";
+    discoverPublisher = "";
+    discoverImprint = "";
     discoverCountryFamiliarity = "all";
     discoverSettingPlace = "";
     discoverSettingPeriod = "";
@@ -8958,6 +9582,8 @@
         savedTranslatedOnly = false;
         savedOriginalLanguage = "";
         savedCountry = "";
+        savedPublisher = "";
+        savedImprint = "";
         savedCountryFamiliarity = "all";
       },
       setting: () => {
@@ -9015,6 +9641,8 @@
         savedTranslatedOnly ||
         savedOriginalLanguage !== "" ||
         savedCountry !== "" ||
+        savedPublisher !== "" ||
+        savedImprint !== "" ||
         savedCountryFamiliarity !== "all" ||
         savedSettingPlace !== "" ||
         savedSettingPeriod !== "";
@@ -9049,6 +9677,8 @@
       savedTranslatedOnly = false;
       savedOriginalLanguage = "";
       savedCountry = "";
+      savedPublisher = "";
+      savedImprint = "";
       savedCountryFamiliarity = "all";
       savedMissingMetadata = "";
       savedSettingPlace = "";
@@ -9099,12 +9729,16 @@
       discoverTranslatedOnly ||
       discoverOriginalLanguage !== "" ||
       discoverCountry !== "" ||
+      discoverPublisher !== "" ||
+      discoverImprint !== "" ||
       discoverCountryFamiliarity !== "all" ||
       discoverSettingPlace !== "" ||
       discoverSettingPeriod !== "";
     discoverTranslatedOnly = false;
     discoverOriginalLanguage = "";
     discoverCountry = "";
+    discoverPublisher = "";
+    discoverImprint = "";
     discoverCountryFamiliarity = "all";
     discoverSettingPlace = "";
     discoverSettingPeriod = "";
@@ -9553,6 +10187,8 @@
       originalLanguage:
         activeView === "saved" ? savedOriginalLanguage : discoverOriginalLanguage,
       country: activeView === "saved" ? savedCountry : discoverCountry,
+      publisher: activeView === "saved" ? savedPublisher : discoverPublisher,
+      imprint: activeView === "saved" ? savedImprint : discoverImprint,
       countryFamiliarity:
         activeView === "saved"
           ? savedCountryFamiliarity
@@ -10011,6 +10647,10 @@
         savedOriginalLanguage,
         discoverCountry,
         savedCountry,
+        discoverPublisher,
+        savedPublisher,
+        discoverImprint,
+        savedImprint,
         discoverCountryFamiliarity,
         savedCountryFamiliarity,
         countryFamiliarity:
@@ -10179,6 +10819,18 @@
         discoverCountry = patch.discoverCountry;
       }
       if (patch.savedCountry !== undefined) savedCountry = patch.savedCountry;
+      if (patch.discoverPublisher !== undefined) {
+        discoverPublisher = patch.discoverPublisher;
+      }
+      if (patch.savedPublisher !== undefined) {
+        savedPublisher = patch.savedPublisher;
+      }
+      if (patch.discoverImprint !== undefined) {
+        discoverImprint = patch.discoverImprint;
+      }
+      if (patch.savedImprint !== undefined) {
+        savedImprint = patch.savedImprint;
+      }
       if (patch.discoverCountryFamiliarity !== undefined) {
         discoverCountryFamiliarity = readCountryFamiliarity(
           patch.discoverCountryFamiliarity,
@@ -10980,7 +11632,10 @@
     if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
     // Unmount now: a view change would keep the dialog up while the old view fades.
     const closedId = detailsBookId;
-    flushSync(() => (detailsBookId = null));
+    flushSync(() => {
+      detailsBookId = null;
+      openCoverPickerBookId = null;
+    });
     if (!detailsBooks.some((book) => book.id === closedId)) focusAfterBookLeft();
   }
   function leaveBookDetails(next: () => void) {
@@ -10993,6 +11648,7 @@
       !detailsBooks.some((book) => book.id === detailsBookId)
     ) {
       detailsBookId = null;
+      openCoverPickerBookId = null;
       focusAfterBookLeft();
     }
   });
@@ -12613,6 +13269,23 @@
         });
         if (responseData?.delta?.books?.length) {
           void hydrateReadingChallengesIfNeeded({ force: true });
+          const unknownIdSetForBacklist = new Set(unknownBookIds);
+          for (const entry of responseData.delta.books) {
+            if (
+              unknownIdSetForBacklist.has(entry.id) &&
+              unknownBacklistShortlistIds.delete(entry.id) &&
+              !isShortlistBookStatus(entry.status)
+            ) {
+              workspaceShortlistCount = Math.max(0, workspaceShortlistCount - 1);
+            }
+          }
+          backlistExternalUndo = {
+            seq: ++backlistExternalUndoSeq,
+            items: responseData.delta.books.map((entry) => ({
+              id: entry.id,
+              status: entry.status,
+            })),
+          };
         }
         if (unknownBookIds.length > 0 && responseData?.delta?.books?.length) {
           const unknownIdSet = new Set(unknownBookIds);
@@ -14784,6 +15457,8 @@
       translatedOnly: discoverTranslatedOnly,
       originalLanguage: discoverOriginalLanguage,
       country: discoverCountry,
+      publisher: discoverPublisher,
+      imprint: discoverImprint,
       countryFamiliarity: discoverCountryFamiliarity,
       settingPlace: discoverSettingPlace,
       settingPeriod: discoverSettingPeriod,
@@ -14849,6 +15524,8 @@
           countryFamiliarity: discoverCountryFamiliarity,
           readCountries: readCountriesForFilter,
         }) &&
+        matchesMetadataFilter(candidate.publisher, discoverPublisher) &&
+        matchesMetadataFilter(candidate.imprint, discoverImprint) &&
         matchesSettingPlaceFilter(
           candidate.setting_places,
           discoverSettingPlace,
@@ -14954,6 +15631,8 @@
     selectedSimilarToCandidates: readonly number[] = [],
     selectedNotSimilarToReads: readonly number[] = [],
     selectedNotSimilarToCandidates: readonly number[] = [],
+    selectedPublisher = "",
+    selectedImprint = "",
   ) {
     await discoverSession.fetchInitialFiltered(
       key,
@@ -14987,6 +15666,8 @@
       selectedSimilarToCandidates,
       selectedNotSimilarToReads,
       selectedNotSimilarToCandidates,
+      selectedPublisher,
+      selectedImprint,
     );
   }
 
@@ -15333,6 +16014,8 @@
     translatedOnly: boolean;
     originalLanguage: string;
     country: string;
+    publisher: string;
+    imprint: string;
     countryFamiliarity: CountryFamiliarity;
     settingPlace: string;
     settingPeriod: string;
@@ -15360,6 +16043,8 @@
       translatedOnly: savedTranslatedOnly,
       originalLanguage: savedOriginalLanguage.trim(),
       country: savedCountry.trim(),
+      publisher: savedPublisher.trim(),
+      imprint: savedImprint.trim(),
       countryFamiliarity: savedCountryFamiliarity,
       settingPlace: savedSettingPlace.trim(),
       settingPeriod: savedSettingPeriod.trim(),
@@ -15408,6 +16093,8 @@
       ...(snapshot.originalLanguage
         ? { originalLanguage: snapshot.originalLanguage }
         : {}),
+      ...(snapshot.publisher ? { publisher: snapshot.publisher } : {}),
+      ...(snapshot.imprint ? { imprint: snapshot.imprint } : {}),
       ...(snapshot.country ? { country: snapshot.country } : {}),
       ...(snapshot.countryFamiliarity !== "all"
         ? { countryFamiliarity: snapshot.countryFamiliarity }
@@ -16820,6 +17507,8 @@
     const selectedTranslatedOnly = discoverTranslatedOnly;
     const selectedOriginalLanguage = discoverOriginalLanguage.trim();
     const selectedCountry = discoverCountry.trim();
+    const selectedPublisher = discoverPublisher.trim();
+    const selectedImprint = discoverImprint.trim();
     const selectedCountryFamiliarity = discoverCountryFamiliarity;
     const selectedSettingPlace = discoverSettingPlace.trim();
     const selectedSettingPeriod = discoverSettingPeriod.trim();
@@ -16868,6 +17557,8 @@
       previousDiscoverFilterTranslatedOnly = selectedTranslatedOnly;
       previousDiscoverFilterOriginalLanguage = selectedOriginalLanguage;
       previousDiscoverFilterCountry = selectedCountry;
+      previousDiscoverFilterPublisher = selectedPublisher;
+      previousDiscoverFilterImprint = selectedImprint;
       previousDiscoverFilterCountryFamiliarity = selectedCountryFamiliarity;
       previousDiscoverFilterSettingPlace = selectedSettingPlace;
       previousDiscoverFilterSettingPeriod = selectedSettingPeriod;
@@ -16940,6 +17631,9 @@
     const originalLanguageChanged =
       previousDiscoverFilterOriginalLanguage !== selectedOriginalLanguage;
     const countryChanged = previousDiscoverFilterCountry !== selectedCountry;
+    const publisherChanged =
+      previousDiscoverFilterPublisher !== selectedPublisher;
+    const imprintChanged = previousDiscoverFilterImprint !== selectedImprint;
     const countryFamiliarityChanged =
       previousDiscoverFilterCountryFamiliarity !== selectedCountryFamiliarity;
     const settingPlaceChanged =
@@ -16961,6 +17655,8 @@
     previousDiscoverFilterTranslatedOnly = selectedTranslatedOnly;
     previousDiscoverFilterOriginalLanguage = selectedOriginalLanguage;
     previousDiscoverFilterCountry = selectedCountry;
+    previousDiscoverFilterPublisher = selectedPublisher;
+    previousDiscoverFilterImprint = selectedImprint;
     previousDiscoverFilterCountryFamiliarity = selectedCountryFamiliarity;
     previousDiscoverFilterSettingPlace = selectedSettingPlace;
     previousDiscoverFilterSettingPeriod = selectedSettingPeriod;
@@ -16996,6 +17692,8 @@
         selectedGenres.length === 0 &&
         !originalLanguageChanged &&
         !countryChanged &&
+        !publisherChanged &&
+        !imprintChanged &&
         (selectedSourceId !== null ||
           selectedSimilarKey !== "" ||
           selectedExcludeKey !== "" ||
@@ -17008,6 +17706,8 @@
           selectedTranslatedOnly ||
           selectedOriginalLanguage !== "" ||
           selectedCountry !== "" ||
+          selectedPublisher !== "" ||
+          selectedImprint !== "" ||
           selectedCountryFamiliarity !== "all" ||
           selectedSettingPlace !== "" ||
           selectedSettingPeriod !== "" ||
@@ -17051,6 +17751,8 @@
         selectedSimilarToCandidates,
         selectedNotSimilarToReads,
         selectedNotSimilarToCandidates,
+        selectedPublisher,
+        selectedImprint,
       );
       return;
     }
@@ -17088,6 +17790,8 @@
         selectedSimilarToCandidates,
         selectedNotSimilarToReads,
         selectedNotSimilarToCandidates,
+        selectedPublisher,
+        selectedImprint,
       );
     }, delay);
     return () => {
@@ -17598,6 +18302,8 @@
             savedTranslatedOnly ||
             savedOriginalLanguage.trim() !== "" ||
             savedCountry.trim() !== "" ||
+            savedPublisher.trim() !== "" ||
+            savedImprint.trim() !== "" ||
             savedCountryFamiliarity !== "all" ||
             savedMissingMetadata !== "" ||
             savedSettingPlace.trim() !== "" ||
@@ -17620,6 +18326,8 @@
             discoverTranslatedOnly ||
             discoverOriginalLanguage.trim() !== "" ||
             discoverCountry.trim() !== "" ||
+            discoverPublisher.trim() !== "" ||
+            discoverImprint.trim() !== "" ||
             discoverCountryFamiliarity !== "all" ||
             discoverSettingPlace.trim() !== "" ||
             discoverSettingPeriod.trim() !== "" ||
@@ -17812,11 +18520,11 @@
     class="sticky top-0 z-40 bg-surface-50-950/70 text-surface-950-50 backdrop-blur-xl"
   >
     <div
-      class="header-reflow relative mx-auto flex min-h-16 max-w-7xl flex-wrap items-center gap-x-3 gap-y-2 px-4 py-2 sm:px-6 lg:gap-x-6 lg:px-8"
+      class="header-reflow relative mx-auto flex min-h-16 max-w-7xl flex-wrap items-center gap-x-2 gap-y-2 px-4 py-2 sm:gap-x-3 sm:px-6 lg:gap-x-6 lg:px-8"
     >
       <a
         href="/"
-        class="flex min-h-11 shrink-0 items-center gap-3 text-surface-950-50 no-underline"
+        class="mr-auto flex min-h-11 shrink-0 items-center gap-3 text-surface-950-50 no-underline md:mr-0"
         aria-label="Bookward home"
         onclick={onHomeClick}
         ><span class="grid size-10 overflow-hidden rounded-2xl shadow-lg shadow-primary-500/20"
@@ -17838,8 +18546,27 @@
             ><Icon size={16} strokeWidth={1.8} /><span>{item.label}</span>{#if item.id === "saved"}<span class="badge badge-sm preset-tonal-secondary">{shortlistTotalCount}</span>{/if}</button
       >{/each}
       </nav>
-      <div class="ml-auto flex shrink-0 items-center gap-2">
+      <div class="contents md:ml-auto md:flex md:max-w-full md:flex-wrap md:items-center md:justify-end md:gap-2">
         {#if !restoreFenced}
+          <button
+            type="button"
+            data-lending-ledger-trigger
+            class="btn min-h-11 min-w-11 shrink-0 items-center gap-2 rounded-full border border-surface-300-700/70 bg-surface-100-900/70 px-3 text-surface-800-200 transition-colors hover:border-surface-400-600 hover:bg-surface-200-800/80 hover:text-surface-950-50"
+            aria-label={overdueLoanCount > 0
+              ? `Loans (${overdueLoanCount} overdue)`
+              : "Loans"}
+            title={overdueLoanCount > 0
+              ? `Lending ledger (${overdueLoanCount} overdue)`
+              : "Open lending ledger"}
+            onclick={(event) => openLendingLedger(event.currentTarget)}
+          >
+            <ArrowLeftRight size={17} strokeWidth={1.9} aria-hidden="true" /><span class="sr-only text-xs font-medium sm:not-sr-only sm:inline">Loans</span>{#if overdueLoanCount > 0}<span
+                data-lending-ledger-overdue-badge
+                aria-hidden="true"
+                class="badge badge-sm preset-tonal-error tabular-nums text-error-950-50"
+                >{overdueLoanCount}</span
+              >{/if}
+          </button>
           <button
             type="button"
             data-library-search-trigger
@@ -18729,6 +19456,75 @@
                   <option value="new_countries">New countries</option>
                   <option value="read_countries">Read countries</option>
                 </LabeledSelect>
+                <label class="block min-w-0 text-xs font-medium text-surface-700-300 sm:w-44">
+                  <span>Publisher</span>
+                  <input
+                    type="search"
+                    data-publisher-filter
+                    list="bookward-publishers"
+                    aria-label={view === "saved" ? "Filter shortlist by publisher" : "Filter recommendations by publisher"}
+                    placeholder="Publisher…"
+                    value={view === "saved" ? savedPublisher : discoverPublisher}
+                    oninput={(event) => {
+                      const nextVal = (event.currentTarget as HTMLInputElement).value;
+                      if (view === "saved") {
+                        savedPublisher = nextVal;
+                      } else {
+                        discoverPublisher = nextVal;
+                      }
+                      syncViewFilterUrl(view);
+                    }}
+                    class={`input mt-1 min-h-11 w-full rounded-lg px-2.5 py-1 text-xs ${
+                      (view === "saved" ? savedPublisher : discoverPublisher).trim()
+                        ? "ring-1 ring-primary-500/60 preset-tonal-primary"
+                        : "preset-tonal-surface"
+                    }`}
+                  />
+                </label>
+                <label class="block min-w-0 text-xs font-medium text-surface-700-300 sm:w-44">
+                  <span>Imprint</span>
+                  <input
+                    type="search"
+                    data-imprint-filter
+                    list="bookward-imprints"
+                    aria-label={view === "saved" ? "Filter shortlist by imprint" : "Filter recommendations by imprint"}
+                    placeholder="Imprint…"
+                    value={view === "saved" ? savedImprint : discoverImprint}
+                    oninput={(event) => {
+                      const nextVal = (event.currentTarget as HTMLInputElement).value;
+                      if (view === "saved") {
+                        savedImprint = nextVal;
+                      } else {
+                        discoverImprint = nextVal;
+                      }
+                      syncViewFilterUrl(view);
+                    }}
+                    class={`input mt-1 min-h-11 w-full rounded-lg px-2.5 py-1 text-xs ${
+                      (view === "saved" ? savedImprint : discoverImprint).trim()
+                        ? "ring-1 ring-primary-500/60 preset-tonal-primary"
+                        : "preset-tonal-surface"
+                    }`}
+                  />
+                </label>
+                {#if (view === "saved" ? savedPublisher : discoverPublisher).trim() || (view === "saved" ? savedImprint : discoverImprint).trim()}
+                  <button
+                    type="button"
+                    data-clear-publisher-imprint-filter
+                    class="focus-ring btn btn-sm btn-reflow min-h-11 shrink-0 preset-tonal-surface"
+                    onclick={() => {
+                      if (view === "saved") {
+                        savedPublisher = "";
+                        savedImprint = "";
+                      } else {
+                        discoverPublisher = "";
+                        discoverImprint = "";
+                      }
+                      syncViewFilterUrl(view);
+                    }}
+                  >
+                    Clear publisher/imprint
+                  </button>
+                {/if}
               {/if}
         {/snippet}
         {#snippet settingFilters()}
@@ -18840,6 +19636,16 @@
                 <datalist id="bookward-countries">
                   {#each COMMON_COUNTRY_OPTIONS as country (country)}
                     <option value={country}></option>
+                  {/each}
+                </datalist>
+                <datalist id="bookward-publishers">
+                  {#each bookPublisherOptions as publisher (publisher)}
+                    <option value={publisher}></option>
+                  {/each}
+                </datalist>
+                <datalist id="bookward-imprints">
+                  {#each bookImprintOptions as imprint (imprint)}
+                    <option value={imprint}></option>
                   {/each}
                 </datalist>
         {/snippet}
@@ -19452,7 +20258,15 @@
                     list="shortlist-shelf-locations"
                     aria-label="Filter shortlist by shelf location"
                     placeholder="Shelf location…"
-                    bind:value={savedShelfLocationFilter}
+                    value={
+                      savedShelfLocationFilter === SHELF_FILTER_UNASSIGNED
+                        ? ""
+                        : savedShelfLocationFilter
+                    }
+                    oninput={(event) => {
+                      savedShelfLocationFilter = event.currentTarget.value;
+                      savedShelfLocationFilterMode = "substring";
+                    }}
                     class={`input mt-1 min-h-11 w-full rounded-lg px-2.5 py-1 text-xs ${
                       savedShelfLocationFilter.trim()
                         ? "ring-1 ring-primary-500/60 preset-tonal-primary"
@@ -19460,6 +20274,35 @@
                     }`}
                   />
                 </label>
+                <button
+                  type="button"
+                  data-shortlist-shelf-browser-toggle
+                  aria-expanded={shortlistShelfBrowserOpen}
+                  class={`btn btn-sm btn-reflow min-h-11 gap-1.5 ${
+                    savedShelfLocationFilter.trim() || shortlistShelfBrowserOpen
+                      ? "preset-tonal-primary ring-1 ring-primary-500/50"
+                      : "preset-tonal-surface"
+                  }`}
+                  onclick={() => {
+                    shortlistShelfBrowserOpen = !shortlistShelfBrowserOpen;
+                  }}
+                >
+                  <BookOpen size={14} aria-hidden="true" />
+                  <span class="max-w-[14rem] truncate tabular-nums">
+                    {#if savedShelfLocationFilter === SHELF_FILTER_UNASSIGNED}
+                      Unassigned ({shortlistShelfBranchCount})
+                    {:else if savedShelfLocationFilter.trim()}
+                      {savedShelfLocationFilter.trim()} ({shortlistShelfBranchCount})
+                    {:else}
+                      Browse shelves
+                    {/if}
+                  </span>
+                  {#if shortlistShelfBrowserOpen}
+                    <ChevronUp size={14} aria-hidden="true" />
+                  {:else}
+                    <ChevronDown size={14} aria-hidden="true" />
+                  {/if}
+                </button>
                 <label class="block min-w-0 text-xs font-medium text-surface-700-300 sm:w-44">
                   <span>Verification</span>
                   <select
@@ -19496,6 +20339,19 @@
                     {/each}
                   </select>
                 </label>
+                {#if shortlistShelfBrowserOpen}
+                  <div class="w-full">
+                    <ShelfPathBrowser
+                      scope="shortlist"
+                      shelfLocations={shortlistAllShelfValues}
+                      activePath={savedShelfLocationFilter}
+                      activeMode={savedShelfLocationFilterMode}
+                      {profileHeaders}
+                      onSelectPath={handleShortlistShelfSelect}
+                      onRenamed={handleShortlistShelfRenamed}
+                    />
+                  </div>
+                {/if}
                 {#if shortlistShelfAuditSummary}
                   <div
                     data-shortlist-shelf-audit-summary
@@ -19840,6 +20696,15 @@
               </div>
             </div>
           {/if}
+          {#if !shortlistSelectMode && shortlistBulkError}
+            <p
+              class="mb-4 text-xs font-medium text-error-700-300"
+              role="alert"
+              data-shortlist-bulk-error
+            >
+              {shortlistBulkError}
+            </p>
+          {/if}
           {#if shortlistSelectMode}
             <section
               bind:this={shortlistBulkBarEl}
@@ -19973,6 +20838,66 @@
                     Set format
                   </button>
                 </div>
+                <form
+                  data-shortlist-bulk-shelf-form
+                  class="basis-full space-y-1.5 border-t border-surface-200-800/70 pt-2.5"
+                  onsubmit={(event) => {
+                    event.preventDefault();
+                    submitShortlistBulkShelfLocation();
+                  }}
+                >
+                  <div class="flex flex-wrap items-end gap-2">
+                    <label class="block min-w-[16rem] flex-1 text-xs font-medium text-surface-800-200">
+                      <span>Move to shelf</span>
+                      <input
+                        type="text"
+                        data-shortlist-bulk-shelf-input
+                        list="shortlist-shelf-locations"
+                        maxlength={MAX_SHELF_LOCATION_LENGTH}
+                        class="input mt-1 min-h-10 w-full preset-tonal-surface"
+                        placeholder="Living Room > Bookcase B > Shelf 1"
+                        bind:value={shortlistBulkShelfLocation}
+                        disabled={shortlistBulkPending}
+                      />
+                    </label>
+                    <button
+                      type="submit"
+                      data-shortlist-bulk-shelf-btn
+                      class="btn btn-sm btn-reflow min-h-10 shrink-0 preset-filled-primary-500"
+                      disabled={shortlistBulkPending || selectedShortlistCount === 0}
+                      aria-busy={shortlistBulkPending}
+                    >
+                      Apply move
+                    </button>
+                    <button
+                      type="button"
+                      data-shortlist-bulk-shelf-clear-btn
+                      class="btn btn-sm btn-reflow min-h-10 shrink-0 preset-tonal-surface"
+                      disabled={shortlistBulkPending || selectedShortlistCount === 0}
+                      onclick={submitShortlistBulkClearShelfLocation}
+                    >
+                      Clear shelf
+                    </button>
+                  </div>
+                  {#if shortlistBulkShelfQuickChips.length > 0}
+                    <div class="flex flex-wrap items-center gap-1.5">
+                      <span class="text-[11px] text-surface-700-300">Quick pick:</span>
+                      {#each shortlistBulkShelfQuickChips as chip (chip)}
+                        <button
+                          type="button"
+                          data-shortlist-bulk-shelf-chip={chip}
+                          class="badge preset-tonal-surface cursor-pointer text-[11px] hover:preset-tonal-primary"
+                          disabled={shortlistBulkPending}
+                          onclick={() => {
+                            shortlistBulkShelfLocation = chip;
+                          }}
+                        >
+                          {chip}
+                        </button>
+                      {/each}
+                    </div>
+                  {/if}
+                </form>
                 {#if manualCustomLists.length > 0}
                   <div class="flex flex-wrap items-end gap-2">
                     <label class="block min-w-[11rem] text-xs font-medium text-surface-800-200">
@@ -21083,6 +22008,11 @@
                           ><span class="text-reflow">{label} {name}</span></button>
                         {/each}
                       {/each}
+                    </div>
+                  {/if}
+                  {#if book.publisher || book.imprint}
+                    <div class="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-surface-700-300" data-book-publisher-imprint={book.id}>
+                      {#if book.publisher}<span>{book.publisher}</span>{/if}{#if book.publisher && book.imprint}<span aria-hidden="true"> · </span>{/if}{#if book.imprint}<span>{book.imprint}</span>{/if}
                     </div>
                   {/if}
                   {#if book.original_language || book.country}
@@ -22980,6 +23910,62 @@
                   </div>
                   <div class="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
                     <label class="block min-w-0 text-xs font-medium text-surface-700-300">
+                      <span>Publisher</span>
+                      <input
+                        type="text"
+                        list="bookward-publishers"
+                        data-book-publisher-input={book.id}
+                        aria-label={`Publisher for ${book.title}`}
+                        placeholder="e.g. Fitzcarraldo Editions"
+                        maxlength={MAX_PUBLISHER_LENGTH}
+                        disabled={bookMetaPending}
+                        value={book.publisher ?? ""}
+                        onchange={(event) => {
+                          const inputEl = event.currentTarget as HTMLInputElement;
+                          const nextVal = normalizePublisher(inputEl.value);
+                          inputEl.value = nextVal ?? "";
+                          if (nextVal === normalizePublisher(book.publisher)) return;
+                          void updateBookOwnedAndFormat(book, { publisher: nextVal });
+                        }}
+                        onkeydown={(event) => {
+                          if (event.key === "Enter") {
+                            event.preventDefault();
+                            (event.currentTarget as HTMLInputElement).blur();
+                          }
+                        }}
+                        class="input mt-1 w-full min-h-9 rounded-lg px-2.5 py-1 text-xs preset-tonal-surface"
+                      />
+                    </label>
+                    <label class="block min-w-0 text-xs font-medium text-surface-700-300">
+                      <span>Imprint</span>
+                      <input
+                        type="text"
+                        list="bookward-imprints"
+                        data-book-imprint-input={book.id}
+                        aria-label={`Imprint for ${book.title}`}
+                        placeholder="e.g. Fitzcarraldo Essays"
+                        maxlength={MAX_IMPRINT_LENGTH}
+                        disabled={bookMetaPending}
+                        value={book.imprint ?? ""}
+                        onchange={(event) => {
+                          const inputEl = event.currentTarget as HTMLInputElement;
+                          const nextVal = normalizeImprint(inputEl.value);
+                          inputEl.value = nextVal ?? "";
+                          if (nextVal === normalizeImprint(book.imprint)) return;
+                          void updateBookOwnedAndFormat(book, { imprint: nextVal });
+                        }}
+                        onkeydown={(event) => {
+                          if (event.key === "Enter") {
+                            event.preventDefault();
+                            (event.currentTarget as HTMLInputElement).blur();
+                          }
+                        }}
+                        class="input mt-1 w-full min-h-9 rounded-lg px-2.5 py-1 text-xs preset-tonal-surface"
+                      />
+                    </label>
+                  </div>
+                  <div class="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <label class="block min-w-0 text-xs font-medium text-surface-700-300">
                       <span>Original language</span>
                       <input
                         type="text"
@@ -23725,14 +24711,9 @@
           : undefined
       }
       onFilterInView={(target, name) => leaveProfile(() => filterAuthorInView(target, name))}
-      onShortlistWorkAdded={(_candidate, alreadyShortlisted) => {
-        if (!alreadyShortlisted) {
-          workspaceShortlistCount += 1;
-        }
-        if (hydratedSlices.saved) {
-          hydratedSlices = { ...hydratedSlices, saved: false };
-        }
-      }}
+      onShortlistWorkAdded={handleBacklistShortlistAdded}
+      onShortlistWorkUndone={handleBacklistShortlistUndone}
+      externalUndoEvent={backlistExternalUndo}
       onClose={closeAuthorBacklistModal}
     />
   {/if}
@@ -23815,6 +24796,18 @@
       onAfterDeleteRefresh={refreshAfterRemoveRead}
       {isFocusLost}
       onClose={closeRemoveRead}
+    />
+  {/if}
+  {#if LendingLedgerModalComponent}
+    {const LendingLedgerModal = $derived(LendingLedgerModalComponent)}
+    <LendingLedgerModal
+      open={lendingLedgerOpen}
+      opener={lendingLedgerOpener}
+      {profileHeaders}
+      onClose={closeLendingLedger}
+      onSelectBook={handleLendingLedgerSelectBook}
+      onLoanMutated={handleLendingLedgerMutated}
+      onSummaryLoaded={handleLendingLedgerSummaryLoaded}
     />
   {/if}
   {#if LibrarySearchModalComponent}

@@ -22,6 +22,8 @@ describe("Shortlist multi-select bar with atomic bulk edits and undo (Chromium)"
             author: string;
             genres: string;
             status: string;
+            restore_status?: "recommended" | "new" | "checked";
+            dnf_stopped_at?: string | null;
             tags: string[];
             owned: boolean;
             book_format: "print" | "ebook" | "audiobook" | null;
@@ -90,8 +92,58 @@ describe("Shortlist multi-select bar with atomic bulk edits and undo (Chromium)"
           let serverBooks = makeInitialBooks();
           let listMembers: number[] = [302];
           let nextDecisionId = 500;
-          const decisionHistory = new Map<number, { id: number; previous_status: string; previous_shortlist_position: number | null }>();
+          const decisionHistory = new Map<
+            number,
+            {
+              id: number;
+              previous_status: string;
+              previous_shortlist_position: number | null;
+              previous_dnf_stopped_at: string | null;
+              cleared_prompt_id: number | null;
+            }
+          >();
           const requests: Array<{ url: string; body: unknown }> = [];
+          let refreshAllCount = 0;
+          let challengesFetchCount = 0;
+          let listsFetchCount = 0;
+          let failNextBulkUndoDetail = "";
+          let deferredRefreshResolve: (() => void) | null = null;
+          let deferNextRefreshAll = false;
+          let promptAssignedCandidateId: number | null = null;
+
+          const buildChallenges = () => [
+            {
+              id: 11,
+              name: "2026 Reading Challenge",
+              description: "Prompt list",
+              year: 2026,
+              created_at: "2026-01-01T00:00:00Z",
+              updated_at: "2026-01-01T00:00:00Z",
+              completed_count: 0,
+              planned_count: promptAssignedCandidateId !== null ? 1 : 0,
+              total_count: 1,
+              prompts: [
+                {
+                  id: 101,
+                  challenge_id: 11,
+                  position: 1,
+                  title: "A book with a labyrinth",
+                  notes: "",
+                  read_id: null,
+                  candidate_id: promptAssignedCandidateId,
+                  status: promptAssignedCandidateId !== null ? "planned" : "open",
+                  book_title:
+                    promptAssignedCandidateId !== null
+                      ? (serverBooks.find((b) => b.id === promptAssignedCandidateId)?.title ?? "")
+                      : "",
+                  book_author:
+                    promptAssignedCandidateId !== null
+                      ? (serverBooks.find((b) => b.id === promptAssignedCandidateId)?.author ?? "")
+                      : "",
+                },
+              ],
+            },
+          ];
 
           const buildReaderData = () => ({
             user: {
@@ -106,7 +158,9 @@ describe("Shortlist multi-select bar with atomic bulk edits and undo (Chromium)"
             restoreFenced: false,
             restoreFenceDetail: "",
             recommendation_run_id: "",
-            books: serverBooks.map((book) => ({ ...book, tags: [...book.tags] })),
+            books: serverBooks
+              .filter((book) => book.status === "recommended" || book.status === "saved" || book.status === "imported" || book.status === "maybe_later")
+              .map((book) => ({ ...book, tags: [...book.tags] })),
             recommendations_has_more: false,
             recommendation_genres: ["Fantasy", "Sci-Fi"],
             decisions: [],
@@ -114,7 +168,7 @@ describe("Shortlist multi-select bar with atomic bulk edits and undo (Chromium)"
             decision_genres: [],
             history: [],
             readCount: 0,
-            shortlistCount: serverBooks.length,
+            shortlistCount: serverBooks.filter((book) => book.status === "saved" || book.status === "imported").length,
             candidateCount: serverBooks.length,
             acceptedCandidateCount: serverBooks.length,
             priorDecisionCount: 0,
@@ -132,8 +186,10 @@ describe("Shortlist multi-select bar with atomic bulk edits and undo (Chromium)"
             digestReview: { requested: false, ids: [], books: [] },
             digestPreview: { requested: false, ids: [], books: [] },
             sources: [],
-            readingChallenges: [],
-            challengeShortlistBooks: [],
+            readingChallenges: buildChallenges(),
+            challengeShortlistBooks: serverBooks
+              .filter((book) => book.status === "saved" || book.status === "imported")
+              .map((book) => ({ id: book.id, title: book.title, author: book.author })),
             readingChallengesLoaded: true,
             profile: {
               goodreads_url: "",
@@ -193,7 +249,20 @@ describe("Shortlist multi-select bar with atomic bulk edits and undo (Chromium)"
           window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
             const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
             const method = (init?.method ?? "GET").toUpperCase();
+            if (url.includes("/api/challenges") && method === "GET") {
+              challengesFetchCount += 1;
+              return new Response(
+                JSON.stringify({
+                  challenges: buildChallenges(),
+                  shortlist_books: serverBooks
+                    .filter((book) => book.status === "saved" || book.status === "imported")
+                    .map((book) => ({ id: book.id, title: book.title, author: book.author })),
+                }),
+                { status: 200, headers: { "content-type": "application/json" } },
+              );
+            }
             if (url.includes("/api/lists") && method === "GET") {
+              listsFetchCount += 1;
               return new Response(
                 JSON.stringify({
                   lists: [
@@ -358,10 +427,14 @@ describe("Shortlist multi-select bar with atomic bulk edits and undo (Chromium)"
               const decisions = parsed.ids.map((id) => {
                 const row = serverBooks.find((b) => b.id === id)!;
                 const decisionId = ++nextDecisionId;
+                const clearedPromptId =
+                  parsed.action === "restore" && promptAssignedCandidateId === id ? 101 : null;
                 decisionHistory.set(decisionId, {
                   id,
                   previous_status: row.status,
                   previous_shortlist_position: row.shortlist_position,
+                  previous_dnf_stopped_at: row.dnf_stopped_at ?? null,
+                  cleared_prompt_id: clearedPromptId,
                 });
                 if (parsed.action === "maybe_later") {
                   row.status = "maybe_later";
@@ -369,8 +442,12 @@ describe("Shortlist multi-select bar with atomic bulk edits and undo (Chromium)"
                   row.defer_reason = parsed.defer_reason ?? "date";
                   row.defer_return_status = "saved";
                 } else {
-                  row.status = "recommended";
+                  row.status = row.restore_status ?? "recommended";
                   row.shortlist_position = null;
+                  row.dnf_stopped_at = null;
+                  if (clearedPromptId !== null) {
+                    promptAssignedCandidateId = null;
+                  }
                 }
                 return { id, decision_id: decisionId };
               });
@@ -406,11 +483,23 @@ describe("Shortlist multi-select bar with atomic bulk edits and undo (Chromium)"
                 decisions: Array<{ id: number; decision_id: number }>;
               };
               requests.push({ url, body: parsed });
+              if (failNextBulkUndoDetail) {
+                const detail = failNextBulkUndoDetail;
+                failNextBulkUndoDetail = "";
+                return new Response(
+                  JSON.stringify({ detail }),
+                  { status: 409, headers: { "content-type": "application/json" } },
+                );
+              }
               const items = parsed.decisions.map(({ id, decision_id }) => {
                 const row = serverBooks.find((b) => b.id === id)!;
                 const saved = decisionHistory.get(decision_id)!;
                 row.status = saved.previous_status;
                 row.shortlist_position = saved.previous_shortlist_position;
+                row.dnf_stopped_at = saved.previous_dnf_stopped_at;
+                if (saved.cleared_prompt_id !== null) {
+                  promptAssignedCandidateId = id;
+                }
                 row.defer_until = null;
                 row.defer_reason = null;
                 row.defer_return_status = null;
@@ -418,6 +507,7 @@ describe("Shortlist multi-select bar with atomic bulk edits and undo (Chromium)"
                   id,
                   status: row.status,
                   shortlist_position: row.shortlist_position,
+                  dnf_stopped_at: row.dnf_stopped_at,
                   defer_until: null,
                   defer_reason: null,
                   defer_return_status: null,
@@ -441,7 +531,22 @@ describe("Shortlist multi-select bar with atomic bulk edits and undo (Chromium)"
           const liveData = $state({ value: buildReaderData() });
           let activeMount: Record<string, unknown> | null = null;
 
-          function mountShortlist(extraBooks = 0) {
+          (window as unknown as Record<string, unknown>).__mockRefreshAll = async () => {
+            refreshAllCount += 1;
+            if (deferNextRefreshAll) {
+              deferNextRefreshAll = false;
+              await new Promise<void>((resolve) => {
+                deferredRefreshResolve = resolve;
+              });
+            }
+            liveData.value = buildReaderData();
+            flushSync();
+          };
+
+          function mountShortlist(
+            extraBooks = 0,
+            options: { mixedRestore?: boolean } = {},
+          ) {
             if (activeMount) {
               unmount(activeMount);
               activeMount = null;
@@ -456,12 +561,27 @@ describe("Shortlist multi-select bar with atomic bulk edits and undo (Chromium)"
             const target = document.getElementById("app")!;
             target.innerHTML = "";
             serverBooks = makeInitialBooks();
+            if (options.mixedRestore) {
+              serverBooks[0].restore_status = "recommended";
+              serverBooks[1].restore_status = "new";
+              serverBooks[2].restore_status = "checked";
+              serverBooks[2].dnf_stopped_at = "page 90";
+              promptAssignedCandidateId = 303;
+            } else {
+              promptAssignedCandidateId = null;
+            }
             const first = serverBooks[0];
             for (let index = 0; index < extraBooks; index += 1) {
               serverBooks.push({ ...first, id: 1000 + index, title: "Extra " + index, shortlist_position: 4 + index });
             }
             listMembers = [302];
             requests.length = 0;
+            refreshAllCount = 0;
+            challengesFetchCount = 0;
+            listsFetchCount = 0;
+            failNextBulkUndoDetail = "";
+            deferNextRefreshAll = false;
+            deferredRefreshResolve = null;
             liveData.value = buildReaderData();
             activeMount = mount(Page, {
               target,
@@ -481,6 +601,23 @@ describe("Shortlist multi-select bar with atomic bulk edits and undo (Chromium)"
             mountShortlist,
             getRequests: () => requests,
             getListMembers: () => [...listMembers],
+            getCounts: () => ({
+              refreshAllCount,
+              challengesFetchCount,
+              listsFetchCount,
+            }),
+            getPromptAssignedCandidateId: () => promptAssignedCandidateId,
+            setFailNextBulkUndo: (detail: string) => {
+              failNextBulkUndoDetail = detail;
+            },
+            deferNextRefreshAll: () => {
+              deferNextRefreshAll = true;
+            },
+            resolveDeferredRefresh: () => {
+              const fn = deferredRefreshResolve;
+              deferredRefreshResolve = null;
+              fn?.();
+            },
           };
 
           mountShortlist();
@@ -694,4 +831,172 @@ describe("Shortlist multi-select bar with atomic bulk edits and undo (Chromium)"
       await session.evaluate<number>(`document.querySelectorAll('[data-shortlist-select-checkbox]:checked').length`),
     ).toBe(100);
   }, 30_000);
+
+  it("re-hydrates workspace, challenges, and lists on mixed bulk remove and undo, preserving undo banner until complete", async () => {
+    await session.evaluate(`window.__shortlistBulkHarness.mountShortlist(0, { mixedRestore: true })`);
+    await waitForExpr(`document.querySelector('[data-shortlist-select-toggle]')`);
+
+    // Initial state shows stopping note on manual-check book 303
+    expect(
+      await session.evaluate<string>(`document.body.textContent ?? ''`),
+    ).toContain("page 90");
+
+    await session.evaluate(`document.querySelector('[data-shortlist-select-toggle]').click()`);
+    await waitForExpr(`document.querySelector('[data-shortlist-select-all]')`);
+    await session.evaluate(`document.querySelector('[data-shortlist-select-all]').click()`);
+    await waitForExpr(`document.querySelector('[data-shortlist-selected-count]')?.textContent?.trim() === '3 selected'`);
+
+    const beforeRemove = await session.evaluate<{ refreshAllCount: number; challengesFetchCount: number; listsFetchCount: number }>(
+      `window.__shortlistBulkHarness.getCounts()`,
+    );
+    await session.evaluate(`document.querySelector('[data-shortlist-bulk-remove-btn]').click()`);
+    await waitForExpr(`window.__shortlistBulkHarness.getCounts().refreshAllCount > ${beforeRemove.refreshAllCount}`);
+    await waitForExpr(`window.__shortlistBulkHarness.getCounts().challengesFetchCount > ${beforeRemove.challengesFetchCount}`);
+    await waitForExpr(`window.__shortlistBulkHarness.getCounts().listsFetchCount > ${beforeRemove.listsFetchCount}`);
+    await waitForExpr(`document.querySelectorAll('[data-shortlist-select-checkbox]').length === 0`);
+    // Undo banner is preserved across reloadActiveWorkspace
+    expect(
+      await session.evaluate<boolean>(`Boolean(document.querySelector('[data-shortlist-bulk-undo-banner]'))`),
+    ).toBe(true);
+    expect(
+      await session.evaluate<number | null>(`window.__shortlistBulkHarness.getPromptAssignedCandidateId()`),
+    ).toBeNull();
+    expect(
+      await session.evaluate<string>(`document.body.textContent ?? ''`),
+    ).not.toContain("page 90");
+
+    // Defer refresh during bulk undo to confirm undo banner stays visible until undo + refresh complete
+    const beforeUndo = await session.evaluate<{ refreshAllCount: number; challengesFetchCount: number; listsFetchCount: number }>(
+      `window.__shortlistBulkHarness.getCounts()`,
+    );
+    await session.evaluate(`window.__shortlistBulkHarness.deferNextRefreshAll()`);
+    await session.evaluate(`document.querySelector('[data-shortlist-bulk-undo-btn]').click()`);
+    await waitForExpr(`window.__shortlistBulkHarness.getCounts().refreshAllCount > ${beforeUndo.refreshAllCount}`);
+    expect(
+      await session.evaluate<boolean>(`Boolean(document.querySelector('[data-shortlist-bulk-undo-banner]'))`),
+    ).toBe(true);
+
+    await session.evaluate(`window.__shortlistBulkHarness.resolveDeferredRefresh()`);
+    await waitForExpr(`!document.querySelector('[data-shortlist-bulk-undo-banner]')`);
+    await waitForExpr(`document.querySelectorAll('[data-shortlist-select-checkbox]').length === 3`);
+    await waitForExpr(`window.__shortlistBulkHarness.getCounts().challengesFetchCount > ${beforeUndo.challengesFetchCount}`);
+    await waitForExpr(`window.__shortlistBulkHarness.getCounts().listsFetchCount > ${beforeUndo.listsFetchCount}`);
+    expect(
+      await session.evaluate<string>(`document.body.textContent ?? ''`),
+    ).toContain("page 90");
+    expect(
+      await session.evaluate<number | null>(`window.__shortlistBulkHarness.getPromptAssignedCandidateId()`),
+    ).toBe(303);
+
+    // Bulk remove again and switch to Discover: only eligible book (Piranesi) appears, not disabled-source or manual-check
+    await session.evaluate(`document.querySelector('[data-shortlist-select-all]').click()`);
+    await waitForExpr(`document.querySelector('[data-shortlist-selected-count]')?.textContent?.trim() === '3 selected'`);
+    const beforeSecondRemove = await session.evaluate<number>(`window.__shortlistBulkHarness.getCounts().refreshAllCount`);
+    await session.evaluate(`document.querySelector('[data-shortlist-bulk-remove-btn]').click()`);
+    await waitForExpr(`window.__shortlistBulkHarness.getCounts().refreshAllCount > ${beforeSecondRemove}`);
+    await session.evaluate(`
+      const discoverTab = [...document.querySelectorAll('a, button')].find((el) => el.textContent?.trim() === 'Discover');
+      discoverTab?.click();
+    `);
+    await waitForExpr(`document.body.textContent.includes('Piranesi')`);
+    const discoverText = await session.evaluate<string>(`document.body.textContent ?? ''`);
+    expect(discoverText).toContain("Piranesi");
+    expect(discoverText).not.toContain("The Left Hand of Darkness");
+    expect(discoverText).not.toContain("A Wizard of Earthsea");
+  }, 45_000);
+
+  it("displays shortlistBulkError alert outside Select Mode when bulk undo fails after closing Select Mode", async () => {
+    await session.evaluate(`window.__shortlistBulkHarness.mountShortlist(0, { mixedRestore: true })`);
+    await waitForExpr(`document.querySelector('[data-shortlist-select-toggle]')`);
+
+    await session.evaluate(`document.querySelector('[data-shortlist-select-toggle]').click()`);
+    await waitForExpr(`document.querySelector('[data-shortlist-select-checkbox="301"]')`);
+    await session.evaluate(`document.querySelector('[data-shortlist-select-checkbox="301"]').click()`);
+    await waitForExpr(`!document.querySelector('[data-shortlist-bulk-remove-btn]').disabled`);
+    await session.evaluate(`document.querySelector('[data-shortlist-bulk-remove-btn]').click()`);
+    await waitForExpr(`document.querySelector('[data-shortlist-bulk-undo-btn]')`);
+
+    // Close Select Mode with Done
+    await session.evaluate(`document.querySelector('[data-shortlist-select-done]').click()`);
+    await waitForExpr(`!document.querySelector('[data-shortlist-bulk-bar]')`);
+    expect(
+      await session.evaluate<boolean>(`Boolean(document.querySelector('[data-shortlist-bulk-undo-banner]'))`),
+    ).toBe(true);
+
+    // Trigger bulk undo failure outside Select Mode
+    await session.evaluate(`window.__shortlistBulkHarness.setFailNextBulkUndo('The recommendation changed after this decision')`);
+    await session.evaluate(`document.querySelector('[data-shortlist-bulk-undo-btn]').click()`);
+    await waitForExpr(`document.querySelector('[data-shortlist-bulk-error][role="alert"]')`);
+    const alertText = await session.evaluate<string>(
+      `document.querySelector('[data-shortlist-bulk-error][role="alert"]')?.textContent?.trim() ?? ''`,
+    );
+    expect(alertText).toContain("The recommendation changed after this decision");
+    expect(
+      await session.evaluate<number>(`document.querySelectorAll('[data-shortlist-bulk-error][role="alert"]').length`),
+    ).toBe(1);
+  }, 30_000);
+
+  it("refreshes Smart Lists via /api/lists when bulk editing tags, ownership, or format and undoing", async () => {
+    await session.evaluate(`window.__shortlistBulkHarness.mountShortlist()`);
+    await waitForExpr(`document.querySelector('[data-shortlist-select-toggle]')`);
+    await session.evaluate(`document.querySelector('[data-shortlist-select-toggle]').click()`);
+    await waitForExpr(`window.__shortlistBulkHarness.getCounts().listsFetchCount >= 1`);
+    await session.evaluate(`document.querySelector('[data-shortlist-select-checkbox="301"]').click()`);
+    await waitForExpr(`document.querySelector('[data-shortlist-selected-count]')?.textContent?.trim() === '1 selected'`);
+
+    // 1. Bulk add tag + undo
+    let prevLists = await session.evaluate<number>(`window.__shortlistBulkHarness.getCounts().listsFetchCount`);
+    await session.evaluate(`{
+      const tagInput = document.querySelector('[data-shortlist-bulk-add-input]');
+      tagInput.value = 'smart-tag';
+      tagInput.dispatchEvent(new Event('input', { bubbles: true }));
+      document.querySelector('[data-shortlist-bulk-add-btn]').click();
+    }`);
+    await waitForExpr(`window.__shortlistBulkHarness.getCounts().listsFetchCount > ${prevLists}`);
+    expect(
+      await session.evaluate<number>(`window.__shortlistBulkHarness.getCounts().listsFetchCount`),
+    ).toBeGreaterThan(prevLists);
+    prevLists = await session.evaluate<number>(`window.__shortlistBulkHarness.getCounts().listsFetchCount`);
+    await session.evaluate(`document.querySelector('[data-shortlist-bulk-undo-btn]').click()`);
+    await waitForExpr(`window.__shortlistBulkHarness.getCounts().listsFetchCount > ${prevLists}`);
+    await waitForExpr(`!document.querySelector('[data-shortlist-bulk-undo-banner]')`);
+    expect(
+      await session.evaluate<number>(`window.__shortlistBulkHarness.getCounts().listsFetchCount`),
+    ).toBeGreaterThan(prevLists);
+
+    // 2. Bulk mark owned + undo
+    prevLists = await session.evaluate<number>(`window.__shortlistBulkHarness.getCounts().listsFetchCount`);
+    await session.evaluate(`document.querySelector('[data-shortlist-bulk-owned-btn]').click()`);
+    await waitForExpr(`window.__shortlistBulkHarness.getCounts().listsFetchCount > ${prevLists}`);
+    expect(
+      await session.evaluate<number>(`window.__shortlistBulkHarness.getCounts().listsFetchCount`),
+    ).toBeGreaterThan(prevLists);
+    prevLists = await session.evaluate<number>(`window.__shortlistBulkHarness.getCounts().listsFetchCount`);
+    await session.evaluate(`document.querySelector('[data-shortlist-bulk-undo-btn]').click()`);
+    await waitForExpr(`window.__shortlistBulkHarness.getCounts().listsFetchCount > ${prevLists}`);
+    await waitForExpr(`!document.querySelector('[data-shortlist-bulk-undo-banner]')`);
+    expect(
+      await session.evaluate<number>(`window.__shortlistBulkHarness.getCounts().listsFetchCount`),
+    ).toBeGreaterThan(prevLists);
+
+    // 3. Bulk set format + undo
+    prevLists = await session.evaluate<number>(`window.__shortlistBulkHarness.getCounts().listsFetchCount`);
+    await session.evaluate(`{
+      const formatSelect = document.querySelector('[data-shortlist-bulk-format-select]');
+      formatSelect.value = 'audiobook';
+      formatSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    }`);
+    await waitForExpr(`!document.querySelector('[data-shortlist-bulk-format-btn]').disabled`);
+    await session.evaluate(`document.querySelector('[data-shortlist-bulk-format-btn]').click()`);
+    await waitForExpr(`window.__shortlistBulkHarness.getCounts().listsFetchCount > ${prevLists}`);
+    expect(
+      await session.evaluate<number>(`window.__shortlistBulkHarness.getCounts().listsFetchCount`),
+    ).toBeGreaterThan(prevLists);
+    prevLists = await session.evaluate<number>(`window.__shortlistBulkHarness.getCounts().listsFetchCount`);
+    await session.evaluate(`document.querySelector('[data-shortlist-bulk-undo-btn]').click()`);
+    await waitForExpr(`window.__shortlistBulkHarness.getCounts().listsFetchCount > ${prevLists}`);
+    expect(
+      await session.evaluate<number>(`window.__shortlistBulkHarness.getCounts().listsFetchCount`),
+    ).toBeGreaterThan(prevLists);
+  }, 45_000);
 });

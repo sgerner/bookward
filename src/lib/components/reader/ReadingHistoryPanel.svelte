@@ -242,6 +242,12 @@
     parseOriginalLanguagePayload,
   } from "#lib/world-coverage.js";
   import {
+    MAX_IMPRINT_LENGTH,
+    MAX_PUBLISHER_LENGTH,
+    normalizeImprint,
+    normalizePublisher,
+  } from "#lib/publisher-metadata.js";
+  import {
     MISSING_METADATA_FIELD_OPTIONS,
     computeMetadataCompletenessSummary,
     matchesMissingMetadataFilter,
@@ -372,10 +378,16 @@
     normalizeAcquisitionSource,
     normalizeCopyCondition,
     normalizeInventoryStatus,
+    MAX_SHELF_LOCATION_LENGTH,
+    SHELF_FILTER_UNASSIGNED,
+    matchesShelfLocationFilter,
     normalizeLastVerifiedAt,
     normalizePurchasePrice,
     normalizeRecommendedBy,
     normalizeShelfLocation,
+    parseShelfLocationPath,
+    parseShelfLocationPayload,
+    rewriteShelfLocationPrefix,
     type CopyCondition,
     type InventoryStatus,
     type InventoryStatusFilter,
@@ -402,6 +414,7 @@
     markCachedReadingHistoryTags,
     notifyCachedReadingHistoryItems,
     patchCachedReadingHistoryBulk,
+    renameCachedReadingHistoryShelfLocation,
     subscribeCachedReadingHistoryItems,
     type ExclusionSessionState,
     type ReviewSessionState,
@@ -412,6 +425,9 @@
     type MutedSeries,
   } from "#lib/muted-series.js";
   import BookRelationshipsControl from "./BookRelationshipsControl.svelte";
+  import ShelfPathBrowser, {
+    type ShelfRenameResult,
+  } from "./ShelfPathBrowser.svelte";
   import CustomListPicker from "./CustomListPicker.svelte";
   import CustomListsPanel from "./CustomListsPanel.svelte";
   import {
@@ -833,6 +849,8 @@
     readingHistoryConditionFilter = "";
     readingHistoryAcquisitionSourceFilter = "";
     readingHistoryRecommendedByFilter = "";
+    readingHistoryPublisherFilter = "";
+    readingHistoryImprintFilter = "";
     readingHistoryOnLoanOnly = false;
     readingHistoryOnHoldOnly = false;
     readingHistoryMissingFilter = "";
@@ -1009,10 +1027,16 @@
   let readingHistoryOwnedOnly = $state(false);
   let readingHistoryFormatFilter = $state<BookFormatFilter>("");
   let readingHistoryShelfFilter = $state("");
+  let readingHistoryShelfFilterMode = $state<"substring" | "branch">(
+    "substring",
+  );
+  let readingHistoryShelfBrowserOpen = $state(false);
   let readingHistoryInventoryFilter = $state<InventoryStatusFilter>("all");
   let readingHistoryConditionFilter = $state("");
   let readingHistoryAcquisitionSourceFilter = $state("");
   let readingHistoryRecommendedByFilter = $state("");
+  let readingHistoryPublisherFilter = $state("");
+  let readingHistoryImprintFilter = $state("");
   let readingHistoryOnLoanOnly = $state(false);
   let readingHistoryOnHoldOnly = $state(false);
   let readingHistoryPaceFilter = $state<BookPaceFilter>("");
@@ -1048,6 +1072,7 @@
   let historyBulkRemoveTag = $state("");
   let historyBulkOriginalLanguage = $state("");
   let historyBulkCountry = $state("");
+  let historyBulkShelfLocation = $state("");
   let historyBulkPending = $state(false);
   let historyBulkError = $state("");
   let historyBulkUndoPending = $state(false);
@@ -1166,6 +1191,7 @@
   let anniversariesItems = $state<ReadingAnniversaryEntry[]>([]);
   let anniversariesHasWeekMatches = $state(false);
   let anniversariesState = $state<"idle" | "loading" | "ready" | "error">("idle");
+  let anniversariesError = $state("");
   let anniversariesRequestSeq = 0;
   let anniversariesAbortController: AbortController | null = null;
 
@@ -2506,7 +2532,11 @@
 
   async function loadReadingAnniversaries(
     windowMode: "day" | "week" = anniversariesWindow,
+    options: { fromRetry?: boolean } = {},
   ) {
+    const wasError = anniversariesState === "error";
+    const focusContext =
+      options.fromRetry || wasError ? captureRetryFocusContext() : null;
     const seq = ++anniversariesRequestSeq;
     anniversariesAbortController?.abort();
     const controller = new AbortController();
@@ -2514,6 +2544,7 @@
     const requestCacheKey = activeCacheKey;
     anniversariesWindow = windowMode;
     anniversariesState = "loading";
+    anniversariesError = "";
 
     const params = new URLSearchParams({
       date: formatLocalIsoDate(),
@@ -2532,13 +2563,10 @@
       ) {
         return;
       }
-      if (!response.ok) {
-        anniversariesItems = [];
-        anniversariesState = "error";
-        return;
-      }
       const payload = (await response.json().catch(() => ({}))) as {
         items?: unknown[];
+        message?: string;
+        detail?: string;
       };
       if (
         controller.signal.aborted ||
@@ -2546,6 +2574,14 @@
         requestCacheKey !== activeCacheKey
       ) {
         return;
+      }
+      if (!response.ok) {
+        throw new Error(
+          payloadErrorMessage(
+            payload,
+            "Could not load reading anniversaries. Please try again.",
+          ),
+        );
       }
       const items: ReadingAnniversaryEntry[] = Array.isArray(payload.items)
         ? payload.items
@@ -2570,16 +2606,49 @@
             }))
         : [];
       anniversariesItems = items;
+      anniversariesError = "";
       if (windowMode === "week") {
         anniversariesHasWeekMatches = items.length > 0;
       } else if (items.length > 0) {
         anniversariesHasWeekMatches = true;
       }
       anniversariesState = "ready";
-    } catch {
-      if (controller.signal.aborted || seq !== anniversariesRequestSeq) return;
+      if (focusContext) {
+        await tick();
+        if (options.fromRetry || isDocumentFocusLost(focusContext.doc)) {
+          reconcileRetryFocusAfterUpdate({
+            context: focusContext,
+            outcome: "ready",
+            retryTargets: "[data-reading-anniversaries-retry]",
+            recoveryTargets: ANNIVERSARIES_RECOVERY_TARGETS,
+          });
+        }
+      }
+    } catch (error) {
+      if (
+        controller.signal.aborted ||
+        seq !== anniversariesRequestSeq ||
+        requestCacheKey !== activeCacheKey
+      ) {
+        return;
+      }
       anniversariesItems = [];
+      anniversariesError = clientFetchErrorMessage(
+        error,
+        "Could not load reading anniversaries. Please try again.",
+      );
       anniversariesState = "error";
+      if (focusContext) {
+        await tick();
+        if (options.fromRetry || isDocumentFocusLost(focusContext.doc)) {
+          reconcileRetryFocusAfterUpdate({
+            context: focusContext,
+            outcome: "error",
+            retryTargets: "[data-reading-anniversaries-retry]",
+            recoveryTargets: ANNIVERSARIES_RECOVERY_TARGETS,
+          });
+        }
+      }
     }
   }
 
@@ -3554,6 +3623,8 @@
       translator?: string | null;
       original_language?: string | null;
       country?: string | null;
+      publisher?: string | null;
+      imprint?: string | null;
       audio_minutes?: number | null;
       recommended_by?: string | null;
       shelf_location?: string | null;
@@ -3600,6 +3671,8 @@
           translator?: string | null;
           original_language?: string | null;
           country?: string | null;
+          publisher?: string | null;
+          imprint?: string | null;
           audio_minutes?: number | null;
           recommended_by?: string | null;
           shelf_location?: string | null;
@@ -3665,6 +3738,18 @@
           : patch.country !== undefined
             ? normalizeCountry(patch.country)
             : normalizeCountry(item.country);
+      const persistedPublisher =
+        payload.item && "publisher" in payload.item
+          ? normalizePublisher(payload.item.publisher)
+          : patch.publisher !== undefined
+            ? normalizePublisher(patch.publisher)
+            : normalizePublisher(item.publisher);
+      const persistedImprint =
+        payload.item && "imprint" in payload.item
+          ? normalizeImprint(payload.item.imprint)
+          : patch.imprint !== undefined
+            ? normalizeImprint(patch.imprint)
+            : normalizeImprint(item.imprint);
       const persistedAudioMinutes =
         payload.item && "audio_minutes" in payload.item
           ? normalizeAudioMinutes(payload.item.audio_minutes)
@@ -3753,6 +3838,8 @@
         translator: persistedTranslator,
         original_language: persistedOriginalLanguage,
         country: persistedCountry,
+        publisher: persistedPublisher,
+        imprint: persistedImprint,
         audio_minutes: persistedAudioMinutes,
         recommended_by: persistedRecommendedBy,
         shelf_location: persistedShelfLocation,
@@ -3853,6 +3940,18 @@
           persistedCountry
             ? `Updated country for ${item.title} to ${persistedCountry}.`
             : `Cleared country for ${item.title}.`,
+        );
+      } else if (patch.publisher !== undefined) {
+        announceActionSuccess(
+          persistedPublisher
+            ? `Updated publisher for ${item.title} to ${persistedPublisher}.`
+            : `Cleared publisher for ${item.title}.`,
+        );
+      } else if (patch.imprint !== undefined) {
+        announceActionSuccess(
+          persistedImprint
+            ? `Updated imprint for ${item.title} to ${persistedImprint}.`
+            : `Cleared imprint for ${item.title}.`,
         );
       } else if (patch.audio_minutes !== undefined) {
         announceActionSuccess(
@@ -5374,7 +5473,9 @@
         readingHistoryInventoryFilter !== "all" ||
         readingHistoryConditionFilter ||
         readingHistoryAcquisitionSourceFilter.trim() ||
-        readingHistoryRecommendedByFilter.trim(),
+        readingHistoryRecommendedByFilter.trim() ||
+        readingHistoryPublisherFilter.trim() ||
+        readingHistoryImprintFilter.trim(),
     ),
   );
 
@@ -5500,6 +5601,25 @@
       synchronizedReadingHistory.map((item) => item.shelf_location),
     ),
   );
+  const readingHistoryAllShelfValues = $derived(
+    synchronizedReadingHistory.map((item) => item.shelf_location),
+  );
+  const readingHistoryShelfBranchCount = $derived.by(() => {
+    const trimmed = readingHistoryShelfFilter.trim();
+    if (!trimmed) return synchronizedReadingHistory.length;
+    return synchronizedReadingHistory.filter((item) =>
+      matchesShelfLocationFilter(
+        item.shelf_location,
+        trimmed,
+        readingHistoryShelfFilterMode,
+      ),
+    ).length;
+  });
+  const historyBulkShelfQuickChips = $derived.by(() => {
+    const parsed = parseShelfLocationPath(historyBulkShelfLocation);
+    if (parsed.length > 0) return parsed;
+    return readingHistoryShelfLocations.slice(0, 3);
+  });
   const readingHistoryAcquisitionSources = $derived(
     collectDistinctMetadataValues(
       synchronizedReadingHistory.map((item) => item.acquisition_source),
@@ -5508,6 +5628,16 @@
   const readingHistoryRecommenders = $derived(
     collectDistinctMetadataValues(
       synchronizedReadingHistory.map((item) => item.recommended_by),
+    ),
+  );
+  const readingHistoryPublishers = $derived(
+    collectDistinctMetadataValues(
+      synchronizedReadingHistory.map((item) => item.publisher),
+    ),
+  );
+  const readingHistoryImprints = $derived(
+    collectDistinctMetadataValues(
+      synchronizedReadingHistory.map((item) => item.imprint),
     ),
   );
   const readingHistorySettingPlaceOptions = $derived(
@@ -5558,7 +5688,11 @@
         (!readingHistoryOwnedOnly || Boolean(item.owned)) &&
         (!readingHistoryFormatFilter ||
           normalizeBookFormat(item.book_format) === readingHistoryFormatFilter) &&
-        matchesMetadataFilter(item.shelf_location, readingHistoryShelfFilter) &&
+        matchesShelfLocationFilter(
+          item.shelf_location,
+          readingHistoryShelfFilter,
+          readingHistoryShelfFilterMode,
+        ) &&
         matchesCopyConditionFilter(
           item.copy_condition,
           readingHistoryConditionFilter,
@@ -5570,6 +5704,14 @@
         matchesMetadataFilter(
           item.recommended_by,
           readingHistoryRecommendedByFilter,
+        ) &&
+        matchesMetadataFilter(
+          item.publisher,
+          readingHistoryPublisherFilter,
+        ) &&
+        matchesMetadataFilter(
+          item.imprint,
+          readingHistoryImprintFilter,
         ) &&
         ((!readingHistoryOnLoanOnly && !readingHistoryOnHoldOnly) ||
           (readingHistoryOnLoanOnly &&
@@ -6059,6 +6201,7 @@
     excludeFromRecommendations?: boolean;
     originalLanguage?: string | null;
     country?: string | null;
+    shelfLocation?: string | null;
   }) {
     if (historyBulkPending) return;
     const ids = [...reconcileHistorySelection()];
@@ -6074,12 +6217,17 @@
       "originalLanguage",
     );
     const hasCountry = Object.prototype.hasOwnProperty.call(action, "country");
+    const hasShelfLocation = Object.prototype.hasOwnProperty.call(
+      action,
+      "shelfLocation",
+    );
     if (
       !addTags.length &&
       !removeTags.length &&
       !hasExclude &&
       !hasOriginalLanguage &&
-      !hasCountry
+      !hasCountry &&
+      !hasShelfLocation
     ) {
       return;
     }
@@ -6114,6 +6262,9 @@
             ? { original_language: action.originalLanguage ?? null }
             : {}),
           ...(hasCountry ? { country: action.country ?? null } : {}),
+          ...(hasShelfLocation
+            ? { shelf_location: action.shelfLocation ?? null }
+            : {}),
         }),
       });
       const payload = (await response.json().catch(() => ({}))) as Partial<
@@ -6144,6 +6295,9 @@
             ...(item.country !== undefined
               ? { country: normalizeCountry(item.country) }
               : {}),
+            ...(item.shelf_location !== undefined
+              ? { shelf_location: normalizeShelfLocation(item.shelf_location) }
+              : {}),
             source: item.source,
           })),
         );
@@ -6165,6 +6319,9 @@
       }
       if (hasCountry) {
         historyBulkCountry = "";
+      }
+      if (hasShelfLocation) {
+        historyBulkShelfLocation = "";
       }
 
       const capSuffix =
@@ -6205,13 +6362,30 @@
         addTags.length === 0 &&
         removeTags.length === 0 &&
         !hasExclude &&
-        !hasOriginalLanguage
+        !hasOriginalLanguage &&
+        !hasShelfLocation
       ) {
         const countryLabel = action.country ?? "empty";
         summaryMessage =
           updatedCount > 0
             ? `Set country to “${countryLabel}” on ${updatedCount} ${updatedCount === 1 ? "book" : "books"}.`
             : `All selected books already had country “${countryLabel}”.`;
+      } else if (
+        hasShelfLocation &&
+        addTags.length === 0 &&
+        removeTags.length === 0 &&
+        !hasExclude &&
+        !hasOriginalLanguage &&
+        !hasCountry
+      ) {
+        const shelfLabel = action.shelfLocation;
+        summaryMessage = shelfLabel
+          ? updatedCount > 0
+            ? `Moved ${updatedCount} ${updatedCount === 1 ? "book" : "books"} to “${shelfLabel}”.`
+            : `All selected books were already on “${shelfLabel}”.`
+          : updatedCount > 0
+            ? `Cleared shelf location on ${updatedCount} ${updatedCount === 1 ? "book" : "books"}.`
+            : "Selected books already had no shelf location.";
       } else if (
         addTags.length > 0 &&
         removeTags.length === 0 &&
@@ -6254,6 +6428,13 @@
               : {}),
             ...(hasCountry
               ? { country: normalizeCountry(item.previous_country) }
+              : {}),
+            ...(hasShelfLocation
+              ? {
+                  shelf_location: normalizeShelfLocation(
+                    item.previous_shelf_location,
+                  ),
+                }
               : {}),
           })),
         };
@@ -6318,6 +6499,61 @@
     void applyHistoryBulkEdit({ country: parsed.value });
   }
 
+  function submitHistoryBulkShelfLocation() {
+    const parsed = parseShelfLocationPayload(historyBulkShelfLocation);
+    if (!parsed.ok) {
+      historyBulkError = parsed.message;
+      return;
+    }
+    if (!parsed.value) {
+      historyBulkError = "Enter a shelf path to move selected books.";
+      return;
+    }
+    void applyHistoryBulkEdit({ shelfLocation: parsed.value });
+  }
+
+  function submitHistoryBulkClearShelfLocation() {
+    void applyHistoryBulkEdit({ shelfLocation: null });
+  }
+
+  function handleHistoryShelfSelect(
+    nextPath: string,
+    mode: "branch" | "substring",
+  ) {
+    readingHistoryShelfFilter = nextPath;
+    readingHistoryShelfFilterMode = mode;
+    immediate = false;
+  }
+
+  function handleHistoryShelfRenamed(result: ShelfRenameResult) {
+    renameCachedReadingHistoryShelfLocation(activeCacheKey, (current) => {
+      const rewritten = rewriteShelfLocationPrefix(
+        current,
+        result.from_path,
+        result.to_path,
+        result.include_descendants,
+      );
+      return rewritten.ok ? rewritten.value : current;
+    });
+    if (
+      readingHistoryShelfFilter.trim() &&
+      readingHistoryShelfFilter !== SHELF_FILTER_UNASSIGNED
+    ) {
+      const rewrittenFilter = rewriteShelfLocationPrefix(
+        readingHistoryShelfFilter,
+        result.from_path,
+        result.to_path,
+        result.include_descendants,
+      );
+      if (rewrittenFilter.ok && rewrittenFilter.matched && rewrittenFilter.value) {
+        readingHistoryShelfFilter = rewrittenFilter.value;
+      }
+    }
+    announceActionSuccess(
+      `Renamed “${result.from_path}” to “${result.to_path}” across ${result.total_updated} ${result.total_updated === 1 ? "record" : "records"}.`,
+    );
+  }
+
   async function undoHistoryBulkEdit() {
     const banner = historyBulkUndoBanner;
     if (!banner || historyBulkUndoPending) return;
@@ -6364,6 +6600,9 @@
               : {}),
             ...(item.country !== undefined
               ? { country: normalizeCountry(item.country) }
+              : {}),
+            ...(item.shelf_location !== undefined
+              ? { shelf_location: normalizeShelfLocation(item.shelf_location) }
               : {}),
             source: item.source,
           })),
@@ -6469,6 +6708,13 @@
     'section[aria-label="Read books"] article [role="radio"][tabindex="0"]',
     'section[aria-label="Read books"] article button:not(:disabled)',
     "#reading-history-rating-filter",
+  ] as const;
+
+  const ANNIVERSARIES_RECOVERY_TARGETS = [
+    "[data-reading-anniversary-open]",
+    '[data-anniversaries-window][aria-pressed="true"]',
+    "[data-reading-anniversaries-toggle]",
+    ...READING_HISTORY_RECOVERY_TARGETS,
   ] as const;
 
   async function loadStartedSeries() {
@@ -7057,6 +7303,7 @@
       anniversariesItems = [];
       anniversariesHasWeekMatches = false;
       anniversariesState = "idle";
+      anniversariesError = "";
       resurfacedQuote = null;
       resurfacedQuoteTotal = 0;
       resurfacedQuoteDueCount = 0;
@@ -7110,12 +7357,14 @@
       ) {
         void loadStartedSeries();
       }
+      const currentAnniversariesState = untrack(() => anniversariesState);
       if (
         isOpen &&
         readingHistory.length > 0 &&
-        untrack(() => anniversariesState) === "idle"
+        (currentAnniversariesState === "idle" ||
+          currentAnniversariesState === "error")
       ) {
-        void loadReadingAnniversaries("week");
+        void loadReadingAnniversaries(untrack(() => anniversariesWindow));
       }
       const entry = getOrCreateReadingHistoryCacheEntry(activeCacheKey);
       if (
@@ -8514,7 +8763,7 @@
     data-history-books
   >
   {#if readingHistoryState === "ready"}
-    {#if anniversariesHasWeekMatches || anniversariesItems.length > 0}
+    {#if anniversariesHasWeekMatches || anniversariesItems.length > 0 || anniversariesState === "error"}
       <section
         id="reading-history-anniversaries-card"
         data-reading-anniversaries-card
@@ -8531,12 +8780,14 @@
             >
               On this day in your reading history
             </h3>
-            <span
-              data-reading-anniversaries-count
-              class="badge badge-sm rounded-full preset-tonal-primary tabular-nums"
-            >
-              {anniversariesItems.length}
-            </span>
+            {#if anniversariesState !== "error"}
+              <span
+                data-reading-anniversaries-count
+                class="badge badge-sm rounded-full preset-tonal-primary tabular-nums"
+              >
+                {anniversariesItems.length}
+              </span>
+            {/if}
           </div>
           <div class="flex flex-wrap items-center gap-2">
             <div
@@ -8550,7 +8801,7 @@
                 aria-pressed={anniversariesWindow === "day"}
                 class={`btn btn-xs btn-reflow min-h-8 rounded-full px-2.5 text-xs ${anniversariesWindow === "day" ? "preset-filled-primary-500 font-semibold" : "preset-tonal-surface"}`}
                 onclick={() => {
-                  if (anniversariesWindow !== "day") {
+                  if (anniversariesWindow !== "day" || anniversariesState === "error") {
                     void loadReadingAnniversaries("day");
                   }
                 }}
@@ -8563,7 +8814,7 @@
                 aria-pressed={anniversariesWindow === "week"}
                 class={`btn btn-xs btn-reflow min-h-8 rounded-full px-2.5 text-xs ${anniversariesWindow === "week" ? "preset-filled-primary-500 font-semibold" : "preset-tonal-surface"}`}
                 onclick={() => {
-                  if (anniversariesWindow !== "week") {
+                  if (anniversariesWindow !== "week" || anniversariesState === "error") {
                     void loadReadingAnniversaries("week");
                   }
                 }}
@@ -8638,6 +8889,30 @@
                   </li>
                 {/each}
               </ul>
+            {:else if anniversariesState === "error"}
+              <InlineAlert tone="error" size="sm">
+                <div
+                  data-reading-anniversaries-error
+                  class="flex flex-wrap items-center justify-between gap-3"
+                >
+                  <p class="min-w-0 flex-1 text-reflow">
+                    {anniversariesError ||
+                      "Could not load reading anniversaries. Please try again."}
+                  </p>
+                  <button
+                    type="button"
+                    data-reading-anniversaries-retry
+                    class="btn btn-xs btn-reflow min-h-8 shrink-0 gap-1.5 rounded-full preset-tonal-surface"
+                    onclick={() =>
+                      void loadReadingAnniversaries(anniversariesWindow, {
+                        fromRetry: true,
+                      })}
+                  >
+                    <RefreshCw size={14} aria-hidden="true" />
+                    <span>Retry</span>
+                  </button>
+                </div>
+              </InlineAlert>
             {:else if anniversariesState !== "loading"}
               <p class="text-xs text-surface-700-300">
                 No books finished on this exact date in earlier years. Switch to <button
@@ -8700,6 +8975,56 @@
         <option value="lcc">Library of Congress (LCC)</option>
         <option value="call_number">Call number</option>
       </LabeledSelect>
+      <label class="block min-w-0 text-xs font-medium text-surface-800-200 sm:w-40">
+        <span>Publisher</span>
+        <input
+          type="search"
+          data-reading-history-publisher-filter
+          list="reading-history-publishers"
+          aria-label="Filter read books by publisher"
+          placeholder="All publishers"
+          maxlength={MAX_PUBLISHER_LENGTH}
+          bind:value={readingHistoryPublisherFilter}
+          oninput={() => (immediate = false)}
+          class={`input mt-1 min-h-11 w-full rounded-lg px-2.5 py-1 text-xs ${
+            readingHistoryPublisherFilter.trim()
+              ? "ring-1 ring-primary-500/60 preset-tonal-primary"
+              : "preset-tonal-surface"
+          }`}
+        />
+      </label>
+      <label class="block min-w-0 text-xs font-medium text-surface-800-200 sm:w-40">
+        <span>Imprint</span>
+        <input
+          type="search"
+          data-reading-history-imprint-filter
+          list="reading-history-imprints"
+          aria-label="Filter read books by imprint"
+          placeholder="All imprints"
+          maxlength={MAX_IMPRINT_LENGTH}
+          bind:value={readingHistoryImprintFilter}
+          oninput={() => (immediate = false)}
+          class={`input mt-1 min-h-11 w-full rounded-lg px-2.5 py-1 text-xs ${
+            readingHistoryImprintFilter.trim()
+              ? "ring-1 ring-primary-500/60 preset-tonal-primary"
+              : "preset-tonal-surface"
+          }`}
+        />
+      </label>
+      {#if readingHistoryPublisherFilter.trim() || readingHistoryImprintFilter.trim()}
+        <button
+          type="button"
+          data-clear-reading-history-publisher-imprint
+          class="btn btn-sm btn-reflow min-h-11 shrink-0 preset-tonal-surface"
+          onclick={() => {
+            readingHistoryPublisherFilter = "";
+            readingHistoryImprintFilter = "";
+            immediate = false;
+          }}
+        >
+          <X size={14} aria-hidden="true" /> Clear filter
+        </button>
+      {/if}
       <button
         type="button"
         data-reading-history-more-filters
@@ -8782,6 +9107,16 @@
       <datalist id="reading-history-recommenders">
         {#each readingHistoryRecommenders as recommender (recommender)}
           <option value={recommender}></option>
+        {/each}
+      </datalist>
+      <datalist id="reading-history-publishers">
+        {#each readingHistoryPublishers as publisher (publisher)}
+          <option value={publisher}></option>
+        {/each}
+      </datalist>
+      <datalist id="reading-history-imprints">
+        {#each readingHistoryImprints as imprint (imprint)}
+          <option value={imprint}></option>
         {/each}
       </datalist>
       <datalist id="reading-history-languages">
@@ -8922,14 +9257,51 @@
             list="reading-history-shelf-locations"
             aria-label="Filter read books by shelf location"
             placeholder="Shelf location…"
-            bind:value={readingHistoryShelfFilter}
-            oninput={() => (immediate = false)}
+            value={
+              readingHistoryShelfFilter === SHELF_FILTER_UNASSIGNED
+                ? ""
+                : readingHistoryShelfFilter
+            }
+            oninput={(event) => {
+              readingHistoryShelfFilter = event.currentTarget.value;
+              readingHistoryShelfFilterMode = "substring";
+              immediate = false;
+            }}
             class={`input min-h-10 w-40 rounded-lg px-2.5 py-1 text-xs ${
               readingHistoryShelfFilter.trim()
                 ? "ring-1 ring-primary-500/60 preset-tonal-primary"
                 : "preset-tonal-surface"
             }`}
           />
+          <button
+            type="button"
+            data-reading-history-shelf-browser-toggle
+            aria-expanded={readingHistoryShelfBrowserOpen}
+            class={`btn btn-sm btn-reflow min-h-10 gap-1.5 ${
+              readingHistoryShelfFilter.trim() || readingHistoryShelfBrowserOpen
+                ? "preset-tonal-primary ring-1 ring-primary-500/50"
+                : "preset-tonal-surface"
+            }`}
+            onclick={() => {
+              readingHistoryShelfBrowserOpen = !readingHistoryShelfBrowserOpen;
+            }}
+          >
+            <BookOpen size={14} aria-hidden="true" />
+            <span class="max-w-[14rem] truncate tabular-nums">
+              {#if readingHistoryShelfFilter === SHELF_FILTER_UNASSIGNED}
+                Unassigned ({readingHistoryShelfBranchCount})
+              {:else if readingHistoryShelfFilter.trim()}
+                {readingHistoryShelfFilter.trim()} ({readingHistoryShelfBranchCount})
+              {:else}
+                Browse shelves
+              {/if}
+            </span>
+            {#if readingHistoryShelfBrowserOpen}
+              <ChevronUp size={14} aria-hidden="true" />
+            {:else}
+              <ChevronDown size={14} aria-hidden="true" />
+            {/if}
+          </button>
           <select
             data-reading-history-inventory-filter
             aria-label="Filter read books by shelf verification status"
@@ -8991,6 +9363,19 @@
             }`}
           />
         </div>
+        {#if readingHistoryShelfBrowserOpen}
+          <div class="mt-2 w-full">
+            <ShelfPathBrowser
+              scope="history"
+              shelfLocations={readingHistoryAllShelfValues}
+              activePath={readingHistoryShelfFilter}
+              activeMode={readingHistoryShelfFilterMode}
+              {profileHeaders}
+              onSelectPath={handleHistoryShelfSelect}
+              onRenamed={handleHistoryShelfRenamed}
+            />
+          </div>
+        {/if}
         <div class="flex w-full flex-wrap items-center gap-2 pt-1">
           <div
             role="group"
@@ -9277,7 +9662,7 @@
           <X size={14} aria-hidden="true" /> Clear filters from Stats
         </button>
       {/if}
-      {#if readingHistoryOwnedOnly || readingHistoryFormatFilter || readingHistoryOnLoanOnly || readingHistoryOnHoldOnly || readingHistoryInventoryFilter !== "all" || Boolean(readingHistoryConditionFilter) || readingHistoryShelfFilter.trim() || readingHistoryAcquisitionSourceFilter.trim() || readingHistoryRecommendedByFilter.trim() || readingHistoryPaceFilter || readingHistoryMoodFilters.length > 0 || readingHistoryMissingFilter !== "" || Boolean(readingHistorySettingPlaceFilter) || Boolean(readingHistorySettingPeriodFilter)}
+      {#if readingHistoryOwnedOnly || readingHistoryFormatFilter || readingHistoryOnLoanOnly || readingHistoryOnHoldOnly || readingHistoryInventoryFilter !== "all" || Boolean(readingHistoryConditionFilter) || readingHistoryShelfFilter.trim() || readingHistoryAcquisitionSourceFilter.trim() || readingHistoryRecommendedByFilter.trim() || readingHistoryPublisherFilter.trim() || readingHistoryImprintFilter.trim() || readingHistoryPaceFilter || readingHistoryMoodFilters.length > 0 || readingHistoryMissingFilter !== "" || Boolean(readingHistorySettingPlaceFilter) || Boolean(readingHistorySettingPeriodFilter)}
         <button
           type="button"
           data-clear-reading-history-owned-format
@@ -9290,6 +9675,8 @@
             readingHistoryConditionFilter = "";
             readingHistoryAcquisitionSourceFilter = "";
             readingHistoryRecommendedByFilter = "";
+            readingHistoryPublisherFilter = "";
+            readingHistoryImprintFilter = "";
             readingHistoryOnLoanOnly = false;
             readingHistoryOnHoldOnly = false;
             readingHistoryPaceFilter = "";
@@ -10458,6 +10845,66 @@
               Set country
             </button>
           </form>
+          <form
+            data-history-bulk-shelf-form
+            class="basis-full space-y-1.5 border-t border-surface-200-800/70 pt-2.5"
+            onsubmit={(event) => {
+              event.preventDefault();
+              submitHistoryBulkShelfLocation();
+            }}
+          >
+            <div class="flex flex-wrap items-end gap-2">
+              <label class="block min-w-[16rem] flex-1 text-xs font-medium text-surface-800-200">
+                <span>Move to shelf</span>
+                <input
+                  type="text"
+                  data-history-bulk-shelf-input
+                  list="reading-history-shelf-locations"
+                  maxlength={MAX_SHELF_LOCATION_LENGTH}
+                  class="input mt-1 min-h-10 w-full preset-tonal-surface"
+                  placeholder="Living Room > Bookcase B > Shelf 1"
+                  bind:value={historyBulkShelfLocation}
+                  disabled={historyBulkPending}
+                />
+              </label>
+              <button
+                type="submit"
+                data-history-bulk-shelf-btn
+                class="btn btn-sm btn-reflow min-h-10 shrink-0 preset-filled-primary-500"
+                disabled={historyBulkPending || selectedHistoryCount === 0}
+                aria-busy={historyBulkPending}
+              >
+                Apply move
+              </button>
+              <button
+                type="button"
+                data-history-bulk-shelf-clear-btn
+                class="btn btn-sm btn-reflow min-h-10 shrink-0 preset-tonal-surface"
+                disabled={historyBulkPending || selectedHistoryCount === 0}
+                onclick={submitHistoryBulkClearShelfLocation}
+              >
+                Clear shelf
+              </button>
+            </div>
+            {#if historyBulkShelfQuickChips.length > 0}
+              <div class="flex flex-wrap items-center gap-1.5">
+                <span class="text-[11px] text-surface-700-300">Quick pick:</span>
+                {#each historyBulkShelfQuickChips as chip (chip)}
+                  <button
+                    type="button"
+                    data-history-bulk-shelf-chip={chip}
+                    class="badge preset-tonal-surface cursor-pointer text-[11px] hover:preset-tonal-primary"
+                    disabled={historyBulkPending}
+                    onclick={() => {
+                      historyBulkShelfLocation = chip;
+                    }}
+                  >
+                    {chip}
+                  </button>
+                {/each}
+              </div>
+            {/if}
+          </form>
           <div class="flex flex-wrap items-center gap-2">
             <button
               type="button"
@@ -10712,6 +11159,11 @@
                     {/each}
                   {/each}
                 </div>
+              {/if}
+              {#if item.publisher || item.imprint}
+                <p class="text-reflow mt-0.5 text-xs text-surface-700-300" data-read-publisher-imprint={item.id}>
+                  {#if item.publisher}<span>{item.publisher}</span>{/if}{#if item.publisher && item.imprint}<span aria-hidden="true"> · </span>{/if}{#if item.imprint}<span>{item.imprint}</span>{/if}
+                </p>
               {/if}
               {#if item.original_language || item.country}
                 <p class="text-reflow mt-0.5 text-xs text-surface-700-300" data-read-world-origin={item.id}>
@@ -11333,6 +11785,56 @@
                   );
                   if (nextVal === normalizeRecommendedBy(item.recommended_by)) return;
                   void persistReadOwnedAndFormat(item, { recommended_by: nextVal });
+                }}
+                onkeydown={(event) => {
+                  if (event.key === "Enter") {
+                    event.preventDefault();
+                    (event.currentTarget as HTMLInputElement).blur();
+                  }
+                }}
+                class="input min-h-9 rounded-lg px-2.5 py-1 text-xs preset-tonal-surface"
+              />
+            </div>
+            <div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              <input
+                type="text"
+                list="reading-history-publishers"
+                data-read-publisher-input={item.id}
+                aria-label={`Publisher for ${item.title}`}
+                placeholder="Publisher…"
+                maxlength={MAX_PUBLISHER_LENGTH}
+                disabled={readMetaPending}
+                value={item.publisher ?? ""}
+                onchange={(event) => {
+                  const inputEl = event.currentTarget as HTMLInputElement;
+                  const nextVal = normalizePublisher(inputEl.value);
+                  inputEl.value = nextVal ?? "";
+                  if (nextVal === normalizePublisher(item.publisher)) return;
+                  void persistReadOwnedAndFormat(item, { publisher: nextVal });
+                }}
+                onkeydown={(event) => {
+                  if (event.key === "Enter") {
+                    event.preventDefault();
+                    (event.currentTarget as HTMLInputElement).blur();
+                  }
+                }}
+                class="input min-h-9 rounded-lg px-2.5 py-1 text-xs preset-tonal-surface"
+              />
+              <input
+                type="text"
+                list="reading-history-imprints"
+                data-read-imprint-input={item.id}
+                aria-label={`Imprint for ${item.title}`}
+                placeholder="Imprint…"
+                maxlength={MAX_IMPRINT_LENGTH}
+                disabled={readMetaPending}
+                value={item.imprint ?? ""}
+                onchange={(event) => {
+                  const inputEl = event.currentTarget as HTMLInputElement;
+                  const nextVal = normalizeImprint(inputEl.value);
+                  inputEl.value = nextVal ?? "";
+                  if (nextVal === normalizeImprint(item.imprint)) return;
+                  void persistReadOwnedAndFormat(item, { imprint: nextVal });
                 }}
                 onkeydown={(event) => {
                   if (event.key === "Enter") {

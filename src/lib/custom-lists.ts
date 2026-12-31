@@ -3,6 +3,10 @@ import {
   normalizeBookFormat,
   type BookFormat,
 } from "#lib/book-format.js";
+import {
+  normalizeImprint,
+  normalizePublisher,
+} from "#lib/publisher-metadata.js";
 
 export const MAX_CUSTOM_LIST_NAME_LENGTH = 80;
 export const MAX_CUSTOM_LIST_DESCRIPTION_LENGTH = 500;
@@ -98,6 +102,8 @@ export type CustomListItem = {
   status: string;
   rating: number | null;
   read_at: string | null;
+  publisher?: string | null;
+  imprint?: string | null;
   cover_url: string;
   isbn13?: string | null;
   isbn10?: string | null;
@@ -380,6 +386,8 @@ export function normalizeCustomListItem(raw: unknown): CustomListItem | null {
     status: typeof record.status === "string" ? record.status : "",
     rating,
     read_at: typeof record.read_at === "string" && record.read_at ? record.read_at : null,
+    publisher: normalizePublisher(record.publisher),
+    imprint: normalizeImprint(record.imprint),
     cover_url: typeof record.cover_url === "string" ? record.cover_url : "",
     isbn13:
       typeof record.isbn13 === "string" && record.isbn13.trim()

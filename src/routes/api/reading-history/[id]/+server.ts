@@ -38,6 +38,10 @@ import {
   parseOriginalLanguagePayload,
 } from "#lib/world-coverage.js";
 import {
+  parseImprintPayload,
+  parsePublisherPayload,
+} from "#lib/publisher-metadata.js";
+import {
   parseMoodsPayload,
   parsePacePayload,
   type BookMood,
@@ -76,6 +80,8 @@ type ReadingHistoryRatingResponse = {
   translator?: string | null;
   original_language?: string | null;
   country?: string | null;
+  publisher?: string | null;
+  imprint?: string | null;
   audio_minutes?: number | null;
   shelf_location?: string | null;
   acquisition_source?: string | null;
@@ -192,6 +198,11 @@ export const PUT: RequestHandler = async ({ params, request }) => {
     "original_language",
   );
   const hasCountry = Object.prototype.hasOwnProperty.call(record, "country");
+  const hasPublisher = Object.prototype.hasOwnProperty.call(
+    record,
+    "publisher",
+  );
+  const hasImprint = Object.prototype.hasOwnProperty.call(record, "imprint");
   const hasAudioMinutes = Object.prototype.hasOwnProperty.call(
     record,
     "audio_minutes",
@@ -221,6 +232,8 @@ export const PUT: RequestHandler = async ({ params, request }) => {
     !hasTranslator &&
     !hasOriginalLanguage &&
     !hasCountry &&
+    !hasPublisher &&
+    !hasImprint &&
     !hasAudioMinutes &&
     !hasMoods &&
     !hasPace &&
@@ -251,6 +264,8 @@ export const PUT: RequestHandler = async ({ params, request }) => {
     translator?: string | null;
     original_language?: string | null;
     country?: string | null;
+    publisher?: string | null;
+    imprint?: string | null;
     audio_minutes?: number | null;
     moods?: BookMood[];
     pace?: BookPace | null;
@@ -448,6 +463,26 @@ export const PUT: RequestHandler = async ({ params, request }) => {
     }
     payload.country = parsedCountry.value;
   }
+  if (hasPublisher) {
+    const parsedPublisher = parsePublisherPayload(record.publisher);
+    if (!parsedPublisher.ok) {
+      return Response.json(
+        { message: parsedPublisher.message },
+        { status: 400 },
+      );
+    }
+    payload.publisher = parsedPublisher.value;
+  }
+  if (hasImprint) {
+    const parsedImprint = parseImprintPayload(record.imprint);
+    if (!parsedImprint.ok) {
+      return Response.json(
+        { message: parsedImprint.message },
+        { status: 400 },
+      );
+    }
+    payload.imprint = parsedImprint.value;
+  }
   if (hasAudioMinutes) {
     const parsedAudioMinutes = parseAudioMinutesPayload(record.audio_minutes);
     if (!parsedAudioMinutes.ok) {
@@ -506,6 +541,8 @@ export const PUT: RequestHandler = async ({ params, request }) => {
     return Response.json({ message: updateErrorMessage(error) }, { status: engineStatus(error) });
   }
 };
+
+export const PATCH = PUT;
 
 export const DELETE: RequestHandler = async ({ params, request, url }) => {
   const parsedId = parseReadingHistoryId(params.id);

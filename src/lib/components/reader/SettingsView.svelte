@@ -422,12 +422,15 @@
   }
 
   let libraryExportFormat = $state<
-    "csv" | "json" | "markdown_zip" | "ics" | "reading_calendar" | null
+    "csv" | "json" | "html" | "markdown_zip" | "ics" | "reading_calendar" | null
   >(null);
   let libraryExportError = $state("");
+  let markdownPkmPreset = $state<"obsidian" | "logseq" | "minimal">("obsidian");
+  let markdownFilenamePattern = $state<"title" | "author_title" | "year_title">("title");
+  let markdownFolderLayout = $state<"status" | "flat">("status");
 
   async function downloadLibraryExport(
-    format: "csv" | "json" | "markdown_zip" | "ics" | "reading_calendar",
+    format: "csv" | "json" | "html" | "markdown_zip" | "ics" | "reading_calendar",
   ) {
     if (typeof window === "undefined" || libraryExportFormat !== null) return;
     libraryExportFormat = format;
@@ -437,15 +440,19 @@
         ? "/api/export/reading-calendar"
         : format === "ics"
           ? "/api/export/upcoming-releases?scope=all"
-          : `/api/export/library?format=${format}`;
+          : format === "markdown_zip"
+            ? `/api/export/library?format=markdown_zip&pkm_preset=${encodeURIComponent(markdownPkmPreset)}&filename_pattern=${encodeURIComponent(markdownFilenamePattern)}&folder_layout=${encodeURIComponent(markdownFolderLayout)}`
+            : `/api/export/library?format=${format}`;
     const fallbackErrorMessage =
       format === "reading_calendar"
         ? "Could not export your reading calendar as an iCalendar (.ics) file. Please try again in a moment."
         : format === "ics"
           ? "Could not export upcoming releases as an iCalendar (.ics) file. Please try again in a moment."
-          : format === "markdown_zip"
-            ? "Could not export your library as a Markdown vault (.zip). Please try again in a moment."
-            : `Could not export your library as ${format.toUpperCase()}. Please try again in a moment.`;
+          : format === "html"
+            ? "Could not export your library as an offline HTML catalog. Please try again in a moment."
+            : format === "markdown_zip"
+              ? "Could not export your library as a Markdown vault (.zip). Please try again in a moment."
+              : `Could not export your library as ${format.toUpperCase()}. Please try again in a moment.`;
     try {
       const response = await fetch(endpoint, {
         headers: { ...profileHeaders },
@@ -990,11 +997,56 @@
   type CsvPreviewPayload = NonNullable<NonNullable<FormState>["csvPreview"]>;
   type CsvImportPayload = NonNullable<NonNullable<FormState>["csvImport"]>;
   type CsvDiagnosticItem = CsvPreviewPayload["skipReasons"][number];
+  type CsvConflictMode = "merge" | "fill_missing" | "replace";
+
+  const CSV_COLUMN_MAP_OPTIONS: ReadonlyArray<{ value: string; label: string }> = [
+    { value: "title", label: "Title (required)" },
+    { value: "author", label: "Author" },
+    { value: "bookward_id", label: "Bookward ID" },
+    { value: "rating", label: "Rating" },
+    { value: "status", label: "Status" },
+    { value: "date_read", label: "Date Read" },
+    { value: "isbn", label: "ISBN" },
+    { value: "tags", label: "Tags" },
+    { value: "review", label: "Review" },
+    { value: "notes", label: "Notes" },
+    { value: "page_count", label: "Page Count" },
+    { value: "owned", label: "Owned" },
+    { value: "format", label: "Format" },
+    { value: "narrator", label: "Narrator" },
+    { value: "translator", label: "Translator" },
+    { value: "original_language", label: "Original Language" },
+    { value: "country", label: "Country" },
+    { value: "moods", label: "Moods" },
+    { value: "pace", label: "Pace" },
+    { value: "shelf_location", label: "Shelf Location" },
+    { value: "recommended_by", label: "Recommended By" },
+    { value: "publisher", label: "Publisher" },
+    { value: "imprint", label: "Imprint" },
+  ];
 
   let dismissedCsvPreview = $state.raw<CsvPreviewPayload | null>(null);
   let dismissedCsvImport = $state.raw<CsvImportPayload | null>(null);
   let lastCsvPreviewRef: CsvPreviewPayload | null = null;
   let csvInvalidRatingMode = $state<"import_unrated" | "skip_row">("import_unrated");
+  let csvConflictMode = $state<CsvConflictMode>("merge");
+  let csvColumnMapOverrides = $state<Record<string, string> | null>(null);
+  const csvColumnMap = $derived.by(() => {
+    if (csvColumnMapOverrides !== null) return csvColumnMapOverrides;
+    if (
+      activeCsvPreview?.appliedColumnMap &&
+      Object.keys(activeCsvPreview.appliedColumnMap).length > 0
+    ) {
+      return activeCsvPreview.appliedColumnMap;
+    }
+    if (
+      activeCsvPreview?.suggestedColumnMap &&
+      Object.keys(activeCsvPreview.suggestedColumnMap).length > 0
+    ) {
+      return activeCsvPreview.suggestedColumnMap;
+    }
+    return {};
+  });
   let epubPickerEnhanced = $state(false);
   let csvFileInputEl = $state<HTMLInputElement | null>(null);
   let epubFileInputEl = $state<HTMLInputElement | null>(null);
@@ -1014,6 +1066,7 @@
     if (current && current !== lastCsvPreviewRef) {
       lastCsvPreviewRef = current;
       csvInvalidRatingMode = "import_unrated";
+      csvColumnMapOverrides = null;
     }
   });
 
@@ -1027,6 +1080,36 @@
       ? formState.csvImport
       : null,
   );
+  const hasCsvColumnMapper = $derived(
+    Boolean(
+      activeCsvPreview &&
+        (activeCsvPreview.needsColumnMapping ||
+          (activeCsvPreview.sampleColumns && activeCsvPreview.sampleColumns.length > 0)),
+    ),
+  );
+  const csvColumnMapHasTitle = $derived(
+    Object.values(csvColumnMap).includes("title"),
+  );
+  const serializedCsvColumnMap = $derived.by(() => {
+    if (!hasCsvColumnMapper) return "";
+    const filtered: Record<string, string> = {};
+    for (const [header, target] of Object.entries(csvColumnMap)) {
+      if (header.trim() && target.trim()) {
+        filtered[header.trim()] = target.trim();
+      }
+    }
+    return Object.keys(filtered).length > 0 ? JSON.stringify(filtered) : "";
+  });
+
+  function updateCsvColumnMapping(header: string, target: string) {
+    const next = { ...csvColumnMap };
+    if (!target) {
+      delete next[header];
+    } else {
+      next[header] = target;
+    }
+    csvColumnMapOverrides = next;
+  }
 
   function buildEpubSelectionKey(files: File[]): string {
     return files
@@ -1047,12 +1130,16 @@
   function handleCsvFormReset() {
     clearEpubPickerSelection();
     csvFileSelectionError = "";
+    csvConflictMode = "merge";
+    csvColumnMapOverrides = null;
   }
 
   function handleCsvFileChange(event: Event) {
     dismissedCsvPreview = formState?.csvPreview ?? null;
     dismissedCsvImport = formState?.csvImport ?? null;
     csvInvalidRatingMode = "import_unrated";
+    csvConflictMode = "merge";
+    csvColumnMapOverrides = null;
     csvFileSelectionError = "";
 
     const inputEl = event.currentTarget as HTMLInputElement | null;
@@ -1075,6 +1162,8 @@
     dismissedCsvPreview = formState?.csvPreview ?? null;
     dismissedCsvImport = formState?.csvImport ?? null;
     csvInvalidRatingMode = "import_unrated";
+    csvConflictMode = "merge";
+    csvColumnMapOverrides = null;
     csvFileSelectionError = "";
     cachedEpubSelectionKey = "";
     cachedEpubUploadFile = null;
@@ -1162,11 +1251,96 @@
     return setPending("csv-import")(input);
   };
 
+  const LIBBY_RETURNED_SKIP_REASON =
+    "Returned loan: Libby doesn't record whether it was finished";
+
+  function hasOnlyLibbyReturnedSkips(
+    source: string,
+    skipped: number,
+    skipReasons: CsvDiagnosticItem[],
+  ): boolean {
+    return (
+      source === "libby_timeline" &&
+      skipped > 0 &&
+      skipReasons.length > 0 &&
+      skipReasons.every((item) => item.reason === LIBBY_RETURNED_SKIP_REASON)
+    );
+  }
+
+  function isCsvPreviewWarning(preview: CsvPreviewPayload): boolean {
+    if (preview.needsColumnMapping) return true;
+    if (preview.source === "libby_timeline") {
+      if (preview.invalidRatings > 0) return true;
+      if (
+        preview.skipped > 0 &&
+        !hasOnlyLibbyReturnedSkips(
+          preview.source,
+          preview.skipped,
+          preview.skipReasons,
+        )
+      ) {
+        return true;
+      }
+      return (
+        preview.readyToImport === 0 &&
+        preview.shelfItems === 0 &&
+        (preview.activeLoans ?? 0) === 0 &&
+        (preview.activeHolds ?? 0) === 0 &&
+        !hasOnlyLibbyReturnedSkips(
+          preview.source,
+          preview.skipped,
+          preview.skipReasons,
+        ) &&
+        preview.totalRows === 0
+      );
+    }
+    return (
+      preview.readyToImport === 0 &&
+      preview.shelfItems === 0 &&
+      (preview.activeLoans ?? 0) === 0 &&
+      (preview.activeHolds ?? 0) === 0
+    );
+  }
+
+  function isCsvImportWarning(imp: CsvImportPayload): boolean {
+    if (imp.source === "libby_timeline") {
+      if (imp.invalidRatings > 0) return true;
+      if (
+        imp.skipped > 0 &&
+        !hasOnlyLibbyReturnedSkips(imp.source, imp.skipped, imp.skipReasons)
+      ) {
+        return true;
+      }
+      return (
+        imp.imported === 0 &&
+        imp.shelfItems === 0 &&
+        (imp.activeLoans ?? 0) === 0 &&
+        (imp.activeHolds ?? 0) === 0 &&
+        imp.skipped === 0 &&
+        imp.totalRows === 0
+      );
+    }
+    return imp.skipped > 0 || imp.invalidRatings > 0;
+  }
+
   function formatCsvPreviewSummary(preview: CsvPreviewPayload): string {
-    const parts = [
-      `Detected format: ${preview.provider}`,
-      `${preview.readyToImport} book${preview.readyToImport === 1 ? "" : "s"} ready`,
-    ];
+    if (preview.needsColumnMapping) {
+      const colCount =
+        preview.sampleColumns?.length ?? preview.detectedHeaders?.length ?? 0;
+      return `Unrecognized CSV headers (${colCount} column${colCount === 1 ? "" : "s"} detected) — map your columns below and click Preview import`;
+    }
+    const matchedExisting = preview.matchedExisting ?? 0;
+    const matchedById = preview.matchedById ?? 0;
+    const newBooks =
+      preview.newBooks ?? Math.max(0, preview.readyToImport - matchedExisting);
+    const readyLabel =
+      matchedExisting > 0
+        ? `${preview.readyToImport} book${preview.readyToImport === 1 ? "" : "s"} ready to import (${matchedById > 0 && matchedById === matchedExisting ? `${matchedExisting} matched by Bookward ID` : `${matchedExisting} matched`}, ${newBooks} new)`
+        : `${preview.readyToImport} book${preview.readyToImport === 1 ? "" : "s"} ready`;
+    const parts = [`Detected format: ${preview.provider}`];
+    if (preview.source !== "libby_timeline" || preview.readyToImport > 0) {
+      parts.push(readyLabel);
+    }
     if (preview.shelfItems > 0) {
       parts.push(
         `${preview.shelfItems} shelf item${preview.shelfItems === 1 ? "" : "s"}`,
@@ -1205,7 +1379,9 @@
 
   function formatCsvImportSummary(imp: CsvImportPayload): string {
     const parts = [
-      `Imported ${imp.imported} book${imp.imported === 1 ? "" : "s"} from ${imp.provider}`,
+      imp.source === "libby_timeline" && imp.imported === 0
+        ? "Synced Libby timeline"
+        : `Imported ${imp.imported} book${imp.imported === 1 ? "" : "s"} from ${imp.provider}`,
     ];
     if (imp.shelfItems > 0) {
       parts.push(
@@ -1267,6 +1443,20 @@
         : activeCsvPreview.readyToImport;
     if (plannedBooks > 0) {
       return `Import ${plannedBooks} book${plannedBooks === 1 ? "" : "s"}`;
+    }
+    if (activeCsvPreview.source === "libby_timeline") {
+      const activeLoans = activeCsvPreview.activeLoans ?? 0;
+      const activeHolds = activeCsvPreview.activeHolds ?? 0;
+      if (activeLoans > 0 && activeHolds > 0) {
+        return `Sync ${activeLoans} Libby loan${activeLoans === 1 ? "" : "s"} and ${activeHolds} hold${activeHolds === 1 ? "" : "s"}`;
+      }
+      if (activeLoans > 0) {
+        return `Sync ${activeLoans} Libby loan${activeLoans === 1 ? "" : "s"}`;
+      }
+      if (activeHolds > 0) {
+        return `Sync ${activeHolds} Libby hold${activeHolds === 1 ? "" : "s"}`;
+      }
+      return "Sync Libby timeline";
     }
     if (activeCsvPreview.shelfItems > 0) {
       return `Sync ${activeCsvPreview.shelfItems} shelf item${activeCsvPreview.shelfItems === 1 ? "" : "s"}`;
@@ -3373,9 +3563,15 @@
     <StatusRegion
       message={libraryExportFormat === "ics"
         ? "Preparing upcoming releases (.ics) calendar export…"
-        : libraryExportFormat
-          ? `Preparing ${libraryExportFormat.toUpperCase()} library export…`
-          : ""}
+        : libraryExportFormat === "reading_calendar"
+          ? "Preparing reading calendar (.ics) export…"
+          : libraryExportFormat === "html"
+            ? "Preparing offline HTML catalog export…"
+            : libraryExportFormat === "markdown_zip"
+              ? "Preparing Markdown vault (.zip) export…"
+              : libraryExportFormat
+                ? `Preparing ${libraryExportFormat.toUpperCase()} library export…`
+                : ""}
       immediate
       paused={activeView !== "settings"}
     />
@@ -3400,7 +3596,7 @@
             </h2>
           </div>
           <p class="mt-1 text-sm leading-6 text-surface-700-300">
-            Download your reading history, shortlist, and past decisions. CSV is for spreadsheets and re-imports reading history only. JSON keeps everything, including rereads, tags, and notes. The Markdown vault has one note per book for Obsidian. Calendar files (.ics) export upcoming releases alone or your unified reading calendar (releases, loan due dates, hold expirations, and snoozed books).
+            Download a complete backup of your shelves, reading progress, and notes in CSV, JSON, offline HTML catalog, Markdown vault for Obsidian or Logseq, or iCalendar (.ics) formats.
           </p>
         </div>
       </div>
@@ -3429,6 +3625,20 @@
             <RefreshCw size={16} class="animate-spin" /> Exporting JSON…
           {:else}
             <Download size={16} /> Download JSON
+          {/if}
+        </button>
+        <button
+          class="btn btn-reflow min-h-11 preset-tonal-surface"
+          type="button"
+          data-settings-export-html
+          onclick={() => downloadLibraryExport("html")}
+          disabled={libraryExportFormat !== null}
+          aria-busy={libraryExportFormat === "html"}
+        >
+          {#if libraryExportFormat === "html"}
+            <RefreshCw size={16} class="animate-spin" /> Exporting HTML…
+          {:else}
+            <Download size={16} /> Download HTML catalog
           {/if}
         </button>
         <button
@@ -3483,6 +3693,60 @@
             Find duplicate books
           </button>
         {/if}
+      </div>
+    </div>
+    <div class="mt-5 rounded-lg border border-surface-200-800 bg-surface-100-900/60 p-4">
+      <p class="mb-3 text-xs font-medium tracking-wide text-surface-700-300">
+        Markdown vault options
+      </p>
+      <div class="grid min-w-0 grid-cols-1 gap-3 md:grid-cols-3">
+        <label
+          class="block min-w-0 text-sm font-medium text-surface-800-200"
+          for="settings-markdown-pkm-preset"
+        >
+          Vault preset
+          <select
+            id="settings-markdown-pkm-preset"
+            data-settings-markdown-pkm-preset
+            class="select mt-1.5 min-h-11 w-full"
+            bind:value={markdownPkmPreset}
+          >
+            <option value="obsidian">Obsidian (YAML frontmatter)</option>
+            <option value="logseq">Logseq (Page properties)</option>
+            <option value="minimal">Minimal frontmatter</option>
+          </select>
+        </label>
+        <label
+          class="block min-w-0 text-sm font-medium text-surface-800-200"
+          for="settings-markdown-filename-pattern"
+        >
+          Filename format
+          <select
+            id="settings-markdown-filename-pattern"
+            data-settings-markdown-filename-pattern
+            class="select mt-1.5 min-h-11 w-full"
+            bind:value={markdownFilenamePattern}
+          >
+            <option value="title">Title</option>
+            <option value="author_title">Author - Title</option>
+            <option value="year_title">Year - Title</option>
+          </select>
+        </label>
+        <label
+          class="block min-w-0 text-sm font-medium text-surface-800-200"
+          for="settings-markdown-folder-layout"
+        >
+          Folder layout
+          <select
+            id="settings-markdown-folder-layout"
+            data-settings-markdown-folder-layout
+            class="select mt-1.5 min-h-11 w-full"
+            bind:value={markdownFolderLayout}
+          >
+            <option value="status">By status (reads, shortlist, decisions)</option>
+            <option value="flat">Flat (archive root)</option>
+          </select>
+        </label>
       </div>
     </div>
     {#if libraryExportError}
@@ -3699,12 +3963,134 @@
         data-csv-preview-panel
       >
         <div
-          class={`rounded-r-lg border-l-4 px-3.5 py-2.5 ${activeCsvPreview.readyToImport === 0 && activeCsvPreview.shelfItems === 0 && (activeCsvPreview.activeLoans ?? 0) === 0 && (activeCsvPreview.activeHolds ?? 0) === 0 ? "border-warning-500 preset-tonal-warning" : "border-success-500 preset-tonal-success"}`}
+          class={`rounded-r-lg border-l-4 px-3.5 py-2.5 ${isCsvPreviewWarning(activeCsvPreview) ? "border-warning-500 preset-tonal-warning" : "border-success-500 preset-tonal-success"}`}
         >
           <p class="text-reflow font-medium">
             {formatCsvPreviewSummary(activeCsvPreview)}
           </p>
         </div>
+
+        {#if hasCsvColumnMapper && activeCsvPreview.sampleColumns && activeCsvPreview.sampleColumns.length > 0}
+          {#if serializedCsvColumnMap}
+            <input type="hidden" name="column_map" value={serializedCsvColumnMap} />
+          {/if}
+          <section
+            class="space-y-3 rounded-container border border-surface-300-700/60 bg-surface-500/10 p-4"
+            aria-labelledby="csv-column-mapping-heading"
+            data-testid="csv-column-mapper"
+          >
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <h3
+                id="csv-column-mapping-heading"
+                class="text-sm font-semibold text-surface-900-100"
+              >
+                Column mapping
+              </h3>
+              <span class="text-xs text-surface-700-300">
+                {activeCsvPreview.sampleColumns.length} {activeCsvPreview.sampleColumns.length === 1 ? "column" : "columns"} detected
+              </span>
+            </div>
+            <div class="overflow-x-auto rounded-container border border-surface-300-700/60 bg-surface-50-950">
+              <table class="w-full border-collapse text-left">
+                <thead>
+                  <tr class="border-b border-surface-300-700/60 bg-surface-500/10">
+                    <th class="px-3 py-2 font-mono text-[11px] font-medium tracking-wider text-surface-700-300 uppercase">
+                      CSV column
+                    </th>
+                    <th class="px-3 py-2 font-mono text-[11px] font-medium tracking-wider text-surface-700-300 uppercase">
+                      Sample values
+                    </th>
+                    <th class="px-3 py-2 font-mono text-[11px] font-medium tracking-wider text-surface-700-300 uppercase">
+                      Bookward field
+                    </th>
+                  </tr>
+                </thead>
+                <tbody class="divide-y divide-surface-300-700/50">
+                  {#each activeCsvPreview.sampleColumns as col (col.header)}
+                    <tr>
+                      <td class="px-3 py-2.5 whitespace-nowrap">
+                        <code class="inline-block rounded border border-surface-300-700/60 bg-surface-500/10 px-2 py-0.5 font-mono text-xs text-surface-900-100">
+                          {col.header}
+                        </code>
+                      </td>
+                      <td class="text-reflow px-3 py-2.5 text-xs text-surface-700-300">
+                        {col.samples.length > 0 ? col.samples.join(", ") : "—"}
+                      </td>
+                      <td class="px-3 py-2.5">
+                        <select
+                          aria-label={`Bookward field for ${col.header}`}
+                          class="select w-full min-w-40 text-xs"
+                          value={csvColumnMap[col.header] ?? ""}
+                          onchange={(event) =>
+                            updateCsvColumnMapping(
+                              col.header,
+                              (event.currentTarget as HTMLSelectElement).value,
+                            )}
+                        >
+                          <option value="">Ignore column</option>
+                          {#each CSV_COLUMN_MAP_OPTIONS as opt (opt.value)}
+                            <option value={opt.value}>{opt.label}</option>
+                          {/each}
+                        </select>
+                      </td>
+                    </tr>
+                  {/each}
+                </tbody>
+              </table>
+            </div>
+            {#if !csvColumnMapHasTitle}
+              <p class="text-xs font-medium text-warning-700-300" role="alert">
+                Map at least one column to Title (required) before previewing or importing.
+              </p>
+            {/if}
+          </section>
+        {/if}
+
+        {#if (activeCsvPreview.matchedExisting ?? 0) > 0}
+          <fieldset
+            class="space-y-2.5 rounded-r-lg border-l-4 border-warning-500 preset-tonal-warning px-4 py-3"
+            data-testid="csv-conflict-mode-fieldset"
+          >
+            <legend class="sr-only">
+              {activeCsvPreview.matchedExisting} existing {activeCsvPreview.matchedExisting === 1 ? "book" : "books"} matched — choose how to handle updates
+            </legend>
+            <p class="font-semibold">
+              {activeCsvPreview.matchedExisting} existing {activeCsvPreview.matchedExisting === 1 ? "book" : "books"} matched — choose how to handle updates
+            </p>
+            <div class="space-y-2">
+              <label class="flex cursor-pointer items-start gap-2.5">
+                <input
+                  type="radio"
+                  name="conflict_mode"
+                  value="merge"
+                  class="mt-0.5"
+                  bind:group={csvConflictMode}
+                />
+                <span>Merge (default) — keep existing tags and fill blanks</span>
+              </label>
+              <label class="flex cursor-pointer items-start gap-2.5">
+                <input
+                  type="radio"
+                  name="conflict_mode"
+                  value="fill_missing"
+                  class="mt-0.5"
+                  bind:group={csvConflictMode}
+                />
+                <span>Fill missing fields only — never overwrite saved details</span>
+              </label>
+              <label class="flex cursor-pointer items-start gap-2.5">
+                <input
+                  type="radio"
+                  name="conflict_mode"
+                  value="replace"
+                  class="mt-0.5"
+                  bind:group={csvConflictMode}
+                />
+                <span>Use CSV values — replace titles, ratings, and tags from this file</span>
+              </label>
+            </div>
+          </fieldset>
+        {/if}
 
         {#if activeCsvPreview.invalidRatings > 0}
           <fieldset
@@ -3831,7 +4217,7 @@
         data-csv-import-summary
       >
         <div
-          class={`rounded-r-lg border-l-4 px-3.5 py-2.5 ${activeCsvImport.skipped > 0 || activeCsvImport.invalidRatings > 0 ? "border-warning-500 preset-tonal-warning" : "border-success-500 preset-tonal-success"}`}
+          class={`rounded-r-lg border-l-4 px-3.5 py-2.5 ${isCsvImportWarning(activeCsvImport) ? "border-warning-500 preset-tonal-warning" : "border-success-500 preset-tonal-success"}`}
         >
           <p class="text-reflow font-medium">
             {formatCsvImportSummary(activeCsvImport)}

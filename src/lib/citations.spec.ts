@@ -158,6 +158,57 @@ describe("citations formatting", () => {
     expect(library.endsWith("\n")).toBe(true);
   });
 
+  it("includes publisher in APA, MLA, Chicago, BibTeX, and RIS when present", () => {
+    const bookWithPublisher: CitationBookInput = {
+      title: "The Years",
+      author: "Annie Ernaux",
+      translator: "Alison L. Strayer",
+      publisher: "Fitzcarraldo Editions",
+      imprint: "Fitzcarraldo Essays",
+      first_publication_year: 2018,
+      isbn13: "9781910695531",
+    };
+
+    expect(formatApaCitation(bookWithPublisher)).toBe(
+      "Ernaux, A. (2018). The Years (A. L. Strayer, Trans.). Fitzcarraldo Editions.",
+    );
+    expect(formatMlaCitation(bookWithPublisher)).toBe(
+      "Ernaux, Annie. The Years. Translated by Alison L. Strayer. Fitzcarraldo Editions, 2018.",
+    );
+    expect(formatChicagoCitation(bookWithPublisher)).toBe(
+      "Ernaux, Annie. The Years. Translated by Alison L. Strayer. Fitzcarraldo Editions, 2018.",
+    );
+
+    const bibtex = formatBibtexEntry(bookWithPublisher);
+    expect(bibtex).toContain("publisher = {Fitzcarraldo Editions}");
+
+    const ris = formatRisEntry(bookWithPublisher);
+    expect(ris).toContain("PB  - Fitzcarraldo Editions");
+
+    // Non-translated book with publisher & special BibTeX chars
+    const directBook: CitationBookInput = {
+      title: "Seeing Like a State",
+      author: "James C. Scott",
+      publisher: "Yale University Press & Co.",
+      release_date: "1998-03-01",
+    };
+    expect(formatApaCitation(directBook)).toBe(
+      "Scott, J. C. (1998). Seeing Like a State. Yale University Press & Co.",
+    );
+    expect(formatMlaCitation(directBook)).toBe(
+      "Scott, James C. Seeing Like a State. Yale University Press & Co., 1998.",
+    );
+    expect(formatChicagoCitation(directBook)).toBe(
+      "Scott, James C. Seeing Like a State. Yale University Press & Co., 1998.",
+    );
+    expect(formatBibtexEntry(directBook)).toContain(
+      "publisher = {Yale University Press \\& Co.}",
+    );
+    expect(formatRisEntry(directBook)).toContain(
+      "PB  - Yale University Press & Co.",
+    );
+  });
+
   it("omits missing fields cleanly in BibTeX and RIS (CustomListItem parity)", () => {
     const customListItemLike: CitationBookInput = {
       title: "How Infrastructure Works",

@@ -239,6 +239,8 @@ SMART_CUSTOM_LISTS_MIGRATION_VERSION = 104
 READ_COMPLETION_METADATA_MIGRATION_VERSION = 105
 DNF_STOPPED_AT_MIGRATION_VERSION = 106
 OPENLIBRARY_AUTHOR_BACKLIST_CACHE_MIGRATION_VERSION = 107
+READING_CHALLENGES_CHECKLIST_MIGRATION_VERSION = 108
+PUBLISHER_IMPRINT_MIGRATION_VERSION = 109
 CALIBRE_DB_EPUB_SHELF_SOURCES_MIGRATION_MARKER = (
     "-- DYNAMIC_CALIBRE_DB_EPUB_SHELF_SOURCES_V94"
 )
@@ -3846,6 +3848,79 @@ MIGRATIONS = [
             fetched_at TEXT NOT NULL,
             expires_at TEXT NOT NULL
         );
+        """,
+    ),
+    (
+        READING_CHALLENGES_CHECKLIST_MIGRATION_VERSION,
+        """
+        CREATE TABLE reading_challenges_v108 (
+            id INTEGER PRIMARY KEY,
+            title TEXT NOT NULL,
+            year TEXT,
+            description TEXT NOT NULL DEFAULT '',
+            archived INTEGER NOT NULL DEFAULT 0,
+            layout_mode TEXT NOT NULL DEFAULT 'list'
+                CHECK(layout_mode IN ('list', 'bingo', 'checklist')),
+            grid_size INTEGER
+                CHECK(grid_size IS NULL OR grid_size IN (3, 4, 5)),
+            free_center INTEGER NOT NULL DEFAULT 0
+                CHECK(free_center IN (0, 1)),
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        INSERT INTO reading_challenges_v108 (
+            id, title, year, description, archived,
+            layout_mode, grid_size, free_center, created_at, updated_at
+        )
+        SELECT
+            id, title, year, description, archived,
+            layout_mode, grid_size, free_center, created_at, updated_at
+        FROM reading_challenges;
+
+        CREATE TABLE reading_challenge_prompts_v108 (
+            id INTEGER PRIMARY KEY,
+            challenge_id INTEGER NOT NULL REFERENCES reading_challenges_v108(id) ON DELETE CASCADE,
+            title TEXT NOT NULL,
+            position INTEGER NOT NULL DEFAULT 0,
+            is_free_space INTEGER NOT NULL DEFAULT 0 CHECK(is_free_space IN (0, 1)),
+            target_title TEXT,
+            target_author TEXT,
+            target_isbn TEXT,
+            target_work_id TEXT,
+            candidate_id INTEGER REFERENCES candidates(id) ON DELETE SET NULL,
+            read_id INTEGER REFERENCES reads(id) ON DELETE SET NULL,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        INSERT INTO reading_challenge_prompts_v108 (
+            id, challenge_id, title, position, is_free_space,
+            candidate_id, read_id, created_at, updated_at
+        )
+        SELECT
+            id, challenge_id, title, position, is_free_space,
+            candidate_id, read_id, created_at, updated_at
+        FROM reading_challenge_prompts;
+
+        DROP TABLE reading_challenge_prompts;
+        DROP TABLE reading_challenges;
+        ALTER TABLE reading_challenges_v108 RENAME TO reading_challenges;
+        ALTER TABLE reading_challenge_prompts_v108 RENAME TO reading_challenge_prompts;
+
+        CREATE INDEX IF NOT EXISTS idx_reading_challenge_prompts_challenge_pos
+            ON reading_challenge_prompts(challenge_id, position, id);
+        CREATE INDEX IF NOT EXISTS idx_reading_challenge_prompts_candidate
+            ON reading_challenge_prompts(candidate_id);
+        CREATE INDEX IF NOT EXISTS idx_reading_challenge_prompts_read
+            ON reading_challenge_prompts(read_id);
+        """,
+    ),
+    (
+        PUBLISHER_IMPRINT_MIGRATION_VERSION,
+        """
+        ALTER TABLE reads ADD COLUMN publisher TEXT;
+        ALTER TABLE reads ADD COLUMN imprint TEXT;
+        ALTER TABLE candidates ADD COLUMN publisher TEXT;
+        ALTER TABLE candidates ADD COLUMN imprint TEXT;
         """,
     ),
 ]

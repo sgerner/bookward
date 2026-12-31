@@ -1477,3 +1477,68 @@ def test_copy_disposition_and_replacement_value_validation():
         json={"replacement_value": "$" + "9" * 50},
     )
     assert bad_val.status_code == 400
+
+
+def test_delimited_shelf_path_parsing_formatting_and_prefix_rewriting():
+    import pytest
+
+    from afterword_engine.shelf_acquisition import (
+        format_shelf_location_path,
+        matches_shelf_path_prefix,
+        parse_shelf_location_path,
+        rewrite_shelf_location_prefix,
+    )
+
+    assert parse_shelf_location_path("Living Room > Bookcase A > Shelf 2") == (
+        "Living Room",
+        "Bookcase A",
+        "Shelf 2",
+    )
+    assert parse_shelf_location_path("Kindle") == ("Kindle",)
+    assert parse_shelf_location_path("  Living Room >  Bookcase A > Shelf 2 > Row B ") == (
+        "Living Room",
+        "Bookcase A",
+        "Shelf 2 > Row B",
+    )
+    assert parse_shelf_location_path("   >  >  ") == ()
+    assert parse_shelf_location_path(None) == ()
+
+    assert (
+        format_shelf_location_path("Living Room", "Bookcase A", "Shelf 2")
+        == "Living Room > Bookcase A > Shelf 2"
+    )
+    assert format_shelf_location_path("Kindle", "", None) == "Kindle"
+    assert format_shelf_location_path("", None) is None
+
+    assert matches_shelf_path_prefix(
+        "Living Room > Bookcase A > Shelf 2", "living room"
+    )
+    assert matches_shelf_path_prefix(
+        "Living Room > Bookcase A > Shelf 2", "Living Room > Bookcase A"
+    )
+    assert not matches_shelf_path_prefix(
+        "Living Room Annex > Bookcase A", "Living Room"
+    )
+
+    assert (
+        rewrite_shelf_location_prefix(
+            "Office > Tall Case > Shelf 2",
+            "Office > Tall Case",
+            "Study > Tall Case",
+        )
+        == "Study > Tall Case > Shelf 2"
+    )
+    assert (
+        rewrite_shelf_location_prefix(
+            "Living Room > Bookcase A",
+            "Office > Tall Case",
+            "Study > Tall Case",
+        )
+        is None
+    )
+    with pytest.raises(ValueError, match="120 characters"):
+        rewrite_shelf_location_prefix(
+            "Office > Tall Case > Shelf 2",
+            "Office > Tall Case",
+            "Study > " + "Z" * 108,
+        )

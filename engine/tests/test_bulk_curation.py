@@ -635,3 +635,406 @@ def test_bulk_edit_book_format_keeps_primary_copy_in_step(tmp_path: Path, monkey
         )
         assert restored.status_code == 200
         assert copy_format() == "print"
+
+
+def test_bulk_remove_and_undo_succeeds_for_manual_check_and_mixed_shortlist_books(
+    tmp_path: Path, monkeypatch
+):
+    """Bulk remove persists recommended/new/checked and bulk undo accepts checked without HTTP 409."""
+    from afterword_engine.scoring import DORMANT_CHECK_STATUS, _ensure_manual_check_source
+
+    monkeypatch.setattr(settings, "db", str(tmp_path / "bulk_manual_check_undo.db"))
+    monkeypatch.setattr(settings, "backup_dir", "")
+
+    with TestClient(app) as client:
+        headers = authenticated_headers()
+        with connect() as con:
+            enabled_source_id = int(
+                con.execute(
+                    "INSERT INTO sources(name, kind, url, enabled) VALUES('Enabled Catalog', 'rss', 'https://example.test/enabled.xml', 1)"
+                ).lastrowid
+            )
+            disabled_source_id = int(
+                con.execute(
+                    "INSERT INTO sources(name, kind, url, enabled) VALUES('Disabled Catalog', 'rss', 'https://example.test/disabled.xml', 0)"
+                ).lastrowid
+            )
+            manual_source_id = _ensure_manual_check_source(con)
+
+            def _insert_sourced(
+                *,
+                title: str,
+                author: str,
+                source_id: int,
+                shortlist_position: int,
+                dnf_stopped_at: str | None = None,
+            ) -> int:
+                cid = int(
+                    con.execute(
+                        "INSERT INTO candidates(normalized_key, title, author, source_id, status, shortlist_position, dnf_stopped_at, score) "
+                        "VALUES(?, ?, ?, ?, 'saved', ?, ?, 85.0)",
+                        (
+                            f"{title.lower()}::{author.lower()}",
+                            title,
+                            author,
+                            source_id,
+                            shortlist_position,
+                            dnf_stopped_at,
+                        ),
+                    ).lastrowid
+                )
+                con.execute(
+                    "INSERT OR REPLACE INTO candidate_sources(candidate_id, source_id) VALUES(?, ?)",
+                    (cid, source_id),
+                )
+                con.execute(
+                    "INSERT OR REPLACE INTO candidate_quality(candidate_id, quality_status, quality_score, flags_json) "
+                    "VALUES(?, 'accepted', 0.95, '[]')",
+                    (cid,),
+                )
+                return cid
+
+            eligible_id = _insert_sourced(
+                title="Eligible Pick",
+                author="Author One",
+                source_id=enabled_source_id,
+                shortlist_position=1,
+            )
+            disabled_id = _insert_sourced(
+                title="Disabled Source Pick",
+                author="Author Two",
+                source_id=disabled_source_id,
+                shortlist_position=2,
+            )
+            manual_id = _insert_sourced(
+                title="Manual Check Pick",
+                author="Author Three",
+                source_id=manual_source_id,
+                shortlist_position=3,
+                dnf_stopped_at="chapter 4",
+            )
+            con.commit()
+
+        remove_res = client.post(
+            "/api/recommendations/bulk-feedback",
+            json={"ids": [eligible_id, disabled_id, manual_id], "action": "restore"},
+            headers=headers,
+        )
+        assert remove_res.status_code == 200, remove_res.text
+        remove_data = remove_res.json()
+        assert remove_data["updated"] == 3
+        assert remove_data["status"] == "recommended"
+        assert len(remove_data["decisions"]) == 3
+
+        with connect() as con:
+            rows = {
+                int(r["id"]): (r["status"], r["dnf_stopped_at"])
+                for r in con.execute(
+                    "SELECT id, status, dnf_stopped_at FROM candidates WHERE id IN (?,?,?)",
+                    (eligible_id, disabled_id, manual_id),
+                ).fetchall()
+            }
+        assert rows[eligible_id] == ("recommended", None)
+        assert rows[disabled_id] == ("new", None)
+        assert rows[manual_id] == (DORMANT_CHECK_STATUS, None)
+
+        undo_res = client.post(
+            "/api/recommendations/bulk-undo",
+            json={"decisions": remove_data["decisions"]},
+            headers=headers,
+        )
+        assert undo_res.status_code == 200, undo_res.text
+        assert undo_res.json()["undone"] == 3
+
+        with connect() as con:
+            restored_rows = {
+                int(r["id"]): (r["status"], r["shortlist_position"], r["dnf_stopped_at"])
+                for r in con.execute(
+                    "SELECT id, status, shortlist_position, dnf_stopped_at FROM candidates WHERE id IN (?,?,?)",
+                    (eligible_id, disabled_id, manual_id),
+                ).fetchall()
+            }
+        assert restored_rows[eligible_id] == ("saved", 1, None)
+        assert restored_rows[disabled_id] == ("saved", 2, None)
+        assert restored_rows[manual_id] == ("saved", 3, "chapter 4")
+
+
+def test_bulk_edit_shelf_location_syncs_primary_copy_and_supports_undo(
+    tmp_path: Path, monkeypatch
+):
+    monkeypatch.setattr(settings, "db", str(tmp_path / "bulk_shelf.db"))
+    monkeypatch.setattr(settings, "backup_dir", "")
+
+    with TestClient(app) as client:
+        headers = authenticated_headers()
+        with connect() as con:
+            r1 = _insert_read(con, title="Shelf Move Test One", author="Test Author A")
+            r2 = _insert_read(con, title="Shelf Move Test Two", author="Test Author B")
+            con.execute(
+                "UPDATE reads SET shelf_location='Living Room > Bookcase A > Shelf 1' WHERE id=?",
+                (r1,),
+            )
+            con.execute(
+                "INSERT INTO book_copies(read_id, shelf_location, is_primary) "
+                "VALUES(?, 'Living Room > Bookcase A > Shelf 1', 1)",
+                (r1,),
+            )
+            c1 = _insert_candidate(
+                con, title="Invisible Cities", author="Italo Calvino", status="saved"
+            )
+            con.execute(
+                "UPDATE candidates SET shelf_location='Office > Shelf 1' WHERE id=?",
+                (c1,),
+            )
+            con.execute(
+                "INSERT INTO book_copies(candidate_id, shelf_location, is_primary) "
+                "VALUES(?, 'Office > Shelf 1', 1)",
+                (c1,),
+            )
+            con.commit()
+
+        # Reading history bulk move + primary copy sync
+        hist_move = client.post(
+            "/api/reading-history/bulk-edit",
+            json={
+                "ids": [r1, r2],
+                "shelf_location": "Living Room > Bookcase B > Shelf 2",
+            },
+            headers=headers,
+        )
+        assert hist_move.status_code == 200, hist_move.text
+        hist_data = hist_move.json()
+        assert hist_data["updated"] == 2
+        by_id = {item["id"]: item for item in hist_data["items"]}
+        assert by_id[r1]["shelf_location"] == "Living Room > Bookcase B > Shelf 2"
+        assert (
+            by_id[r1]["previous_shelf_location"] == "Living Room > Bookcase A > Shelf 1"
+        )
+        assert by_id[r2]["previous_shelf_location"] is None
+
+        with connect() as con:
+            assert (
+                con.execute(
+                    "SELECT shelf_location FROM book_copies WHERE read_id=? AND is_primary=1",
+                    (r1,),
+                ).fetchone()[0]
+                == "Living Room > Bookcase B > Shelf 2"
+            )
+
+        # Undo restores both parent rows and primary copy
+        hist_undo = client.post(
+            "/api/reading-history/bulk-edit",
+            json={
+                "restore_items": [
+                    {
+                        "id": item["id"],
+                        "shelf_location": item["previous_shelf_location"],
+                    }
+                    for item in hist_data["items"]
+                ]
+            },
+            headers=headers,
+        )
+        assert hist_undo.status_code == 200, hist_undo.text
+        with connect() as con:
+            assert (
+                con.execute(
+                    "SELECT shelf_location FROM reads WHERE id=?", (r1,)
+                ).fetchone()[0]
+                == "Living Room > Bookcase A > Shelf 1"
+            )
+            assert (
+                con.execute(
+                    "SELECT shelf_location FROM reads WHERE id=?", (r2,)
+                ).fetchone()[0]
+                is None
+            )
+            assert (
+                con.execute(
+                    "SELECT shelf_location FROM book_copies WHERE read_id=? AND is_primary=1",
+                    (r1,),
+                ).fetchone()[0]
+                == "Living Room > Bookcase A > Shelf 1"
+            )
+
+        # Clear with null on shortlist candidate + undo
+        cand_clear = client.post(
+            "/api/recommendations/bulk-edit",
+            json={"ids": [c1], "shelf_location": None},
+            headers=headers,
+        )
+        assert cand_clear.status_code == 200, cand_clear.text
+        cand_data = cand_clear.json()
+        assert cand_data["updated"] == 1
+        assert cand_data["items"][0]["shelf_location"] is None
+        assert cand_data["items"][0]["previous_shelf_location"] == "Office > Shelf 1"
+        with connect() as con:
+            assert (
+                con.execute(
+                    "SELECT shelf_location FROM book_copies WHERE candidate_id=? AND is_primary=1",
+                    (c1,),
+                ).fetchone()[0]
+                is None
+            )
+
+        cand_undo = client.post(
+            "/api/recommendations/bulk-edit",
+            json={
+                "restore_items": [
+                    {
+                        "id": c1,
+                        "shelf_location": cand_data["items"][0][
+                            "previous_shelf_location"
+                        ],
+                    }
+                ]
+            },
+            headers=headers,
+        )
+        assert cand_undo.status_code == 200, cand_undo.text
+        with connect() as con:
+            assert (
+                con.execute(
+                    "SELECT shelf_location FROM candidates WHERE id=?", (c1,)
+                ).fetchone()[0]
+                == "Office > Shelf 1"
+            )
+            assert (
+                con.execute(
+                    "SELECT shelf_location FROM book_copies WHERE candidate_id=? AND is_primary=1",
+                    (c1,),
+                ).fetchone()[0]
+                == "Office > Shelf 1"
+            )
+
+        # Reject >120 char shelf_location
+        too_long = client.post(
+            "/api/reading-history/bulk-edit",
+            json={"ids": [r1], "shelf_location": "A" * 121},
+            headers=headers,
+        )
+        assert too_long.status_code == 400
+
+
+def test_shelf_locations_rename_atomic_prefix_and_rollback_on_overflow(
+    tmp_path: Path, monkeypatch
+):
+    monkeypatch.setattr(settings, "db", str(tmp_path / "shelf_rename.db"))
+    monkeypatch.setattr(settings, "backup_dir", "")
+
+    with TestClient(app) as client:
+        headers = authenticated_headers()
+        with connect() as con:
+            r_match = _insert_read(con, title="Book One", author="Author One")
+            r_flat = _insert_read(con, title="Book Flat", author="Author Flat")
+            r_other = _insert_read(con, title="Book Other", author="Author Other")
+            con.execute(
+                "UPDATE reads SET shelf_location='Office > Tall Case > Shelf 2' WHERE id=?",
+                (r_match,),
+            )
+            con.execute(
+                "UPDATE reads SET shelf_location='Bedroom shelf' WHERE id=?",
+                (r_flat,),
+            )
+            con.execute(
+                "UPDATE reads SET shelf_location='Living Room > Bookcase A > Shelf 1' WHERE id=?",
+                (r_other,),
+            )
+            con.execute(
+                "INSERT INTO book_copies(read_id, shelf_location, is_primary) "
+                "VALUES(?, 'Office > Tall Case > Shelf 2', 1)",
+                (r_match,),
+            )
+            c_match = _insert_candidate(
+                con, title="Cand Match", author="Author C", status="saved"
+            )
+            con.execute(
+                "UPDATE candidates SET shelf_location='Office > Tall Case' WHERE id=?",
+                (c_match,),
+            )
+            con.execute(
+                "INSERT INTO book_copies(candidate_id, shelf_location, is_primary) "
+                "VALUES(?, 'Office > Tall Case', 1)",
+                (c_match,),
+            )
+            con.commit()
+
+        # Prefix rename updates book_copies, reads, and candidates atomically
+        renamed = client.post(
+            "/api/shelf-locations/rename",
+            json={
+                "from_path": "Office > Tall Case",
+                "to_path": "Study > Tall Case",
+            },
+            headers=headers,
+        )
+        assert renamed.status_code == 200, renamed.text
+        body = renamed.json()
+        assert body["updated_reads"] == 1
+        assert body["updated_candidates"] == 1
+        assert body["updated_copies"] == 2
+        assert body["total_updated"] == 4
+
+        with connect() as con:
+            assert (
+                con.execute(
+                    "SELECT shelf_location FROM reads WHERE id=?", (r_match,)
+                ).fetchone()[0]
+                == "Study > Tall Case > Shelf 2"
+            )
+            assert (
+                con.execute(
+                    "SELECT shelf_location FROM reads WHERE id=?", (r_other,)
+                ).fetchone()[0]
+                == "Living Room > Bookcase A > Shelf 1"
+            )
+            assert (
+                con.execute(
+                    "SELECT shelf_location FROM candidates WHERE id=?", (c_match,)
+                ).fetchone()[0]
+                == "Study > Tall Case"
+            )
+            assert (
+                con.execute(
+                    "SELECT shelf_location FROM book_copies WHERE read_id=?",
+                    (r_match,),
+                ).fetchone()[0]
+                == "Study > Tall Case > Shelf 2"
+            )
+
+        # Flat label rename works
+        flat_res = client.post(
+            "/api/shelf-locations/rename",
+            json={
+                "from_path": "Bedroom shelf",
+                "to_path": "Bedroom > Main Case",
+            },
+            headers=headers,
+        )
+        assert flat_res.status_code == 200, flat_res.text
+        assert flat_res.json()["updated_reads"] == 1
+
+        # Rollback: if any descendant would exceed 120 chars, reject with 400 and mutate 0 rows
+        long_prefix = "Study > " + "X" * 105
+        overflow = client.post(
+            "/api/shelf-locations/rename",
+            json={
+                "from_path": "Study > Tall Case",
+                "to_path": long_prefix,
+            },
+            headers=headers,
+        )
+        assert overflow.status_code == 400
+        with connect() as con:
+            assert (
+                con.execute(
+                    "SELECT shelf_location FROM candidates WHERE id=?", (c_match,)
+                ).fetchone()[0]
+                == "Study > Tall Case"
+            )
+            assert (
+                con.execute(
+                    "SELECT shelf_location FROM reads WHERE id=?", (r_match,)
+                ).fetchone()[0]
+                == "Study > Tall Case > Shelf 2"
+            )

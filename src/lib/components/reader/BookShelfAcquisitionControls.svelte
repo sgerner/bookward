@@ -36,6 +36,7 @@
     MAX_PURCHASE_PRICE_LENGTH,
     MAX_REPLACEMENT_VALUE_LENGTH,
     MAX_SHELF_LOCATION_LENGTH,
+    formatShelfLocationPath,
     parseAcquiredAtPayload,
     parseAcquisitionSourcePayload,
     parseCopyConditionPayload,
@@ -44,6 +45,7 @@
     parseDispositionStatusPayload,
     parsePurchasePricePayload,
     parseReplacementValuePayload,
+    parseShelfLocationParts,
     parseShelfLocationPayload,
     type CopyCondition,
     type DispositionStatus,
@@ -129,6 +131,9 @@
 
   let editorOpen = $state(false);
   let draftShelfLocation = $state("");
+  let draftShelfRoom = $state("");
+  let draftShelfBookcase = $state("");
+  let draftShelfSlot = $state("");
   let draftAcquisitionSource = $state("");
   let draftAcquiredAt = $state("");
   let draftPurchasePrice = $state("");
@@ -157,6 +162,9 @@
   let draftCopyFormat = $state("");
   let draftCopyIsbn = $state("");
   let draftCopyShelf = $state("");
+  let draftCopyShelfRoom = $state("");
+  let draftCopyShelfBookcase = $state("");
+  let draftCopyShelfSlot = $state("");
   let draftCopyDdc = $state("");
   let draftCopyLcc = $state("");
   let draftCopyCallNumber = $state("");
@@ -178,6 +186,38 @@
   const resolvedCopyCount = $derived(Math.max(copyCount, copies.length));
   const effectiveCopiesError = $derived(localCopyError || copiesError);
 
+  function syncBookShelfPartsFromPath(path: string) {
+    const parts = parseShelfLocationParts(path);
+    draftShelfRoom = parts.room;
+    draftShelfBookcase = parts.bookcase;
+    draftShelfSlot = parts.shelf;
+  }
+
+  function syncBookShelfPathFromParts() {
+    draftShelfLocation =
+      formatShelfLocationPath({
+        room: draftShelfRoom,
+        bookcase: draftShelfBookcase,
+        shelf: draftShelfSlot,
+      }) ?? "";
+  }
+
+  function syncCopyShelfPartsFromPath(path: string) {
+    const parts = parseShelfLocationParts(path);
+    draftCopyShelfRoom = parts.room;
+    draftCopyShelfBookcase = parts.bookcase;
+    draftCopyShelfSlot = parts.shelf;
+  }
+
+  function syncCopyShelfPathFromParts() {
+    draftCopyShelf =
+      formatShelfLocationPath({
+        room: draftCopyShelfRoom,
+        bookcase: draftCopyShelfBookcase,
+        shelf: draftCopyShelfSlot,
+      }) ?? "";
+  }
+
   function openAddCopyForm() {
     if (copiesPending) return;
     localCopyError = "";
@@ -187,6 +227,7 @@
     draftCopyFormat = "";
     draftCopyIsbn = "";
     draftCopyShelf = "";
+    syncCopyShelfPartsFromPath("");
     draftCopyDdc = "";
     draftCopyLcc = "";
     draftCopyCallNumber = "";
@@ -222,6 +263,7 @@
     draftCopyFormat = copy.book_format ?? "";
     draftCopyIsbn = copy.isbn ?? "";
     draftCopyShelf = copy.shelf_location ?? "";
+    syncCopyShelfPartsFromPath(draftCopyShelf);
     draftCopyDdc = copy.ddc ?? "";
     draftCopyLcc = copy.lcc ?? "";
     draftCopyCallNumber = copy.call_number ?? "";
@@ -556,6 +598,7 @@
     if (pending) return;
     localError = "";
     draftShelfLocation = shelfLocation ?? "";
+    syncBookShelfPartsFromPath(draftShelfLocation);
     draftAcquisitionSource = acquisitionSource ?? "";
     draftAcquiredAt = acquiredAt ?? "";
     draftPurchasePrice = purchasePrice ?? "";
@@ -724,6 +767,7 @@
     });
     if (saved) {
       draftShelfLocation = "";
+      syncBookShelfPartsFromPath("");
       draftAcquisitionSource = "";
       draftAcquiredAt = "";
       draftPurchasePrice = "";
@@ -1374,11 +1418,44 @@
               type="text"
               list={shelfDatalistId}
               maxlength={MAX_SHELF_LOCATION_LENGTH}
-              placeholder="Bedroom shelf, Kindle, Libro.fm"
+              placeholder="Living Room > Bookcase A > Shelf 1"
               bind:value={draftCopyShelf}
+              oninput={() => syncCopyShelfPartsFromPath(draftCopyShelf)}
               readonly={copiesPending}
               class="input min-h-9 w-full rounded-lg px-2.5 py-1 text-xs"
             />
+            <div class="mt-1.5 grid grid-cols-3 gap-1.5">
+              <input
+                type="text"
+                aria-label="Copy room"
+                data-book-copy-shelf-room={`${scope}-${itemId}`}
+                placeholder="Room"
+                bind:value={draftCopyShelfRoom}
+                oninput={syncCopyShelfPathFromParts}
+                readonly={copiesPending}
+                class="input min-h-8 w-full rounded-lg px-2 py-0.5 text-[11px]"
+              />
+              <input
+                type="text"
+                aria-label="Copy bookcase"
+                data-book-copy-shelf-bookcase={`${scope}-${itemId}`}
+                placeholder="Bookcase"
+                bind:value={draftCopyShelfBookcase}
+                oninput={syncCopyShelfPathFromParts}
+                readonly={copiesPending}
+                class="input min-h-8 w-full rounded-lg px-2 py-0.5 text-[11px]"
+              />
+              <input
+                type="text"
+                aria-label="Copy shelf"
+                data-book-copy-shelf-slot={`${scope}-${itemId}`}
+                placeholder="Shelf"
+                bind:value={draftCopyShelfSlot}
+                oninput={syncCopyShelfPathFromParts}
+                readonly={copiesPending}
+                class="input min-h-8 w-full rounded-lg px-2 py-0.5 text-[11px]"
+              />
+            </div>
           </div>
           <div>
             <label
@@ -1637,11 +1714,44 @@
           type="text"
           list={shelfDatalistId}
           maxlength={MAX_SHELF_LOCATION_LENGTH}
-          placeholder="Living Room – Shelf B, Kindle, Storage"
+          placeholder="Living Room > Bookcase A > Shelf 1, Kindle"
           bind:value={draftShelfLocation}
+          oninput={() => syncBookShelfPartsFromPath(draftShelfLocation)}
           readonly={pending}
           class="input min-h-9 w-full rounded-lg px-2.5 py-1 text-xs"
         />
+        <div class="mt-1.5 grid grid-cols-3 gap-1.5">
+          <input
+            type="text"
+            aria-label="Room"
+            data-shelf-room-input={`${scope}-${itemId}`}
+            placeholder="Room"
+            bind:value={draftShelfRoom}
+            oninput={syncBookShelfPathFromParts}
+            readonly={pending}
+            class="input min-h-8 w-full rounded-lg px-2 py-0.5 text-[11px]"
+          />
+          <input
+            type="text"
+            aria-label="Bookcase"
+            data-shelf-bookcase-input={`${scope}-${itemId}`}
+            placeholder="Bookcase"
+            bind:value={draftShelfBookcase}
+            oninput={syncBookShelfPathFromParts}
+            readonly={pending}
+            class="input min-h-8 w-full rounded-lg px-2 py-0.5 text-[11px]"
+          />
+          <input
+            type="text"
+            aria-label="Shelf"
+            data-shelf-slot-input={`${scope}-${itemId}`}
+            placeholder="Shelf"
+            bind:value={draftShelfSlot}
+            oninput={syncBookShelfPathFromParts}
+            readonly={pending}
+            class="input min-h-8 w-full rounded-lg px-2 py-0.5 text-[11px]"
+          />
+        </div>
       </div>
       <div>
         <label

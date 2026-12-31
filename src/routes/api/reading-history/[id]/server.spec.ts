@@ -11,7 +11,7 @@ import {
   MAX_PERSONAL_TAG_LENGTH,
 } from "#lib/personal-tags.js";
 import { engine } from "#lib/server/engine.js";
-import { PUT } from "./+server";
+import { PATCH, PUT } from "./+server";
 
 const mockedEngine = vi.mocked(engine);
 
@@ -53,6 +53,45 @@ describe("PUT /api/reading-history/[id] proxy tags", () => {
     const body = await response.json();
     expect(body.job_id).toBeNull();
     expect(body.item.tags).toEqual(["book-club", "sci-fi"]);
+  });
+
+  it("supports PUT and PATCH for publisher and imprint with trimming, clearing, and length validation", async () => {
+    mockedEngine.mockReset();
+    mockedEngine.mockResolvedValueOnce({
+      id: 7,
+      title: "The Years",
+      author: "Annie Ernaux",
+      rating: 5,
+      read_at: "2026-01-02",
+      source: "manual",
+      created_at: "2026-01-02T00:00:00Z",
+      publisher: "Fitzcarraldo Editions",
+      imprint: "Fitzcarraldo Essays",
+      job_id: null,
+    });
+
+    const patchResp = await PATCH(
+      makeEvent("7", {
+        publisher: "  Fitzcarraldo   Editions ",
+        imprint: " Fitzcarraldo\nEssays ",
+      }),
+    );
+    expect(patchResp.status).toBe(200);
+    expect(mockedEngine).toHaveBeenCalledWith("/api/reading-history/7", {
+      method: "PUT",
+      body: JSON.stringify({
+        publisher: "Fitzcarraldo Editions",
+        imprint: "Fitzcarraldo Essays",
+      }),
+    });
+    const patchBody = await patchResp.json();
+    expect(patchBody.item.publisher).toBe("Fitzcarraldo Editions");
+    expect(patchBody.item.imprint).toBe("Fitzcarraldo Essays");
+
+    const tooLongResp = await PUT(
+      makeEvent("7", { imprint: "x".repeat(301) }),
+    );
+    expect(tooLongResp.status).toBe(400);
   });
 
   it("rejects invalid tags payloads with HTTP 400", async () => {

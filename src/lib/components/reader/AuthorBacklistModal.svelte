@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { tick } from "svelte";
+  import { tick, untrack } from "svelte";
   import { enhance, type SubmitFunction } from "$app/forms";
   import {
     BookOpen,
@@ -75,6 +75,8 @@
     onFilterCurrentTab = undefined,
     onFilterInView = undefined,
     onShortlistWorkAdded = undefined,
+    onShortlistWorkUndone = undefined,
+    externalUndoEvent = null,
     onClose,
   }: {
     open?: boolean;
@@ -104,7 +106,23 @@
     onShortlistWorkAdded?: (
       candidate: AuthorSummaryCandidateItem,
       alreadyShortlisted: boolean,
+      meta?: {
+        decision_id?: number;
+        previous_status?: string;
+        work_id: string;
+      },
     ) => void;
+    onShortlistWorkUndone?: (result: {
+      candidateId: number;
+      decisionId: number;
+      workId: string;
+      restoredStatus: string;
+      deltaBook?: Record<string, unknown>;
+    }) => void;
+    externalUndoEvent?: {
+      seq: number;
+      items: ReadonlyArray<{ id: number; status: string }>;
+    } | null;
     onClose: () => void;
   } = $props();
 
@@ -132,7 +150,20 @@
   let backlistHasMore = $state(false);
   let backlistNextOffset = $state<number | null>(null);
   let backlistRetrySeq = $state(0);
+  type RecentlyShortlistedWork = {
+    workId: string;
+    candidateId: number;
+    decisionId: number;
+    previousStatus: string;
+    previousLocalStatus: AuthorBacklistLocalStatus;
+    previousLocalCandidateId: number | null;
+    previousCandidate: AuthorSummaryCandidateItem | null;
+  };
+
   let backlistShortlistPending = $state<Record<string, boolean>>({});
+  let backlistUndoPending = $state<Record<string, boolean>>({});
+  let recentlyShortlistedWorks = $state<Record<string, RecentlyShortlistedWork>>({});
+  let lastProcessedExternalUndoSeq = 0;
   let backlistLoadMoreController: AbortController | null = null;
   let modalInstanceOpen = false;
   let modalSessionEpoch = 0;
@@ -351,11 +382,149 @@
     backlistHasMore = false;
     backlistNextOffset = null;
     backlistShortlistPending = {};
+    backlistUndoPending = {};
+    recentlyShortlistedWorks = {};
+    lastProcessedExternalUndoSeq = untrack(() => externalUndoEvent?.seq ?? 0);
     return () => {
       modalInstanceOpen = false;
       backlistLoadMoreController?.abort();
       backlistLoadMoreController = null;
     };
+  });
+
+  function mapRestoredStatusToLocalStatus(
+    restoredStatus: string,
+  ): AuthorBacklistLocalStatus {
+    if (restoredStatus === "saved" || restoredStatus === "imported") {
+      return "shortlist";
+    }
+    if (restoredStatus === "recommended") {
+      return "discover";
+    }
+    if (
+      restoredStatus === "maybe_later" ||
+      restoredStatus === "dnf" ||
+      restoredStatus === "rejected"
+    ) {
+      return "past_decisions";
+    }
+    if (restoredStatus === "read") {
+      return "read";
+    }
+    return "unread";
+  }
+
+  function applyLocalBacklistUndo(
+    recent: RecentlyShortlistedWork,
+    restoredStatus: string,
+  ) {
+    // A recommended candidate excluded by source filters was never visible in Discover.
+    const hiddenFromDiscover =
+      restoredStatus === "recommended" &&
+      recent.previousLocalStatus === "unread" &&
+      !recent.previousCandidate;
+    const nextLocalStatus = hiddenFromDiscover
+      ? "unread"
+      : mapRestoredStatusToLocalStatus(restoredStatus);
+    const nextLocalCandidateId =
+      nextLocalStatus === "unread" ? null : recent.candidateId;
+    backlistWorks = backlistWorks.map((item) =>
+      item.work_id === recent.workId
+        ? {
+            ...item,
+            local_status: nextLocalStatus,
+            local_candidate_id: nextLocalCandidateId,
+          }
+        : item,
+    );
+    if (summary) {
+      const existingShortlistItem = summary.shortlist.find(
+        (item) => item.id === recent.candidateId,
+      );
+      const nextShortlist = summary.shortlist.filter(
+        (item) => item.id !== recent.candidateId,
+      );
+      const restoredCandidate: AuthorSummaryCandidateItem | null =
+        recent.previousCandidate
+          ? { ...recent.previousCandidate, status: restoredStatus }
+          : existingShortlistItem
+            ? { ...existingShortlistItem, status: restoredStatus }
+            : null;
+      const nextDiscover =
+        nextLocalStatus === "discover" && restoredCandidate
+          ? [
+              restoredCandidate,
+              ...summary.discover.filter(
+                (item) => item.id !== recent.candidateId,
+              ),
+            ]
+          : summary.discover.filter((item) => item.id !== recent.candidateId);
+      const nextPast =
+        nextLocalStatus === "past_decisions" && restoredCandidate
+          ? [
+              restoredCandidate,
+              ...summary.past_decisions.filter(
+                (item) => item.id !== recent.candidateId,
+              ),
+            ]
+          : summary.past_decisions.filter(
+              (item) => item.id !== recent.candidateId,
+            );
+      const upcomingCount = [...nextShortlist, ...nextDiscover].filter(
+        (item) => item.release_status === "upcoming",
+      ).length;
+      summary = {
+        ...summary,
+        upcoming_count: upcomingCount,
+        counts: {
+          read: summary.read.length,
+          shortlist: nextShortlist.length,
+          discover: nextDiscover.length,
+          past_decisions: nextPast.length,
+        },
+        shortlist: nextShortlist,
+        discover: nextDiscover,
+        past_decisions: nextPast,
+      };
+    }
+    if (recent.workId in recentlyShortlistedWorks) {
+      const nextRecent = { ...recentlyShortlistedWorks };
+      delete nextRecent[recent.workId];
+      recentlyShortlistedWorks = nextRecent;
+    }
+  }
+
+  $effect(() => {
+    const evt = externalUndoEvent;
+    if (!evt || evt.seq <= lastProcessedExternalUndoSeq) return;
+    lastProcessedExternalUndoSeq = evt.seq;
+    if (!open || !modalInstanceOpen) return;
+    for (const item of evt.items) {
+      const matchedEntry = Object.values(recentlyShortlistedWorks).find(
+        (entry) => entry.candidateId === item.id,
+      );
+      if (matchedEntry) {
+        applyLocalBacklistUndo(matchedEntry, item.status);
+        continue;
+      }
+      const matchedWork = backlistWorks.find(
+        (work) => work.local_candidate_id === item.id,
+      );
+      if (matchedWork) {
+        applyLocalBacklistUndo(
+          {
+            workId: matchedWork.work_id,
+            candidateId: item.id,
+            decisionId: 0,
+            previousStatus: item.status,
+            previousLocalStatus: mapRestoredStatusToLocalStatus(item.status),
+            previousLocalCandidateId: item.status === "new" ? null : item.id,
+            previousCandidate: null,
+          },
+          item.status,
+        );
+      }
+    }
   });
 
   $effect(() => {
@@ -590,6 +759,12 @@
       }
       if (!modalInstanceOpen || requestEpoch !== modalSessionEpoch) return;
       const savedCandidate = payload.candidate;
+      const previousCandidate =
+        summary?.discover.find((item) => item.id === savedCandidate.id) ??
+        summary?.past_decisions.find((item) => item.id === savedCandidate.id) ??
+        null;
+      const previousLocalStatus = work.local_status;
+      const previousLocalCandidateId = work.local_candidate_id;
       backlistWorks = backlistWorks.map((item) =>
         item.work_id === work.work_id
           ? {
@@ -627,7 +802,36 @@
           past_decisions: nextPast,
         };
       }
-      onShortlistWorkAdded?.(savedCandidate, Boolean(payload.already_shortlisted));
+      const alreadyShortlisted = Boolean(payload.already_shortlisted);
+      const decisionId =
+        typeof payload.decision_id === "number" &&
+        Number.isInteger(payload.decision_id) &&
+        payload.decision_id > 0
+          ? payload.decision_id
+          : undefined;
+      const previousStatus =
+        typeof payload.previous_status === "string" && payload.previous_status.trim()
+          ? payload.previous_status.trim()
+          : undefined;
+      if (!alreadyShortlisted && decisionId !== undefined) {
+        recentlyShortlistedWorks = {
+          ...recentlyShortlistedWorks,
+          [work.work_id]: {
+            workId: work.work_id,
+            candidateId: savedCandidate.id,
+            decisionId,
+            previousStatus: previousStatus ?? "new",
+            previousLocalStatus,
+            previousLocalCandidateId,
+            previousCandidate,
+          },
+        };
+      }
+      onShortlistWorkAdded?.(savedCandidate, alreadyShortlisted, {
+        ...(decisionId !== undefined ? { decision_id: decisionId } : {}),
+        ...(previousStatus !== undefined ? { previous_status: previousStatus } : {}),
+        work_id: payload.work_id || work.work_id,
+      });
     } catch (err: unknown) {
       if (!modalInstanceOpen || requestEpoch !== modalSessionEpoch) return;
       const message =
@@ -641,6 +845,100 @@
         const nextPending = { ...backlistShortlistPending };
         delete nextPending[work.work_id];
         backlistShortlistPending = nextPending;
+      }
+    }
+  }
+
+  async function undoBacklistShortlist(
+    work: AuthorBacklistWorkItem,
+    recent: RecentlyShortlistedWork,
+  ) {
+    if (backlistUndoPending[work.work_id]) return;
+    const requestEpoch = modalSessionEpoch;
+    backlistUndoPending = {
+      ...backlistUndoPending,
+      [work.work_id]: true,
+    };
+    backlistShortlistError = "";
+
+    try {
+      const response = await fetch("/api/recommendations/bulk-undo", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          ...profileHeaders,
+        },
+        body: JSON.stringify({
+          decisions: [{ id: recent.candidateId, decision_id: recent.decisionId }],
+        }),
+      });
+      const payload = (await response.json().catch(() => null)) as {
+        items?: Array<Record<string, unknown>>;
+        message?: string;
+        detail?: string;
+      } | null;
+      if (!response.ok) {
+        const message =
+          (payload && typeof payload.message === "string" && payload.message.trim()) ||
+          (payload && typeof payload.detail === "string" && payload.detail.trim()) ||
+          "Shortlist action could not be undone.";
+        throw new Error(message);
+      }
+      if (!modalInstanceOpen || requestEpoch !== modalSessionEpoch) return;
+      const firstItem = Array.isArray(payload?.items)
+        ? payload.items.find(
+            (entry) =>
+              entry &&
+              typeof entry === "object" &&
+              Number(entry.id) === recent.candidateId,
+          ) ?? payload.items[0]
+        : undefined;
+      const restoredStatus =
+        firstItem && typeof firstItem.status === "string" && firstItem.status.trim()
+          ? firstItem.status.trim()
+          : recent.previousStatus;
+      applyLocalBacklistUndo(recent, restoredStatus);
+      onShortlistWorkUndone?.({
+        candidateId: recent.candidateId,
+        decisionId: recent.decisionId,
+        workId: work.work_id,
+        restoredStatus,
+        ...(firstItem ? { deltaBook: firstItem } : {}),
+      });
+      await tick();
+      if (
+        open &&
+        requestEpoch === modalSessionEpoch &&
+        typeof document !== "undefined"
+      ) {
+        const active = document.activeElement;
+        const dialogEl = modalContentEl?.closest("dialog");
+        const focusInsideDialog = Boolean(
+          active &&
+            (dialogEl
+              ? dialogEl.contains(active) && active !== dialogEl
+              : modalContentEl?.contains(active)),
+        );
+        if (!focusInsideDialog) {
+          const shortlistBtn = modalContentEl?.querySelector<HTMLElement>(
+            `[data-author-backlist-shortlist="${CSS.escape(work.work_id)}"]`,
+          );
+          (shortlistBtn ?? closeButton)?.focus({ preventScroll: true });
+        }
+      }
+    } catch (err: unknown) {
+      if (!modalInstanceOpen || requestEpoch !== modalSessionEpoch) return;
+      const message =
+        err instanceof Error && err.message.trim()
+          ? err.message
+          : "Shortlist action could not be undone.";
+      backlistShortlistError = message;
+      announceActionError?.(message);
+    } finally {
+      if (modalInstanceOpen && requestEpoch === modalSessionEpoch) {
+        const nextPending = { ...backlistUndoPending };
+        delete nextPending[work.work_id];
+        backlistUndoPending = nextPending;
       }
     }
   }
@@ -1635,6 +1933,8 @@
                 {#each backlistWorks as work (work.work_id)}
                   {const status = $derived(effectiveBacklistStatus(work))}
                   {const isSaving = $derived(Boolean(backlistShortlistPending[work.work_id]))}
+                  {const recentShortlist = $derived(recentlyShortlistedWorks[work.work_id] ?? null)}
+                  {const isUndoing = $derived(Boolean(backlistUndoPending[work.work_id]))}
                   <li
                     data-author-backlist-work-id={work.work_id}
                     data-author-backlist-status={status}
@@ -1685,6 +1985,25 @@
                             <Bookmark size={13} aria-hidden="true" />
                           {/if}
                           <span>Shortlist</span>
+                        </button>
+                      </div>
+                    {:else if status === "shortlist" && recentShortlist}
+                      <div class="flex shrink-0 items-center">
+                        <button
+                          type="button"
+                          data-author-backlist-undo={work.work_id}
+                          aria-label={`Undo shortlisting ${work.title}`}
+                          aria-disabled={isUndoing || undefined}
+                          aria-busy={isUndoing}
+                          class="btn btn-xs focus-ring min-h-9 px-2.5 text-xs preset-tonal-primary"
+                          onclick={() => void undoBacklistShortlist(work, recentShortlist)}
+                        >
+                          {#if isUndoing}
+                            <RefreshCw size={13} class="animate-spin" aria-hidden="true" />
+                          {:else}
+                            <RotateCcw size={13} aria-hidden="true" />
+                          {/if}
+                          <span>Undo</span>
                         </button>
                       </div>
                     {/if}
