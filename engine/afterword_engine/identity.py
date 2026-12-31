@@ -3110,6 +3110,7 @@ class ReadIdentityIndex:
         *,
         row_keys_out: list[tuple[set[tuple[str, ...]], set[tuple[str, ...]]]] | None = None,
         retain_rows: bool = False,
+        allow_unknown_author_read_title_wildcards: bool = True,
     ) -> "ReadIdentityIndex":
         all_match_keys: set[tuple[str, ...]] = set()
         exact_match_keys: set[tuple[str, ...]] = set()
@@ -3163,7 +3164,7 @@ class ReadIdentityIndex:
             normalized_country = normalize_country(raw_country)
             if normalized_country:
                 read_countries.add(normalized_country.casefold())
-            if unknown_author_key is not None:
+            if allow_unknown_author_read_title_wildcards and unknown_author_key is not None:
                 unknown_exact_titles.update(exact_titles)
                 unknown_all_titles.update(exact_titles)
                 unknown_all_titles.update(prefix_titles)
@@ -3188,7 +3189,7 @@ class ReadIdentityIndex:
                 for key in prefix_titles:
                     if key not in exact_titles:
                         by_title_key.setdefault(key, []).append(idx)
-                if unknown_author_key is not None:
+                if allow_unknown_author_read_title_wildcards and unknown_author_key is not None:
                     for key in exact_titles:
                         by_unknown_exact_title_key.setdefault(key, []).append(idx)
                         by_unknown_title_key.setdefault(key, []).append(idx)
