@@ -2251,10 +2251,12 @@ async function handleCsvPreview(request: Request) {
     const skipReasons = normalizeCsvDiagnosticRows(result.skip_reasons);
     const invalidRatingRows = normalizeCsvDiagnosticRows(result.invalid_rating_rows);
     const duplicateRows = normalizeCsvDiagnosticRows(result.duplicate_rows);
-    const summaryParts = [
-      `Detected ${provider}`,
-      `${readyToImport} book${readyToImport === 1 ? "" : "s"} ready`,
-    ];
+    const summaryParts = [`Detected ${provider}`];
+    if (source !== "libby_timeline" || readyToImport > 0) {
+      summaryParts.push(
+        `${readyToImport} book${readyToImport === 1 ? "" : "s"} ready`,
+      );
+    }
     if (shelfItems > 0) {
       summaryParts.push(`${shelfItems} shelf item${shelfItems === 1 ? "" : "s"}`);
     }
@@ -2381,17 +2383,44 @@ async function handleCsvImport(request: Request) {
       { method: "POST", body, signal: request.signal },
       120_000,
     );
+    const source = String(result.source ?? "goodreads_csv");
     const provider = formatReadingSourceProvider(result.source);
     const noun = result.imported === 1 ? "book" : "books";
     const shelfSummary = formatSyncedShelvesSummary(
       result.shelves,
       result.shelf_items,
     );
-    const importSummary = shelfSummary
-      ? result.imported === 0
-        ? `Synced ${shelfSummary} from ${provider}`
-        : `Imported ${result.imported} ${noun} and synced ${shelfSummary} from ${provider}`
-      : `Imported ${result.imported} ${noun} from ${provider}`;
+    const activeLoans = Math.max(
+      0,
+      Math.trunc(Number(result.active_loans ?? 0) || 0),
+    );
+    const activeHolds = Math.max(
+      0,
+      Math.trunc(Number(result.active_holds ?? 0) || 0),
+    );
+    const libbySummaryParts: string[] = [];
+    if (activeLoans > 0) {
+      libbySummaryParts.push(
+        `${activeLoans} active loan${activeLoans === 1 ? "" : "s"}`,
+      );
+    }
+    if (activeHolds > 0) {
+      libbySummaryParts.push(
+        `${activeHolds} active hold${activeHolds === 1 ? "" : "s"}`,
+      );
+    }
+    const importSummary =
+      source === "libby_timeline" && result.imported === 0
+        ? libbySummaryParts.length > 0
+          ? `Synced ${libbySummaryParts.join(" and ")} from ${provider}`
+          : shelfSummary
+            ? `Synced ${shelfSummary} from ${provider}`
+            : "Synced Libby timeline"
+        : shelfSummary
+          ? result.imported === 0
+            ? `Synced ${shelfSummary} from ${provider}`
+            : `Imported ${result.imported} ${noun} and synced ${shelfSummary} from ${provider}`
+          : `Imported ${result.imported} ${noun} from ${provider}`;
     const hasDiagnostics =
       typeof result.total_rows === "number" ||
       typeof result.active_loans === "number" ||
@@ -2411,14 +2440,6 @@ async function handleCsvImport(request: Request) {
               : shelves["to-read"] +
                 shelves["currently-reading"] +
                 shelves["did-not-finish"];
-          const activeLoans = Math.max(
-            0,
-            Math.trunc(Number(result.active_loans ?? 0) || 0),
-          );
-          const activeHolds = Math.max(
-            0,
-            Math.trunc(Number(result.active_holds ?? 0) || 0),
-          );
           const duplicatesMerged = Math.max(
             0,
             Math.trunc(Number(result.duplicates_merged ?? 0) || 0),
@@ -2448,7 +2469,7 @@ async function handleCsvImport(request: Request) {
           );
           return {
             imported: Math.max(0, Math.trunc(Number(result.imported ?? 0) || 0)),
-            source: String(result.source ?? "goodreads_csv"),
+            source,
             provider,
             totalRows: Math.max(
               0,

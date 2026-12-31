@@ -6369,6 +6369,217 @@ describe("page actions", () => {
     });
   });
 
+  it("omits 0 books ready in Libby Timeline previews for active-loan and return-only exports", async () => {
+    const returnedReason =
+      "Returned loan: Libby doesn't record whether it was finished";
+    const cases = [
+      {
+        payload: {
+          source: "libby_timeline",
+          total_rows: 4,
+          ready_to_import: 0,
+          shelves: { "to-read": 1, "currently-reading": 2, "did-not-finish": 0 },
+          shelf_items: 3,
+          active_loans: 2,
+          active_holds: 1,
+          duplicates_merged: 0,
+          skipped: 1,
+          invalid_ratings: 0,
+          importable_invalid_ratings: 0,
+          unique_tags: 0,
+          tagged_books: 0,
+          items: [],
+          skip_reasons: [
+            {
+              row_number: 4,
+              title: "Piranesi",
+              reason: returnedReason,
+            },
+          ],
+          invalid_rating_rows: [],
+          duplicate_rows: [],
+        },
+        expectedMessage:
+          "Detected Libby · 3 shelf items · 2 active loans · 1 active hold.",
+      },
+      {
+        payload: {
+          source: "libby_timeline",
+          total_rows: 2,
+          ready_to_import: 0,
+          shelves: { "to-read": 0, "currently-reading": 0, "did-not-finish": 0 },
+          shelf_items: 0,
+          active_loans: 0,
+          active_holds: 0,
+          duplicates_merged: 0,
+          skipped: 2,
+          invalid_ratings: 0,
+          importable_invalid_ratings: 0,
+          unique_tags: 0,
+          tagged_books: 0,
+          items: [],
+          skip_reasons: [
+            {
+              row_number: 1,
+              title: "Piranesi",
+              reason: returnedReason,
+            },
+            {
+              row_number: 2,
+              title: "The Dispossessed",
+              reason: returnedReason,
+            },
+          ],
+          invalid_rating_rows: [],
+          duplicate_rows: [],
+        },
+        expectedMessage: "Detected Libby.",
+      },
+    ];
+
+    for (const item of cases) {
+      const fetchMock = vi.fn().mockResolvedValue(
+        new Response(JSON.stringify(item.payload), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      );
+      vi.stubGlobal("fetch", fetchMock);
+      const body = new FormData();
+      body.set(
+        "file",
+        new File([JSON.stringify({ version: 1, timeline: [] })], "libbytimeline-activities.json", {
+          type: "application/json",
+        }),
+      );
+      const result = await actions.previewCsv!({
+        request: new Request("http://afterword.test", { method: "POST", body }),
+      } as never);
+      expect(result).toMatchObject({
+        message: item.expectedMessage,
+        csvPreview: {
+          source: "libby_timeline",
+          provider: "Libby",
+          readyToImport: 0,
+        },
+      });
+    }
+  });
+
+  it("formats Libby Timeline import summaries for active loans, return-only, and unsupported activities", async () => {
+    const returnedReason =
+      "Returned loan: Libby doesn't record whether it was finished";
+    const cases = [
+      {
+        payload: {
+          imported: 0,
+          source: "libby_timeline",
+          total_rows: 4,
+          shelves: { "to-read": 1, "currently-reading": 2, "did-not-finish": 0 },
+          shelf_items: 3,
+          active_loans: 2,
+          active_holds: 1,
+          duplicates_merged: 0,
+          skipped: 1,
+          invalid_ratings: 0,
+          skip_reasons: [
+            {
+              row_number: 4,
+              title: "Piranesi",
+              reason: returnedReason,
+            },
+          ],
+          invalid_rating_rows: [],
+          duplicate_rows: [],
+        },
+        expectedMessage: "Synced 2 active loans and 1 active hold from Libby.",
+        expectedSkipReason: returnedReason,
+      },
+      {
+        payload: {
+          imported: 0,
+          source: "libby_timeline",
+          total_rows: 1,
+          shelves: { "to-read": 0, "currently-reading": 0, "did-not-finish": 0 },
+          shelf_items: 0,
+          active_loans: 0,
+          active_holds: 0,
+          duplicates_merged: 0,
+          skipped: 1,
+          invalid_ratings: 0,
+          skip_reasons: [
+            {
+              row_number: 1,
+              title: "Piranesi",
+              reason: returnedReason,
+            },
+          ],
+          invalid_rating_rows: [],
+          duplicate_rows: [],
+        },
+        expectedMessage: "Synced Libby timeline.",
+        expectedSkipReason: returnedReason,
+      },
+      {
+        payload: {
+          imported: 0,
+          source: "libby_timeline",
+          total_rows: 1,
+          shelves: { "to-read": 0, "currently-reading": 0, "did-not-finish": 0 },
+          shelf_items: 0,
+          active_loans: 0,
+          active_holds: 0,
+          duplicates_merged: 0,
+          skipped: 1,
+          invalid_ratings: 0,
+          skip_reasons: [
+            {
+              row_number: 1,
+              title: "Sampled Book",
+              reason: "Unsupported activity type: Sampled",
+            },
+          ],
+          invalid_rating_rows: [],
+          duplicate_rows: [],
+        },
+        expectedMessage: "Synced Libby timeline.",
+        expectedSkipReason: "Unsupported activity type: Sampled",
+      },
+    ];
+
+    for (const item of cases) {
+      const fetchMock = vi.fn().mockResolvedValue(
+        new Response(JSON.stringify(item.payload), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      );
+      vi.stubGlobal("fetch", fetchMock);
+      const body = new FormData();
+      body.set(
+        "file",
+        new File([JSON.stringify({ version: 1, timeline: [] })], "libbytimeline-activities.json", {
+          type: "application/json",
+        }),
+      );
+      const result = await actions.importCsv!({
+        request: new Request("http://afterword.test", { method: "POST", body }),
+      } as never);
+      expect(result).toMatchObject({
+        message: item.expectedMessage,
+        reloadWorkspace: true,
+        csvImport: {
+          source: "libby_timeline",
+          imported: 0,
+          skipped: 1,
+          skipReasons: [
+            expect.objectContaining({ reason: item.expectedSkipReason }),
+          ],
+        },
+      });
+    }
+  });
+
   async function advanceCsvJobTimers<T>(pending: T | Promise<T>, ms: number): Promise<T> {
     const promise = Promise.resolve(pending);
     let settled = false;
