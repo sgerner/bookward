@@ -187,7 +187,7 @@ def test_libby_timeline_persists_publisher_on_created_candidate(database: Path):
     assert cand["publisher"] == "Fitzcarraldo Editions"
 
 
-def test_reading_history_and_candidate_api_put_patch_and_filter(database: Path):
+def test_reading_history_and_candidate_api_put_and_filter(database: Path):
     with connect() as con:
         con.execute(
             "INSERT INTO reads(title, author, source, rating) VALUES(?,?,?,?)",
@@ -214,15 +214,15 @@ def test_reading_history_and_candidate_api_put_patch_and_filter(database: Path):
 
     with TestClient(app) as client:
         headers = authenticated_headers()
-        # PATCH reading-history sets publisher and imprint
-        patch_res = client.patch(
+        # PUT reading-history sets publisher and imprint
+        put_res = client.put(
             f"/api/reading-history/{read_id}",
             headers=headers,
             json={"publisher": "  Fitzcarraldo Editions ", "imprint": " Fitzcarraldo Essays "},
         )
-        assert patch_res.status_code == 200, patch_res.text
-        assert patch_res.json()["publisher"] == "Fitzcarraldo Editions"
-        assert patch_res.json()["imprint"] == "Fitzcarraldo Essays"
+        assert put_res.status_code == 200, put_res.text
+        assert put_res.json()["publisher"] == "Fitzcarraldo Editions"
+        assert put_res.json()["imprint"] == "Fitzcarraldo Essays"
 
         # GET reading-history returns publisher and imprint
         hist_res = client.get("/api/reading-history", headers=headers)
@@ -242,25 +242,25 @@ def test_reading_history_and_candidate_api_put_patch_and_filter(database: Path):
         assert clear_res.json()["imprint"] is None
 
         # Rejects > 300 chars with 400
-        long_res = client.patch(
+        long_res = client.put(
             f"/api/reading-history/{read_id}",
             headers=headers,
             json={"publisher": "P" * 301},
         )
         assert long_res.status_code == 400
 
-        # PATCH candidate metadata sets publisher and imprint
-        cand_patch = client.patch(
+        # PUT candidate metadata sets publisher and imprint
+        cand_put = client.put(
             f"/api/recommendations/{cand1_id}/metadata",
             headers=headers,
             json={"publisher": "Penguin Books", "imprint": "Penguin Modern Classics"},
         )
-        assert cand_patch.status_code == 200, cand_patch.text
-        assert cand_patch.json()["publisher"] == "Penguin Books"
-        assert cand_patch.json()["imprint"] == "Penguin Modern Classics"
+        assert cand_put.status_code == 200, cand_put.text
+        assert cand_put.json()["publisher"] == "Penguin Books"
+        assert cand_put.json()["imprint"] == "Penguin Modern Classics"
 
         # Rejects > 300 chars on candidate metadata
-        cand_long = client.patch(
+        cand_long = client.put(
             f"/api/recommendations/{cand1_id}/metadata",
             headers=headers,
             json={"imprint": "I" * 301},

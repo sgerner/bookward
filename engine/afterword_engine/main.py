@@ -13975,7 +13975,6 @@ def delete_reading_history_copy(read_id: int, copy_id: int):
 
 
 @app.put("/api/reading-history/{read_id}")
-@app.patch("/api/reading-history/{read_id}")
 def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn):
     """Set, change, or clear rating, completion date, personal review, and/or personal tags on an existing read entry."""
     if read_id <= 0:
@@ -22729,7 +22728,6 @@ def update_candidate_tags(candidate_id: int, payload: CandidateTagsIn):
 
 
 @app.put("/api/recommendations/{candidate_id}/metadata")
-@app.patch("/api/recommendations/{candidate_id}/metadata")
 def update_candidate_metadata(candidate_id: int, payload: CandidateMetadataIn):
     """Update owned status, book format, contributor credits, shelf location, and/or acquisition metadata on a candidate without rescoring."""
     if candidate_id <= 0:
@@ -32077,7 +32075,6 @@ def api_reading_history():
 
 
 @api_v1.put("/reading-history/{read_id}")
-@api_v1.patch("/reading-history/{read_id}")
 def api_update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn):
     return update_reading_history_rating(read_id, payload)
 
@@ -32196,7 +32193,6 @@ def api_recommendations(
 
 
 @api_v1.put("/recommendations/{candidate_id}/metadata")
-@api_v1.patch("/recommendations/{candidate_id}/metadata")
 def api_update_candidate_metadata(candidate_id: int, payload: CandidateMetadataIn):
     return update_candidate_metadata(candidate_id, payload)
 
