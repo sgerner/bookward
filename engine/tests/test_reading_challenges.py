@@ -1957,4 +1957,177 @@ def test_checklist_one_click_shortlist_deduplication_and_export(
     assert exp_hyp["planned_book"]["title"] == "Hyperion"
 
 
+@pytest.mark.parametrize("initial_quality_status", ["quarantine", "rejected"])
+def test_checklist_shortlist_promotes_exact_key_quarantined_or_rejected_candidate(
+    client: TestClient,
+    initial_quality_status: str,
+) -> None:
+    from afterword_engine.identity import normalize_key
+
+    headers = authenticated_headers()
+    title = "The Stars My Destination"
+    author = "Alfred Bester"
+    cand_id = _insert_candidate(
+        title,
+        author,
+        status="recommended",
+        normalized_key=normalize_key(title, author),
+    )
+    with transaction() as con:
+        con.execute(
+            "INSERT OR REPLACE INTO candidate_quality("
+            "candidate_id, quality_status, flags_json, openlibrary_work_id, "
+            "metadata_provider, metadata_provider_id"
+            ") VALUES (?, ?, '[\"low_confidence\"]', '', '', '')",
+            (cand_id, initial_quality_status),
+        )
+
+    ch = client.post(
+        "/api/challenges",
+        headers=headers,
+        json={
+            "title": "Classic Sci-Fi",
+            "layout_mode": "checklist",
+            "prompts": [
+                {
+                    "title": f"{title} - {author}",
+                    "target_title": title,
+                    "target_author": author,
+                    "target_isbn": "0-441-17271-7",
+                    "target_work_id": "/works/OL45678W",
+                }
+            ],
+        },
+    ).json()["challenge"]
+    prompt_id = ch["prompts"][0]["id"]
+
+    res = client.post(
+        f"/api/challenges/{ch['id']}/prompts/{prompt_id}/shortlist",
+        headers=headers,
+    )
+    assert res.status_code == 200, res.text
+    body = res.json()
+    assert body["already_shortlisted"] is False
+    assert body["candidate_id"] == cand_id
+    assert body["prompt"]["candidate_id"] == cand_id
+    assert body["prompt"]["status"] == "planned"
+
+    with connect() as con:
+        cand_row = con.execute(
+            "SELECT status, isbn13, isbn10 FROM candidates WHERE id = ?",
+            (cand_id,),
+        ).fetchone()
+        # Challenge creation canonicalizes target_isbn to ISBN-13 before shortlisting.
+        assert dict(cand_row) == {
+            "status": "saved",
+            "isbn13": "9780441172719",
+            "isbn10": "",
+        }
+        qual_row = con.execute(
+            "SELECT quality_status, flags_json, openlibrary_work_id, "
+            "metadata_provider, metadata_provider_id FROM candidate_quality WHERE candidate_id = ?",
+            (cand_id,),
+        ).fetchone()
+        assert dict(qual_row) == {
+            "quality_status": "accepted",
+            "flags_json": "[]",
+            "openlibrary_work_id": "/works/OL45678W",
+            "metadata_provider": "openlibrary",
+            "metadata_provider_id": "/works/OL45678W",
+        }
+
+
+def test_checklist_shortlist_persists_and_backfills_target_isbns(
+    client: TestClient,
+) -> None:
+    from afterword_engine.identity import normalize_key
+
+    headers = authenticated_headers()
+    reused_blank_id = _insert_candidate(
+        "The Left Hand of Darkness",
+        "Ursula K. Le Guin",
+        status="recommended",
+        normalized_key=normalize_key("The Left Hand of Darkness", "Ursula K. Le Guin"),
+    )
+    reused_existing_id = _insert_candidate(
+        "The Dispossessed",
+        "Ursula K. Le Guin",
+        status="recommended",
+        isbn13="9780553283686",
+        normalized_key=normalize_key("The Dispossessed", "Ursula K. Le Guin"),
+    )
+
+    ch = client.post(
+        "/api/challenges",
+        headers=headers,
+        json={
+            "title": "ISBN Persistence Checklist",
+            "layout_mode": "checklist",
+            "prompts": [
+                {
+                    "title": "A Desolation Called Peace - Arkady Martine",
+                    "target_title": "A Desolation Called Peace",
+                    "target_author": "Arkady Martine",
+                    "target_isbn": "978-0-316-24662-0",
+                },
+                {
+                    "title": "The Left Hand of Darkness - Ursula K. Le Guin",
+                    "target_title": "The Left Hand of Darkness",
+                    "target_author": "Ursula K. Le Guin",
+                    "target_isbn": "0-441-17271-7",
+                },
+                {
+                    "title": "The Dispossessed - Ursula K. Le Guin",
+                    "target_title": "The Dispossessed",
+                    "target_author": "Ursula K. Le Guin",
+                    "target_isbn": "978-0-06-112008-4",
+                },
+            ],
+        },
+    ).json()["challenge"]
+    by_title = {p["target_title"]: p for p in ch["prompts"]}
+
+    # 1. New insert persists ISBN-13
+    r_new = client.post(
+        f"/api/challenges/{ch['id']}/prompts/{by_title['A Desolation Called Peace']['id']}/shortlist",
+        headers=headers,
+    )
+    assert r_new.status_code == 200, r_new.text
+    new_cand_id = r_new.json()["candidate_id"]
+
+    # 2. Reuse backfills blank ISBN-13 (canonicalized from ISBN-10 target_isbn)
+    r_blank = client.post(
+        f"/api/challenges/{ch['id']}/prompts/{by_title['The Left Hand of Darkness']['id']}/shortlist",
+        headers=headers,
+    )
+    assert r_blank.status_code == 200, r_blank.text
+    assert r_blank.json()["candidate_id"] == reused_blank_id
+
+    # 3. Reuse preserves existing non-empty ISBN-13 without overwriting it
+    r_existing = client.post(
+        f"/api/challenges/{ch['id']}/prompts/{by_title['The Dispossessed']['id']}/shortlist",
+        headers=headers,
+    )
+    assert r_existing.status_code == 200, r_existing.text
+    assert r_existing.json()["candidate_id"] == reused_existing_id
+
+    with connect() as con:
+        assert dict(
+            con.execute(
+                "SELECT isbn13, isbn10 FROM candidates WHERE id = ?", (new_cand_id,)
+            ).fetchone()
+        ) == {"isbn13": "9780316246620", "isbn10": ""}
+        assert dict(
+            con.execute(
+                "SELECT isbn13, isbn10 FROM candidates WHERE id = ?", (reused_blank_id,)
+            ).fetchone()
+        ) == {"isbn13": "9780441172719", "isbn10": ""}
+        assert dict(
+            con.execute(
+                "SELECT isbn13, isbn10 FROM candidates WHERE id = ?", (reused_existing_id,)
+            ).fetchone()
+        ) == {"isbn13": "9780553283686", "isbn10": ""}
+
+
+
 
