@@ -7114,3 +7114,88 @@ def test_audit_openlibrary_series_tags_hydrate_series_label_and_enforce_slate_se
     diversified, _slate_meta = diversify_discovery_slate(slate_input, slate_size=2, window_size=2)
     top_two_ids = [item["id"] for item in diversified[:2]]
     assert top_two_ids == [first_id, standalone_id]
+
+
+def test_reconcile_hidden_candidates_narrows_authorless_read_suppression(database):
+    from afterword_engine.quality import (
+        reconcile_hidden_candidates,
+        recover_stale_hidden_candidates,
+    )
+
+    with transaction() as con:
+        con.execute("DELETE FROM reads")
+        con.execute("DELETE FROM candidates")
+        con.execute("DELETE FROM candidate_quality")
+        con.execute(
+            "INSERT INTO reads (title, author, isbn, openlibrary_work_id, source) "
+            "VALUES (?, ?, ?, ?, ?)",
+            ("Home", "", "9780374172541", "OL123456W", "csv"),
+        )
+
+    unrelated_robinson_id = add_candidate("Home", "Marilynne Robinson", status="new")
+    unrelated_morrison_id = add_candidate("Home: A Novel", "Toni Morrison", status="new")
+    stale_hidden_coben_id = add_candidate("Home", "Harlan Coben", status="hidden")
+    isbn_match_id = add_candidate(
+        "Home", "Named ISBN Author", status="new", isbn13="9780374172541"
+    )
+    work_match_id = add_candidate("Home", "Named Work Author", status="new")
+    authorless_match_id = add_candidate("Home", "", status="new")
+
+    with transaction() as con:
+        for cid in (
+            unrelated_robinson_id,
+            unrelated_morrison_id,
+            stale_hidden_coben_id,
+            isbn_match_id,
+            work_match_id,
+            authorless_match_id,
+        ):
+            con.execute(
+                "INSERT OR REPLACE INTO candidate_quality "
+                "(candidate_id, quality_status, quality_score, flags_json, audit_version, "
+                "openlibrary_work_id, isbn13, isbn_verified) "
+                "VALUES (?, 'accepted', 0.9, ?, ?, ?, ?, ?)",
+                (
+                    cid,
+                    '["read_overlap"]' if cid == stale_hidden_coben_id else "[]",
+                    QUALITY_VERSION,
+                    "OL123456W" if cid == work_match_id else "",
+                    "9780374172541" if cid == isbn_match_id else "",
+                    1 if cid == isbn_match_id else 0,
+                ),
+            )
+        reconcile_hidden_candidates(con)
+
+    # Unrelated named-author candidates stay new; previously hidden stale row recovers.
+    assert row("SELECT status FROM candidates WHERE id=?", (unrelated_robinson_id,))["status"] == "new"
+    assert row("SELECT status FROM candidates WHERE id=?", (unrelated_morrison_id,))["status"] == "new"
+    assert row("SELECT status FROM candidates WHERE id=?", (stale_hidden_coben_id,))["status"] == "new"
+
+    # Verified ISBN, verified work ID, and authorless matches are still hidden.
+    for hidden_cid in (isbn_match_id, work_match_id, authorless_match_id):
+        assert row("SELECT status FROM candidates WHERE id=?", (hidden_cid,))["status"] == "hidden"
+        flags = json.loads(
+            row(
+                "SELECT flags_json FROM candidate_quality WHERE candidate_id=?",
+                (hidden_cid,),
+            )["flags_json"]
+        )
+        assert "read_overlap" in flags
+
+    # recover_stale_hidden_candidates also recovers a stale hidden named-author candidate.
+    with transaction() as con:
+        con.execute(
+            "UPDATE candidates SET status='hidden' WHERE id=?", (unrelated_robinson_id,)
+        )
+        con.execute(
+            "UPDATE candidate_quality SET flags_json='[\"read_overlap\"]' WHERE candidate_id=?",
+            (unrelated_robinson_id,),
+        )
+        recovered = recover_stale_hidden_candidates(con)
+        assert recovered >= 1
+
+    assert row("SELECT status FROM candidates WHERE id=?", (unrelated_robinson_id,))["status"] == "new"
+    for hidden_cid in (isbn_match_id, work_match_id):
+        assert row("SELECT status FROM candidates WHERE id=?", (hidden_cid,))["status"] == "hidden"
+    assert row("SELECT status FROM candidates WHERE id=?", (authorless_match_id,))["status"] != "new"
+

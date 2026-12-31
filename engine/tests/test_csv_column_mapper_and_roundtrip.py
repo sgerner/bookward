@@ -352,3 +352,171 @@ def test_legacy_bookward_csv_without_bookward_id_imports_unchanged(database):
     assert preview["ready_to_import"] == 1
     result = import_csv(legacy_csv)
     assert result["imported"] == 1
+
+
+def test_replace_mode_blank_author_preserves_author_metadata_and_unrelated_candidates(database):
+    from afterword_engine.quality import QUALITY_VERSION, reconcile_hidden_candidates
+
+    with transaction() as con:
+        cur = con.execute(
+            "INSERT INTO reads "
+            "(title, author, additional_authors, rating, review, tags, openlibrary_work_id, source) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "Dune",
+                "Frank Herbert",
+                "Brian Herbert",
+                4.0,
+                "Initial notes",
+                json.dumps(["sci-fi"]),
+                "OL893415W",
+                "manual",
+            ),
+        )
+        read_id = int(cur.lastrowid)
+        con.execute(
+            "INSERT INTO read_metadata "
+            "(read_id, identity_hash, description, genres, verified_work_id, identity_provider, identity_provider_id) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                read_id,
+                "dune-hash",
+                "Desert planet classic",
+                json.dumps(["Science Fiction"]),
+                "OL893415W",
+                "openlibrary",
+                "OL893415W",
+            ),
+        )
+        cand_cur = con.execute(
+            "INSERT INTO candidates (title, author, status, normalized_key) "
+            "VALUES (?, ?, 'new', ?)",
+            ("Dune", "Someone Else", "dune::someone else"),
+        )
+        unrelated_cand_id = int(cand_cur.lastrowid)
+        con.execute(
+            "INSERT OR REPLACE INTO candidate_quality "
+            "(candidate_id, quality_status, quality_score, flags_json, audit_version) "
+            "VALUES (?, 'accepted', 0.9, '[]', ?)",
+            (unrelated_cand_id, QUALITY_VERSION),
+        )
+
+    blank_author_csv = (
+        "Bookward Key,Book Name,Creator Name,My Score,Shelves,My Notes\n"
+        f"read:{read_id},Dune,,5,favorites,Updated notes\n"
+    ).encode("utf-8")
+    column_map = {
+        "Bookward Key": "bookward_id",
+        "Book Name": "title",
+        "Creator Name": "author",
+        "My Score": "rating",
+        "Shelves": "tags",
+        "My Notes": "notes",
+    }
+
+    import_csv(blank_author_csv, column_map=column_map, conflict_mode="replace")
+
+    with transaction() as con:
+        reconcile_hidden_candidates(con)
+
+    with connect() as con:
+        read_row = con.execute(
+            "SELECT title, author, additional_authors, rating, review, tags, openlibrary_work_id "
+            "FROM reads WHERE id=?",
+            (read_id,),
+        ).fetchone()
+        assert read_row["title"] == "Dune"
+        assert read_row["author"] == "Frank Herbert"
+        assert read_row["additional_authors"] == "Brian Herbert"
+        assert read_row["rating"] == 5.0
+        assert read_row["review"] == "Updated notes"
+        assert json.loads(read_row["tags"]) == ["favorites"]
+        assert read_row["openlibrary_work_id"] == "OL893415W"
+
+        meta_row = con.execute(
+            "SELECT description, genres, verified_work_id FROM read_metadata WHERE read_id=?",
+            (read_id,),
+        ).fetchone()
+        assert meta_row is not None
+        assert meta_row["description"] == "Desert planet classic"
+        assert json.loads(meta_row["genres"]) == ["Science Fiction"]
+        assert meta_row["verified_work_id"] == "OL893415W"
+
+        cand_row = con.execute(
+            "SELECT status FROM candidates WHERE id=?", (unrelated_cand_id,)
+        ).fetchone()
+        assert cand_row["status"] == "new"
+
+    # A non-empty replacement author still updates reads.author and refreshes catalog support.
+    new_author_csv = (
+        "Bookward Key,Book Name,Creator Name,My Score\n"
+        f"read:{read_id},Dune,Different Author,4\n"
+    ).encode("utf-8")
+    import_csv(
+        new_author_csv,
+        column_map={
+            "Bookward Key": "bookward_id",
+            "Book Name": "title",
+            "Creator Name": "author",
+            "My Score": "rating",
+        },
+        conflict_mode="replace",
+    )
+    with connect() as con:
+        read_row = con.execute(
+            "SELECT author, additional_authors, openlibrary_work_id FROM reads WHERE id=?",
+            (read_id,),
+        ).fetchone()
+        assert read_row["author"] == "Different Author"
+        assert read_row["additional_authors"] == ""
+        assert read_row["openlibrary_work_id"] == ""
+        meta_row = con.execute(
+            "SELECT verified_work_id FROM read_metadata WHERE read_id=?",
+            (read_id,),
+        ).fetchone()
+        assert meta_row is None
+
+
+def test_title_only_mapped_csv_import_keeps_named_author_candidates_new(database):
+    from afterword_engine.quality import QUALITY_VERSION, reconcile_hidden_candidates
+
+    named_candidates: list[int] = []
+    with transaction() as con:
+        for author in ("Marilynne Robinson", "Toni Morrison", "Harlan Coben"):
+            cur = con.execute(
+                "INSERT INTO candidates (title, author, status, normalized_key) "
+                "VALUES (?, ?, 'new', ?)",
+                ("Home", author, f"home::{author.lower()}"),
+            )
+            cid = int(cur.lastrowid)
+            named_candidates.append(cid)
+            con.execute(
+                "INSERT OR REPLACE INTO candidate_quality "
+                "(candidate_id, quality_status, quality_score, flags_json, audit_version) "
+                "VALUES (?, 'accepted', 0.9, '[]', ?)",
+                (cid, QUALITY_VERSION),
+            )
+
+    title_only_csv = b"Book Name,My Score\nHome,5\n"
+    result = import_csv(
+        title_only_csv,
+        column_map={"Book Name": "title", "My Score": "rating"},
+    )
+    assert result["imported"] == 1
+
+    with transaction() as con:
+        reconcile_hidden_candidates(con)
+
+    with connect() as con:
+        read_row = con.execute(
+            "SELECT title, author, rating FROM reads WHERE title='Home'"
+        ).fetchone()
+        assert read_row is not None
+        assert read_row["author"] == ""
+        assert read_row["rating"] == 5.0
+        for cid in named_candidates:
+            cand_row = con.execute(
+                "SELECT status FROM candidates WHERE id=?", (cid,)
+            ).fetchone()
+            assert cand_row["status"] == "new"
+

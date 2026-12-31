@@ -7743,13 +7743,14 @@ class ExistingReadReconciler:
 
             existing_title = str(matched.get("title") or "")
             existing_author = str(matched.get("author") or "")
+            author_value = str(author or "").strip()
             if mode == "replace":
                 target_title = (
                     title if (matched_by_id and title and _field_present("title")) else existing_title
                 )
                 target_author = (
                     author
-                    if (matched_by_id and _field_present("author"))
+                    if (matched_by_id and author_value and _field_present("author"))
                     else existing_author
                 )
             elif mode == "fill_missing":
@@ -7758,13 +7759,15 @@ class ExistingReadReconciler:
             else:
                 target_title = title if (matched_by_id and title) else existing_title
                 target_author = author if (matched_by_id and author) else existing_author
+            if not author_value and target_author:
+                incoming["author"] = target_author
 
             prior_batch_recency = self._batch_recency_by_read_id.get(read_id)
             inc_add = str(additional_authors or "").strip()
             existing_additional = str(matched.get("additional_authors") or "")
             if mode == "fill_missing":
                 target_additional = existing_additional or inc_add
-            elif mode == "replace" and _field_present("author"):
+            elif mode == "replace" and _field_present("author") and author_value:
                 target_additional = inc_add
             else:
                 target_additional = inc_add if inc_add else existing_additional
