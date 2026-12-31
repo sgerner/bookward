@@ -282,8 +282,9 @@ def test_readiness_timeout_stops_both_services_and_prints_diagnostics(capsys):
         smoke.main(
             engine_cmd=[sys.executable, "-c", IDLE_SERVICE_CODE],
             web_cmd=[sys.executable, "-c", web_hang_code],
-            ready_attempts=3,
-            ready_interval=0.02,
+            # Allow both interpreters to boot and log on a loaded CI runner.
+            ready_attempts=30,
+            ready_interval=0.1,
         )
 
     captured = capsys.readouterr()
