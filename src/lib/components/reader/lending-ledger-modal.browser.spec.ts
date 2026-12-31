@@ -207,18 +207,34 @@ describe("LendingLedgerModal in Chromium", () => {
           ];
 
           let loans: MockLoan[] = structuredClone(initialLoans);
-          let failNextLoansMessage: string | null = null;
+          let failLoansQueue: string[] = [];
+          let pendingLoansResolver: (() => void) | null = null;
+          let holdNextLoans = false;
           const fetchCalls: string[] = [];
 
           (window as unknown as Record<string, unknown>).__fetchCalls = fetchCalls;
           (window as unknown as Record<string, unknown>).__ledgerControl = {
             resetData: () => {
               loans = structuredClone(initialLoans);
-              failNextLoansMessage = null;
+              failLoansQueue = [];
+              holdNextLoans = false;
+              pendingLoansResolver?.();
+              pendingLoansResolver = null;
               fetchCalls.length = 0;
             },
+            setLoans: (nextLoans: MockLoan[]) => {
+              loans = structuredClone(nextLoans);
+            },
             failNextLoans: (msg: string) => {
-              failNextLoansMessage = msg;
+              failLoansQueue.push(msg);
+            },
+            holdNextLoansResponse: () => {
+              holdNextLoans = true;
+            },
+            releaseLoansResponse: () => {
+              const resolve = pendingLoansResolver;
+              pendingLoansResolver = null;
+              resolve?.();
             },
           };
 
@@ -268,9 +284,17 @@ describe("LendingLedgerModal in Chromium", () => {
             fetchCalls.push(method + " " + url);
 
             if (url.startsWith("/api/loans")) {
-              if (failNextLoansMessage !== null) {
-                const message = failNextLoansMessage;
-                failNextLoansMessage = null;
+              if (holdNextLoans) {
+                holdNextLoans = false;
+                await new Promise<void>((resolve) => {
+                  pendingLoansResolver = resolve;
+                });
+                if (init?.signal?.aborted) {
+                  throw new DOMException("Aborted", "AbortError");
+                }
+              }
+              if (failLoansQueue.length > 0) {
+                const message = failLoansQueue.shift()!;
                 return new Response(JSON.stringify({ message }), {
                   status: 503,
                   headers: { "content-type": "application/json" },
@@ -424,39 +448,59 @@ describe("LendingLedgerModal in Chromium", () => {
     `);
     await waitForSelector('[data-lending-ledger-row="4"]');
 
-    // Mark Piranesi (id=1) returned
-    await session.evaluate(`
-      document.querySelector('[data-ledger-return="1"]').click();
-    `);
+    // Mark Piranesi (id=1) returned while focused
+    await session.evaluate(`(() => {
+      const btn = document.querySelector('[data-ledger-return="1"]');
+      btn.focus();
+      btn.click();
+    })()`);
     await new Promise((r) => setTimeout(r, 150));
 
-    const afterReturn = await session.evaluate(`({
-      hasRow1: Boolean(document.querySelector('[data-lending-ledger-row="1"]')),
-      overdueBadge: document.querySelector("[data-lending-ledger-overdue-badge]")?.textContent?.trim(),
-      summaryReturned: document.querySelector("[data-ledger-summary-returned]")?.textContent?.trim(),
-      mutations: window.__ledgerHost.getMutations().map(m => ({ action: m.action, candidateId: m.candidateId, activeLoan: m.activeLoan })),
-    })`);
+    const afterReturn = await session.evaluate(`(() => {
+      const dialog = document.querySelector("dialog[open]");
+      const active = document.activeElement;
+      return {
+        hasRow1: Boolean(document.querySelector('[data-lending-ledger-row="1"]')),
+        overdueBadge: document.querySelector("[data-lending-ledger-overdue-badge]")?.textContent?.trim(),
+        summaryReturned: document.querySelector("[data-ledger-summary-returned]")?.textContent?.trim(),
+        mutations: window.__ledgerHost.getMutations().map(m => ({ action: m.action, candidateId: m.candidateId, activeLoan: m.activeLoan })),
+        focusInsideDialog: Boolean(dialog && active && dialog.contains(active) && active !== dialog),
+        activeReturnId: active?.getAttribute?.("data-ledger-return") ?? null,
+      };
+    })()`);
     expect(afterReturn).toEqual({
       hasRow1: false,
       overdueBadge: "1",
       summaryReturned: "2 Returned",
       mutations: [{ action: "return", candidateId: 101, activeLoan: null }],
+      focusInsideDialog: true,
+      activeReturnId: "2",
     });
 
-    // Check out hold for Drive Your Plow Over the Bones of the Dead (id=4)
-    await session.evaluate(`
-      document.querySelector('[data-ledger-checkout="4"]').click();
-    `);
+    // Check out hold for Drive Your Plow Over the Bones of the Dead (id=4) while focused
+    await session.evaluate(`(() => {
+      const btn = document.querySelector('[data-ledger-checkout="4"]');
+      btn.focus();
+      btn.click();
+    })()`);
     await new Promise((r) => setTimeout(r, 150));
-    const afterCheckout = await session.evaluate(`({
-      hasCheckoutBtn: Boolean(document.querySelector('[data-ledger-checkout="4"]')),
-      hasReturnBtn: Boolean(document.querySelector('[data-ledger-return="4"]')),
-      lastAction: window.__ledgerHost.getMutations().at(-1)?.action,
-    })`);
+    const afterCheckout = await session.evaluate(`(() => {
+      const dialog = document.querySelector("dialog[open]");
+      const active = document.activeElement;
+      return {
+        hasCheckoutBtn: Boolean(document.querySelector('[data-ledger-checkout="4"]')),
+        hasReturnBtn: Boolean(document.querySelector('[data-ledger-return="4"]')),
+        lastAction: window.__ledgerHost.getMutations().at(-1)?.action,
+        focusInsideDialog: Boolean(dialog && active && dialog.contains(active) && active !== dialog),
+        activeReturnId: active?.getAttribute?.("data-ledger-return") ?? null,
+      };
+    })()`);
     expect(afterCheckout).toEqual({
       hasCheckoutBtn: false,
       hasReturnBtn: true,
       lastAction: "checkout",
+      focusInsideDialog: true,
+      activeReturnId: "4",
     });
 
     // Clicking a book title closes the modal and emits onSelectBook
@@ -473,21 +517,232 @@ describe("LendingLedgerModal in Chromium", () => {
       selectedTitles: ["The Left Hand of Darkness"],
     });
 
-    // Error state and Retry recovery
+    // Error state and Retry recovery (verify focus parked during loading and restored on ready)
     await session.evaluate(`
       window.__ledgerControl.failNextLoans("Engine temporarily unavailable");
       document.querySelector("#header-loans-btn").click();
     `);
-    await waitForSelector('[data-lending-ledger-modal] [role="alert"]');
+    await waitForSelector('[data-ledger-retry]');
     const errText = await session.evaluate(
       `document.querySelector('[data-lending-ledger-modal] p[role="alert"]')?.textContent?.trim()`,
     );
     expect(errText).toBe("Engine temporarily unavailable");
 
-    await session.evaluate(`
-      const retryBtn = [...document.querySelectorAll('[data-lending-ledger-modal] button')].find(b => b.textContent?.includes("Retry"));
-      retryBtn?.click();
-    `);
+    await session.evaluate(`(() => {
+      window.__ledgerControl.holdNextLoansResponse();
+      const retryBtn = document.querySelector('[data-ledger-retry]');
+      retryBtn.focus();
+      retryBtn.click();
+    })()`);
+    await new Promise((r) => setTimeout(r, 60));
+
+    const duringRetryLoad = await session.evaluate(`(() => {
+      const dialog = document.querySelector("dialog[open]");
+      const active = document.activeElement;
+      return {
+        focusInsideDialog: Boolean(dialog && active && dialog.contains(active) && active !== dialog),
+        isBody: active === document.body,
+      };
+    })()`);
+    expect(duringRetryLoad).toEqual({
+      focusInsideDialog: true,
+      isBody: false,
+    });
+
+    await session.evaluate(`window.__ledgerControl.releaseLoansResponse()`);
     await waitForSelector('[data-lending-ledger-row="2"]');
+    await new Promise((r) => setTimeout(r, 60));
+
+    const afterRetryReady = await session.evaluate(`(() => {
+      const dialog = document.querySelector("dialog[open]");
+      const active = document.activeElement;
+      return {
+        focusInsideDialog: Boolean(dialog && active && dialog.contains(active) && active !== dialog),
+        activeReturnId: active?.getAttribute?.("data-ledger-return") ?? null,
+      };
+    })()`);
+    expect(afterRetryReady).toEqual({
+      focusInsideDialog: true,
+      activeReturnId: "2",
+    });
+  });
+
+  it("preserves keyboard focus across hold-filtered checkout, Reset filters, status=all return, last-loan return, and repeated retry errors", async () => {
+    // Close modal if still open and reset data
+    await session.evaluate(`(() => {
+      const closeBtn = document.querySelector('button[aria-label="Close Lending Ledger"]');
+      if (closeBtn) closeBtn.click();
+    })()`);
+    await new Promise((r) => setTimeout(r, 120));
+
+    await session.evaluate(`
+      window.__ledgerControl.resetData();
+      window.__ledgerHost.clearTracking();
+      document.querySelector("#header-loans-btn").click();
+    `);
+    await waitForSelector('[data-lending-ledger-row="1"]');
+
+    // 1. Hold-filtered checkout unmounts the only hold row -> focus moves to Reset filters inside dialog
+    await session.evaluate(`(() => {
+      const select = document.querySelector("[data-ledger-direction-select]");
+      select.value = "hold";
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    })()`);
+    await waitForSelector('[data-ledger-checkout="4"]');
+
+    await session.evaluate(`(() => {
+      const btn = document.querySelector('[data-ledger-checkout="4"]');
+      btn.focus();
+      btn.click();
+    })()`);
+    await waitForSelector('[data-ledger-reset-filters]');
+    await new Promise((r) => setTimeout(r, 60));
+
+    const afterHoldFilteredCheckout = await session.evaluate(`(() => {
+      const dialog = document.querySelector("dialog[open]");
+      const active = document.activeElement;
+      return {
+        focusInsideDialog: Boolean(dialog && active && dialog.contains(active) && active !== dialog),
+        isResetFilters: active?.hasAttribute?.("data-ledger-reset-filters") ?? false,
+      };
+    })()`);
+    expect(afterHoldFilteredCheckout).toEqual({
+      focusInsideDialog: true,
+      isResetFilters: true,
+    });
+
+    // 2. Clicking Reset filters while focused moves focus to [data-ledger-status="active"] inside dialog
+    await session.evaluate(`(() => {
+      const resetBtn = document.querySelector('[data-ledger-reset-filters]');
+      resetBtn.focus();
+      resetBtn.click();
+    })()`);
+    await waitForSelector('[data-lending-ledger-row="1"]');
+    await new Promise((r) => setTimeout(r, 60));
+
+    const afterResetFilters = await session.evaluate(`(() => {
+      const dialog = document.querySelector("dialog[open]");
+      const active = document.activeElement;
+      return {
+        focusInsideDialog: Boolean(dialog && active && dialog.contains(active) && active !== dialog),
+        activeStatus: active?.getAttribute?.("data-ledger-status") ?? null,
+      };
+    })()`);
+    expect(afterResetFilters).toEqual({
+      focusInsideDialog: true,
+      activeStatus: "active",
+    });
+
+    // 3. Returning a loan under status="all" keeps the row visible -> focus moves to [data-ledger-open]
+    await session.evaluate(`
+      document.querySelector('[data-ledger-status="all"]').click();
+    `);
+    await waitForSelector('[data-lending-ledger-row="5"]');
+
+    await session.evaluate(`(() => {
+      const btn = document.querySelector('[data-ledger-return="1"]');
+      btn.focus();
+      btn.click();
+    })()`);
+    await new Promise((r) => setTimeout(r, 150));
+
+    const afterAllStatusReturn = await session.evaluate(`(() => {
+      const dialog = document.querySelector("dialog[open]");
+      const active = document.activeElement;
+      return {
+        focusInsideDialog: Boolean(dialog && active && dialog.contains(active) && active !== dialog),
+        hasReturnBtn1: Boolean(document.querySelector('[data-ledger-return="1"]')),
+        activeOpenId: active?.getAttribute?.("data-ledger-open") ?? null,
+      };
+    })()`);
+    expect(afterAllStatusReturn).toEqual({
+      focusInsideDialog: true,
+      hasReturnBtn1: false,
+      activeOpenId: "1",
+    });
+
+    // 4. Returning the last active loan with no active filters -> focus stays inside dialog
+    await session.evaluate(`(() => {
+      window.__ledgerControl.setLoans([{
+        id: 10,
+        candidate_id: 110,
+        read_id: null,
+        direction: "lent",
+        counterparty: "Maya Chen",
+        loaned_at: "2026-12-01",
+        due_at: "2026-12-28",
+        returned_at: null,
+        note: "",
+        book_title: "Only Loan",
+        book_author: "Test Author",
+        book_scope: "shortlist",
+        target_view: "saved",
+        candidate_status: "saved",
+        urgency: "overdue",
+        is_active: true,
+      }]);
+      document.querySelector('[data-ledger-status="active"]').click();
+    })()`);
+    await waitForSelector('[data-ledger-return="10"]');
+
+    await session.evaluate(`(() => {
+      const btn = document.querySelector('[data-ledger-return="10"]');
+      btn.focus();
+      btn.click();
+    })()`);
+    await new Promise((r) => setTimeout(r, 150));
+
+    const afterLastLoanReturn = await session.evaluate(`(() => {
+      const dialog = document.querySelector("dialog[open]");
+      const active = document.activeElement;
+      return {
+        rowCount: document.querySelectorAll("[data-lending-ledger-row]").length,
+        hasResetFilters: Boolean(document.querySelector("[data-ledger-reset-filters]")),
+        focusInsideDialog: Boolean(dialog && active && dialog.contains(active) && active !== dialog),
+        isBody: active === document.body,
+      };
+    })()`);
+    expect(afterLastLoanReturn).toEqual({
+      rowCount: 0,
+      hasResetFilters: false,
+      focusInsideDialog: true,
+      isBody: false,
+    });
+
+    // 5. Repeated Retry error reconciles focus back to [data-ledger-retry]
+    await session.evaluate(`(() => {
+      const closeBtn = document.querySelector('button[aria-label="Close Lending Ledger"]');
+      closeBtn.click();
+    })()`);
+    await new Promise((r) => setTimeout(r, 120));
+
+    await session.evaluate(`
+      window.__ledgerControl.failNextLoans("First failure");
+      window.__ledgerControl.failNextLoans("Second failure");
+      document.querySelector("#header-loans-btn").click();
+    `);
+    await waitForSelector('[data-ledger-retry]');
+
+    await session.evaluate(`(() => {
+      const retryBtn = document.querySelector('[data-ledger-retry]');
+      retryBtn.focus();
+      retryBtn.click();
+    })()`);
+    await new Promise((r) => setTimeout(r, 150));
+
+    const afterSecondRetryError = await session.evaluate(`(() => {
+      const dialog = document.querySelector("dialog[open]");
+      const active = document.activeElement;
+      return {
+        errText: document.querySelector('[data-lending-ledger-modal] p[role="alert"]')?.textContent?.trim(),
+        focusInsideDialog: Boolean(dialog && active && dialog.contains(active) && active !== dialog),
+        isRetryBtn: active?.hasAttribute?.("data-ledger-retry") ?? false,
+      };
+    })()`);
+    expect(afterSecondRetryError).toEqual({
+      errText: "Second failure",
+      focusInsideDialog: true,
+      isRetryBtn: true,
+    });
   });
 });
