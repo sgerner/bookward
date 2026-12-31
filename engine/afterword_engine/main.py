@@ -24107,7 +24107,7 @@ def _undo_feedback_in_connection(
             "defer_return_status": decision_prev_defer_return_status,
         }
     if decision["action"] == "restore":
-        expected_statuses = {"recommended", "new"}
+        expected_statuses = {"recommended", "new", DORMANT_CHECK_STATUS}
         if (
             decision_prev_defer_until is not None
             and decision_prev_defer_return_status in {"saved", "imported"}

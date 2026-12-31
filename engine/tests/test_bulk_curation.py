@@ -635,3 +635,126 @@ def test_bulk_edit_book_format_keeps_primary_copy_in_step(tmp_path: Path, monkey
         )
         assert restored.status_code == 200
         assert copy_format() == "print"
+
+
+def test_bulk_remove_and_undo_succeeds_for_manual_check_and_mixed_shortlist_books(
+    tmp_path: Path, monkeypatch
+):
+    """Bulk remove persists recommended/new/checked and bulk undo accepts checked without HTTP 409."""
+    from afterword_engine.scoring import DORMANT_CHECK_STATUS, _ensure_manual_check_source
+
+    monkeypatch.setattr(settings, "db", str(tmp_path / "bulk_manual_check_undo.db"))
+    monkeypatch.setattr(settings, "backup_dir", "")
+
+    with TestClient(app) as client:
+        headers = authenticated_headers()
+        with connect() as con:
+            enabled_source_id = int(
+                con.execute(
+                    "INSERT INTO sources(name, kind, url, enabled) VALUES('Enabled Catalog', 'rss', 'https://example.test/enabled.xml', 1)"
+                ).lastrowid
+            )
+            disabled_source_id = int(
+                con.execute(
+                    "INSERT INTO sources(name, kind, url, enabled) VALUES('Disabled Catalog', 'rss', 'https://example.test/disabled.xml', 0)"
+                ).lastrowid
+            )
+            manual_source_id = _ensure_manual_check_source(con)
+
+            def _insert_sourced(
+                *,
+                title: str,
+                author: str,
+                source_id: int,
+                shortlist_position: int,
+                dnf_stopped_at: str | None = None,
+            ) -> int:
+                cid = int(
+                    con.execute(
+                        "INSERT INTO candidates(normalized_key, title, author, source_id, status, shortlist_position, dnf_stopped_at, score) "
+                        "VALUES(?, ?, ?, ?, 'saved', ?, ?, 85.0)",
+                        (
+                            f"{title.lower()}::{author.lower()}",
+                            title,
+                            author,
+                            source_id,
+                            shortlist_position,
+                            dnf_stopped_at,
+                        ),
+                    ).lastrowid
+                )
+                con.execute(
+                    "INSERT OR REPLACE INTO candidate_sources(candidate_id, source_id) VALUES(?, ?)",
+                    (cid, source_id),
+                )
+                con.execute(
+                    "INSERT OR REPLACE INTO candidate_quality(candidate_id, quality_status, quality_score, flags_json) "
+                    "VALUES(?, 'accepted', 0.95, '[]')",
+                    (cid,),
+                )
+                return cid
+
+            eligible_id = _insert_sourced(
+                title="Eligible Pick",
+                author="Author One",
+                source_id=enabled_source_id,
+                shortlist_position=1,
+            )
+            disabled_id = _insert_sourced(
+                title="Disabled Source Pick",
+                author="Author Two",
+                source_id=disabled_source_id,
+                shortlist_position=2,
+            )
+            manual_id = _insert_sourced(
+                title="Manual Check Pick",
+                author="Author Three",
+                source_id=manual_source_id,
+                shortlist_position=3,
+                dnf_stopped_at="chapter 4",
+            )
+            con.commit()
+
+        remove_res = client.post(
+            "/api/recommendations/bulk-feedback",
+            json={"ids": [eligible_id, disabled_id, manual_id], "action": "restore"},
+            headers=headers,
+        )
+        assert remove_res.status_code == 200, remove_res.text
+        remove_data = remove_res.json()
+        assert remove_data["updated"] == 3
+        assert remove_data["status"] == "recommended"
+        assert len(remove_data["decisions"]) == 3
+
+        with connect() as con:
+            rows = {
+                int(r["id"]): (r["status"], r["dnf_stopped_at"])
+                for r in con.execute(
+                    "SELECT id, status, dnf_stopped_at FROM candidates WHERE id IN (?,?,?)",
+                    (eligible_id, disabled_id, manual_id),
+                ).fetchall()
+            }
+        assert rows[eligible_id] == ("recommended", None)
+        assert rows[disabled_id] == ("new", None)
+        assert rows[manual_id] == (DORMANT_CHECK_STATUS, None)
+
+        undo_res = client.post(
+            "/api/recommendations/bulk-undo",
+            json={"decisions": remove_data["decisions"]},
+            headers=headers,
+        )
+        assert undo_res.status_code == 200, undo_res.text
+        assert undo_res.json()["undone"] == 3
+
+        with connect() as con:
+            restored_rows = {
+                int(r["id"]): (r["status"], r["shortlist_position"], r["dnf_stopped_at"])
+                for r in con.execute(
+                    "SELECT id, status, shortlist_position, dnf_stopped_at FROM candidates WHERE id IN (?,?,?)",
+                    (eligible_id, disabled_id, manual_id),
+                ).fetchall()
+            }
+        assert restored_rows[eligible_id] == ("saved", 1, None)
+        assert restored_rows[disabled_id] == ("saved", 2, None)
+        assert restored_rows[manual_id] == ("saved", 3, "chapter 4")
+
