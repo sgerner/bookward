@@ -445,6 +445,7 @@ from .reading_challenges import (
     delete_challenge_prompt,
     delete_reading_challenge,
     fetch_active_challenge_prompts_by_candidate_ids,
+    get_challenge_prompt_target,
     list_reading_challenges,
     list_shortlist_book_options,
     parse_cleared_challenge_prompt_ids,
@@ -31382,6 +31383,10 @@ class ChallengePromptCreateIn(BaseModel):
     candidate_id: Any = None
     read_id: Any = None
     is_free_space: Any = False
+    target_title: Any = None
+    target_author: Any = None
+    target_isbn: Any = None
+    target_work_id: Any = None
 
 
 class ChallengePromptUpdateIn(BaseModel):
@@ -31389,6 +31394,10 @@ class ChallengePromptUpdateIn(BaseModel):
     candidate_id: Any = None
     read_id: Any = None
     is_free_space: Any = None
+    target_title: Any = None
+    target_author: Any = None
+    target_isbn: Any = None
+    target_work_id: Any = None
 
 
 class ChallengePromptReorderIn(BaseModel):
@@ -31475,6 +31484,10 @@ def create_challenge_prompt_endpoint(
             candidate_id=payload.candidate_id,
             read_id=payload.read_id,
             is_free_space=payload.is_free_space,
+            target_title=payload.target_title,
+            target_author=payload.target_author,
+            target_isbn=payload.target_isbn,
+            target_work_id=payload.target_work_id,
         )
     except ChallengeNotFoundError as exc:
         raise HTTPException(404, str(exc)) from exc
@@ -31526,6 +31539,14 @@ def update_challenge_prompt_endpoint(
             read_id_provided="read_id" in payload.model_fields_set,
             is_free_space=payload.is_free_space,
             is_free_space_provided="is_free_space" in payload.model_fields_set,
+            target_title=payload.target_title,
+            target_title_provided="target_title" in payload.model_fields_set,
+            target_author=payload.target_author,
+            target_author_provided="target_author" in payload.model_fields_set,
+            target_isbn=payload.target_isbn,
+            target_isbn_provided="target_isbn" in payload.model_fields_set,
+            target_work_id=payload.target_work_id,
+            target_work_id_provided="target_work_id" in payload.model_fields_set,
         )
     except ChallengePromptNotFoundError as exc:
         raise HTTPException(404, str(exc)) from exc
@@ -31535,6 +31556,52 @@ def update_challenge_prompt_endpoint(
         "prompt": prompt,
         "challenges": challenges,
         "shortlist_books": list_shortlist_book_options(),
+    }
+
+
+@app.post("/api/challenges/{challenge_id}/prompts/{prompt_id}/shortlist")
+def shortlist_challenge_prompt_endpoint(challenge_id: int, prompt_id: int):
+    """Shortlist a missing checklist book without duplicating candidates and bind candidate_id."""
+    try:
+        target = get_challenge_prompt_target(challenge_id, prompt_id)
+    except ChallengePromptNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+    work_title = target["target_title"] or target["title"]
+    work_author = target["target_author"] or ""
+    try:
+        candidate_id, already_shortlisted = shortlist_author_backlist_work(
+            title=work_title,
+            author=work_author,
+            work_id=target["target_work_id"],
+            isbn=target["target_isbn"],
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except OpenLibraryBacklistConflictError as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+    if not already_shortlisted:
+        _apply_feedback(candidate_id, FeedbackIn(action="save"), source="ui")
+
+    try:
+        prompt, challenges = update_challenge_prompt(
+            challenge_id,
+            prompt_id,
+            candidate_id=candidate_id,
+            candidate_id_provided=True,
+        )
+    except ChallengePromptNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+    return {
+        "prompt": prompt,
+        "challenges": challenges,
+        "shortlist_books": list_shortlist_book_options(),
+        "candidate_id": candidate_id,
+        "already_shortlisted": already_shortlisted,
     }
 
 

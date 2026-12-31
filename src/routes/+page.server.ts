@@ -6252,13 +6252,25 @@ export const actions: Actions = {
     if (!titleCheck.ok) {
       return fail(400, { message: titleCheck.error });
     }
+    const payload: Record<string, unknown> = { title: titleCheck.title };
+    for (const field of [
+      "target_title",
+      "target_author",
+      "target_isbn",
+      "target_work_id",
+    ] as const) {
+      if (data.has(field)) {
+        const value = String(data.get(field) ?? "").trim();
+        if (value) payload[field] = value;
+      }
+    }
     try {
       const saved = await engine<{
         challenges?: unknown;
         shortlist_books?: unknown;
       }>(`/api/challenges/${challengeId.data}/prompts`, {
         method: "POST",
-        body: JSON.stringify({ title: titleCheck.title }),
+        body: JSON.stringify(payload),
       });
       return {
         message: `Added prompt "${titleCheck.title}".`,
@@ -6315,6 +6327,17 @@ export const actions: Actions = {
     if (data.has("is_free_space")) {
       const rawFree = String(data.get("is_free_space") ?? "").trim().toLowerCase();
       payload.is_free_space = rawFree === "1" || rawFree === "true" || rawFree === "on";
+    }
+    for (const field of [
+      "target_title",
+      "target_author",
+      "target_isbn",
+      "target_work_id",
+    ] as const) {
+      if (data.has(field)) {
+        const value = String(data.get(field) ?? "").trim();
+        payload[field] = value || null;
+      }
     }
     try {
       const saved = await engine<{
@@ -6398,6 +6421,42 @@ export const actions: Actions = {
       });
       return {
         message: "Removed challenge prompt.",
+        delta: {
+          readingChallenges: normalizeReadingChallenges(saved?.challenges ?? []),
+          challengeShortlistBooks: normalizeChallengeShortlistOptions(
+            saved?.shortlist_books ?? [],
+          ),
+        },
+      };
+    } catch (error) {
+      return fail(engineStatus(error), { message: message(error) });
+    }
+  },
+  shortlistChallengePrompt: async ({ request }) => {
+    const data = await request.formData();
+    const challengeId = idSchema.safeParse(data.get("challenge_id"));
+    const promptId = idSchema.safeParse(data.get("prompt_id"));
+    if (!challengeId.success || !promptId.success) {
+      return fail(400, { message: "Choose a valid checklist item." });
+    }
+    try {
+      const saved = await engine<{
+        prompt?: { title?: string; target_title?: string | null };
+        already_shortlisted?: boolean;
+        challenges?: unknown;
+        shortlist_books?: unknown;
+      }>(
+        `/api/challenges/${challengeId.data}/prompts/${promptId.data}/shortlist`,
+        {
+          method: "POST",
+        },
+      );
+      const bookLabel =
+        saved?.prompt?.target_title || saved?.prompt?.title || "Book";
+      return {
+        message: saved?.already_shortlisted
+          ? `Linked "${bookLabel}" from Shortlist.`
+          : `Added "${bookLabel}" to Shortlist.`,
         delta: {
           readingChallenges: normalizeReadingChallenges(saved?.challenges ?? []),
           challengeShortlistBooks: normalizeChallengeShortlistOptions(

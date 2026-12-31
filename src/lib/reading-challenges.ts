@@ -15,8 +15,19 @@ export type ChallengeCompletedBookRef = {
   read_at: string | null;
 };
 
-export type ReadingChallengePromptStatus = "open" | "planned" | "completed";
-export type ReadingChallengeLayoutMode = "list" | "bingo";
+export type ReadingChallengePromptStatus =
+  | "open"
+  | "planned"
+  | "completed"
+  | "missing";
+export type ReadingChallengeLayoutMode = "list" | "bingo" | "checklist";
+export type ReadingChallengePromptMatchSource = "manual" | "auto" | null;
+export type ChecklistFilterMode =
+  | "all"
+  | "read"
+  | "owned"
+  | "shortlisted"
+  | "missing";
 export type BingoGridSize = 3 | 4 | 5;
 
 export type ReadingChallengeBingoSummary = {
@@ -33,6 +44,10 @@ export type ReadingChallengePrompt = {
   id: number;
   challenge_id: number;
   title: string;
+  target_title: string | null;
+  target_author: string | null;
+  target_isbn: string | null;
+  target_work_id: string | null;
   position: number;
   row: number | null;
   col: number | null;
@@ -42,6 +57,8 @@ export type ReadingChallengePrompt = {
   read_id: number | null;
   status: ReadingChallengePromptStatus;
   completed: boolean;
+  owned: boolean;
+  match_source: ReadingChallengePromptMatchSource;
   planned_book: ChallengePlannedBookRef | null;
   completed_book: ChallengeCompletedBookRef | null;
   created_at: string;
@@ -63,6 +80,8 @@ export type ReadingChallenge = {
   total_prompts: number;
   completed_prompts: number;
   planned_prompts: number;
+  owned_prompts: number;
+  missing_prompts: number;
   prompts: ReadingChallengePrompt[];
   created_at: string;
   updated_at: string;
@@ -216,9 +235,16 @@ export function normalizeChallengeShortlistOptions(
   return options;
 }
 
+function toOptionalTrimmedString(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed ? trimmed : null;
+}
+
 export function normalizeReadingChallengePrompt(
   raw: unknown,
   gridSize: BingoGridSize | null = null,
+  layoutMode: ReadingChallengeLayoutMode = "list",
 ): ReadingChallengePrompt | null {
   if (!raw || typeof raw !== "object") return null;
   const record = raw as Record<string, unknown>;
@@ -230,18 +256,19 @@ export function normalizeReadingChallengePrompt(
   const candidateId = toPositiveIntOrNull(record.candidate_id);
   const readId = toPositiveIntOrNull(record.read_id);
   const isFreeSpace = Boolean(record.is_free_space);
+  const targetTitle = toOptionalTrimmedString(record.target_title);
+  const targetAuthor = toOptionalTrimmedString(record.target_author);
+  const targetIsbn = toOptionalTrimmedString(record.target_isbn);
+  const targetWorkId = toOptionalTrimmedString(record.target_work_id);
 
   let plannedBook: ChallengePlannedBookRef | null = null;
-  if (
-    candidateId !== null &&
-    record.planned_book &&
-    typeof record.planned_book === "object"
-  ) {
+  if (record.planned_book && typeof record.planned_book === "object") {
     const pb = record.planned_book as Record<string, unknown>;
     const pbTitle = typeof pb.title === "string" ? pb.title.trim() : "";
-    if (pbTitle) {
+    const pbId = toPositiveIntOrNull(pb.id) ?? candidateId;
+    if (pbTitle && pbId !== null && (candidateId !== null || layoutMode === "checklist")) {
       plannedBook = {
-        id: toPositiveIntOrNull(pb.id) ?? candidateId,
+        id: pbId,
         title: pbTitle,
         author: typeof pb.author === "string" ? pb.author.trim() : "",
         status: typeof pb.status === "string" ? pb.status.trim() : "saved",
@@ -250,21 +277,18 @@ export function normalizeReadingChallengePrompt(
   }
 
   let completedBook: ChallengeCompletedBookRef | null = null;
-  if (
-    readId !== null &&
-    record.completed_book &&
-    typeof record.completed_book === "object"
-  ) {
+  if (record.completed_book && typeof record.completed_book === "object") {
     const cb = record.completed_book as Record<string, unknown>;
     const cbTitle = typeof cb.title === "string" ? cb.title.trim() : "";
-    if (cbTitle) {
+    const cbId = toPositiveIntOrNull(cb.id) ?? readId;
+    if (cbTitle && cbId !== null && (readId !== null || layoutMode === "checklist")) {
       const rawRating = cb.rating;
       const rating =
         typeof rawRating === "number" && Number.isFinite(rawRating) && rawRating > 0
           ? rawRating
           : null;
       completedBook = {
-        id: toPositiveIntOrNull(cb.id) ?? readId,
+        id: cbId,
         title: cbTitle,
         author: typeof cb.author === "string" ? cb.author.trim() : "",
         rating,
@@ -276,12 +300,34 @@ export function normalizeReadingChallengePrompt(
     }
   }
 
-  const completed = readId !== null || isFreeSpace;
+  const completed =
+    layoutMode === "checklist"
+      ? readId !== null || completedBook !== null || Boolean(record.completed)
+      : readId !== null || isFreeSpace;
+  const rawStatus =
+    typeof record.status === "string" ? record.status.trim().toLowerCase() : "";
   const status: ReadingChallengePromptStatus = completed
     ? "completed"
-    : candidateId !== null
+    : candidateId !== null ||
+        plannedBook !== null ||
+        (layoutMode === "checklist" && rawStatus === "planned")
       ? "planned"
-      : "open";
+      : layoutMode === "checklist" || rawStatus === "missing"
+        ? "missing"
+        : "open";
+  const owned = Boolean(record.owned);
+  const rawMatchSource =
+    typeof record.match_source === "string"
+      ? record.match_source.trim().toLowerCase()
+      : "";
+  const matchSource: ReadingChallengePromptMatchSource =
+    rawMatchSource === "manual" || rawMatchSource === "auto"
+      ? rawMatchSource
+      : readId !== null || candidateId !== null
+        ? "manual"
+        : completedBook !== null || plannedBook !== null
+          ? "auto"
+          : null;
 
   const rawPosition = record.position;
   const position =
@@ -300,6 +346,10 @@ export function normalizeReadingChallengePrompt(
     id,
     challenge_id: challengeId,
     title,
+    target_title: targetTitle,
+    target_author: targetAuthor,
+    target_isbn: targetIsbn,
+    target_work_id: targetWorkId,
     position,
     row,
     col,
@@ -309,6 +359,8 @@ export function normalizeReadingChallengePrompt(
     read_id: readId,
     status,
     completed,
+    owned,
+    match_source: matchSource,
     planned_book: plannedBook,
     completed_book: completedBook,
     created_at: typeof record.created_at === "string" ? record.created_at : "",
@@ -333,7 +385,11 @@ export function normalizeReadingChallenges(raw: unknown): ReadingChallenge[] {
     const gridSize =
       rawLayoutMode === "bingo" ? toBingoGridSizeOrNull(record.grid_size) : null;
     const layoutMode: ReadingChallengeLayoutMode =
-      rawLayoutMode === "bingo" && gridSize !== null ? "bingo" : "list";
+      rawLayoutMode === "bingo" && gridSize !== null
+        ? "bingo"
+        : rawLayoutMode === "checklist"
+          ? "checklist"
+          : "list";
     const freeCenter =
       layoutMode === "bingo" && gridSize !== null && gridSize % 2 === 1
         ? Boolean(record.free_center)
@@ -341,7 +397,7 @@ export function normalizeReadingChallenges(raw: unknown): ReadingChallenge[] {
 
     const rawPrompts = Array.isArray(record.prompts) ? record.prompts : [];
     const prompts = rawPrompts
-      .map((item) => normalizeReadingChallengePrompt(item, gridSize))
+      .map((item) => normalizeReadingChallengePrompt(item, gridSize, layoutMode))
       .filter((item): item is ReadingChallengePrompt => item !== null)
       .sort((a, b) => a.position - b.position || a.id - b.id);
 
@@ -378,7 +434,11 @@ export function normalizeReadingChallenges(raw: unknown): ReadingChallenge[] {
 
     const completedPrompts = normalizedPrompts.filter((p) => p.completed).length;
     const plannedPrompts = normalizedPrompts.filter(
-      (p) => !p.completed && p.candidate_id !== null,
+      (p) => p.status === "planned",
+    ).length;
+    const ownedPrompts = normalizedPrompts.filter((p) => p.owned).length;
+    const missingPrompts = normalizedPrompts.filter(
+      (p) => p.status === "missing",
     ).length;
     const bingo =
       layoutMode === "bingo" && gridSize !== null
@@ -401,6 +461,8 @@ export function normalizeReadingChallenges(raw: unknown): ReadingChallenge[] {
       total_prompts: normalizedPrompts.length,
       completed_prompts: completedPrompts,
       planned_prompts: plannedPrompts,
+      owned_prompts: ownedPrompts,
+      missing_prompts: missingPrompts,
       prompts: normalizedPrompts,
       created_at: typeof record.created_at === "string" ? record.created_at : "",
       updated_at: typeof record.updated_at === "string" ? record.updated_at : "",
@@ -475,12 +537,22 @@ export function validateChallengeLayoutInput(params: {
       ? "list"
       : rawMode === "bingo"
         ? "bingo"
-        : ("invalid" as ReadingChallengeLayoutMode);
-  if (layoutMode !== "list" && layoutMode !== "bingo") {
-    return { ok: false, error: "Layout mode must be 'list' or 'bingo'." };
+        : rawMode === "checklist"
+          ? "checklist"
+          : ("invalid" as ReadingChallengeLayoutMode);
+  if (layoutMode !== "list" && layoutMode !== "bingo" && layoutMode !== "checklist") {
+    return {
+      ok: false,
+      error: "Layout mode must be 'list', 'bingo', or 'checklist'.",
+    };
   }
-  if (layoutMode === "list") {
-    return { ok: true, layout_mode: "list", grid_size: null, free_center: false };
+  if (layoutMode === "list" || layoutMode === "checklist") {
+    return {
+      ok: true,
+      layout_mode: layoutMode,
+      grid_size: null,
+      free_center: false,
+    };
   }
   const rawSize = params.gridSize;
   const gridSize =

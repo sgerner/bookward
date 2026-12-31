@@ -4,17 +4,34 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 from .database import connect, transaction, validate_reading_goal_year
+from .identity import ReadIdentityIndex
+from .isbn import canonical_isbn
+from .openlibrary_author_backlist import normalize_ol_work_id
 
 MAX_CHALLENGE_TITLE_LENGTH = 120
 MAX_CHALLENGE_DESCRIPTION_LENGTH = 500
 MAX_PROMPT_TITLE_LENGTH = 200
+MAX_TARGET_AUTHOR_LENGTH = 200
+MAX_TARGET_ISBN_LENGTH = 32
+MAX_TARGET_WORK_ID_LENGTH = 64
 MAX_PROMPTS_PER_CHALLENGE = 200
-VALID_LAYOUT_MODES = ("list", "bingo")
+VALID_LAYOUT_MODES = ("list", "bingo", "checklist")
 VALID_BINGO_GRID_SIZES = (3, 4, 5)
+
+_CHECKLIST_DASH_TOKENS = frozenset({"-", "–", "—"})
+
+
+@dataclass(slots=True)
+class _ChecklistMatchContext:
+    read_index: ReadIdentityIndex
+    candidate_index: ReadIdentityIndex
+    owned_read_ids: set[int]
+    owned_candidate_ids: set[int]
 
 
 class ChallengeNotFoundError(LookupError):
@@ -100,13 +117,143 @@ def _validate_layout_mode(raw: object) -> str:
     if raw is None or raw == "":
         return "list"
     if not isinstance(raw, str):
-        raise ValueError("Layout mode must be 'list' or 'bingo'.")
+        raise ValueError("Layout mode must be 'list', 'bingo', or 'checklist'.")
     normalized = raw.strip().lower()
     if not normalized:
         return "list"
     if normalized not in VALID_LAYOUT_MODES:
-        raise ValueError("Layout mode must be 'list' or 'bingo'.")
+        raise ValueError("Layout mode must be 'list', 'bingo', or 'checklist'.")
     return normalized
+
+
+def parse_checklist_book_line(raw: str) -> tuple[str, str | None]:
+    """Parse a pasted checklist line ('Title | Author', 'Title - Author', or 'Title by Author')."""
+    tokens = raw.split()
+    if not tokens:
+        return "", None
+    text = " ".join(tokens)
+    if "|" in text:
+        left, right = text.split("|", 1)
+        left_clean = left.strip()
+        right_clean = right.strip()
+        if left_clean and right_clean:
+            return left_clean, right_clean
+    for idx in range(len(tokens) - 2, 0, -1):
+        if tokens[idx] in _CHECKLIST_DASH_TOKENS:
+            return " ".join(tokens[:idx]), " ".join(tokens[idx + 1 :])
+    for idx in range(len(tokens) - 2, 0, -1):
+        if tokens[idx].lower() == "by":
+            return " ".join(tokens[:idx]), " ".join(tokens[idx + 1 :])
+    return text, None
+
+
+def _validate_optional_target_title(raw: object) -> str | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise ValueError("Target title must be text.")
+    cleaned = " ".join(raw.split())
+    if not cleaned:
+        return None
+    if len(cleaned) > MAX_PROMPT_TITLE_LENGTH:
+        raise ValueError(
+            f"Target title must be {MAX_PROMPT_TITLE_LENGTH} characters or fewer."
+        )
+    return cleaned
+
+
+def _validate_optional_target_author(raw: object) -> str | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise ValueError("Target author must be text.")
+    cleaned = " ".join(raw.split())
+    if not cleaned:
+        return None
+    if len(cleaned) > MAX_TARGET_AUTHOR_LENGTH:
+        raise ValueError(
+            f"Target author must be {MAX_TARGET_AUTHOR_LENGTH} characters or fewer."
+        )
+    return cleaned
+
+
+def _validate_optional_target_isbn(raw: object) -> str | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise ValueError("Target ISBN must be text.")
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    normalized = canonical_isbn(cleaned) or cleaned
+    if len(normalized) > MAX_TARGET_ISBN_LENGTH:
+        raise ValueError(
+            f"Target ISBN must be {MAX_TARGET_ISBN_LENGTH} characters or fewer."
+        )
+    return normalized
+
+
+def _validate_optional_target_work_id(raw: object) -> str | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise ValueError("Target work ID must be text.")
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    normalized = normalize_ol_work_id(cleaned) or cleaned
+    if len(normalized) > MAX_TARGET_WORK_ID_LENGTH:
+        raise ValueError(
+            f"Target work ID must be {MAX_TARGET_WORK_ID_LENGTH} characters or fewer."
+        )
+    return normalized
+
+
+def _normalize_checklist_prompt_entry(
+    raw_prompt: object,
+    *,
+    layout_mode: str,
+) -> tuple[str, str | None, str | None, str | None, str | None] | None:
+    """Return (title, target_title, target_author, target_isbn, target_work_id) or None if blank."""
+    if isinstance(raw_prompt, Mapping):
+        raw_title = raw_prompt.get("title")
+        raw_target_title = raw_prompt.get("target_title")
+        raw_target_author = raw_prompt.get("target_author")
+        raw_target_isbn = raw_prompt.get("target_isbn")
+        raw_target_work_id = raw_prompt.get("target_work_id")
+
+        target_title = _validate_optional_target_title(raw_target_title)
+        target_author = _validate_optional_target_author(raw_target_author)
+        target_isbn = _validate_optional_target_isbn(raw_target_isbn)
+        target_work_id = _validate_optional_target_work_id(raw_target_work_id)
+
+        if raw_title is None or (isinstance(raw_title, str) and not raw_title.strip()):
+            if target_title is None:
+                return None
+            prompt_title = _validate_prompt_title(target_title)
+        else:
+            prompt_title = _validate_prompt_title(raw_title)
+
+        if layout_mode == "checklist" and target_title is None:
+            parsed_title, parsed_author = parse_checklist_book_line(prompt_title)
+            prompt_title = _validate_prompt_title(parsed_title)
+            target_title = prompt_title
+            if target_author is None and parsed_author:
+                target_author = _validate_optional_target_author(parsed_author)
+
+        return prompt_title, target_title, target_author, target_isbn, target_work_id
+
+    if isinstance(raw_prompt, str) and not raw_prompt.strip():
+        return None
+    prompt_title = _validate_prompt_title(raw_prompt)
+    if layout_mode == "checklist":
+        parsed_title, parsed_author = parse_checklist_book_line(prompt_title)
+        clean_target_title = _validate_prompt_title(parsed_title)
+        clean_target_author = (
+            _validate_optional_target_author(parsed_author) if parsed_author else None
+        )
+        return clean_target_title, clean_target_title, clean_target_author, None, None
+    return prompt_title, None, None, None, None
 
 
 def _validate_grid_size(raw: object, *, layout_mode: str) -> int | None:
@@ -276,10 +423,63 @@ def fetch_active_challenge_prompts_by_candidate_ids(
     return by_candidate
 
 
+def _build_checklist_match_context(con: sqlite3.Connection) -> _ChecklistMatchContext:
+    """Build ReadIdentityIndex over reads and active candidates once per list call."""
+    read_rows = [
+        dict(item)
+        for item in con.execute(
+            "SELECT r.id, r.title, r.author, "
+            "COALESCE(r.additional_authors, '') AS additional_authors, "
+            "r.isbn, r.rating, r.read_at, r.owned, "
+            "COALESCE(NULLIF(r.openlibrary_work_id, ''), m.verified_work_id, '') "
+            "AS openlibrary_work_id "
+            "FROM reads r "
+            "LEFT JOIN read_metadata m ON m.read_id = r.id "
+            "ORDER BY r.id ASC"
+        ).fetchall()
+    ]
+    candidate_rows = [
+        dict(item)
+        for item in con.execute(
+            "SELECT c.id, c.title, c.author, c.status, c.isbn13, c.isbn10, c.owned, "
+            "COALESCE(q.openlibrary_work_id, '') AS openlibrary_work_id "
+            "FROM candidates c "
+            "LEFT JOIN candidate_quality q ON q.candidate_id = c.id "
+            "WHERE c.status IN ('saved', 'imported') "
+            "ORDER BY c.id ASC"
+        ).fetchall()
+    ]
+    owned_read_ids = {int(r["id"]) for r in read_rows if bool(r.get("owned"))}
+    owned_candidate_ids = {int(c["id"]) for c in candidate_rows if bool(c.get("owned"))}
+
+    copies_table = con.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='book_copies'"
+    ).fetchone()
+    if copies_table is not None:
+        for copy_row in con.execute(
+            "SELECT read_id, candidate_id FROM book_copies "
+            "WHERE disposition_status IS NULL "
+            "AND (read_id IS NOT NULL OR candidate_id IS NOT NULL)"
+        ).fetchall():
+            if copy_row["read_id"] is not None:
+                owned_read_ids.add(int(copy_row["read_id"]))
+            if copy_row["candidate_id"] is not None:
+                owned_candidate_ids.add(int(copy_row["candidate_id"]))
+
+    return _ChecklistMatchContext(
+        read_index=ReadIdentityIndex.from_reads(read_rows, retain_rows=True),
+        candidate_index=ReadIdentityIndex.from_reads(candidate_rows, retain_rows=True),
+        owned_read_ids=owned_read_ids,
+        owned_candidate_ids=owned_candidate_ids,
+    )
+
+
 def _serialize_prompt_row(
     row: sqlite3.Row,
     *,
+    layout_mode: str = "list",
     grid_size: int | None = None,
+    checklist_ctx: _ChecklistMatchContext | None = None,
 ) -> dict[str, Any]:
     raw_candidate_id = row["candidate_id"]
     raw_read_id = row["read_id"]
@@ -303,6 +503,11 @@ def _serialize_prompt_row(
         grid_row = position // grid_size
         grid_col = position % grid_size
 
+    target_title = str(row["target_title"]).strip() if row["target_title"] else None
+    target_author = str(row["target_author"]).strip() if row["target_author"] else None
+    target_isbn = str(row["target_isbn"]).strip() if row["target_isbn"] else None
+    target_work_id = str(row["target_work_id"]).strip() if row["target_work_id"] else None
+
     planned_book = (
         {
             "id": candidate_id,
@@ -324,12 +529,103 @@ def _serialize_prompt_row(
         if read_id is not None
         else None
     )
-    completed = read_id is not None or is_free_space
-    status = "completed" if completed else ("planned" if candidate_id is not None else "open")
+
+    owned = False
+    match_source: str | None = None
+
+    if layout_mode == "checklist":
+        if read_id is not None:
+            completed = True
+            status = "completed"
+            match_source = "manual"
+            if checklist_ctx is not None:
+                owned = read_id in checklist_ctx.owned_read_ids
+            else:
+                owned = bool(row["read_owned"])
+        elif candidate_id is not None:
+            completed = False
+            status = "planned"
+            match_source = "manual"
+            if checklist_ctx is not None:
+                owned = candidate_id in checklist_ctx.owned_candidate_ids
+            else:
+                owned = bool(row["candidate_owned"])
+        else:
+            matched_reads: list[object] = []
+            matched_candidates: list[object] = []
+            if checklist_ctx is not None:
+                probe_isbn = target_isbn or ""
+                probe = {
+                    "title": target_title or str(row["title"] or ""),
+                    "author": target_author or "",
+                    "isbn": probe_isbn,
+                    "isbn13": probe_isbn if len(probe_isbn) == 13 else "",
+                    "isbn10": probe_isbn if len(probe_isbn) == 10 else "",
+                    "openlibrary_work_id": target_work_id or "",
+                }
+                matched_reads = checklist_ctx.read_index.matching_rows(probe)
+                matched_candidates = checklist_ctx.candidate_index.matching_rows(probe)
+                owned = any(
+                    isinstance(m, Mapping) and int(m["id"]) in checklist_ctx.owned_read_ids
+                    for m in matched_reads
+                ) or any(
+                    isinstance(m, Mapping)
+                    and int(m["id"]) in checklist_ctx.owned_candidate_ids
+                    for m in matched_candidates
+                )
+            first_read = (
+                matched_reads[0]
+                if matched_reads and isinstance(matched_reads[0], Mapping)
+                else None
+            )
+            first_candidate = (
+                matched_candidates[0]
+                if matched_candidates and isinstance(matched_candidates[0], Mapping)
+                else None
+            )
+            if first_read is not None:
+                completed = True
+                status = "completed"
+                match_source = "auto"
+                completed_book = {
+                    "id": int(first_read["id"]),
+                    "title": str(first_read.get("title") or ""),
+                    "author": str(first_read.get("author") or ""),
+                    "rating": first_read.get("rating"),
+                    "read_at": first_read.get("read_at"),
+                }
+            elif first_candidate is not None:
+                completed = False
+                status = "planned"
+                match_source = "auto"
+                planned_book = {
+                    "id": int(first_candidate["id"]),
+                    "title": str(first_candidate.get("title") or ""),
+                    "author": str(first_candidate.get("author") or ""),
+                    "status": str(first_candidate.get("status") or "saved"),
+                }
+            else:
+                completed = False
+                status = "missing"
+                match_source = None
+    else:
+        completed = read_id is not None or is_free_space
+        status = "completed" if completed else ("planned" if candidate_id is not None else "open")
+        if read_id is not None or candidate_id is not None:
+            match_source = "manual"
+        owned = bool(
+            (read_id is not None and row["read_owned"])
+            or (candidate_id is not None and row["candidate_owned"])
+        )
+
     return {
         "id": int(row["id"]),
         "challenge_id": int(row["challenge_id"]),
         "title": str(row["title"] or ""),
+        "target_title": target_title,
+        "target_author": target_author,
+        "target_isbn": target_isbn,
+        "target_work_id": target_work_id,
         "position": position,
         "row": grid_row,
         "col": grid_col,
@@ -339,6 +635,8 @@ def _serialize_prompt_row(
         "read_id": read_id,
         "status": status,
         "completed": completed,
+        "owned": owned,
+        "match_source": match_source,
         "planned_book": planned_book,
         "completed_book": completed_book,
         "created_at": str(row["created_at"] or ""),
@@ -369,10 +667,17 @@ def list_reading_challenges(
             return []
 
         challenge_ids = [int(item["id"]) for item in challenge_rows]
+        challenge_layout_modes: dict[int, str] = {}
         challenge_grid_sizes: dict[int, int | None] = {}
+        has_checklist_challenge = False
         for crow in challenge_rows:
             cid = int(crow["id"])
             mode = str(crow["layout_mode"] or "list")
+            if mode not in VALID_LAYOUT_MODES:
+                mode = "list"
+            challenge_layout_modes[cid] = mode
+            if mode == "checklist":
+                has_checklist_challenge = True
             raw_size = crow["grid_size"]
             size = (
                 int(raw_size)
@@ -381,12 +686,19 @@ def list_reading_challenges(
             )
             challenge_grid_sizes[cid] = size
 
+        checklist_ctx = (
+            _build_checklist_match_context(con) if has_checklist_challenge else None
+        )
+
         placeholders = ",".join("?" for _ in challenge_ids)
         prompt_rows = con.execute(
             "SELECT p.id, p.challenge_id, p.title, p.position, p.is_free_space, "
+            "p.target_title, p.target_author, p.target_isbn, p.target_work_id, "
             "p.candidate_id, p.read_id, p.created_at, p.updated_at, "
-            "c.title AS candidate_title, c.author AS candidate_author, c.status AS candidate_status, "
-            "r.title AS read_title, r.author AS read_author, r.rating AS read_rating, r.read_at AS read_at "
+            "c.title AS candidate_title, c.author AS candidate_author, "
+            "c.status AS candidate_status, c.owned AS candidate_owned, "
+            "r.title AS read_title, r.author AS read_author, r.rating AS read_rating, "
+            "r.read_at AS read_at, r.owned AS read_owned "
             "FROM reading_challenge_prompts p "
             "LEFT JOIN candidates c ON c.id = p.candidate_id "
             "LEFT JOIN reads r ON r.id = p.read_id "
@@ -400,17 +712,21 @@ def list_reading_challenges(
         }
         for prow in prompt_rows:
             cid = int(prow["challenge_id"])
+            mode = challenge_layout_modes.get(cid, "list")
             prompts_by_challenge.setdefault(cid, []).append(
-                _serialize_prompt_row(prow, grid_size=challenge_grid_sizes.get(cid))
+                _serialize_prompt_row(
+                    prow,
+                    layout_mode=mode,
+                    grid_size=challenge_grid_sizes.get(cid),
+                    checklist_ctx=checklist_ctx if mode == "checklist" else None,
+                )
             )
 
         challenges: list[dict[str, Any]] = []
         for crow in challenge_rows:
             cid = int(crow["id"])
             prompts = prompts_by_challenge.get(cid, [])
-            layout_mode = str(crow["layout_mode"] or "list")
-            if layout_mode not in VALID_LAYOUT_MODES:
-                layout_mode = "list"
+            layout_mode = challenge_layout_modes.get(cid, "list")
             grid_size = challenge_grid_sizes.get(cid)
             free_center = bool(crow["free_center"]) if layout_mode == "bingo" else False
             duplicate_candidate_ids, duplicate_read_ids = _compute_duplicate_books(prompts)
@@ -422,9 +738,9 @@ def list_reading_challenges(
                     or (item["read_id"] in dup_read_set)
                 )
             completed_count = sum(1 for item in prompts if item["completed"])
-            planned_count = sum(
-                1 for item in prompts if not item["completed"] and item["candidate_id"] is not None
-            )
+            planned_count = sum(1 for item in prompts if item["status"] == "planned")
+            owned_count = sum(1 for item in prompts if item["owned"])
+            missing_count = sum(1 for item in prompts if item["status"] == "missing")
             bingo_summary = (
                 _compute_bingo_summary(prompts, grid_size)
                 if layout_mode == "bingo" and grid_size is not None
@@ -446,6 +762,8 @@ def list_reading_challenges(
                     "total_prompts": len(prompts),
                     "completed_prompts": completed_count,
                     "planned_prompts": planned_count,
+                    "owned_prompts": owned_count,
+                    "missing_prompts": missing_count,
                     "prompts": prompts,
                     "created_at": str(crow["created_at"] or ""),
                     "updated_at": str(crow["updated_at"] or ""),
@@ -504,10 +822,13 @@ def _get_prompt_by_id(
 ) -> dict[str, Any]:
     row = con.execute(
         "SELECT p.id, p.challenge_id, p.title, p.position, p.is_free_space, "
+        "p.target_title, p.target_author, p.target_isbn, p.target_work_id, "
         "p.candidate_id, p.read_id, p.created_at, p.updated_at, "
         "ch.layout_mode AS challenge_layout_mode, ch.grid_size AS challenge_grid_size, "
-        "c.title AS candidate_title, c.author AS candidate_author, c.status AS candidate_status, "
-        "r.title AS read_title, r.author AS read_author, r.rating AS read_rating, r.read_at AS read_at "
+        "c.title AS candidate_title, c.author AS candidate_author, "
+        "c.status AS candidate_status, c.owned AS candidate_owned, "
+        "r.title AS read_title, r.author AS read_author, r.rating AS read_rating, "
+        "r.read_at AS read_at, r.owned AS read_owned "
         "FROM reading_challenge_prompts p "
         "JOIN reading_challenges ch ON ch.id = p.challenge_id "
         "LEFT JOIN candidates c ON c.id = p.candidate_id "
@@ -517,15 +838,57 @@ def _get_prompt_by_id(
     ).fetchone()
     if row is None:
         raise ChallengePromptNotFoundError("Challenge prompt not found.")
+    layout_mode = str(row["challenge_layout_mode"] or "list")
+    if layout_mode not in VALID_LAYOUT_MODES:
+        layout_mode = "list"
     raw_size = row["challenge_grid_size"]
     grid_size = (
         int(raw_size)
-        if str(row["challenge_layout_mode"] or "list") == "bingo"
+        if layout_mode == "bingo"
         and raw_size is not None
         and int(raw_size) in VALID_BINGO_GRID_SIZES
         else None
     )
-    return _serialize_prompt_row(row, grid_size=grid_size)
+    checklist_ctx = (
+        _build_checklist_match_context(con) if layout_mode == "checklist" else None
+    )
+    return _serialize_prompt_row(
+        row,
+        layout_mode=layout_mode,
+        grid_size=grid_size,
+        checklist_ctx=checklist_ctx,
+    )
+
+
+def get_challenge_prompt_target(
+    challenge_id: int,
+    prompt_id: int,
+) -> dict[str, Any]:
+    """Return stored prompt and target work metadata for one-click shortlisting."""
+    with connect() as con:
+        row = con.execute(
+            "SELECT p.id, p.challenge_id, p.title, p.target_title, p.target_author, "
+            "p.target_isbn, p.target_work_id, p.candidate_id, p.read_id, "
+            "ch.layout_mode "
+            "FROM reading_challenge_prompts p "
+            "JOIN reading_challenges ch ON ch.id = p.challenge_id "
+            "WHERE p.id = ? AND p.challenge_id = ?",
+            (prompt_id, challenge_id),
+        ).fetchone()
+        if row is None:
+            raise ChallengePromptNotFoundError("Challenge prompt not found.")
+        return {
+            "id": int(row["id"]),
+            "challenge_id": int(row["challenge_id"]),
+            "layout_mode": str(row["layout_mode"] or "list"),
+            "title": str(row["title"] or ""),
+            "target_title": str(row["target_title"]).strip() if row["target_title"] else None,
+            "target_author": str(row["target_author"]).strip() if row["target_author"] else None,
+            "target_isbn": str(row["target_isbn"]).strip() if row["target_isbn"] else None,
+            "target_work_id": str(row["target_work_id"]).strip() if row["target_work_id"] else None,
+            "candidate_id": int(row["candidate_id"]) if row["candidate_id"] is not None else None,
+            "read_id": int(row["read_id"]) if row["read_id"] is not None else None,
+        }
 
 
 def _assert_candidate_exists(con: sqlite3.Connection, candidate_id: int) -> None:
@@ -567,18 +930,23 @@ def create_reading_challenge(
         grid_size=clean_grid_size,
     )
 
-    initial_prompts: list[str] = []
+    initial_prompts: list[tuple[str, str | None, str | None, str | None, str | None]] = []
     if prompts is not None:
         for raw_prompt in prompts:
-            if isinstance(raw_prompt, str) and not raw_prompt.strip():
+            entry = _normalize_checklist_prompt_entry(
+                raw_prompt, layout_mode=clean_layout_mode
+            )
+            if entry is None:
                 continue
-            initial_prompts.append(_validate_prompt_title(raw_prompt))
+            initial_prompts.append(entry)
         if len(initial_prompts) > MAX_PROMPTS_PER_CHALLENGE:
             raise ValueError(
                 f"A challenge can have at most {MAX_PROMPTS_PER_CHALLENGE} prompts."
             )
 
-    rows_to_insert: list[tuple[str, int, int]] = []
+    rows_to_insert: list[
+        tuple[str, int, int, str | None, str | None, str | None, str | None]
+    ] = []
     if clean_layout_mode == "bingo" and clean_grid_size is not None:
         total_squares = clean_grid_size * clean_grid_size
         if len(initial_prompts) > total_squares:
@@ -596,17 +964,32 @@ def create_reading_challenge(
         for pos in range(total_squares):
             is_center = center_index is not None and pos == center_index
             if is_center and not consume_all_in_order:
-                rows_to_insert.append(("Free Space", pos, 1))
+                rows_to_insert.append(("Free Space", pos, 1, None, None, None, None))
             elif prompt_cursor < len(initial_prompts):
+                p_title, t_title, t_author, t_isbn, t_work_id = initial_prompts[prompt_cursor]
                 rows_to_insert.append(
-                    (initial_prompts[prompt_cursor], pos, 1 if is_center else 0)
+                    (
+                        p_title,
+                        pos,
+                        1 if is_center else 0,
+                        t_title,
+                        t_author,
+                        t_isbn,
+                        t_work_id,
+                    )
                 )
                 prompt_cursor += 1
             else:
-                rows_to_insert.append((f"Square {pos + 1}", pos, 1 if is_center else 0))
+                rows_to_insert.append(
+                    (f"Square {pos + 1}", pos, 1 if is_center else 0, None, None, None, None)
+                )
     else:
-        for index, prompt_title in enumerate(initial_prompts):
-            rows_to_insert.append((prompt_title, index, 0))
+        for index, (p_title, t_title, t_author, t_isbn, t_work_id) in enumerate(
+            initial_prompts
+        ):
+            rows_to_insert.append(
+                (p_title, index, 0, t_title, t_author, t_isbn, t_work_id)
+            )
 
     with transaction() as con:
         cur = con.execute(
@@ -623,12 +1006,30 @@ def create_reading_challenge(
             ),
         )
         challenge_id = int(cur.lastrowid or 0)
-        for prompt_title, position, is_free_space in rows_to_insert:
+        for (
+            prompt_title,
+            position,
+            is_free_space,
+            target_title,
+            target_author,
+            target_isbn,
+            target_work_id,
+        ) in rows_to_insert:
             con.execute(
                 "INSERT INTO reading_challenge_prompts "
-                "(challenge_id, title, position, is_free_space) "
-                "VALUES (?, ?, ?, ?)",
-                (challenge_id, prompt_title, position, is_free_space),
+                "(challenge_id, title, position, is_free_space, "
+                "target_title, target_author, target_isbn, target_work_id) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    challenge_id,
+                    prompt_title,
+                    position,
+                    is_free_space,
+                    target_title,
+                    target_author,
+                    target_isbn,
+                    target_work_id,
+                ),
             )
         all_challenges = list_reading_challenges(con, include_archived=True)
         created = next(item for item in all_challenges if item["id"] == challenge_id)
@@ -704,9 +1105,23 @@ def create_challenge_prompt(
     candidate_id: object = None,
     read_id: object = None,
     is_free_space: object = False,
+    target_title: object = None,
+    target_author: object = None,
+    target_isbn: object = None,
+    target_work_id: object = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Add a single-book prompt to an existing reading challenge."""
-    clean_title = _validate_prompt_title(title)
+    clean_target_title = _validate_optional_target_title(target_title)
+    clean_target_author = _validate_optional_target_author(target_author)
+    clean_target_isbn = _validate_optional_target_isbn(target_isbn)
+    clean_target_work_id = _validate_optional_target_work_id(target_work_id)
+    raw_title = (
+        clean_target_title
+        if (title is None or (isinstance(title, str) and not title.strip()))
+        and clean_target_title is not None
+        else title
+    )
+    clean_title = _validate_prompt_title(raw_title)
     clean_candidate_id = _validate_optional_positive_int(
         candidate_id, label="Shortlisted book ID"
     )
@@ -717,11 +1132,19 @@ def create_challenge_prompt(
 
     with transaction() as con:
         existing = con.execute(
-            "SELECT id FROM reading_challenges WHERE id = ?",
+            "SELECT id, layout_mode FROM reading_challenges WHERE id = ?",
             (challenge_id,),
         ).fetchone()
         if existing is None:
             raise ChallengeNotFoundError("Reading challenge not found.")
+        challenge_layout_mode = str(existing["layout_mode"] or "list")
+        if challenge_layout_mode == "checklist" and clean_target_title is None:
+            parsed_title, parsed_author = parse_checklist_book_line(clean_title)
+            clean_title = _validate_prompt_title(parsed_title)
+            clean_target_title = clean_title
+            if clean_target_author is None and parsed_author:
+                clean_target_author = _validate_optional_target_author(parsed_author)
+
         count_row = con.execute(
             "SELECT COUNT(*) AS cnt, COALESCE(MAX(position), -1) AS max_pos "
             "FROM reading_challenge_prompts WHERE challenge_id = ?",
@@ -740,13 +1163,19 @@ def create_challenge_prompt(
 
         cur = con.execute(
             "INSERT INTO reading_challenge_prompts "
-            "(challenge_id, title, position, is_free_space, candidate_id, read_id) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
+            "(challenge_id, title, position, is_free_space, "
+            "target_title, target_author, target_isbn, target_work_id, "
+            "candidate_id, read_id) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 challenge_id,
                 clean_title,
                 next_pos,
                 1 if clean_free_space else 0,
+                clean_target_title,
+                clean_target_author,
+                clean_target_isbn,
+                clean_target_work_id,
                 clean_candidate_id,
                 clean_read_id,
             ),
@@ -777,16 +1206,24 @@ def update_challenge_prompt(
     read_id_provided: bool = False,
     is_free_space: object = None,
     is_free_space_provided: bool = False,
+    target_title: object = None,
+    target_title_provided: bool = False,
+    target_author: object = None,
+    target_author_provided: bool = False,
+    target_isbn: object = None,
+    target_isbn_provided: bool = False,
+    target_work_id: object = None,
+    target_work_id_provided: bool = False,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    """Edit a prompt's title, free-space flag, and/or assign or clear candidate_id and read_id."""
+    """Edit a prompt's title, target work metadata, free-space flag, and/or assign or clear links."""
     updates: list[str] = []
     params: list[Any] = []
     clean_candidate_id: int | None = None
     clean_read_id: int | None = None
+    clean_title: str | None = None
 
     if title_provided:
-        updates.append("title = ?")
-        params.append(_validate_prompt_title(title))
+        clean_title = _validate_prompt_title(title)
     if candidate_id_provided:
         clean_candidate_id = _validate_optional_positive_int(
             candidate_id, label="Shortlisted book ID"
@@ -803,14 +1240,60 @@ def update_challenge_prompt(
         )
         updates.append("is_free_space = ?")
         params.append(1 if clean_free_space else 0)
+    clean_target_title = (
+        _validate_optional_target_title(target_title) if target_title_provided else None
+    )
+    clean_target_author = (
+        _validate_optional_target_author(target_author) if target_author_provided else None
+    )
+    clean_target_isbn = (
+        _validate_optional_target_isbn(target_isbn) if target_isbn_provided else None
+    )
+    clean_target_work_id = (
+        _validate_optional_target_work_id(target_work_id)
+        if target_work_id_provided
+        else None
+    )
 
     with transaction() as con:
         existing = con.execute(
-            "SELECT id FROM reading_challenge_prompts WHERE id = ? AND challenge_id = ?",
+            "SELECT p.id, ch.layout_mode "
+            "FROM reading_challenge_prompts p "
+            "JOIN reading_challenges ch ON ch.id = p.challenge_id "
+            "WHERE p.id = ? AND p.challenge_id = ?",
             (prompt_id, challenge_id),
         ).fetchone()
         if existing is None:
             raise ChallengePromptNotFoundError("Challenge prompt not found.")
+        challenge_layout_mode = str(existing["layout_mode"] or "list")
+
+        if title_provided and clean_title is not None:
+            if (
+                challenge_layout_mode == "checklist"
+                and not target_title_provided
+            ):
+                parsed_title, parsed_author = parse_checklist_book_line(clean_title)
+                clean_title = _validate_prompt_title(parsed_title)
+                clean_target_title = clean_title
+                target_title_provided = True
+                if not target_author_provided and parsed_author:
+                    clean_target_author = _validate_optional_target_author(parsed_author)
+                    target_author_provided = True
+            updates.append("title = ?")
+            params.append(clean_title)
+        if target_title_provided:
+            updates.append("target_title = ?")
+            params.append(clean_target_title)
+        if target_author_provided:
+            updates.append("target_author = ?")
+            params.append(clean_target_author)
+        if target_isbn_provided:
+            updates.append("target_isbn = ?")
+            params.append(clean_target_isbn)
+        if target_work_id_provided:
+            updates.append("target_work_id = ?")
+            params.append(clean_target_work_id)
+
         if candidate_id_provided and clean_candidate_id is not None:
             _assert_candidate_exists(con, clean_candidate_id)
         if read_id_provided and clean_read_id is not None:
@@ -1088,12 +1571,17 @@ def build_challenges_export_payload(con: sqlite3.Connection) -> list[dict[str, A
             exported_prompts.append(
                 {
                     "title": prompt["title"],
+                    "target_title": prompt["target_title"],
+                    "target_author": prompt["target_author"],
+                    "target_isbn": prompt["target_isbn"],
+                    "target_work_id": prompt["target_work_id"],
                     "position": prompt["position"],
                     "row": prompt["row"],
                     "col": prompt["col"],
                     "is_free_space": prompt["is_free_space"],
                     "status": prompt["status"],
                     "completed": prompt["completed"],
+                    "owned": prompt["owned"],
                     "planned_book": (
                         {
                             "title": planned["title"],
@@ -1127,6 +1615,8 @@ def build_challenges_export_payload(con: sqlite3.Connection) -> list[dict[str, A
                 "total_prompts": challenge["total_prompts"],
                 "completed_prompts": challenge["completed_prompts"],
                 "planned_prompts": challenge["planned_prompts"],
+                "owned_prompts": challenge["owned_prompts"],
+                "missing_prompts": challenge["missing_prompts"],
                 "created_at": challenge["created_at"],
                 "updated_at": challenge["updated_at"],
                 "prompts": exported_prompts,

@@ -209,10 +209,104 @@ describe("reading-challenges helpers", () => {
       ok: false,
       error: "Bingo grid size must be 3, 4, or 5.",
     });
+    expect(
+      validateChallengeLayoutInput({ layoutMode: "checklist" }),
+    ).toEqual({
+      ok: true,
+      layout_mode: "checklist",
+      grid_size: null,
+      free_center: false,
+    });
     expect(validateChallengeLayoutInput({ layoutMode: "invalid" })).toEqual({
       ok: false,
-      error: "Layout mode must be 'list' or 'bingo'.",
+      error: "Layout mode must be 'list', 'bingo', or 'checklist'.",
     });
+  });
+
+  it("normalizes checklist challenges with target metadata, auto-matches, owned, and missing counts", () => {
+    const [checklist] = normalizeReadingChallenges([
+      {
+        id: 9,
+        title: "Hugo Award Essentials",
+        layout_mode: "checklist",
+        prompts: [
+          {
+            id: 901,
+            challenge_id: 9,
+            title: "The Left Hand of Darkness",
+            target_title: "The Left Hand of Darkness",
+            target_author: "Ursula K. Le Guin",
+            position: 0,
+            candidate_id: null,
+            read_id: null,
+            status: "completed",
+            completed: true,
+            owned: true,
+            match_source: "auto",
+            completed_book: {
+              id: 12,
+              title: "The Left Hand of Darkness",
+              author: "Ursula K. Le Guin",
+              rating: 5,
+              read_at: "2026-01-10",
+            },
+          },
+          {
+            id: 902,
+            challenge_id: 9,
+            title: "The Dispossessed",
+            target_title: "The Dispossessed",
+            target_author: "Ursula K. Le Guin",
+            position: 1,
+            candidate_id: null,
+            read_id: null,
+            status: "planned",
+            completed: false,
+            owned: false,
+            match_source: "auto",
+            planned_book: {
+              id: 44,
+              title: "The Dispossessed",
+              author: "Ursula K. Le Guin",
+              status: "saved",
+            },
+          },
+          {
+            id: 903,
+            challenge_id: 9,
+            title: "Hyperion",
+            target_title: "Hyperion",
+            target_author: "Dan Simmons",
+            target_isbn: "9780553283686",
+            target_work_id: "/works/OL1963268W",
+            position: 2,
+            candidate_id: null,
+            read_id: null,
+            status: "missing",
+            completed: false,
+            owned: false,
+            match_source: null,
+          },
+        ],
+      },
+    ]);
+
+    expect(checklist.layout_mode).toBe("checklist");
+    expect(checklist.total_prompts).toBe(3);
+    expect(checklist.completed_prompts).toBe(1);
+    expect(checklist.planned_prompts).toBe(1);
+    expect(checklist.owned_prompts).toBe(1);
+    expect(checklist.missing_prompts).toBe(1);
+    expect(checklist.prompts[0].status).toBe("completed");
+    expect(checklist.prompts[0].owned).toBe(true);
+    expect(checklist.prompts[0].match_source).toBe("auto");
+    expect(checklist.prompts[0].completed_book?.id).toBe(12);
+    expect(checklist.prompts[1].status).toBe("planned");
+    expect(checklist.prompts[1].planned_book?.id).toBe(44);
+    expect(checklist.prompts[2].status).toBe("missing");
+    expect(checklist.prompts[2].target_author).toBe("Dan Simmons");
+    expect(checklist.prompts[2].target_isbn).toBe("9780553283686");
+    expect(checklist.prompts[2].target_work_id).toBe("/works/OL1963268W");
   });
 
   it("normalizes shortlist challenge filters, matches candidate prompts, and builds semantic search links", () => {
