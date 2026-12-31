@@ -161,6 +161,7 @@ from .database import (
     candidate_has_user_cover,
     candidate_on_shortlist_sql,
     candidate_without_user_links_sql,
+    connect,
     database_lock,
     demote_orphaned_recommended_candidates,
     join_contributor_credits,
@@ -2270,6 +2271,332 @@ CUSTOM_CSV_TAG_HEADERS: tuple[str, ...] = (
     "shelves",
     "bookshelves",
 )
+CUSTOM_CSV_BOOKWARD_ID_HEADERS: tuple[str, ...] = (
+    "bookward id",
+    "bookward_id",
+)
+VALID_CONFLICT_MODES: frozenset[str] = frozenset({"merge", "fill_missing", "replace"})
+CUSTOM_CSV_COLUMN_MAP_TARGETS: dict[str, str] = {
+    "title": "title",
+    "author": "author",
+    "bookward_id": "bookward id",
+    "rating": "rating",
+    "status": "status",
+    "date_read": "date read",
+    "isbn": "isbn",
+    "tags": "tags",
+    "review": "review",
+    "notes": "notes",
+    "page_count": "pages",
+    "owned": "owned",
+    "format": "format",
+    "narrator": "narrator",
+    "translator": "translator",
+    "original_language": "original language",
+    "country": "country",
+    "moods": "moods",
+    "pace": "pace",
+    "shelf_location": "shelf location",
+    "recommended_by": "recommended by",
+}
+_BOOKWARD_READ_ID_RE = re.compile(r"^read:(\d+)$", re.IGNORECASE)
+
+
+def _normalize_conflict_mode(mode: str | None) -> str:
+    normalized = (mode or "merge").strip().lower()
+    if normalized not in VALID_CONFLICT_MODES:
+        raise ValueError(
+            "conflict_mode must be one of 'merge', 'fill_missing', or 'replace'"
+        )
+    return normalized
+
+
+def _parse_bookward_read_id(value: object) -> int | None:
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value if value > 0 else None
+    raw = str(value or "").strip()
+    if not raw:
+        return None
+    if raw.startswith("'"):
+        raw = raw[1:].strip()
+    match = _BOOKWARD_READ_ID_RE.match(raw)
+    if not match:
+        return None
+    parsed = int(match.group(1))
+    return parsed if parsed > 0 else None
+
+
+def _suggest_column_target(raw_header: str) -> str:
+    norm = _normalize_header_name(raw_header)
+    if not norm:
+        return ""
+    if norm in CUSTOM_CSV_BOOKWARD_ID_HEADERS:
+        return "bookward_id"
+    if norm in CUSTOM_CSV_TITLE_HEADERS or norm in {"book name", "book_name", "name"}:
+        return "title"
+    if norm in CUSTOM_CSV_AUTHOR_HEADERS or norm in {"creator name", "creator_name", "author name", "author_name"}:
+        return "author"
+    if norm in CUSTOM_CSV_RATING_HEADERS or norm in {"my score", "my_score", "my rating", "my_rating"}:
+        return "rating"
+    if norm in CUSTOM_CSV_STATUS_HEADERS or norm in {"reading status", "reading_status"}:
+        return "status"
+    if norm in CUSTOM_CSV_READ_DATE_HEADERS or norm in {"completed", "date completed", "date_completed"}:
+        return "date_read"
+    if norm in CUSTOM_CSV_ISBN_HEADERS or norm in {"isbn-13", "isbn-10", "ean", "ean13"}:
+        return "isbn"
+    if norm in CUSTOM_CSV_TAG_HEADERS or norm in {"genres", "genre", "categories", "category", "labels"}:
+        return "tags"
+    if norm in {"review", "my review", "my_review"}:
+        return "review"
+    if norm in {"note", "notes", "private notes", "private_notes"}:
+        return "notes"
+    if norm in {"pages", "page count", "page_count", "number of pages", "num_pages"}:
+        return "page_count"
+    if norm in {"owned", "own", "owned copies"}:
+        return "owned"
+    if norm in {"format", "book format", "book_format", "binding"}:
+        return "format"
+    if norm in {"narrator", "narrators"}:
+        return "narrator"
+    if norm in {"translator", "translators"}:
+        return "translator"
+    if norm in {"original language", "original_language", "language"}:
+        return "original_language"
+    if norm in {"country", "author country", "author_country"}:
+        return "country"
+    if norm in {"mood", "moods"}:
+        return "moods"
+    if norm in {"pace", "pacing"}:
+        return "pace"
+    if norm in {"shelf location", "shelf_location", "location"}:
+        return "shelf_location"
+    if norm in {"recommended by", "recommended_by"}:
+        return "recommended_by"
+    # Soft substring fallbacks for arbitrary tracker exports
+    if "bookward" in norm and "id" in norm:
+        return "bookward_id"
+    if "title" in norm or ("book" in norm and "name" in norm):
+        return "title"
+    if "author" in norm or "creator" in norm or "writer" in norm:
+        return "author"
+    if "rating" in norm or "score" in norm or "star" in norm:
+        return "rating"
+    if "isbn" in norm:
+        return "isbn"
+    if "tag" in norm or "shelf" in norm or "shelves" in norm:
+        return "tags"
+    if "status" in norm:
+        return "status"
+    if "date" in norm and ("read" in norm or "finish" in norm or "complet" in norm):
+        return "date_read"
+    if "review" in norm:
+        return "review"
+    if "note" in norm:
+        return "notes"
+    if "page" in norm:
+        return "page_count"
+    return ""
+
+
+def _suggest_column_map(raw_headers: Sequence[str]) -> dict[str, str]:
+    suggested: dict[str, str] = {}
+    used_targets: set[str] = set()
+    for raw_header in raw_headers:
+        header = str(raw_header or "").strip()
+        if not header or header in suggested:
+            continue
+        target = _suggest_column_target(header)
+        if target and target not in used_targets:
+            suggested[header] = target
+            used_targets.add(target)
+    return suggested
+
+
+def _parse_and_validate_column_map(
+    raw_column_map: Mapping[str, Any] | str | None,
+    raw_headers: Sequence[str] | None = None,
+) -> dict[str, str] | None:
+    if raw_column_map is None:
+        return None
+    parsed_obj: Any = raw_column_map
+    if isinstance(raw_column_map, str):
+        stripped = raw_column_map.strip()
+        if not stripped:
+            return None
+        try:
+            parsed_obj = json.loads(stripped)
+        except json.JSONDecodeError as exc:
+            raise ValueError("column_map must be valid JSON") from exc
+    if not isinstance(parsed_obj, Mapping):
+        raise ValueError("column_map must be a JSON object mapping CSV headers to Bookward fields")
+    validated: dict[str, str] = {}
+    for raw_key, raw_target in parsed_obj.items():
+        if not isinstance(raw_key, str) or not raw_key.strip():
+            raise ValueError("column_map keys must be non-empty CSV header names")
+        key = raw_key.strip()
+        if raw_target is None:
+            continue
+        if not isinstance(raw_target, str):
+            raise ValueError(f"Invalid column_map target for '{key}'")
+        target = raw_target.strip().lower()
+        if not target or target == "ignore":
+            continue
+        if target not in CUSTOM_CSV_COLUMN_MAP_TARGETS:
+            raise ValueError(f"Unknown column_map target field '{raw_target}'")
+        validated[key] = target
+    if "title" not in validated.values():
+        raise ValueError("column_map must map at least one CSV column to 'title'")
+    if raw_headers is not None:
+        header_lookup = {_normalize_header_name(h) for h in raw_headers if str(h or "").strip()}
+        title_matched = any(
+            target == "title" and _normalize_header_name(col) in header_lookup
+            for col, target in validated.items()
+        )
+        if not title_matched:
+            raise ValueError("column_map 'title' column was not found in CSV headers")
+    return validated
+
+
+def _open_tabular_rows_for_mapping(
+    text: str,
+    *,
+    filename: str | None = None,
+) -> tuple[list[str], list[list[str]]]:
+    first_line = next((line for line in text.splitlines() if line.strip()), "")
+    delimiters = tuple(
+        sorted(
+            (",", "\t", ";"),
+            key=lambda candidate: first_line.count(candidate),
+            reverse=True,
+        )
+    )
+    best_headers: list[str] = []
+    best_rows: list[list[str]] = []
+    for delimiter in delimiters:
+        if delimiter != "," and delimiter not in first_line:
+            continue
+        row_iter = csv.reader(io.StringIO(text), delimiter=delimiter)
+        raw_headers = next(row_iter, None)
+        if not raw_headers:
+            continue
+        cleaned_headers = [str(cell or "").strip() for cell in raw_headers]
+        if not any(cleaned_headers):
+            continue
+        rows = list(row_iter)
+        if len(cleaned_headers) >= 2:
+            return cleaned_headers, rows
+        if not best_headers:
+            best_headers = cleaned_headers
+            best_rows = rows
+    ext = (filename or "").strip().lower()
+    has_non_empty_row = any(
+        any(str(cell or "").strip() for cell in row) for row in best_rows
+    )
+    if (
+        not best_headers
+        or (len(best_headers) < 2 and not has_non_empty_row)
+        or (ext.endswith((".bib", ".bibtex", ".ris")) and len(best_headers) < 2)
+    ):
+        raise ValueError(SUPPORTED_IMPORT_FORMATS_ERROR)
+    return best_headers, best_rows
+
+
+def _collect_column_samples(
+    raw_headers: Sequence[str],
+    rows: Sequence[Sequence[object]],
+    *,
+    max_samples: int = 3,
+) -> tuple[list[dict[str, Any]], int]:
+    samples_by_idx: list[list[str]] = [[] for _ in raw_headers]
+    total_rows = 0
+    for raw_cells in rows:
+        if not any(str(cell or "").strip() for cell in raw_cells):
+            continue
+        total_rows += 1
+        for idx in range(len(raw_headers)):
+            if len(samples_by_idx[idx]) >= max_samples:
+                continue
+            cell_val = str(raw_cells[idx] if idx < len(raw_cells) else "").strip()
+            if cell_val:
+                samples_by_idx[idx].append(cell_val[:160])
+    suggested = _suggest_column_map(raw_headers)
+    sample_columns: list[dict[str, Any]] = []
+    for idx, raw_header in enumerate(raw_headers):
+        header = str(raw_header or "").strip()
+        if not header:
+            continue
+        sample_columns.append(
+            {
+                "header": header,
+                "samples": samples_by_idx[idx],
+                "suggested_field": suggested.get(header, ""),
+            }
+        )
+    return sample_columns, total_rows
+
+
+def _detect_present_fields(
+    header_set: set[str],
+    applied_column_map: Mapping[str, str] | None,
+) -> frozenset[str]:
+    if applied_column_map is not None:
+        return frozenset(applied_column_map.values())
+    present: set[str] = set()
+    if header_set & frozenset(CUSTOM_CSV_TITLE_HEADERS):
+        present.add("title")
+    if header_set & frozenset(CUSTOM_CSV_AUTHOR_HEADERS):
+        present.add("author")
+    if header_set & frozenset(CUSTOM_CSV_BOOKWARD_ID_HEADERS):
+        present.add("bookward_id")
+    if header_set & (frozenset(CUSTOM_CSV_RATING_HEADERS) | {"my rating", "my_rating"}):
+        present.add("rating")
+    if header_set & (frozenset(CUSTOM_CSV_STATUS_HEADERS) | {"exclusive shelf", "read status"}):
+        present.add("status")
+    if header_set & (frozenset(CUSTOM_CSV_READ_DATE_HEADERS) | {"last date read"}):
+        present.add("date_read")
+    if header_set & frozenset(CUSTOM_CSV_ISBN_HEADERS):
+        present.add("isbn")
+    if header_set & frozenset(CUSTOM_CSV_TAG_HEADERS):
+        present.add("tags")
+    if header_set & {"review", "my review", "my_review"}:
+        present.add("review")
+    if header_set & {"note", "notes", "private notes", "private_notes"}:
+        present.add("notes")
+    if header_set & {"number of pages", "num_pages", "pages", "page_count", "page count"}:
+        present.add("page_count")
+    if header_set & {"owned", "owned?", "owned copies"}:
+        present.add("owned")
+    if header_set & {"format", "book format", "book_format", "binding"}:
+        present.add("format")
+    if header_set & {"narrator", "narrators"}:
+        present.add("narrator")
+    if header_set & {"translator", "translators"}:
+        present.add("translator")
+    if header_set & {"original language", "original_language", "language"}:
+        present.add("original_language")
+    if header_set & {"country", "author country", "author_country"}:
+        present.add("country")
+    if header_set & {"mood", "moods"}:
+        present.add("moods")
+    if header_set & {"pace", "pacing"}:
+        present.add("pace")
+    if header_set & {"shelf location", "shelf_location"}:
+        present.add("shelf_location")
+    if header_set & {"acquisition source", "acquisition_source"}:
+        present.add("acquisition_source")
+    if header_set & {"acquired at", "acquired_at"}:
+        present.add("acquired_at")
+    if header_set & {"purchase price", "purchase_price"}:
+        present.add("purchase_price")
+    if header_set & {"recommended by", "recommended_by"}:
+        present.add("recommended_by")
+    if header_set & {"copy condition", "copy_condition"}:
+        present.add("copy_condition")
+    if header_set & {"inventory status", "inventory_status"}:
+        present.add("inventory_status")
+    if header_set & {"last verified at", "last_verified_at"}:
+        present.add("last_verified_at")
+    return frozenset(present)
 SHELF_CAPABLE_HEADERS_BY_SOURCE: dict[str, frozenset[str]] = {
     "goodreads_csv": frozenset({"exclusive shelf", "shelf"}),
     "storygraph_csv": frozenset({"read status"}),
@@ -2548,7 +2875,8 @@ def _detect_csv_source(fieldnames) -> str:
         ):
             return "goodreads_csv"
     if (headers & frozenset(CUSTOM_CSV_TITLE_HEADERS)) and (
-        headers & frozenset(CUSTOM_CSV_AUTHOR_HEADERS)
+        (headers & frozenset(CUSTOM_CSV_AUTHOR_HEADERS))
+        or (headers & frozenset(CUSTOM_CSV_BOOKWARD_ID_HEADERS))
     ):
         return "custom_csv"
     raise ValueError(SUPPORTED_IMPORT_FORMATS_ERROR)
@@ -4077,11 +4405,19 @@ def _parse_csv_import(
     invalid_rating_mode: str = "fail",
     preview_mode: bool = False,
     filename: str | None = None,
+    column_map: Mapping[str, Any] | str | None = None,
 ) -> dict[str, Any]:
     mode = _normalize_invalid_rating_mode(invalid_rating_mode)
     if len(content) > 10_000_000:
         raise ValueError("CSV is larger than 10 MB")
     pre_skipped: list[dict[str, Any]] = []
+    applied_column_map: dict[str, str] | None = None
+    detected_headers: list[str] | None = None
+    sample_columns: list[dict[str, Any]] | None = None
+    suggested_column_map: dict[str, str] | None = None
+    if column_map is not None:
+        # Validate structure/targets early even before reading tabular headers.
+        _parse_and_validate_column_map(column_map)
     if content.startswith(_SQLITE_MAGIC_PREFIX):
         normalized_headers, db_rows = _load_calibre_db_rows(content)
         source = "calibre_db"
@@ -4100,19 +4436,88 @@ def _parse_csv_import(
             if libby_parsed is not None:
                 return libby_parsed
             text = _decode_tabular_bytes(content)
-            bib_loaded = try_load_bibliographic_rows(
-                text,
-                filename=filename,
-                batch_yield=_import_worker_batch_yield,
+            bib_loaded = (
+                None
+                if column_map is not None
+                else try_load_bibliographic_rows(
+                    text,
+                    filename=filename,
+                    batch_yield=_import_worker_batch_yield,
+                )
             )
             if bib_loaded is not None:
                 source, normalized_headers, bib_rows, pre_skipped = bib_loaded
                 row_iter = bib_rows
+            elif column_map is not None:
+                try:
+                    raw_headers, tabular_rows = _open_tabular_rows_for_mapping(
+                        text, filename=filename
+                    )
+                except csv.Error as exc:
+                    raise ValueError("CSV is malformed") from exc
+                applied_column_map = _parse_and_validate_column_map(column_map, raw_headers)
+                assert applied_column_map is not None
+                normalized_map_lookup = {
+                    _normalize_header_name(col): target
+                    for col, target in applied_column_map.items()
+                }
+                normalized_headers = [
+                    CUSTOM_CSV_COLUMN_MAP_TARGETS[normalized_map_lookup[_normalize_header_name(h)]]
+                    if _normalize_header_name(h) in normalized_map_lookup
+                    else ""
+                    for h in raw_headers
+                ]
+                detected_headers = [h for h in raw_headers if h]
+                if preview_mode:
+                    sample_columns, _ = _collect_column_samples(raw_headers, tabular_rows)
+                    suggested_column_map = _suggest_column_map(raw_headers)
+                source = "custom_csv"
+                row_iter = tabular_rows
             else:
                 try:
                     normalized_headers, source, row_iter = _open_tabular_rows(text)
                 except csv.Error as exc:
                     raise ValueError("CSV is malformed") from exc
+                except ValueError:
+                    if not preview_mode:
+                        raise
+                    try:
+                        raw_headers, tabular_rows = _open_tabular_rows_for_mapping(
+                            text, filename=filename
+                        )
+                    except csv.Error as exc:
+                        raise ValueError("CSV is malformed") from exc
+                    sample_columns, total_sample_rows = _collect_column_samples(
+                        raw_headers, tabular_rows
+                    )
+                    suggested_column_map = _suggest_column_map(raw_headers)
+                    detected_headers = [h for h in raw_headers if h]
+                    return {
+                        "source": "custom_csv",
+                        "needs_column_mapping": True,
+                        "detected_headers": detected_headers,
+                        "sample_columns": sample_columns,
+                        "suggested_column_map": suggested_column_map,
+                        "has_shelf_column": False,
+                        "shelf_rows": [],
+                        "shelf_counts": {name: 0 for name in GOODREADS_SHELF_NAMES},
+                        "parsed_reads": {},
+                        "raw_read_keys": [],
+                        "total_rows": total_sample_rows,
+                        "ready_to_import": 0,
+                        "duplicates_merged": 0,
+                        "skipped": 0,
+                        "invalid_ratings": 0,
+                        "importable_invalid_ratings": 0,
+                        "unique_tags": 0,
+                        "tagged_books": 0,
+                        "skip_reasons": [],
+                        "truncated_skips": False,
+                        "invalid_rating_rows": [],
+                        "truncated_invalid_ratings": False,
+                        "duplicate_rows": [],
+                        "truncated_duplicates": False,
+                    }
                 if source == LIBBY_TIMELINE_SOURCE:
                     try:
                         return parse_libby_timeline_csv_rows(
@@ -4123,6 +4528,7 @@ def _parse_csv_import(
                     except csv.Error as exc:
                         raise ValueError("CSV is malformed") from exc
     header_set = {header for header in normalized_headers if header}
+    present_fields = _detect_present_fields(header_set, applied_column_map)
     has_shelf_column = bool(header_set & SHELF_CAPABLE_HEADERS_BY_SOURCE.get(source, frozenset()))
     is_bookward_export_csv = (
         source == "custom_csv"
@@ -4757,7 +5163,7 @@ def _parse_csv_import(
                     row_map, "private notes", "private_notes", "notes"
                 )
                 raw_tag_values = (row_map.get("bookshelves"),)
-            if not title or not author:
+            if not title or (not author and applied_column_map is None):
                 skipped += 1
                 missing_reason = (
                     "Missing title and author"
@@ -4984,7 +5390,13 @@ def _parse_csv_import(
                 )
                 continue
             raw_read_keys.append((title, author))
-            work_key = _csv_read_work_key(title, author)
+            bookward_id_raw = _first_present(row_map, *CUSTOM_CSV_BOOKWARD_ID_HEADERS)
+            bookward_read_id = _parse_bookward_read_id(bookward_id_raw)
+            work_key = (
+                ("bookward_read_id", str(bookward_read_id))
+                if bookward_read_id is not None
+                else _csv_read_work_key(title, author)
+            )
             review = _combine_csv_review_and_notes(review_raw, private_notes_raw)
             page_count = parse_page_count(
                 _first_present(
@@ -4993,6 +5405,7 @@ def _parse_csv_import(
                     "num_pages",
                     "pages",
                     "page_count",
+                    "page count",
                 )
             )
             tags = _extract_csv_tags(*raw_tag_values)
@@ -5004,6 +5417,9 @@ def _parse_csv_import(
                 "read_at": read_at,
                 "isbn": isbn,
                 "openlibrary_work_id": openlibrary_work_id,
+                **({"bookward_id": bookward_id_raw} if bookward_id_raw else {}),
+                **({"bookward_read_id": bookward_read_id} if bookward_read_id is not None else {}),
+                "present_fields": present_fields,
                 "source": source,
                 "review": review,
                 "page_count": page_count,
@@ -5079,6 +5495,19 @@ def _parse_csv_import(
     )
     return {
         "source": source,
+        "needs_column_mapping": False,
+        **({"detected_headers": detected_headers} if detected_headers is not None else {}),
+        **({"sample_columns": sample_columns} if sample_columns is not None else {}),
+        **(
+            {"suggested_column_map": suggested_column_map}
+            if suggested_column_map is not None
+            else {}
+        ),
+        **(
+            {"applied_column_map": applied_column_map}
+            if applied_column_map is not None
+            else {}
+        ),
         "has_shelf_column": has_shelf_column,
         "shelf_rows": shelf_rows,
         "shelf_counts": shelf_counts,
@@ -5101,14 +5530,78 @@ def _parse_csv_import(
     }
 
 
-def preview_csv(content: bytes, *, filename: str | None = None) -> dict[str, Any]:
+def _count_preview_existing_matches(
+    parsed_reads: Mapping[tuple[str, ...], dict],
+) -> tuple[int, int]:
+    if not parsed_reads:
+        return 0, 0
+    try:
+        with connect() as con:
+            reconciler = ExistingReadReconciler(con)
+    except sqlite3.Error:
+        return 0, 0
+    matched_existing = 0
+    matched_by_id = 0
+    for entry in parsed_reads.values():
+        matched, _idx, _is_exact = reconciler.find_match(entry)
+        if matched is not None:
+            matched_existing += 1
+            query_read_id = _parse_bookward_read_id(
+                entry.get("bookward_read_id") or entry.get("bookward_id")
+            )
+            if query_read_id is not None and int(matched["id"]) == query_read_id:
+                matched_by_id += 1
+    return matched_existing, matched_by_id
+
+
+def preview_csv(
+    content: bytes,
+    *,
+    filename: str | None = None,
+    column_map: Mapping[str, Any] | str | None = None,
+) -> dict[str, Any]:
     parsed = _parse_csv_import(
         content,
         invalid_rating_mode="fail",
         preview_mode=True,
         filename=filename,
+        column_map=column_map,
     )
+    if parsed.get("needs_column_mapping"):
+        shelves = parsed["shelf_counts"]
+        return {
+            "source": parsed["source"],
+            "needs_column_mapping": True,
+            "detected_headers": parsed.get("detected_headers", []),
+            "sample_columns": parsed.get("sample_columns", []),
+            "suggested_column_map": parsed.get("suggested_column_map", {}),
+            "total_rows": parsed["total_rows"],
+            "ready_to_import": 0,
+            "matched_existing": 0,
+            "matched_by_id": 0,
+            "new_books": 0,
+            "shelves": shelves,
+            "shelf_items": 0,
+            "active_loans": 0,
+            "active_holds": 0,
+            "duplicates_merged": 0,
+            "skipped": 0,
+            "invalid_ratings": 0,
+            "importable_invalid_ratings": 0,
+            "unique_tags": 0,
+            "tagged_books": 0,
+            "items": [],
+            "truncated_items": False,
+            "skip_reasons": [],
+            "truncated_skips": False,
+            "invalid_rating_rows": [],
+            "truncated_invalid_ratings": False,
+            "duplicate_rows": [],
+            "truncated_duplicates": False,
+        }
     parsed_reads: dict[tuple[str, ...], dict] = parsed["parsed_reads"]
+    matched_existing, matched_by_id = _count_preview_existing_matches(parsed_reads)
+    new_books = max(0, int(parsed["ready_to_import"]) - matched_existing)
     preview_only_fields: set[str] = set()
     for entry in parsed_reads.values():
         if entry.get("publication_year") is not None:
@@ -5193,8 +5686,32 @@ def preview_csv(content: bytes, *, filename: str | None = None) -> dict[str, Any
     shelves = parsed["shelf_counts"]
     return {
         "source": parsed["source"],
+        "needs_column_mapping": False,
+        **(
+            {"detected_headers": parsed["detected_headers"]}
+            if "detected_headers" in parsed
+            else {}
+        ),
+        **(
+            {"sample_columns": parsed["sample_columns"]}
+            if "sample_columns" in parsed
+            else {}
+        ),
+        **(
+            {"suggested_column_map": parsed["suggested_column_map"]}
+            if "suggested_column_map" in parsed
+            else {}
+        ),
+        **(
+            {"applied_column_map": parsed["applied_column_map"]}
+            if "applied_column_map" in parsed
+            else {}
+        ),
         "total_rows": parsed["total_rows"],
         "ready_to_import": parsed["ready_to_import"],
+        "matched_existing": matched_existing,
+        "matched_by_id": matched_by_id,
+        "new_books": new_books,
         "shelves": shelves,
         "shelf_items": sum(shelves.values()),
         "active_loans": int(parsed.get("active_loans") or 0),
@@ -5230,12 +5747,16 @@ def import_csv(
     invalid_rating_mode: str = "fail",
     before_commit: Callable[[object], None] | None = None,
     filename: str | None = None,
+    column_map: Mapping[str, Any] | str | None = None,
+    conflict_mode: str = "merge",
 ) -> dict[str, Any]:
+    normalized_conflict_mode = _normalize_conflict_mode(conflict_mode)
     parsed = _parse_csv_import(
         content,
         invalid_rating_mode=invalid_rating_mode,
         preview_mode=False,
         filename=filename,
+        column_map=column_map,
     )
     parsed_reads = parsed["parsed_reads"]
     shelf_rows = parsed["shelf_rows"]
@@ -5253,6 +5774,7 @@ def import_csv(
         loan_operations=loan_operations,
         connection=connection,
         before_commit=before_commit,
+        conflict_mode=normalized_conflict_mode,
     )
     result: dict[str, Any] = {"imported": count, "source": source}
     if include_shelves:
@@ -6604,6 +7126,9 @@ class ExistingReadReconciler:
             load_verified_read_metadata_rows_in_connection(con)
         )
         self.items = [self._project_row(item) for item in raw_reads]
+        self._by_read_id: dict[int, int] = {
+            int(item["id"]): idx for idx, item in enumerate(self.items)
+        }
         self._by_exact_pair: dict[tuple[str, str], int] = {
             (str(item["title"]), str(item["author"])): idx
             for idx, item in enumerate(self.items)
@@ -6617,6 +7142,13 @@ class ExistingReadReconciler:
         return _project_read_identity_row(row_dict, self._metadata_by_read_id)
 
     def find_match(self, query_item: dict) -> tuple[dict | None, int | None, bool]:
+        query_read_id = _parse_bookward_read_id(
+            query_item.get("bookward_read_id") or query_item.get("bookward_id")
+        )
+        if query_read_id is not None:
+            id_idx = self._by_read_id.get(query_read_id)
+            if id_idx is not None:
+                return self.items[id_idx], id_idx, True
         pair = (
             str(query_item.get("title") or ""),
             str(query_item.get("author") or ""),
@@ -6650,9 +7182,29 @@ class ExistingReadReconciler:
         best_idx = max(indices, key=_rank)
         return self.items[best_idx], best_idx, False
 
-    def upsert_import_batch(self, values: list[tuple]) -> list[tuple[str, str]]:
+    def upsert_import_batch(
+        self,
+        values: list[tuple],
+        *,
+        conflict_mode: str = "merge",
+        row_meta: Sequence[Mapping[str, Any]] | None = None,
+    ) -> list[tuple[str, str]]:
+        mode = _normalize_conflict_mode(conflict_mode)
         shelf_delete_keys: list[tuple[str, str]] = []
-        for raw_row in values:
+        for row_idx, raw_row in enumerate(values):
+            meta = row_meta[row_idx] if row_meta and row_idx < len(row_meta) else None
+            bookward_read_id = (
+                _parse_bookward_read_id(
+                    meta.get("bookward_read_id") or meta.get("bookward_id")
+                )
+                if meta
+                else None
+            )
+            present_fields: frozenset[str] | None = (
+                frozenset(meta["present_fields"])
+                if meta and meta.get("present_fields") is not None
+                else None
+            )
             raw_openlibrary_work_id: object = ""
             raw_review: object = ""
             raw_page_count: object = None
@@ -6974,6 +7526,7 @@ class ExistingReadReconciler:
                 "last_verified_at": incoming_last_verified_at,
                 "moods": incoming_moods_json,
                 "pace": incoming_pace,
+                **({"bookward_read_id": bookward_read_id} if bookward_read_id is not None else {}),
             }
             shelf_delete_keys.append((str(title), str(author)))
             self._touched_items.append(incoming)
@@ -7132,12 +7685,39 @@ class ExistingReadReconciler:
             assert match_idx is not None
             shelf_delete_keys.append((str(matched["title"]), str(matched["author"])))
             read_id = int(matched["id"])
+            matched_by_id = bookward_read_id is not None and read_id == bookward_read_id
             incoming["read_id"] = read_id
+
+            def _field_present(name: str) -> bool:
+                return present_fields is None or name in present_fields
+
+            existing_title = str(matched.get("title") or "")
+            existing_author = str(matched.get("author") or "")
+            if mode == "replace":
+                target_title = (
+                    title if (matched_by_id and title and _field_present("title")) else existing_title
+                )
+                target_author = (
+                    author
+                    if (matched_by_id and _field_present("author"))
+                    else existing_author
+                )
+            elif mode == "fill_missing":
+                target_title = existing_title or title
+                target_author = existing_author or author
+            else:
+                target_title = title if (matched_by_id and title) else existing_title
+                target_author = author if (matched_by_id and author) else existing_author
+
             prior_batch_recency = self._batch_recency_by_read_id.get(read_id)
             inc_add = str(additional_authors or "").strip()
-            target_additional = (
-                inc_add if inc_add else str(matched.get("additional_authors") or "")
-            )
+            existing_additional = str(matched.get("additional_authors") or "")
+            if mode == "fill_missing":
+                target_additional = existing_additional or inc_add
+            elif mode == "replace" and _field_present("author"):
+                target_additional = inc_add
+            else:
+                target_additional = inc_add if inc_add else existing_additional
             incoming["additional_authors"] = target_additional
             incoming_day = read_day(read_at)
             existing_day = read_day(matched.get("read_at"))
@@ -7152,7 +7732,11 @@ class ExistingReadReconciler:
                 and incoming_day < existing_day
             )
             existing_rating = matched.get("rating")
-            if rating is None:
+            if mode == "fill_missing":
+                target_rating = existing_rating if existing_rating is not None else rating
+            elif mode == "replace" and _field_present("rating"):
+                target_rating = rating
+            elif rating is None:
                 target_rating = existing_rating
             elif existing_rating is None:
                 target_rating = rating
@@ -7161,10 +7745,15 @@ class ExistingReadReconciler:
             else:
                 target_rating = rating
 
-            if read_at is None:
-                target_read_at = matched.get("read_at")
+            existing_read_at = matched.get("read_at")
+            if mode == "fill_missing":
+                target_read_at = existing_read_at if existing_read_at else read_at
+            elif mode == "replace" and _field_present("date_read"):
+                target_read_at = read_at
+            elif read_at is None:
+                target_read_at = existing_read_at
             elif older_than_prior_batch or older_dated_variant:
-                target_read_at = matched.get("read_at")
+                target_read_at = existing_read_at
             else:
                 target_read_at = read_at
 
@@ -7176,29 +7765,40 @@ class ExistingReadReconciler:
                 )
 
             old_isbn = matched.get("isbn")
-            effective_allow_isbn_update = (
-                allow_isbn_update
-                if allow_isbn_update is not None
-                else (source == "goodreads_rss" and is_exact_pair)
-            )
-            if effective_allow_isbn_update and isbn:
-                old_canonical = canonical_isbn(old_isbn)
-                new_canonical = canonical_isbn(isbn)
-                if (
-                    isbn == old_isbn
-                    or (new_canonical and new_canonical == old_canonical)
-                ):
+            if mode == "fill_missing":
+                if any(isbn_parts(old_isbn)):
                     target_isbn = old_isbn
                     isbn_changed = False
                 else:
-                    target_isbn = isbn
-                    isbn_changed = True
-            elif any(isbn_parts(old_isbn)):
-                target_isbn = old_isbn
-                isbn_changed = False
+                    target_isbn = isbn if isbn is not None else old_isbn
+                    isbn_changed = target_isbn is not None and target_isbn != old_isbn
+            elif mode == "replace" and _field_present("isbn"):
+                target_isbn = isbn
+                isbn_changed = target_isbn != old_isbn
             else:
-                target_isbn = isbn if isbn is not None else old_isbn
-                isbn_changed = target_isbn is not None and target_isbn != old_isbn
+                effective_allow_isbn_update = (
+                    allow_isbn_update
+                    if allow_isbn_update is not None
+                    else (source == "goodreads_rss" and is_exact_pair)
+                )
+                if effective_allow_isbn_update and isbn:
+                    old_canonical = canonical_isbn(old_isbn)
+                    new_canonical = canonical_isbn(isbn)
+                    if (
+                        isbn == old_isbn
+                        or (new_canonical and new_canonical == old_canonical)
+                    ):
+                        target_isbn = old_isbn
+                        isbn_changed = False
+                    else:
+                        target_isbn = isbn
+                        isbn_changed = True
+                elif any(isbn_parts(old_isbn)):
+                    target_isbn = old_isbn
+                    isbn_changed = False
+                else:
+                    target_isbn = isbn if isbn is not None else old_isbn
+                    isbn_changed = target_isbn is not None and target_isbn != old_isbn
             existing_work_id = str(matched.get("openlibrary_work_id") or "")
             if openlibrary_work_id:
                 if (older_than_prior_batch or older_dated_variant) and existing_work_id and not isbn_changed:
@@ -7208,7 +7808,7 @@ class ExistingReadReconciler:
             else:
                 target_work_id = "" if isbn_changed else existing_work_id
             author_support = read_catalog_author_support(
-                self.con, matched, {"author": matched["author"], "additional_authors": target_additional},
+                self.con, matched, {"author": target_author, "additional_authors": target_additional},
             )
             if not author_support.metadata:
                 clear_read_catalog_metadata(
@@ -7230,7 +7830,11 @@ class ExistingReadReconciler:
             incoming["openlibrary_work_id"] = target_work_id
 
             existing_review = str(matched.get("review") or "")
-            if not review:
+            if mode == "fill_missing":
+                target_review = existing_review if existing_review else review
+            elif mode == "replace" and (_field_present("review") or _field_present("notes")):
+                target_review = review
+            elif not review:
                 target_review = existing_review
             elif not existing_review:
                 target_review = review
@@ -7239,20 +7843,41 @@ class ExistingReadReconciler:
             else:
                 target_review = review
 
-            target_page_count = _merge_edition_page_count(
-                matched.get("page_count"), page_count, old_isbn, isbn, target_isbn,
-                prefer_incoming=not (older_than_prior_batch or older_dated_variant),
-            )
+            if mode == "fill_missing":
+                target_page_count = (
+                    matched.get("page_count")
+                    if matched.get("page_count") is not None
+                    else page_count
+                )
+            elif mode == "replace" and _field_present("page_count"):
+                target_page_count = page_count
+            else:
+                target_page_count = _merge_edition_page_count(
+                    matched.get("page_count"), page_count, old_isbn, isbn, target_isbn,
+                    prefer_incoming=not (older_than_prior_batch or older_dated_variant),
+                )
 
             existing_tags = parse_stored_personal_tags(matched.get("tags"))
-            target_tags = normalize_personal_tags([*existing_tags, *incoming_tags])
+            if mode == "fill_missing":
+                target_tags = existing_tags if existing_tags else incoming_tags
+            elif mode == "replace" and _field_present("tags"):
+                target_tags = normalize_personal_tags(incoming_tags)
+            else:
+                target_tags = normalize_personal_tags([*existing_tags, *incoming_tags])
             target_tags_json = json.dumps(target_tags, ensure_ascii=False)
 
             existing_owned = int(bool(matched.get("owned")))
-            target_owned = 1 if (existing_owned or incoming_owned) else 0
+            if mode == "replace" and _field_present("owned"):
+                target_owned = 1 if incoming_owned else 0
+            else:
+                target_owned = 1 if (existing_owned or incoming_owned) else 0
 
             existing_book_format = normalize_book_format(matched.get("book_format"))
-            if incoming_book_format is None:
+            if mode == "fill_missing":
+                target_book_format = existing_book_format or incoming_book_format
+            elif mode == "replace" and _field_present("format"):
+                target_book_format = incoming_book_format
+            elif incoming_book_format is None:
                 target_book_format = existing_book_format
             elif existing_book_format is None:
                 target_book_format = incoming_book_format
@@ -7262,8 +7887,18 @@ class ExistingReadReconciler:
                 target_book_format = incoming_book_format
 
             def _resolve_optional_meta(
-                existing_val: str | None, incoming_val: str | None
+                existing_val: str | None,
+                incoming_val: str | None,
+                field_name: str,
+                *,
+                preserve_existing_in_merge: bool = False,
             ) -> str | None:
+                if mode == "fill_missing":
+                    return existing_val or incoming_val
+                if mode == "replace" and _field_present(field_name):
+                    return incoming_val
+                if preserve_existing_in_merge:
+                    return existing_val or incoming_val
                 if incoming_val is None:
                     return existing_val
                 if existing_val is None:
@@ -7272,64 +7907,113 @@ class ExistingReadReconciler:
                     return existing_val
                 return incoming_val
 
-            existing_narrator = normalize_contributor_credit(matched.get("narrator"))
-            target_narrator = existing_narrator or incoming_narrator
-            existing_translator = normalize_contributor_credit(matched.get("translator"))
-            target_translator = existing_translator or incoming_translator
-            existing_original_language = normalize_original_language(
-                matched.get("original_language")
+            target_narrator = _resolve_optional_meta(
+                normalize_contributor_credit(matched.get("narrator")),
+                incoming_narrator,
+                "narrator",
+                preserve_existing_in_merge=True,
             )
-            target_original_language = (
-                existing_original_language or incoming_original_language
+            target_translator = _resolve_optional_meta(
+                normalize_contributor_credit(matched.get("translator")),
+                incoming_translator,
+                "translator",
+                preserve_existing_in_merge=True,
             )
-            existing_country = normalize_country(matched.get("country"))
-            target_country = existing_country or incoming_country
+            target_original_language = _resolve_optional_meta(
+                normalize_original_language(matched.get("original_language")),
+                incoming_original_language,
+                "original_language",
+                preserve_existing_in_merge=True,
+            )
+            target_country = _resolve_optional_meta(
+                normalize_country(matched.get("country")),
+                incoming_country,
+                "country",
+                preserve_existing_in_merge=True,
+            )
             target_shelf_location = _resolve_optional_meta(
                 normalize_shelf_location(matched.get("shelf_location")),
                 incoming_shelf_location,
+                "shelf_location",
             )
             target_acquisition_source = _resolve_optional_meta(
                 normalize_acquisition_source(matched.get("acquisition_source")),
                 incoming_acquisition_source,
+                "acquisition_source",
             )
             target_acquired_at = _resolve_optional_meta(
                 normalize_acquired_at(matched.get("acquired_at")),
                 incoming_acquired_at,
+                "acquired_at",
             )
             target_purchase_price = _resolve_optional_meta(
                 normalize_purchase_price(matched.get("purchase_price")),
                 incoming_purchase_price,
+                "purchase_price",
             )
             target_recommended_by = _resolve_optional_meta(
                 normalize_recommended_by(matched.get("recommended_by")),
                 incoming_recommended_by,
+                "recommended_by",
             )
             target_copy_condition = _resolve_optional_meta(
                 normalize_copy_condition(matched.get("copy_condition")),
                 incoming_copy_condition,
+                "copy_condition",
             )
-            target_inventory_status, target_last_verified_at = merge_verification(
-                (
-                    normalize_inventory_status(matched.get("inventory_status")),
-                    normalize_last_verified_at(matched.get("last_verified_at")),
-                ),
-                (incoming_inventory_status, incoming_last_verified_at),
-                prefer_incoming_undated=not (
-                    older_than_prior_batch or older_dated_variant
-                ),
-            )
-            target_moods = merge_moods(matched.get("moods"), incoming_moods)
+            if mode == "fill_missing":
+                existing_inv = normalize_inventory_status(matched.get("inventory_status"))
+                existing_ver = normalize_last_verified_at(matched.get("last_verified_at"))
+                target_inventory_status = existing_inv or incoming_inventory_status
+                target_last_verified_at = existing_ver or incoming_last_verified_at
+            elif mode == "replace" and (
+                _field_present("inventory_status") or _field_present("last_verified_at")
+            ):
+                target_inventory_status = (
+                    incoming_inventory_status
+                    if _field_present("inventory_status")
+                    else normalize_inventory_status(matched.get("inventory_status"))
+                )
+                target_last_verified_at = (
+                    incoming_last_verified_at
+                    if _field_present("last_verified_at")
+                    else normalize_last_verified_at(matched.get("last_verified_at"))
+                )
+            else:
+                target_inventory_status, target_last_verified_at = merge_verification(
+                    (
+                        normalize_inventory_status(matched.get("inventory_status")),
+                        normalize_last_verified_at(matched.get("last_verified_at")),
+                    ),
+                    (incoming_inventory_status, incoming_last_verified_at),
+                    prefer_incoming_undated=not (
+                        older_than_prior_batch or older_dated_variant
+                    ),
+                )
+            existing_moods = parse_stored_moods(matched.get("moods"))
+            if mode == "fill_missing":
+                target_moods = existing_moods if existing_moods else incoming_moods
+            elif mode == "replace" and _field_present("moods"):
+                target_moods = incoming_moods
+            else:
+                target_moods = merge_moods(matched.get("moods"), incoming_moods)
             target_moods_json = serialize_moods_for_storage(target_moods)
-            existing_pace = normalize_pace(matched.get("pace"))
-            target_pace = existing_pace or incoming_pace
+            target_pace = _resolve_optional_meta(
+                normalize_pace(matched.get("pace")),
+                incoming_pace,
+                "pace",
+                preserve_existing_in_merge=True,
+            )
 
             self.con.execute(
-                "UPDATE reads SET additional_authors=?,rating=?,read_at=?,"
+                "UPDATE reads SET title=?,author=?,additional_authors=?,rating=?,read_at=?,"
                 "openlibrary_work_id=?,openlibrary_lookup_attempted_at=?,isbn=?,review=?,page_count=?,tags=?,owned=?,book_format=?,"
                 "narrator=?,translator=?,original_language=?,country=?,shelf_location=?,acquisition_source=?,acquired_at=?,purchase_price=?,"
                 "recommended_by=?,copy_condition=?,inventory_status=?,last_verified_at=?,moods=?,pace=? "
                 "WHERE id=?",
                 (
+                    target_title,
+                    target_author,
                     target_additional,
                     target_rating,
                     target_read_at,
@@ -7358,18 +8042,37 @@ class ExistingReadReconciler:
                     read_id,
                 ),
             )
-            row_completions = (
-                list(raw_completions)
-                if raw_completions
-                else [
+            if mode == "fill_missing":
+                row_completions = [
                     {
-                        "read_at": read_at,
-                        "rating": rating,
-                        "review": review,
+                        "read_at": target_read_at,
+                        "rating": target_rating,
+                        "review": target_review,
                         "source": source,
                     }
                 ]
-            )
+            elif mode == "replace":
+                row_completions = [
+                    {
+                        "read_at": target_read_at,
+                        "rating": target_rating,
+                        "review": target_review,
+                        "source": source,
+                    }
+                ]
+            else:
+                row_completions = (
+                    list(raw_completions)
+                    if raw_completions
+                    else [
+                        {
+                            "read_at": read_at,
+                            "rating": rating,
+                            "review": review,
+                            "source": source,
+                        }
+                    ]
+                )
             for comp in row_completions:
                 upsert_read_completion(
                     self.con,
@@ -7402,6 +8105,8 @@ class ExistingReadReconciler:
                 if key not in _PROJECTED_READ_METADATA_KEYS
             }
             updated.update(
+                title=target_title,
+                author=target_author,
                 additional_authors=target_additional,
                 rating=target_rating,
                 read_at=target_read_at,
@@ -7430,8 +8135,16 @@ class ExistingReadReconciler:
             )
             projected = self._project_row(updated)
             self.items[match_idx] = projected
+            old_pair = (existing_title, existing_author)
+            new_pair = (target_title, target_author)
+            if old_pair != new_pair:
+                if self._by_exact_pair.get(old_pair) == match_idx:
+                    self._by_exact_pair.pop(old_pair, None)
+                self._by_exact_pair[new_pair] = match_idx
             if (
-                target_additional != str(matched.get("additional_authors") or "")
+                target_title != existing_title
+                or target_author != existing_author
+                or target_additional != str(matched.get("additional_authors") or "")
                 or target_isbn != old_isbn
                 or target_work_id != str(matched.get("openlibrary_work_id") or "")
                 or projected.get("read_metadata_work_id")
@@ -10167,6 +10880,8 @@ def _upsert_imported_reads(
     extra_read_identity_rows: Iterable[dict] = (),
     extra_shelf_delete_keys: Iterable[tuple[str, str]] = (),
     extra_shelf_delete_sources: Iterable[str] = (),
+    conflict_mode: str = "merge",
+    row_meta: Sequence[Mapping[str, Any]] | None = None,
 ) -> None:
     """Reconcile imported reads against variants, delete promoted tracker shelves, and update shortlist."""
 
@@ -10614,12 +11329,23 @@ def _upsert_imported_reads(
         scope = _read_promotion_shelf_sources(normalized_rows[idx][6])
         end = min(idx + IMPORT_READ_UPSERT_BATCH_SIZE, total_rows)
         batch: list[tuple] = []
+        batch_meta: list[Mapping[str, Any]] = []
         while idx < end and _read_promotion_shelf_sources(normalized_rows[idx][6]) == scope:
             item = normalized_rows[idx]
             batch.append(item)
+            if row_meta is not None and idx < len(row_meta):
+                batch_meta.append(row_meta[idx])
             idx += 1
         prev_touched_len = len(reconciler._touched_items)
-        for shelf_delete_key in reconciler.upsert_import_batch(batch):
+        if conflict_mode == "merge" and row_meta is None:
+            batch_shelf_delete_keys = reconciler.upsert_import_batch(batch)
+        else:
+            batch_shelf_delete_keys = reconciler.upsert_import_batch(
+                batch,
+                conflict_mode=conflict_mode,
+                row_meta=batch_meta if row_meta is not None else None,
+            )
+        for shelf_delete_key in batch_shelf_delete_keys:
             add_shelf_delete_key(scope, shelf_delete_key)
         for touched_incoming in reconciler._touched_items[prev_touched_len:]:
             add_identity_row(
@@ -10721,6 +11447,7 @@ def _persist_imported_history(
     loan_operations: Sequence[dict[str, Any]] = (),
     connection=None,
     before_commit: Callable[[object], None] | None = None,
+    conflict_mode: str = "merge",
 ) -> dict[str, int]:
     """Persist ordered shelf/read import batches and attribute read outcomes atomically."""
     batch_items = []
@@ -10874,6 +11601,8 @@ def _persist_imported_history(
                 extra_shelf_delete_sources=_read_promotion_shelf_sources(
                     csv_source or shelf_source or resolved_shelf_source
                 ),
+                conflict_mode=conflict_mode,
+                row_meta=parsed_read_entries,
             )
         _import_worker_batch_yield()
         purge_deleted_shelf_evidence(

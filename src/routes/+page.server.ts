@@ -1979,8 +1979,20 @@ type CsvEngineResponse = {
 
 type CsvPreviewEngineResponse = {
   source?: string;
+  needs_column_mapping?: boolean;
+  detected_headers?: unknown[];
+  sample_columns?: Array<{
+    header?: unknown;
+    samples?: unknown[];
+    suggested_field?: unknown;
+  }>;
+  suggested_column_map?: Record<string, unknown>;
+  applied_column_map?: Record<string, unknown>;
   total_rows?: number;
   ready_to_import?: number;
+  matched_existing?: number;
+  matched_by_id?: number;
+  new_books?: number;
   shelves?: SyncedShelves;
   shelf_items?: number;
   active_loans?: number;
@@ -2059,8 +2071,22 @@ async function handleCsvPreview(request: Request) {
     return fail(400, { message: "Use the local EPUB or OPF picker to extract metadata first." });
   if (file.size > GOODREADS_CSV_MAX_BYTES)
     return fail(413, { message: GOODREADS_CSV_LIMIT_MESSAGE });
+  const rawColumnMap = String(incoming.get("column_map") ?? "").trim();
+  const rawConflictMode = String(incoming.get("conflict_mode") ?? "").trim();
+  const conflictMode = z
+    .enum(["merge", "fill_missing", "replace"])
+    .safeParse(rawConflictMode || "merge");
+  if (!conflictMode.success) {
+    return fail(400, { message: "Invalid conflict handling mode." });
+  }
   const body = new FormData();
   body.set("file", file, file.name);
+  if (rawColumnMap) {
+    body.set("column_map", rawColumnMap);
+  }
+  if (rawConflictMode) {
+    body.set("conflict_mode", conflictMode.data);
+  }
   try {
     const result = await engine<CsvPreviewEngineResponse>(
       "/api/import/csv/preview",
@@ -2069,12 +2095,61 @@ async function handleCsvPreview(request: Request) {
     );
     const source = String(result.source ?? "goodreads_csv");
     const provider = formatReadingSourceProvider(source);
+    const needsColumnMapping = Boolean(result.needs_column_mapping);
+    const detectedHeaders = Array.isArray(result.detected_headers)
+      ? result.detected_headers
+          .map((header) => String(header ?? "").trim())
+          .filter(Boolean)
+          .slice(0, 100)
+      : [];
+    const sampleColumns = Array.isArray(result.sample_columns)
+      ? result.sample_columns.slice(0, 100).flatMap((col) => {
+          const header = String(col?.header ?? "").trim();
+          if (!header) return [];
+          const samples = Array.isArray(col?.samples)
+            ? col.samples
+                .map((sample) => String(sample ?? "").trim())
+                .filter(Boolean)
+                .slice(0, 3)
+            : [];
+          const suggestedField = String(col?.suggested_field ?? "").trim();
+          return [{ header, samples, suggestedField }];
+        })
+      : [];
+    const normalizeColumnMapRecord = (
+      raw?: Record<string, unknown> | null,
+    ): Record<string, string> => {
+      if (!raw || typeof raw !== "object") return {};
+      const out: Record<string, string> = {};
+      for (const [key, val] of Object.entries(raw)) {
+        const cleanedKey = key.trim();
+        const cleanedVal = String(val ?? "").trim();
+        if (cleanedKey && cleanedVal) {
+          out[cleanedKey] = cleanedVal;
+        }
+      }
+      return out;
+    };
+    const suggestedColumnMap = normalizeColumnMapRecord(result.suggested_column_map);
+    const appliedColumnMap = normalizeColumnMapRecord(result.applied_column_map);
     const shelves = normalizeCsvShelves(result.shelves);
     const shelfItems =
       typeof result.shelf_items === "number"
         ? Math.max(0, Math.trunc(result.shelf_items))
         : shelves["to-read"] + shelves["currently-reading"] + shelves["did-not-finish"];
     const readyToImport = Math.max(0, Math.trunc(Number(result.ready_to_import ?? 0) || 0));
+    const matchedExisting = Math.max(
+      0,
+      Math.trunc(Number(result.matched_existing ?? 0) || 0),
+    );
+    const matchedById = Math.max(
+      0,
+      Math.trunc(Number(result.matched_by_id ?? 0) || 0),
+    );
+    const newBooks =
+      typeof result.new_books === "number"
+        ? Math.max(0, Math.trunc(result.new_books))
+        : Math.max(0, readyToImport - matchedExisting);
     const totalRows = Math.max(0, Math.trunc(Number(result.total_rows ?? readyToImport) || 0));
     const activeLoans = Math.max(
       0,
@@ -2170,12 +2245,22 @@ async function handleCsvPreview(request: Request) {
       );
     }
     return {
-      message: `${summaryParts.join(" · ")}.`,
+      message: needsColumnMapping
+        ? `Detected ${detectedHeaders.length} column${detectedHeaders.length === 1 ? "" : "s"} — map your CSV columns below and preview again.`
+        : `${summaryParts.join(" · ")}.`,
       csvPreview: {
         source,
         provider,
+        ...(needsColumnMapping ? { needsColumnMapping: true } : {}),
+        ...(detectedHeaders.length > 0 ? { detectedHeaders } : {}),
+        ...(sampleColumns.length > 0 ? { sampleColumns } : {}),
+        ...(Object.keys(suggestedColumnMap).length > 0 ? { suggestedColumnMap } : {}),
+        ...(Object.keys(appliedColumnMap).length > 0 ? { appliedColumnMap } : {}),
         totalRows,
         readyToImport,
+        ...(matchedExisting > 0 ? { matchedExisting } : {}),
+        ...(matchedById > 0 ? { matchedById } : {}),
+        ...(matchedExisting > 0 ? { newBooks } : {}),
         shelves,
         shelfItems,
         ...(activeLoans > 0 ? { activeLoans } : {}),
@@ -2237,10 +2322,24 @@ async function handleCsvImport(request: Request) {
   if (!invalidRatingMode.success) {
     return fail(400, { message: "Invalid rating handling mode." });
   }
+  const rawColumnMap = String(incoming.get("column_map") ?? "").trim();
+  const rawConflictMode = String(incoming.get("conflict_mode") ?? "").trim();
+  const conflictMode = z
+    .enum(["merge", "fill_missing", "replace"])
+    .safeParse(rawConflictMode || "merge");
+  if (!conflictMode.success) {
+    return fail(400, { message: "Invalid conflict handling mode." });
+  }
   const body = new FormData();
   body.set("file", file, file.name);
   if (rawInvalidRatingMode) {
     body.set("invalid_rating_mode", invalidRatingMode.data);
+  }
+  if (rawColumnMap) {
+    body.set("column_map", rawColumnMap);
+  }
+  if (rawConflictMode) {
+    body.set("conflict_mode", conflictMode.data);
   }
   try {
     const result = await engine<CsvEngineResponse>(

@@ -691,6 +691,99 @@ describe("+page.svelte URL state & Read history initial render", () => {
     expect(body).toContain("Unsupported activity type: Sampled");
   });
 
+  it("renders inline CSV column mapper and conflict-mode radio group in SettingsView", async () => {
+    mockPage.url = new URL("http://bookward.test/?view=settings");
+    mockPage.shallow = null;
+    const rawData = createPageData();
+    const data = await load({
+      url: mockPage.url,
+      data: rawData as never,
+    } as never);
+    const { body } = render(Page, {
+      props: {
+        data: data as never,
+        form: {
+          csvPreview: {
+            source: "custom_csv",
+            provider: "Custom CSV",
+            needsColumnMapping: false,
+            detectedHeaders: ["Book Name", "Creator", "My Score", "Shelves", "Internal Code"],
+            sampleColumns: [
+              {
+                header: "Book Name",
+                samples: ["The Left Hand of Darkness", "Piranesi"],
+                suggestedField: "title",
+              },
+              {
+                header: "Creator",
+                samples: ["Ursula K. Le Guin", "Susanna Clarke"],
+                suggestedField: "author",
+              },
+              {
+                header: "My Score",
+                samples: ["5", "4.5"],
+                suggestedField: "rating",
+              },
+              {
+                header: "Shelves",
+                samples: ["sci-fi", "favorites"],
+                suggestedField: "tags",
+              },
+              {
+                header: "Internal Code",
+                samples: ["LIB-0041", "LIB-0092"],
+                suggestedField: "",
+              },
+            ],
+            appliedColumnMap: {
+              "Book Name": "title",
+              Creator: "author",
+              "My Score": "rating",
+              Shelves: "tags",
+            },
+            totalRows: 42,
+            readyToImport: 42,
+            matchedExisting: 18,
+            matchedById: 18,
+            newBooks: 24,
+            shelves: { "to-read": 0, "currently-reading": 0, "did-not-finish": 0 },
+            shelfItems: 0,
+            duplicatesMerged: 0,
+            skipped: 0,
+            invalidRatings: 0,
+            importableInvalidRatings: 0,
+            uniqueTags: 2,
+            taggedBooks: 2,
+            items: [
+              {
+                title: "The Left Hand of Darkness",
+                author: "Ursula K. Le Guin",
+                rating: 5,
+                readAt: "2025-01-15",
+                tags: ["sci-fi", "favorites"],
+              },
+            ],
+            skipReasons: [],
+            invalidRatingRows: [],
+            duplicateRows: [],
+          },
+        },
+      } as never,
+    });
+    expect(body).toContain("42 books ready to import (18 matched by Bookward ID, 24 new)");
+    expect(body).toContain('data-testid="csv-column-mapper"');
+    expect(body).toContain("5 columns detected");
+    expect(body).toContain("Book Name");
+    expect(body).toContain("The Left Hand of Darkness, Piranesi");
+    expect(body).toContain('aria-label="Bookward field for Book Name"');
+    expect(body).toContain('name="column_map"');
+    expect(body).toContain('data-testid="csv-conflict-mode-fieldset"');
+    expect(body).toContain("18 existing books matched — choose how to handle updates");
+    expect(body).toContain("Merge (default) — keep existing tags and fill blanks");
+    expect(body).toContain("Fill missing fields only — never overwrite saved details");
+    expect(body).toContain("Use CSV values — replace titles, ratings, and tags from this file");
+  });
+
   it("resets readingHistory, readingHistoryState, score state, and paged lists after a restore-backup action", async () => {
     const { readFileSync } = await import("node:fs");
     const { resolve } = await import("node:path");
