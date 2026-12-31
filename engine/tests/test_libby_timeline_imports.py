@@ -21,6 +21,7 @@ from afterword_engine import (
 from afterword_engine.book_loans import upsert_active_loan
 from afterword_engine.config import settings
 from afterword_engine.database import GOODREADS_SHELF_SOURCES, initialize, row, rows, transaction
+from afterword_engine.identity import normalize_key
 from afterword_engine.ingestion import _detect_csv_source, import_csv, preview_csv
 from afterword_engine.main import _SHELF_SOURCE_LABELS, app
 
@@ -572,3 +573,268 @@ def test_libby_partial_single_library_return_isolation_and_generic_wildcard(data
         "SELECT bl.counterparty, bl.returned_at FROM book_loans bl "
         "JOIN candidates c ON c.id = bl.candidate_id WHERE c.title = 'The Dispossessed'"
     ) == [{"counterparty": "Libby", "returned_at": "2026-02-19"}]
+def test_libby_import_preserves_manual_loan_on_saved_sibling_over_hidden_duplicate(database):
+    with transaction() as con:
+        hidden_id = con.execute(
+            "INSERT INTO candidates(title,author,status,isbn13,normalized_key) "
+            "VALUES('Piranesi','Susanna Clarke','hidden','9781635575637',?)",
+            (normalize_key("Piranesi", "Susanna Clarke"),),
+        ).lastrowid
+        saved_id = con.execute(
+            "INSERT INTO candidates(title,author,status,isbn13,normalized_key) "
+            "VALUES('Piranesi: A Novel','Susanna Clarke','saved','9781635575637',?)",
+            (normalize_key("Piranesi: A Novel", "Susanna Clarke"),),
+        ).lastrowid
+        upsert_active_loan(
+            con,
+            candidate_id=saved_id,
+            direction="borrowed",
+            counterparty="Alice",
+            loaned_at="2026-01-15",
+            note="Return after book club",
+        )
+
+    csv_payload = (
+        "title,author,isbn,timestamp,activity,library,format\n"
+        "Piranesi,Susanna Clarke,9781635575637,2026-02-05,Borrowed,Brooklyn Public Library,audiobook\n"
+    ).encode("utf-8")
+    import_csv(csv_payload, include_shelves=True)
+
+    assert rows(
+        "SELECT candidate_id, direction, counterparty, loaned_at, returned_at, note "
+        "FROM book_loans ORDER BY id"
+    ) == [
+        {
+            "candidate_id": saved_id,
+            "direction": "borrowed",
+            "counterparty": "Alice",
+            "loaned_at": "2026-01-15",
+            "returned_at": None,
+            "note": "Return after book club",
+        }
+    ]
+    assert rows("SELECT id FROM book_loans WHERE candidate_id=?", (hidden_id,)) == []
+
+
+def test_libby_import_prefers_saved_candidate_over_hidden_duplicate(database):
+    with transaction() as con:
+        hidden_id = con.execute(
+            "INSERT INTO candidates(title,author,status,isbn13,normalized_key) "
+            "VALUES('Piranesi','Susanna Clarke','hidden','9781635575637',?)",
+            (normalize_key("Piranesi", "Susanna Clarke"),),
+        ).lastrowid
+        saved_id = con.execute(
+            "INSERT INTO candidates(title,author,status,isbn13,normalized_key) "
+            "VALUES('Piranesi: A Novel','Susanna Clarke','saved','9781635575637',?)",
+            (normalize_key("Piranesi: A Novel", "Susanna Clarke"),),
+        ).lastrowid
+
+    csv_payload = (
+        "title,author,isbn,timestamp,activity,library,format\n"
+        "Piranesi,Susanna Clarke,9781635575637,2026-02-05,Borrowed,Brooklyn Public Library,audiobook\n"
+    ).encode("utf-8")
+    import_csv(csv_payload, include_shelves=True)
+
+    assert rows(
+        "SELECT candidate_id, direction, counterparty, loaned_at, returned_at "
+        "FROM book_loans ORDER BY id"
+    ) == [
+        {
+            "candidate_id": saved_id,
+            "direction": "borrowed",
+            "counterparty": "Libby (Brooklyn Public Library)",
+            "loaned_at": "2026-02-05",
+            "returned_at": None,
+        }
+    ]
+    assert rows("SELECT id FROM book_loans WHERE candidate_id=?", (hidden_id,)) == []
+
+
+def test_libby_import_promotes_recommended_candidate_before_reconciliation(database):
+    with transaction() as con:
+        rec_id = con.execute(
+            "INSERT INTO candidates(title,author,status,isbn13,normalized_key) "
+            "VALUES('The Dispossessed','Ursula K. Le Guin','recommended','9780061054884',?)",
+            (normalize_key("The Dispossessed", "Ursula K. Le Guin"),),
+        ).lastrowid
+        con.execute(
+            "INSERT OR REPLACE INTO candidate_quality(candidate_id,quality_status,quality_score,flags_json) "
+            "VALUES(?,'accepted',0.9,'[]')",
+            (rec_id,),
+        )
+
+    csv_payload = (
+        "title,author,isbn,timestamp,activity,library,format\n"
+        "The Dispossessed,Ursula K. Le Guin,9780061054884,2026-02-08,Borrowed,Seattle Public Library,ebook\n"
+    ).encode("utf-8")
+    import_csv(csv_payload, include_shelves=True)
+
+    assert row("SELECT id, status FROM candidates WHERE id=?", (rec_id,)) == {
+        "id": rec_id,
+        "status": "saved",
+    }
+    assert rows(
+        "SELECT candidate_id, direction, counterparty, loaned_at, returned_at "
+        "FROM book_loans ORDER BY id"
+    ) == [
+        {
+            "candidate_id": rec_id,
+            "direction": "borrowed",
+            "counterparty": "Libby (Seattle Public Library)",
+            "loaned_at": "2026-02-08",
+            "returned_at": None,
+        }
+    ]
+
+
+def test_libby_return_and_reattach_close_sibling_candidate_libby_loans(database):
+    with transaction() as con:
+        hidden_id = con.execute(
+            "INSERT INTO candidates(title,author,status,isbn13,normalized_key) "
+            "VALUES('Piranesi','Susanna Clarke','hidden','9781635575637',?)",
+            (normalize_key("Piranesi", "Susanna Clarke"),),
+        ).lastrowid
+        saved_id = con.execute(
+            "INSERT INTO candidates(title,author,status,isbn13,normalized_key) "
+            "VALUES('Piranesi: A Novel','Susanna Clarke','saved','9781635575637',?)",
+            (normalize_key("Piranesi: A Novel", "Susanna Clarke"),),
+        ).lastrowid
+        upsert_active_loan(
+            con,
+            candidate_id=hidden_id,
+            direction="borrowed",
+            counterparty="Libby (Brooklyn Public Library)",
+            loaned_at="2026-02-01",
+            note="Listen on commute",
+        )
+
+    # Re-importing an active borrow migrates the active Libby loan to the saved candidate,
+    # closes the hidden sibling loan, and preserves the user's note.
+    borrow_csv = (
+        "title,author,isbn,timestamp,activity,library,format\n"
+        "Piranesi,Susanna Clarke,9781635575637,2026-02-05,Borrowed,Brooklyn Public Library,audiobook\n"
+    ).encode("utf-8")
+    import_csv(borrow_csv, include_shelves=True)
+
+    assert rows(
+        "SELECT candidate_id, returned_at, note FROM book_loans ORDER BY id"
+    ) == [
+        {"candidate_id": hidden_id, "returned_at": "2026-02-05", "note": "Listen on commute"},
+        {"candidate_id": saved_id, "returned_at": None, "note": "Listen on commute"},
+    ]
+
+    # Put an active Libby loan back on the hidden sibling to verify Libby return closes sibling rows.
+    with transaction() as con:
+        con.execute("UPDATE book_loans SET returned_at='2026-02-06' WHERE candidate_id=?", (saved_id,))
+        upsert_active_loan(
+            con,
+            candidate_id=hidden_id,
+            direction="borrowed",
+            counterparty="Libby (Brooklyn Public Library)",
+            loaned_at="2026-02-07",
+        )
+
+    return_csv = (
+        "title,author,isbn,timestamp,activity,library,format\n"
+        "Piranesi,Susanna Clarke,9781635575637,2026-02-19,Returned,Brooklyn Public Library,audiobook\n"
+    ).encode("utf-8")
+    import_csv(return_csv, include_shelves=True)
+
+    assert rows("SELECT id FROM book_loans WHERE returned_at IS NULL") == []
+    assert row(
+        "SELECT returned_at FROM book_loans WHERE candidate_id=? ORDER BY id DESC LIMIT 1",
+        (hidden_id,),
+    ) == {"returned_at": "2026-02-19"}
+
+
+def test_libby_fallback_handles_hidden_and_dismissed_candidates_safely(database):
+    with transaction() as con:
+        # 1) Rejected candidate with different normalized_key -> new saved candidate created.
+        rej_other_id = con.execute(
+            "INSERT INTO candidates(title,author,status,isbn13,normalized_key) "
+            "VALUES('Dune: Deluxe Edition','Frank Herbert','rejected','9780441172719',?)",
+            (normalize_key("Dune: Deluxe Edition", "Frank Herbert"),),
+        ).lastrowid
+        # 2) Non-dismissed hidden candidate with exact normalized_key -> promoted to saved.
+        hidden_exact_id = con.execute(
+            "INSERT INTO candidates(title,author,status,isbn13,normalized_key) "
+            "VALUES('Hyperion','Dan Simmons','hidden','9780553283686',?)",
+            (normalize_key("Hyperion", "Dan Simmons"),),
+        ).lastrowid
+        # 3) User-dismissed hidden candidate with exact normalized_key -> never un-rejected.
+        dismissed_hidden_id = con.execute(
+            "INSERT INTO candidates(title,author,status,isbn13,normalized_key) "
+            "VALUES('Neuromancer','William Gibson','hidden','9780441569595',?)",
+            (normalize_key("Neuromancer", "William Gibson"),),
+        ).lastrowid
+        con.execute(
+            "INSERT INTO feedback(candidate_id, action) VALUES(?, 'reject')",
+            (dismissed_hidden_id,),
+        )
+        # 4) Rejected candidate with exact normalized_key -> never un-rejected.
+        rejected_exact_id = con.execute(
+            "INSERT INTO candidates(title,author,status,isbn13,normalized_key) "
+            "VALUES('Snow Crash','Neal Stephenson','rejected','9780553380958',?)",
+            (normalize_key("Snow Crash", "Neal Stephenson"),),
+        ).lastrowid
+
+    csv_payload = (
+        "title,author,isbn,timestamp,activity,library,format\n"
+        "Dune,Frank Herbert,9780441172719,2026-02-10,Borrowed,Seattle Public Library,ebook\n"
+        "Hyperion,Dan Simmons,9780553283686,2026-02-10,Borrowed,Seattle Public Library,ebook\n"
+        "Neuromancer,William Gibson,9780441569595,2026-02-10,Borrowed,Seattle Public Library,ebook\n"
+        "Snow Crash,Neal Stephenson,9780553380958,2026-02-10,Borrowed,Seattle Public Library,ebook\n"
+    ).encode("utf-8")
+    import_csv(csv_payload, include_shelves=True)
+
+    # Dune: rejected sibling stays rejected; new saved candidate gets the active loan.
+    assert row("SELECT status FROM candidates WHERE id=?", (rej_other_id,)) == {"status": "rejected"}
+    dune_saved = row(
+        "SELECT id, status FROM candidates WHERE normalized_key=?",
+        (normalize_key("Dune", "Frank Herbert"),),
+    )
+    assert dune_saved is not None and dune_saved["status"] == "saved"
+    assert rows(
+        "SELECT candidate_id FROM book_loans WHERE candidate_id IN (?, ?) AND returned_at IS NULL",
+        (rej_other_id, dune_saved["id"]),
+    ) == [{"candidate_id": dune_saved["id"]}]
+
+    # Hyperion: non-dismissed hidden candidate is promoted to saved on exact normalized_key collision.
+    assert row("SELECT status FROM candidates WHERE id=?", (hidden_exact_id,)) == {"status": "saved"}
+    assert rows(
+        "SELECT candidate_id FROM book_loans WHERE candidate_id=? AND returned_at IS NULL",
+        (hidden_exact_id,),
+    ) == [{"candidate_id": hidden_exact_id}]
+
+    # Neuromancer & Snow Crash: user-dismissed / rejected exact-key rows are never un-rejected.
+    assert row("SELECT status FROM candidates WHERE id=?", (dismissed_hidden_id,)) == {
+        "status": "hidden"
+    }
+    assert row("SELECT status FROM candidates WHERE id=?", (rejected_exact_id,)) == {
+        "status": "rejected"
+    }
+
+
+def test_libby_candidate_ranking_tie_breaks_by_exact_key_then_lowest_id(database):
+    with transaction() as con:
+        saved_variant_id = con.execute(
+            "INSERT INTO candidates(title,author,status,isbn13,normalized_key) "
+            "VALUES('Kindred: Graphic Novel','Octavia E. Butler','saved','9780807083697',?)",
+            (normalize_key("Kindred: Graphic Novel", "Octavia E. Butler"),),
+        ).lastrowid
+        imported_exact_id = con.execute(
+            "INSERT INTO candidates(title,author,status,isbn13,normalized_key) "
+            "VALUES('Kindred','Octavia E. Butler','imported','9780807083697',?)",
+            (normalize_key("Kindred", "Octavia E. Butler"),),
+        ).lastrowid
+
+    csv_payload = (
+        "title,author,isbn,timestamp,activity,library,format\n"
+        "Kindred,Octavia E. Butler,9780807083697,2026-02-10,Borrowed,Seattle Public Library,ebook\n"
+    ).encode("utf-8")
+    import_csv(csv_payload, include_shelves=True)
+
+    assert rows("SELECT candidate_id FROM book_loans WHERE returned_at IS NULL") == [
+        {"candidate_id": imported_exact_id}
+    ]
+    assert rows("SELECT id FROM book_loans WHERE candidate_id=?", (saved_variant_id,)) == []

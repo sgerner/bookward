@@ -7,7 +7,7 @@ import re
 import sqlite3
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import UTC, date, datetime, timedelta
-from typing import Any
+from typing import Any, TypedDict
 
 from .book_format import normalize_book_format
 from .book_loans import (
@@ -768,6 +768,72 @@ def _find_matching_read_id(
     return None
 
 
+_SAVED_CANDIDATE_STATUSES = frozenset({"saved", "imported"})
+_PROMOTABLE_CANDIDATE_STATUSES = frozenset({"recommended", "new"})
+_INACTIVE_CANDIDATE_STATUSES = frozenset({"hidden", "rejected", "dnf"})
+
+
+class _MatchedCandidate(TypedDict):
+    id: int
+    status: str
+    normalized_key: str
+    is_exact_key: bool
+
+
+def _candidate_status_priority(status: str) -> int:
+    normalized = str(status or "").strip().casefold()
+    if normalized in _SAVED_CANDIDATE_STATUSES:
+        return 0
+    if normalized in _PROMOTABLE_CANDIDATE_STATUSES:
+        return 1
+    if normalized in _INACTIVE_CANDIDATE_STATUSES:
+        return 3
+    return 2
+
+
+def _find_matching_candidates(
+    con: sqlite3.Connection,
+    *,
+    title: str,
+    author: str,
+    isbn: str,
+) -> list[_MatchedCandidate]:
+    key = normalize_key(title, author)
+    target_identity = book_identity(title, author)
+    target_isbn13, target_isbn10 = isbn_parts(isbn)
+    rows = con.execute(
+        "SELECT id, title, author, isbn13, isbn10, status, normalized_key FROM candidates"
+    ).fetchall()
+    matches: list[_MatchedCandidate] = []
+    for row in rows:
+        row_key = str(row["normalized_key"] or "")
+        is_exact_key = row_key == key
+        matched = is_exact_key or book_identity(row["title"], row["author"]) == target_identity
+        if not matched and (target_isbn13 or target_isbn10):
+            row_isbn13, row_isbn10 = isbn_parts(row["isbn13"], row["isbn10"])
+            matched = bool(
+                (target_isbn13 and row_isbn13 == target_isbn13)
+                or (target_isbn10 and row_isbn10 == target_isbn10)
+            )
+        if matched:
+            matches.append(
+                {
+                    "id": int(row["id"]),
+                    "status": str(row["status"] or "").strip().casefold(),
+                    "normalized_key": row_key,
+                    "is_exact_key": is_exact_key,
+                }
+            )
+    matches.sort(
+        key=lambda item: (
+            _candidate_status_priority(item["status"]),
+            0 if item["is_exact_key"] else 1,
+            item["id"],
+        )
+    )
+    return matches
+
+
 def _find_matching_candidate_id(
     con: sqlite3.Connection,
     *,
@@ -775,26 +841,66 @@ def _find_matching_candidate_id(
     author: str,
     isbn: str,
 ) -> int | None:
-    key = normalize_key(title, author)
-    exact = con.execute(
-        "SELECT id FROM candidates WHERE normalized_key=?",
-        (key,),
-    ).fetchone()
-    if exact is not None:
-        return int(exact["id"])
-    target_identity = book_identity(title, author)
-    target_isbn13, target_isbn10 = isbn_parts(isbn)
-    rows = con.execute("SELECT id, title, author, isbn13, isbn10 FROM candidates").fetchall()
-    for row in rows:
-        if book_identity(row["title"], row["author"]) == target_identity:
-            return int(row["id"])
-        if target_isbn13 or target_isbn10:
-            row_isbn13, row_isbn10 = isbn_parts(row["isbn13"], row["isbn10"])
-            if (target_isbn13 and row_isbn13 == target_isbn13) or (
-                target_isbn10 and row_isbn10 == target_isbn10
-            ):
-                return int(row["id"])
-    return None
+    matches = _find_matching_candidates(con, title=title, author=author, isbn=isbn)
+    return matches[0]["id"] if matches else None
+
+
+def _is_candidate_user_dismissed(con: sqlite3.Connection, candidate_id: int) -> bool:
+    from .quality import _HIDDEN_USER_DISMISSAL_GUARD_SQL
+
+    try:
+        not_dismissed = con.execute(
+            f"SELECT 1 FROM candidates c WHERE c.id=? AND ({_HIDDEN_USER_DISMISSAL_GUARD_SQL})",
+            (int(candidate_id),),
+        ).fetchone()
+        return not_dismissed is None
+    except sqlite3.OperationalError:
+        try:
+            latest = con.execute(
+                "SELECT action FROM feedback WHERE candidate_id=? ORDER BY id DESC LIMIT 1",
+                (int(candidate_id),),
+            ).fetchone()
+        except sqlite3.OperationalError:
+            return False
+        return latest is not None and str(latest["action"] or "").strip().casefold() in {
+            "reject",
+            "maybe_later",
+            "dnf",
+        }
+
+
+def _promote_candidate_to_saved(con: sqlite3.Connection, candidate_id: int) -> None:
+    con.execute(
+        "UPDATE candidates SET status='saved', updated_at=CURRENT_TIMESTAMP WHERE id=?",
+        (int(candidate_id),),
+    )
+
+
+def _fetch_active_loans(
+    con: sqlite3.Connection,
+    *,
+    read_id: int | None,
+    candidate_ids: Sequence[int],
+) -> list[sqlite3.Row]:
+    clauses: list[str] = []
+    params: list[int] = []
+    if read_id is not None:
+        clauses.append("read_id=?")
+        params.append(int(read_id))
+    unique_cids = list(dict.fromkeys(int(cid) for cid in candidate_ids))
+    if unique_cids:
+        marks = ",".join("?" for _ in unique_cids)
+        clauses.append(f"candidate_id IN ({marks})")
+        params.extend(unique_cids)
+    if not clauses:
+        return []
+    return con.execute(
+        "SELECT id, read_id, candidate_id, counterparty, loaned_at, note "
+        "FROM book_loans "
+        f"WHERE returned_at IS NULL AND ({' OR '.join(clauses)}) "
+        "ORDER BY id",
+        params,
+    ).fetchall()
 
 
 def _ensure_libby_candidate(
@@ -868,6 +974,7 @@ def _existing_active_loan_note(
     *,
     read_id: int | None = None,
     candidate_id: int | None = None,
+    candidate_ids: Sequence[int] = (),
 ) -> str:
     if read_id is not None:
         row = con.execute(
@@ -876,10 +983,17 @@ def _existing_active_loan_note(
         ).fetchone()
         if row is not None and str(row["note"] or "").strip():
             return str(row["note"])
+    ordered_cids: list[int] = []
     if candidate_id is not None:
+        ordered_cids.append(int(candidate_id))
+    for cid in candidate_ids:
+        int_cid = int(cid)
+        if int_cid not in ordered_cids:
+            ordered_cids.append(int_cid)
+    for cid in ordered_cids:
         row = con.execute(
             "SELECT note FROM book_loans WHERE candidate_id=? AND returned_at IS NULL",
-            (int(candidate_id),),
+            (cid,),
         ).fetchone()
         if row is not None and str(row["note"] or "").strip():
             return str(row["note"])
@@ -914,15 +1028,18 @@ def persist_imported_book_loans(
             continue
 
         read_id = _find_matching_read_id(con, title=title, author=author, isbn=isbn)
-        candidate_id = _find_matching_candidate_id(con, title=title, author=author, isbn=isbn)
+        matching_candidates = _find_matching_candidates(
+            con, title=title, author=author, isbn=isbn
+        )
+        candidate_ids = [cand["id"] for cand in matching_candidates]
 
         # Never overwrite or close a loan the user recorded themselves, or one
         # newer than this (possibly stale) export.
-        active = con.execute(
-            "SELECT read_id, candidate_id, counterparty, loaned_at FROM book_loans "
-            "WHERE returned_at IS NULL AND (read_id=? OR candidate_id=?)",
-            (read_id, candidate_id),
-        ).fetchall()
+        active = _fetch_active_loans(
+            con,
+            read_id=read_id,
+            candidate_ids=candidate_ids,
+        )
         event_date = str(op.get("returned_at") or op.get("loaned_at") or "")
         if any(
             "libby" not in str(loan["counterparty"]).casefold()
@@ -965,7 +1082,7 @@ def persist_imported_book_loans(
             preserved_note = _existing_active_loan_note(
                 con,
                 read_id=read_id,
-                candidate_id=candidate_id,
+                candidate_ids=candidate_ids,
             )
 
             if read_id is not None:
@@ -980,17 +1097,17 @@ def persist_imported_book_loans(
                             "WHERE id=? AND (publisher IS NULL OR TRIM(publisher)='')",
                             (clean_publisher, read_id),
                         )
-                # If a prior active loan was attached only to the candidate, close it before
-                # attaching to the read so there are never duplicate active loans for the book.
-                if candidate_id is not None:
+                # If a prior active loan was attached only to any sibling candidate, close it
+                # before attaching to the read so there are never duplicate active loans.
+                for cid in candidate_ids:
                     cand_only = con.execute(
                         "SELECT id FROM book_loans "
                         "WHERE candidate_id=? AND read_id IS NULL AND returned_at IS NULL",
-                        (int(candidate_id),),
+                        (int(cid),),
                     ).fetchone()
                     if cand_only is not None:
                         mark_active_loan_returned(
-                            con, candidate_id=candidate_id, returned_at=loaned_at
+                            con, candidate_id=cid, returned_at=loaned_at
                         )
                 upsert_active_loan(
                     con,
@@ -1002,8 +1119,24 @@ def persist_imported_book_loans(
                     hold_status=str(hold_status) if hold_status is not None else None,
                 )
             else:
-                if candidate_id is None:
-                    candidate_id = _ensure_libby_candidate(
+                top_candidate = matching_candidates[0] if matching_candidates else None
+                exact_key_match = next(
+                    (cand for cand in matching_candidates if cand["is_exact_key"]),
+                    None,
+                )
+                if (
+                    top_candidate is not None
+                    and top_candidate["status"] in _SAVED_CANDIDATE_STATUSES
+                ):
+                    target_candidate_id = top_candidate["id"]
+                elif (
+                    top_candidate is not None
+                    and top_candidate["status"] in _PROMOTABLE_CANDIDATE_STATUSES
+                ):
+                    target_candidate_id = top_candidate["id"]
+                    _promote_candidate_to_saved(con, target_candidate_id)
+                elif exact_key_match is None:
+                    target_candidate_id = _ensure_libby_candidate(
                         con,
                         title=title,
                         author=author,
@@ -1013,7 +1146,15 @@ def persist_imported_book_loans(
                         acquisition_source=str(op.get("acquisition_source") or "Libby"),
                         loaned_at=loaned_at or "",
                     )
-                elif clean_publisher:
+                else:
+                    target_candidate_id = exact_key_match["id"]
+                    if (
+                        exact_key_match["status"] == "hidden"
+                        and not _is_candidate_user_dismissed(con, target_candidate_id)
+                    ):
+                        _promote_candidate_to_saved(con, target_candidate_id)
+
+                if clean_publisher:
                     cand_cols = {
                         str(col[1])
                         for col in con.execute("PRAGMA table_info(candidates)").fetchall()
@@ -1022,11 +1163,17 @@ def persist_imported_book_loans(
                         con.execute(
                             "UPDATE candidates SET publisher=? "
                             "WHERE id=? AND (publisher IS NULL OR TRIM(publisher)='')",
-                            (clean_publisher, candidate_id),
+                            (clean_publisher, target_candidate_id),
+                        )
+
+                for cid in candidate_ids:
+                    if cid != target_candidate_id:
+                        mark_active_loan_returned(
+                            con, candidate_id=cid, returned_at=loaned_at
                         )
                 upsert_active_loan(
                     con,
-                    candidate_id=candidate_id,
+                    candidate_id=target_candidate_id,
                     direction=direction,
                     counterparty=counterparty,
                     loaned_at=loaned_at,
