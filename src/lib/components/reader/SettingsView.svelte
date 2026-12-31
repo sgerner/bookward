@@ -1162,11 +1162,84 @@
     return setPending("csv-import")(input);
   };
 
+  const LIBBY_RETURNED_SKIP_REASON =
+    "Returned loan: Libby doesn't record whether it was finished";
+
+  function hasOnlyLibbyReturnedSkips(
+    source: string,
+    skipped: number,
+    skipReasons: CsvDiagnosticItem[],
+  ): boolean {
+    return (
+      source === "libby_timeline" &&
+      skipped > 0 &&
+      skipReasons.length > 0 &&
+      skipReasons.every((item) => item.reason === LIBBY_RETURNED_SKIP_REASON)
+    );
+  }
+
+  function isCsvPreviewWarning(preview: CsvPreviewPayload): boolean {
+    if (preview.source === "libby_timeline") {
+      if (preview.invalidRatings > 0) return true;
+      if (
+        preview.skipped > 0 &&
+        !hasOnlyLibbyReturnedSkips(
+          preview.source,
+          preview.skipped,
+          preview.skipReasons,
+        )
+      ) {
+        return true;
+      }
+      return (
+        preview.readyToImport === 0 &&
+        preview.shelfItems === 0 &&
+        (preview.activeLoans ?? 0) === 0 &&
+        (preview.activeHolds ?? 0) === 0 &&
+        !hasOnlyLibbyReturnedSkips(
+          preview.source,
+          preview.skipped,
+          preview.skipReasons,
+        ) &&
+        preview.totalRows === 0
+      );
+    }
+    return (
+      preview.readyToImport === 0 &&
+      preview.shelfItems === 0 &&
+      (preview.activeLoans ?? 0) === 0 &&
+      (preview.activeHolds ?? 0) === 0
+    );
+  }
+
+  function isCsvImportWarning(imp: CsvImportPayload): boolean {
+    if (imp.source === "libby_timeline") {
+      if (imp.invalidRatings > 0) return true;
+      if (
+        imp.skipped > 0 &&
+        !hasOnlyLibbyReturnedSkips(imp.source, imp.skipped, imp.skipReasons)
+      ) {
+        return true;
+      }
+      return (
+        imp.imported === 0 &&
+        imp.shelfItems === 0 &&
+        (imp.activeLoans ?? 0) === 0 &&
+        (imp.activeHolds ?? 0) === 0 &&
+        imp.skipped === 0 &&
+        imp.totalRows === 0
+      );
+    }
+    return imp.skipped > 0 || imp.invalidRatings > 0;
+  }
+
   function formatCsvPreviewSummary(preview: CsvPreviewPayload): string {
-    const parts = [
-      `Detected format: ${preview.provider}`,
-      `${preview.readyToImport} book${preview.readyToImport === 1 ? "" : "s"} ready`,
-    ];
+    const parts = [`Detected format: ${preview.provider}`];
+    if (preview.source !== "libby_timeline" || preview.readyToImport > 0) {
+      parts.push(
+        `${preview.readyToImport} book${preview.readyToImport === 1 ? "" : "s"} ready`,
+      );
+    }
     if (preview.shelfItems > 0) {
       parts.push(
         `${preview.shelfItems} shelf item${preview.shelfItems === 1 ? "" : "s"}`,
@@ -1205,7 +1278,9 @@
 
   function formatCsvImportSummary(imp: CsvImportPayload): string {
     const parts = [
-      `Imported ${imp.imported} book${imp.imported === 1 ? "" : "s"} from ${imp.provider}`,
+      imp.source === "libby_timeline" && imp.imported === 0
+        ? "Synced Libby timeline"
+        : `Imported ${imp.imported} book${imp.imported === 1 ? "" : "s"} from ${imp.provider}`,
     ];
     if (imp.shelfItems > 0) {
       parts.push(
@@ -1267,6 +1342,20 @@
         : activeCsvPreview.readyToImport;
     if (plannedBooks > 0) {
       return `Import ${plannedBooks} book${plannedBooks === 1 ? "" : "s"}`;
+    }
+    if (activeCsvPreview.source === "libby_timeline") {
+      const activeLoans = activeCsvPreview.activeLoans ?? 0;
+      const activeHolds = activeCsvPreview.activeHolds ?? 0;
+      if (activeLoans > 0 && activeHolds > 0) {
+        return `Sync ${activeLoans} Libby loan${activeLoans === 1 ? "" : "s"} and ${activeHolds} hold${activeHolds === 1 ? "" : "s"}`;
+      }
+      if (activeLoans > 0) {
+        return `Sync ${activeLoans} Libby loan${activeLoans === 1 ? "" : "s"}`;
+      }
+      if (activeHolds > 0) {
+        return `Sync ${activeHolds} Libby hold${activeHolds === 1 ? "" : "s"}`;
+      }
+      return "Sync Libby timeline";
     }
     if (activeCsvPreview.shelfItems > 0) {
       return `Sync ${activeCsvPreview.shelfItems} shelf item${activeCsvPreview.shelfItems === 1 ? "" : "s"}`;
@@ -3699,7 +3788,7 @@
         data-csv-preview-panel
       >
         <div
-          class={`rounded-r-lg border-l-4 px-3.5 py-2.5 ${activeCsvPreview.readyToImport === 0 && activeCsvPreview.shelfItems === 0 && (activeCsvPreview.activeLoans ?? 0) === 0 && (activeCsvPreview.activeHolds ?? 0) === 0 ? "border-warning-500 preset-tonal-warning" : "border-success-500 preset-tonal-success"}`}
+          class={`rounded-r-lg border-l-4 px-3.5 py-2.5 ${isCsvPreviewWarning(activeCsvPreview) ? "border-warning-500 preset-tonal-warning" : "border-success-500 preset-tonal-success"}`}
         >
           <p class="text-reflow font-medium">
             {formatCsvPreviewSummary(activeCsvPreview)}
@@ -3831,7 +3920,7 @@
         data-csv-import-summary
       >
         <div
-          class={`rounded-r-lg border-l-4 px-3.5 py-2.5 ${activeCsvImport.skipped > 0 || activeCsvImport.invalidRatings > 0 ? "border-warning-500 preset-tonal-warning" : "border-success-500 preset-tonal-success"}`}
+          class={`rounded-r-lg border-l-4 px-3.5 py-2.5 ${isCsvImportWarning(activeCsvImport) ? "border-warning-500 preset-tonal-warning" : "border-success-500 preset-tonal-success"}`}
         >
           <p class="text-reflow font-medium">
             {formatCsvImportSummary(activeCsvImport)}

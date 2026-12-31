@@ -691,6 +691,223 @@ describe("+page.svelte URL state & Read history initial render", () => {
     expect(body).toContain("Unsupported activity type: Sampled");
   });
 
+  it("styles healthy Libby Timeline previews and imports as success and updates the sync button label", async () => {
+    const returnedReason =
+      "Returned loan: Libby doesn't record whether it was finished";
+    mockPage.url = new URL("http://bookward.test/?view=settings");
+    mockPage.shallow = null;
+    const rawData = createPageData();
+    const data = await load({
+      url: mockPage.url,
+      data: rawData as never,
+    } as never);
+
+    // 1. Active-loan + active-hold preview with returned-loan skip
+    const activePreview = render(Page, {
+      props: {
+        data: data as never,
+        form: {
+          csvPreview: {
+            source: "libby_timeline",
+            provider: "Libby",
+            totalRows: 3,
+            readyToImport: 0,
+            shelves: { "to-read": 1, "currently-reading": 1, "did-not-finish": 0 },
+            shelfItems: 2,
+            activeLoans: 1,
+            activeHolds: 1,
+            duplicatesMerged: 0,
+            skipped: 1,
+            invalidRatings: 0,
+            importableInvalidRatings: 0,
+            uniqueTags: 0,
+            taggedBooks: 0,
+            items: [],
+            skipReasons: [
+              {
+                rowNumber: 3,
+                title: "Piranesi",
+                reason: returnedReason,
+              },
+            ],
+            invalidRatingRows: [],
+            duplicateRows: [],
+          },
+        },
+      } as never,
+    });
+    const activePreviewPanel = activePreview.body.slice(
+      activePreview.body.indexOf("data-csv-preview-panel"),
+      activePreview.body.indexOf("Preview import"),
+    );
+    expect(activePreview.body).toContain(
+      "Detected format: Libby · 2 shelf items · 1 active loan · 1 active hold · 1 skipped",
+    );
+    expect(activePreview.body).not.toContain("0 books ready");
+    expect(activePreviewPanel).toContain("border-success-500 preset-tonal-success");
+    expect(activePreviewPanel).not.toContain("border-warning-500 preset-tonal-warning");
+    expect(activePreview.body).toContain("Sync 1 Libby loan and 1 hold");
+    expect(activePreview.body).toContain(returnedReason);
+
+    // 2. Return-only preview (only returned-loan skips)
+    const returnOnlyPreview = render(Page, {
+      props: {
+        data: data as never,
+        form: {
+          csvPreview: {
+            source: "libby_timeline",
+            provider: "Libby",
+            totalRows: 2,
+            readyToImport: 0,
+            shelves: { "to-read": 0, "currently-reading": 0, "did-not-finish": 0 },
+            shelfItems: 0,
+            duplicatesMerged: 0,
+            skipped: 2,
+            invalidRatings: 0,
+            importableInvalidRatings: 0,
+            uniqueTags: 0,
+            taggedBooks: 0,
+            items: [],
+            skipReasons: [
+              { rowNumber: 1, title: "Piranesi", reason: returnedReason },
+              { rowNumber: 2, title: "The Dispossessed", reason: returnedReason },
+            ],
+            invalidRatingRows: [],
+            duplicateRows: [],
+          },
+        },
+      } as never,
+    });
+    const returnOnlyPreviewPanel = returnOnlyPreview.body.slice(
+      returnOnlyPreview.body.indexOf("data-csv-preview-panel"),
+      returnOnlyPreview.body.indexOf("Preview import"),
+    );
+    expect(returnOnlyPreview.body).toContain("Detected format: Libby · 2 skipped");
+    expect(returnOnlyPreview.body).not.toContain("0 books ready");
+    expect(returnOnlyPreviewPanel).toContain("border-success-500 preset-tonal-success");
+    expect(returnOnlyPreviewPanel).not.toContain("border-warning-500 preset-tonal-warning");
+    expect(returnOnlyPreview.body).toContain("Sync Libby timeline");
+    expect(returnOnlyPreview.body).toContain("Skipped &amp; invalid rows (2)");
+
+    // 3. Return-only post-import summary
+    const returnOnlyImport = render(Page, {
+      props: {
+        data: data as never,
+        form: {
+          csvImport: {
+            imported: 0,
+            source: "libby_timeline",
+            provider: "Libby",
+            totalRows: 1,
+            shelves: { "to-read": 0, "currently-reading": 0, "did-not-finish": 0 },
+            shelfItems: 0,
+            duplicatesMerged: 0,
+            skipped: 1,
+            invalidRatings: 0,
+            uniqueTags: 0,
+            taggedBooks: 0,
+            skipReasons: [
+              { rowNumber: 1, title: "Piranesi", reason: returnedReason },
+            ],
+            invalidRatingRows: [],
+            duplicateRows: [],
+          },
+        },
+      } as never,
+    });
+    const returnOnlyImportPanel = returnOnlyImport.body.slice(
+      returnOnlyImport.body.indexOf("data-csv-import-summary"),
+      returnOnlyImport.body.indexOf("Preview import"),
+    );
+    expect(returnOnlyImport.body).toContain("Synced Libby timeline · 1 skipped");
+    expect(returnOnlyImport.body).not.toContain("Imported 0 books from Libby");
+    expect(returnOnlyImportPanel).toContain("border-success-500 preset-tonal-success");
+    expect(returnOnlyImportPanel).not.toContain("border-warning-500 preset-tonal-warning");
+    expect(returnOnlyImportPanel).toContain("Skipped &amp; invalid rows (1)");
+    expect(returnOnlyImportPanel).toContain(returnedReason);
+  });
+
+  it("keeps warning styling for Libby Timeline exports with unsupported activities or zero processed rows", async () => {
+    mockPage.url = new URL("http://bookward.test/?view=settings");
+    mockPage.shallow = null;
+    const rawData = createPageData();
+    const data = await load({
+      url: mockPage.url,
+      data: rawData as never,
+    } as never);
+
+    const unsupportedImport = render(Page, {
+      props: {
+        data: data as never,
+        form: {
+          csvImport: {
+            imported: 0,
+            source: "libby_timeline",
+            provider: "Libby",
+            totalRows: 2,
+            shelves: { "to-read": 0, "currently-reading": 1, "did-not-finish": 0 },
+            shelfItems: 1,
+            activeLoans: 1,
+            duplicatesMerged: 0,
+            skipped: 1,
+            invalidRatings: 0,
+            uniqueTags: 0,
+            taggedBooks: 0,
+            skipReasons: [
+              {
+                rowNumber: 2,
+                title: "Sampled Book",
+                reason: "Unsupported activity type: Sampled",
+              },
+            ],
+            invalidRatingRows: [],
+            duplicateRows: [],
+          },
+        },
+      } as never,
+    });
+    const unsupportedPanel = unsupportedImport.body.slice(
+      unsupportedImport.body.indexOf("data-csv-import-summary"),
+      unsupportedImport.body.indexOf("Preview import"),
+    );
+    expect(unsupportedPanel).toContain("border-warning-500 preset-tonal-warning");
+    expect(unsupportedPanel).not.toContain("border-success-500 preset-tonal-success");
+    expect(unsupportedPanel).toContain(
+      "Synced Libby timeline · 1 shelf item · 1 active loan · 1 skipped",
+    );
+    expect(unsupportedPanel).toContain("Unsupported activity type: Sampled");
+
+    const emptyImport = render(Page, {
+      props: {
+        data: data as never,
+        form: {
+          csvImport: {
+            imported: 0,
+            source: "libby_timeline",
+            provider: "Libby",
+            totalRows: 0,
+            shelves: { "to-read": 0, "currently-reading": 0, "did-not-finish": 0 },
+            shelfItems: 0,
+            duplicatesMerged: 0,
+            skipped: 0,
+            invalidRatings: 0,
+            uniqueTags: 0,
+            taggedBooks: 0,
+            skipReasons: [],
+            invalidRatingRows: [],
+            duplicateRows: [],
+          },
+        },
+      } as never,
+    });
+    const emptyPanel = emptyImport.body.slice(
+      emptyImport.body.indexOf("data-csv-import-summary"),
+      emptyImport.body.indexOf("Preview import"),
+    );
+    expect(emptyPanel).toContain("border-warning-500 preset-tonal-warning");
+    expect(emptyPanel).not.toContain("border-success-500 preset-tonal-success");
+  });
+
   it("resets readingHistory, readingHistoryState, score state, and paged lists after a restore-backup action", async () => {
     const { readFileSync } = await import("node:fs");
     const { resolve } = await import("node:path");
