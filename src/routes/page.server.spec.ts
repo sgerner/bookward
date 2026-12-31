@@ -9113,6 +9113,201 @@ describe("page actions", () => {
     });
   });
 
+  it("forwards column_map and conflict_mode on previewCsv and importCsv and normalizes column mapping metadata", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            source: "custom_csv",
+            needs_column_mapping: true,
+            detected_headers: ["Book Name", "Creator", "My Score"],
+            sample_columns: [
+              {
+                header: "Book Name",
+                samples: ["The Left Hand of Darkness", "Piranesi"],
+                suggested_field: "title",
+              },
+              {
+                header: "Creator",
+                samples: ["Ursula K. Le Guin", "Susanna Clarke"],
+                suggested_field: "author",
+              },
+              {
+                header: "My Score",
+                samples: ["5", "4.5"],
+                suggested_field: "rating",
+              },
+            ],
+            suggested_column_map: {
+              "Book Name": "title",
+              Creator: "author",
+              "My Score": "rating",
+            },
+            total_rows: 2,
+            ready_to_import: 0,
+            matched_existing: 0,
+            matched_by_id: 0,
+            new_books: 0,
+            shelves: {},
+            shelf_items: 0,
+            duplicates_merged: 0,
+            skipped: 0,
+            invalid_ratings: 0,
+            importable_invalid_ratings: 0,
+            items: [],
+            skip_reasons: [],
+            invalid_rating_rows: [],
+            duplicate_rows: [],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            source: "custom_csv",
+            needs_column_mapping: false,
+            detected_headers: ["Book Name", "Creator", "My Score"],
+            sample_columns: [
+              {
+                header: "Book Name",
+                samples: ["The Left Hand of Darkness", "Piranesi"],
+                suggested_field: "title",
+              },
+            ],
+            applied_column_map: { "Book Name": "title", "My Score": "rating" },
+            total_rows: 2,
+            ready_to_import: 2,
+            matched_existing: 1,
+            matched_by_id: 1,
+            new_books: 1,
+            shelves: {},
+            shelf_items: 0,
+            duplicates_merged: 0,
+            skipped: 0,
+            invalid_ratings: 0,
+            importable_invalid_ratings: 0,
+            items: [{ title: "The Left Hand of Darkness", author: "", rating: 5 }],
+            skip_reasons: [],
+            invalid_rating_rows: [],
+            duplicate_rows: [],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            imported: 2,
+            source: "custom_csv",
+            shelves: {},
+            shelf_items: 0,
+            job_id: "job-csv-mapped",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    // 1. Preview unrecognized headers
+    const rawPreviewBody = new FormData();
+    rawPreviewBody.set(
+      "file",
+      new File(["Book Name,Creator,My Score\nPiranesi,Susanna Clarke,5\n"], "libib.csv", {
+        type: "text/csv",
+      }),
+    );
+    const firstPreview = (await actions.previewCsv!({
+      request: new Request("http://afterword.test", { method: "POST", body: rawPreviewBody }),
+    } as never)) as {
+      csvPreview: {
+        needsColumnMapping?: boolean;
+        detectedHeaders?: string[];
+        sampleColumns?: Array<{ header: string; samples: string[]; suggestedField: string }>;
+        suggestedColumnMap?: Record<string, string>;
+      };
+    };
+    expect(firstPreview.csvPreview.needsColumnMapping).toBe(true);
+    expect(firstPreview.csvPreview.detectedHeaders).toEqual(["Book Name", "Creator", "My Score"]);
+    expect(firstPreview.csvPreview.sampleColumns?.[0]).toEqual({
+      header: "Book Name",
+      samples: ["The Left Hand of Darkness", "Piranesi"],
+      suggestedField: "title",
+    });
+    expect(firstPreview.csvPreview.suggestedColumnMap).toEqual({
+      "Book Name": "title",
+      Creator: "author",
+      "My Score": "rating",
+    });
+
+    // 2. Preview with column_map and conflict_mode forwarded
+    const columnMapJson = JSON.stringify({ "Book Name": "title", "My Score": "rating" });
+    const mappedPreviewBody = new FormData();
+    mappedPreviewBody.set(
+      "file",
+      new File(["Book Name,Creator,My Score\nPiranesi,Susanna Clarke,5\n"], "libib.csv", {
+        type: "text/csv",
+      }),
+    );
+    mappedPreviewBody.set("column_map", columnMapJson);
+    mappedPreviewBody.set("conflict_mode", "replace");
+    const secondPreview = (await actions.previewCsv!({
+      request: new Request("http://afterword.test", {
+        method: "POST",
+        body: mappedPreviewBody,
+      }),
+    } as never)) as {
+      csvPreview: {
+        readyToImport: number;
+        matchedExisting?: number;
+        matchedById?: number;
+        newBooks?: number;
+        appliedColumnMap?: Record<string, string>;
+      };
+    };
+    const forwardedPreviewForm = fetchMock.mock.calls[1][1]?.body as FormData;
+    expect(forwardedPreviewForm.get("column_map")).toBe(columnMapJson);
+    expect(forwardedPreviewForm.get("conflict_mode")).toBe("replace");
+    expect(secondPreview.csvPreview).toMatchObject({
+      readyToImport: 2,
+      matchedExisting: 1,
+      matchedById: 1,
+      newBooks: 1,
+      appliedColumnMap: { "Book Name": "title", "My Score": "rating" },
+    });
+
+    // 3. Import with column_map and conflict_mode forwarded
+    const importBody = new FormData();
+    importBody.set(
+      "file",
+      new File(["Book Name,Creator,My Score\nPiranesi,Susanna Clarke,5\n"], "libib.csv", {
+        type: "text/csv",
+      }),
+    );
+    importBody.set("column_map", columnMapJson);
+    importBody.set("conflict_mode", "fill_missing");
+    await actions.importCsv!({
+      request: new Request("http://afterword.test", { method: "POST", body: importBody }),
+    } as never);
+    const forwardedImportForm = fetchMock.mock.calls[2][1]?.body as FormData;
+    expect(forwardedImportForm.get("column_map")).toBe(columnMapJson);
+    expect(forwardedImportForm.get("conflict_mode")).toBe("fill_missing");
+
+    // 4. Reject invalid conflict_mode before calling engine
+    const badBody = new FormData();
+    badBody.set(
+      "file",
+      new File(["Title,Author\nDune,Frank Herbert\n"], "books.csv", { type: "text/csv" }),
+    );
+    badBody.set("conflict_mode", "overwrite_everything");
+    const badRes = (await actions.importCsv!({
+      request: new Request("http://afterword.test", { method: "POST", body: badBody }),
+    } as never)) as { status: number; data: { message: string } };
+    expect(badRes.status).toBe(400);
+    expect(badRes.data.message).toBe("Invalid conflict handling mode.");
+  });
+
   it("includes synced shelf counts in connectGoodreads RSS notices when imported is 0 or mixed", async () => {
     const fetchMock = vi
       .fn()

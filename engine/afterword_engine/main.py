@@ -26231,7 +26231,19 @@ async def _run_cancellable_import_task(
 
 
 @fenced_async
-async def _preview_csv_upload(file: UploadFile, request: Request | None = None):
+async def _preview_csv_upload(
+    file: UploadFile,
+    request: Request | None = None,
+    *,
+    column_map: str | None = None,
+    conflict_mode: str = "merge",
+):
+    try:
+        ingestion._normalize_conflict_mode(conflict_mode)
+        normalized_column_map = ingestion._parse_and_validate_column_map(column_map)
+    except ValueError as exc:
+        raise HTTPException(400, safe_error_message(exc)) from exc
+
     payload = await _read_csv_upload_bytes(file, request)
     if isinstance(payload, JSONResponse):
         return payload
@@ -26240,7 +26252,10 @@ async def _preview_csv_upload(file: UploadFile, request: Request | None = None):
     async def _run_preview() -> dict[str, Any]:
         if preview_csv is ingestion.preview_csv:
             return await ingestion.run_in_import_worker(
-                preview_csv, payload, filename=upload_filename
+                preview_csv,
+                payload,
+                filename=upload_filename,
+                column_map=normalized_column_map,
             )
         return await ingestion.run_in_import_worker(preview_csv, payload)
 
@@ -26253,9 +26268,13 @@ async def _import_csv_upload(
     request: Request | None = None,
     *,
     invalid_rating_mode: str = "fail",
+    column_map: str | None = None,
+    conflict_mode: str = "merge",
 ):
     try:
         normalized_mode = ingestion._normalize_invalid_rating_mode(invalid_rating_mode)
+        normalized_conflict_mode = ingestion._normalize_conflict_mode(conflict_mode)
+        normalized_column_map = ingestion._parse_and_validate_column_map(column_map)
     except ValueError as exc:
         raise HTTPException(400, safe_error_message(exc)) from exc
 
@@ -26271,6 +26290,8 @@ async def _import_csv_upload(
                 payload,
                 normalized_mode,
                 upload_filename,
+                normalized_column_map,
+                normalized_conflict_mode,
             )
 
     return await _run_cancellable_import_task(_run_serialized_import, request)
@@ -26280,6 +26301,8 @@ def _import_csv_and_enqueue_jobs(
     content: bytes,
     invalid_rating_mode: str = "fail",
     filename: str | None = None,
+    column_map: dict[str, str] | None = None,
+    conflict_mode: str = "merge",
 ) -> dict[str, Any]:
     ingestion._check_import_worker_abort()
     queued_job_id: str | None = None
@@ -26297,6 +26320,8 @@ def _import_csv_and_enqueue_jobs(
             invalid_rating_mode=invalid_rating_mode,
             before_commit=_enqueue_in_import_transaction,
             filename=filename,
+            column_map=column_map,
+            conflict_mode=conflict_mode,
         )
     else:
         result = import_csv(content, include_shelves=True)
@@ -26611,8 +26636,18 @@ async def commit_quotes_import_route(
 
 
 @app.post("/api/import/csv/preview")
-async def preview_reading_csv(request: Request, file: Annotated[UploadFile, File()]):
-    return await _preview_csv_upload(file, request)
+async def preview_reading_csv(
+    request: Request,
+    file: Annotated[UploadFile, File()],
+    column_map: Annotated[str | None, Form()] = None,
+    conflict_mode: Annotated[str, Form()] = "merge",
+):
+    return await _preview_csv_upload(
+        file,
+        request,
+        column_map=column_map,
+        conflict_mode=conflict_mode,
+    )
 
 
 @app.post("/api/import/csv")
@@ -26620,9 +26655,15 @@ async def reading_csv(
     request: Request,
     file: Annotated[UploadFile, File()],
     invalid_rating_mode: Annotated[str, Form()] = "fail",
+    column_map: Annotated[str | None, Form()] = None,
+    conflict_mode: Annotated[str, Form()] = "merge",
 ):
     return await _import_csv_upload(
-        file, request, invalid_rating_mode=invalid_rating_mode
+        file,
+        request,
+        invalid_rating_mode=invalid_rating_mode,
+        column_map=column_map,
+        conflict_mode=conflict_mode,
     )
 
 

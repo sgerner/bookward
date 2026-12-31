@@ -274,8 +274,20 @@ export type FormState =
       csvPreview?: {
         source: string;
         provider: string;
+        needsColumnMapping?: boolean;
+        detectedHeaders?: string[];
+        sampleColumns?: Array<{
+          header: string;
+          samples: string[];
+          suggestedField: string;
+        }>;
+        suggestedColumnMap?: Record<string, string>;
+        appliedColumnMap?: Record<string, string>;
         totalRows: number;
         readyToImport: number;
+        matchedExisting?: number;
+        matchedById?: number;
+        newBooks?: number;
         shelves: Record<string, number>;
         shelfItems: number;
         activeLoans?: number;

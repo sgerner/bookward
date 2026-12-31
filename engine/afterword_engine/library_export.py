@@ -80,6 +80,7 @@ from .world_coverage import normalize_country, normalize_original_language
 LIBRARY_EXPORT_SCHEMA_VERSION = 1
 
 LIBRARY_CSV_HEADERS: tuple[str, ...] = (
+    "Bookward ID",
     "Title",
     "Author",
     "Narrator",
@@ -543,6 +544,7 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
             )
             reads_payload.append(
                 {
+                    "bookward_id": f"read:{read_id}",
                     "title": str(item["title"] or ""),
                     "author": str(item["author"] or ""),
                     "narrator": normalize_contributor_credit(item["narrator"]),
@@ -686,6 +688,7 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
             )
             shortlist_payload.append(
                 {
+                    "bookward_id": f"shortlist:{cid}",
                     "title": str(item["title"] or ""),
                     "author": str(item["author"] or ""),
                     "narrator": normalize_contributor_credit(item["narrator"]),
@@ -837,6 +840,7 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
             )
             decisions_payload.append(
                 {
+                    "bookward_id": f"decision:{dcid}",
                     "title": str(item["title"] or ""),
                     "author": str(item["author"] or ""),
                     "narrator": normalize_contributor_credit(item["narrator"]),
@@ -1114,8 +1118,12 @@ def export_library_csv(payload: Mapping[str, Any] | None = None) -> str:
         read_count = len(completions) if completions else 1
         quotes = item.get("quotes") or ()
         lists_cell, list_notes_cell = _format_list_memberships(item.get("lists"))
+        bookward_id = item.get("bookward_id")
+        if not bookward_id and item.get("id") is not None:
+            bookward_id = f"read:{item['id']}"
         writer.writerow(
             (
+                neutralize_csv_cell(str(bookward_id or "")),
                 neutralize_csv_cell(str(item.get("title") or "")),
                 neutralize_csv_cell(str(item.get("author") or "")),
                 neutralize_csv_cell(str(item.get("narrator") or "")),
@@ -1169,8 +1177,12 @@ def export_library_csv(payload: Mapping[str, Any] | None = None) -> str:
 
     for item in data.get("shortlist", ()):
         lists_cell, list_notes_cell = _format_list_memberships(item.get("lists"))
+        bookward_id = item.get("bookward_id")
+        if not bookward_id and item.get("id") is not None:
+            bookward_id = f"shortlist:{item['id']}"
         writer.writerow(
             (
+                neutralize_csv_cell(str(bookward_id or "")),
                 neutralize_csv_cell(str(item.get("title") or "")),
                 neutralize_csv_cell(str(item.get("author") or "")),
                 neutralize_csv_cell(str(item.get("narrator") or "")),
@@ -1227,8 +1239,12 @@ def export_library_csv(payload: Mapping[str, Any] | None = None) -> str:
         raw_dnf_reason = item.get("dnf_reason") if is_dnf else None
         raw_affects_taste = item.get("affects_taste") if is_dnf else None
         lists_cell, list_notes_cell = _format_list_memberships(item.get("lists"))
+        bookward_id = item.get("bookward_id")
+        if not bookward_id and item.get("id") is not None:
+            bookward_id = f"decision:{item['id']}"
         writer.writerow(
             (
+                neutralize_csv_cell(str(bookward_id or "")),
                 neutralize_csv_cell(str(item.get("title") or "")),
                 neutralize_csv_cell(str(item.get("author") or "")),
                 neutralize_csv_cell(str(item.get("narrator") or "")),

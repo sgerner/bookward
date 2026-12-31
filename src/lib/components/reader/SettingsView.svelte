@@ -990,11 +990,54 @@
   type CsvPreviewPayload = NonNullable<NonNullable<FormState>["csvPreview"]>;
   type CsvImportPayload = NonNullable<NonNullable<FormState>["csvImport"]>;
   type CsvDiagnosticItem = CsvPreviewPayload["skipReasons"][number];
+  type CsvConflictMode = "merge" | "fill_missing" | "replace";
+
+  const CSV_COLUMN_MAP_OPTIONS: ReadonlyArray<{ value: string; label: string }> = [
+    { value: "title", label: "Title (required)" },
+    { value: "author", label: "Author" },
+    { value: "bookward_id", label: "Bookward ID" },
+    { value: "rating", label: "Rating" },
+    { value: "status", label: "Status" },
+    { value: "date_read", label: "Date Read" },
+    { value: "isbn", label: "ISBN" },
+    { value: "tags", label: "Tags" },
+    { value: "review", label: "Review" },
+    { value: "notes", label: "Notes" },
+    { value: "page_count", label: "Page Count" },
+    { value: "owned", label: "Owned" },
+    { value: "format", label: "Format" },
+    { value: "narrator", label: "Narrator" },
+    { value: "translator", label: "Translator" },
+    { value: "original_language", label: "Original Language" },
+    { value: "country", label: "Country" },
+    { value: "moods", label: "Moods" },
+    { value: "pace", label: "Pace" },
+    { value: "shelf_location", label: "Shelf Location" },
+    { value: "recommended_by", label: "Recommended By" },
+  ];
 
   let dismissedCsvPreview = $state.raw<CsvPreviewPayload | null>(null);
   let dismissedCsvImport = $state.raw<CsvImportPayload | null>(null);
   let lastCsvPreviewRef: CsvPreviewPayload | null = null;
   let csvInvalidRatingMode = $state<"import_unrated" | "skip_row">("import_unrated");
+  let csvConflictMode = $state<CsvConflictMode>("merge");
+  let csvColumnMapOverrides = $state<Record<string, string> | null>(null);
+  const csvColumnMap = $derived.by(() => {
+    if (csvColumnMapOverrides !== null) return csvColumnMapOverrides;
+    if (
+      activeCsvPreview?.appliedColumnMap &&
+      Object.keys(activeCsvPreview.appliedColumnMap).length > 0
+    ) {
+      return activeCsvPreview.appliedColumnMap;
+    }
+    if (
+      activeCsvPreview?.suggestedColumnMap &&
+      Object.keys(activeCsvPreview.suggestedColumnMap).length > 0
+    ) {
+      return activeCsvPreview.suggestedColumnMap;
+    }
+    return {};
+  });
   let epubPickerEnhanced = $state(false);
   let csvFileInputEl = $state<HTMLInputElement | null>(null);
   let epubFileInputEl = $state<HTMLInputElement | null>(null);
@@ -1014,6 +1057,7 @@
     if (current && current !== lastCsvPreviewRef) {
       lastCsvPreviewRef = current;
       csvInvalidRatingMode = "import_unrated";
+      csvColumnMapOverrides = null;
     }
   });
 
@@ -1027,6 +1071,36 @@
       ? formState.csvImport
       : null,
   );
+  const hasCsvColumnMapper = $derived(
+    Boolean(
+      activeCsvPreview &&
+        (activeCsvPreview.needsColumnMapping ||
+          (activeCsvPreview.sampleColumns && activeCsvPreview.sampleColumns.length > 0)),
+    ),
+  );
+  const csvColumnMapHasTitle = $derived(
+    Object.values(csvColumnMap).includes("title"),
+  );
+  const serializedCsvColumnMap = $derived.by(() => {
+    if (!hasCsvColumnMapper) return "";
+    const filtered: Record<string, string> = {};
+    for (const [header, target] of Object.entries(csvColumnMap)) {
+      if (header.trim() && target.trim()) {
+        filtered[header.trim()] = target.trim();
+      }
+    }
+    return Object.keys(filtered).length > 0 ? JSON.stringify(filtered) : "";
+  });
+
+  function updateCsvColumnMapping(header: string, target: string) {
+    const next = { ...csvColumnMap };
+    if (!target) {
+      delete next[header];
+    } else {
+      next[header] = target;
+    }
+    csvColumnMapOverrides = next;
+  }
 
   function buildEpubSelectionKey(files: File[]): string {
     return files
@@ -1047,12 +1121,16 @@
   function handleCsvFormReset() {
     clearEpubPickerSelection();
     csvFileSelectionError = "";
+    csvConflictMode = "merge";
+    csvColumnMapOverrides = null;
   }
 
   function handleCsvFileChange(event: Event) {
     dismissedCsvPreview = formState?.csvPreview ?? null;
     dismissedCsvImport = formState?.csvImport ?? null;
     csvInvalidRatingMode = "import_unrated";
+    csvConflictMode = "merge";
+    csvColumnMapOverrides = null;
     csvFileSelectionError = "";
 
     const inputEl = event.currentTarget as HTMLInputElement | null;
@@ -1075,6 +1153,8 @@
     dismissedCsvPreview = formState?.csvPreview ?? null;
     dismissedCsvImport = formState?.csvImport ?? null;
     csvInvalidRatingMode = "import_unrated";
+    csvConflictMode = "merge";
+    csvColumnMapOverrides = null;
     csvFileSelectionError = "";
     cachedEpubSelectionKey = "";
     cachedEpubUploadFile = null;
@@ -1163,9 +1243,22 @@
   };
 
   function formatCsvPreviewSummary(preview: CsvPreviewPayload): string {
+    if (preview.needsColumnMapping) {
+      const colCount =
+        preview.sampleColumns?.length ?? preview.detectedHeaders?.length ?? 0;
+      return `Unrecognized CSV headers (${colCount} column${colCount === 1 ? "" : "s"} detected) — map your columns below and click Preview import`;
+    }
+    const matchedExisting = preview.matchedExisting ?? 0;
+    const matchedById = preview.matchedById ?? 0;
+    const newBooks =
+      preview.newBooks ?? Math.max(0, preview.readyToImport - matchedExisting);
+    const readyLabel =
+      matchedExisting > 0
+        ? `${preview.readyToImport} book${preview.readyToImport === 1 ? "" : "s"} ready to import (${matchedById > 0 && matchedById === matchedExisting ? `${matchedExisting} matched by Bookward ID` : `${matchedExisting} matched`}, ${newBooks} new)`
+        : `${preview.readyToImport} book${preview.readyToImport === 1 ? "" : "s"} ready`;
     const parts = [
       `Detected format: ${preview.provider}`,
-      `${preview.readyToImport} book${preview.readyToImport === 1 ? "" : "s"} ready`,
+      readyLabel,
     ];
     if (preview.shelfItems > 0) {
       parts.push(
@@ -3699,12 +3792,134 @@
         data-csv-preview-panel
       >
         <div
-          class={`rounded-r-lg border-l-4 px-3.5 py-2.5 ${activeCsvPreview.readyToImport === 0 && activeCsvPreview.shelfItems === 0 && (activeCsvPreview.activeLoans ?? 0) === 0 && (activeCsvPreview.activeHolds ?? 0) === 0 ? "border-warning-500 preset-tonal-warning" : "border-success-500 preset-tonal-success"}`}
+          class={`rounded-r-lg border-l-4 px-3.5 py-2.5 ${activeCsvPreview.needsColumnMapping || (activeCsvPreview.readyToImport === 0 && activeCsvPreview.shelfItems === 0 && (activeCsvPreview.activeLoans ?? 0) === 0 && (activeCsvPreview.activeHolds ?? 0) === 0) ? "border-warning-500 preset-tonal-warning" : "border-success-500 preset-tonal-success"}`}
         >
           <p class="text-reflow font-medium">
             {formatCsvPreviewSummary(activeCsvPreview)}
           </p>
         </div>
+
+        {#if hasCsvColumnMapper && activeCsvPreview.sampleColumns && activeCsvPreview.sampleColumns.length > 0}
+          {#if serializedCsvColumnMap}
+            <input type="hidden" name="column_map" value={serializedCsvColumnMap} />
+          {/if}
+          <section
+            class="space-y-3 rounded-container border border-surface-300-700/60 bg-surface-500/10 p-4"
+            aria-labelledby="csv-column-mapping-heading"
+            data-testid="csv-column-mapper"
+          >
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <h3
+                id="csv-column-mapping-heading"
+                class="text-sm font-semibold text-surface-900-100"
+              >
+                Column mapping
+              </h3>
+              <span class="text-xs text-surface-700-300">
+                {activeCsvPreview.sampleColumns.length} {activeCsvPreview.sampleColumns.length === 1 ? "column" : "columns"} detected
+              </span>
+            </div>
+            <div class="overflow-x-auto rounded-container border border-surface-300-700/60 bg-surface-50-950">
+              <table class="w-full border-collapse text-left">
+                <thead>
+                  <tr class="border-b border-surface-300-700/60 bg-surface-500/10">
+                    <th class="px-3 py-2 font-mono text-[11px] font-medium tracking-wider text-surface-700-300 uppercase">
+                      CSV column
+                    </th>
+                    <th class="px-3 py-2 font-mono text-[11px] font-medium tracking-wider text-surface-700-300 uppercase">
+                      Sample values
+                    </th>
+                    <th class="px-3 py-2 font-mono text-[11px] font-medium tracking-wider text-surface-700-300 uppercase">
+                      Bookward field
+                    </th>
+                  </tr>
+                </thead>
+                <tbody class="divide-y divide-surface-300-700/50">
+                  {#each activeCsvPreview.sampleColumns as col (col.header)}
+                    <tr>
+                      <td class="px-3 py-2.5 whitespace-nowrap">
+                        <code class="inline-block rounded border border-surface-300-700/60 bg-surface-500/10 px-2 py-0.5 font-mono text-xs text-surface-900-100">
+                          {col.header}
+                        </code>
+                      </td>
+                      <td class="text-reflow px-3 py-2.5 text-xs text-surface-700-300">
+                        {col.samples.length > 0 ? col.samples.join(", ") : "—"}
+                      </td>
+                      <td class="px-3 py-2.5">
+                        <select
+                          aria-label={`Bookward field for ${col.header}`}
+                          class="select w-full min-w-40 text-xs"
+                          value={csvColumnMap[col.header] ?? ""}
+                          onchange={(event) =>
+                            updateCsvColumnMapping(
+                              col.header,
+                              (event.currentTarget as HTMLSelectElement).value,
+                            )}
+                        >
+                          <option value="">Ignore column</option>
+                          {#each CSV_COLUMN_MAP_OPTIONS as opt (opt.value)}
+                            <option value={opt.value}>{opt.label}</option>
+                          {/each}
+                        </select>
+                      </td>
+                    </tr>
+                  {/each}
+                </tbody>
+              </table>
+            </div>
+            {#if !csvColumnMapHasTitle}
+              <p class="text-xs font-medium text-warning-700-300" role="alert">
+                Map at least one column to Title (required) before previewing or importing.
+              </p>
+            {/if}
+          </section>
+        {/if}
+
+        {#if (activeCsvPreview.matchedExisting ?? 0) > 0}
+          <fieldset
+            class="space-y-2.5 rounded-r-lg border-l-4 border-warning-500 preset-tonal-warning px-4 py-3"
+            data-testid="csv-conflict-mode-fieldset"
+          >
+            <legend class="sr-only">
+              {activeCsvPreview.matchedExisting} existing {activeCsvPreview.matchedExisting === 1 ? "book" : "books"} matched — choose how to handle updates
+            </legend>
+            <p class="font-semibold">
+              {activeCsvPreview.matchedExisting} existing {activeCsvPreview.matchedExisting === 1 ? "book" : "books"} matched — choose how to handle updates
+            </p>
+            <div class="space-y-2">
+              <label class="flex cursor-pointer items-start gap-2.5">
+                <input
+                  type="radio"
+                  name="conflict_mode"
+                  value="merge"
+                  class="mt-0.5"
+                  bind:group={csvConflictMode}
+                />
+                <span>Merge (default) — keep existing tags and fill blanks</span>
+              </label>
+              <label class="flex cursor-pointer items-start gap-2.5">
+                <input
+                  type="radio"
+                  name="conflict_mode"
+                  value="fill_missing"
+                  class="mt-0.5"
+                  bind:group={csvConflictMode}
+                />
+                <span>Fill missing fields only — never overwrite saved details</span>
+              </label>
+              <label class="flex cursor-pointer items-start gap-2.5">
+                <input
+                  type="radio"
+                  name="conflict_mode"
+                  value="replace"
+                  class="mt-0.5"
+                  bind:group={csvConflictMode}
+                />
+                <span>Use CSV values — replace titles, ratings, and tags from this file</span>
+              </label>
+            </div>
+          </fieldset>
+        {/if}
 
         {#if activeCsvPreview.invalidRatings > 0}
           <fieldset
