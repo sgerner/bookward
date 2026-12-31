@@ -305,6 +305,8 @@ def test_shortlist_backlist_work_saves_and_prevents_duplicates():
         assert created.status_code == 200
         created_data = created.json()
         assert created_data["already_shortlisted"] is False
+        assert created_data["previous_status"] == "new"
+        assert isinstance(created_data["decision_id"], int) and created_data["decision_id"] > 0
         cand_id = created_data["candidate"]["id"]
         assert created_data["candidate"]["title"] == "A Wizard of Earthsea"
         assert created_data["candidate"]["status"] == "saved"
@@ -324,6 +326,8 @@ def test_shortlist_backlist_work_saves_and_prevents_duplicates():
         assert duplicate.status_code == 200
         assert duplicate.json()["already_shortlisted"] is True
         assert duplicate.json()["candidate"]["id"] == cand_id
+        assert "decision_id" not in duplicate.json()
+        assert "previous_status" not in duplicate.json()
 
         # 3. Shortlisting a work already in Discover promotes the existing row instead of duplicating.
         promoted = client.post(
@@ -338,6 +342,8 @@ def test_shortlist_backlist_work_saves_and_prevents_duplicates():
         )
         assert promoted.status_code == 200
         assert promoted.json()["already_shortlisted"] is False
+        assert promoted.json()["previous_status"] == "recommended"
+        assert isinstance(promoted.json()["decision_id"], int) and promoted.json()["decision_id"] > 0
         assert promoted.json()["candidate"]["id"] == discover_id
         assert promoted.json()["candidate"]["status"] == "saved"
 
@@ -487,6 +493,10 @@ def test_shortlisting_a_past_decision_behaves_like_a_save(status):
             headers=authenticated_headers(),
         )
     assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload["already_shortlisted"] is False
+    assert payload["previous_status"] == status
+    assert isinstance(payload["decision_id"], int) and payload["decision_id"] > 0
 
     saved = row(
         "SELECT status, defer_until, defer_reason, defer_return_status, dnf_reason, "
@@ -506,3 +516,94 @@ def test_shortlisting_a_past_decision_behaves_like_a_save(status):
         "AND event_type='save'",
         (cand_id,),
     )["n"] == 1
+
+
+def test_undo_backlist_shortlist_restores_new_discover_and_past_decisions():
+    with connect() as con:
+        source_id = _insert_source(con)
+        discover_id = _insert_candidate(
+            con,
+            source_id=source_id,
+            title="The Lathe of Heaven",
+            author="Ursula K. Le Guin",
+            status="recommended",
+        )
+        past_id = _insert_candidate(
+            con,
+            source_id=source_id,
+            title="The Telling",
+            author="Ursula K. Le Guin",
+            status="maybe_later",
+        )
+        con.execute(
+            "UPDATE candidates SET defer_until='2099-01-01', defer_reason='date', "
+            "defer_return_status='recommended' WHERE id=?",
+            (past_id,),
+        )
+
+    with TestClient(app) as client:
+        headers = authenticated_headers()
+
+        new_res = client.post(
+            "/api/authors/backlist/shortlist",
+            json={
+                "title": "A Wizard of Earthsea",
+                "author": "Ursula K. Le Guin",
+                "work_id": "/works/OL59870W",
+                "first_publication_year": 1968,
+            },
+            headers=headers,
+        ).json()
+        discover_res = client.post(
+            "/api/authors/backlist/shortlist",
+            json={
+                "title": "The Lathe of Heaven",
+                "author": "Ursula K. Le Guin",
+                "work_id": "/works/OL59860W",
+            },
+            headers=headers,
+        ).json()
+        past_res = client.post(
+            "/api/authors/backlist/shortlist",
+            json={
+                "title": "The Telling",
+                "author": "Ursula K. Le Guin",
+                "work_id": "/works/OL59899W",
+            },
+            headers=headers,
+        ).json()
+
+        assert new_res["previous_status"] == "new"
+        assert discover_res["previous_status"] == "recommended"
+        assert past_res["previous_status"] == "maybe_later"
+
+        for res, expected_status in (
+            (new_res, "new"),
+            (discover_res, "recommended"),
+            (past_res, "maybe_later"),
+        ):
+            undo = client.post(
+                "/api/recommendations/bulk-undo",
+                json={
+                    "decisions": [
+                        {"id": res["candidate"]["id"], "decision_id": res["decision_id"]}
+                    ]
+                },
+                headers=headers,
+            )
+            assert undo.status_code == 200, undo.text
+            undo_body = undo.json()
+            assert undo_body["items"][0]["status"] == expected_status
+
+        assert row("SELECT status FROM candidates WHERE id=?", (new_res["candidate"]["id"],))["status"] == "new"
+        assert row("SELECT status FROM candidates WHERE id=?", (discover_id,))["status"] == "recommended"
+        restored_past = row(
+            "SELECT status, defer_until, defer_reason, defer_return_status FROM candidates WHERE id=?",
+            (past_id,),
+        )
+        assert dict(restored_past) == {
+            "status": "maybe_later",
+            "defer_until": "2099-01-01",
+            "defer_reason": "date",
+            "defer_return_status": "recommended",
+        }

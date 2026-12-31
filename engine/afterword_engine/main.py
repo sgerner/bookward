@@ -13134,9 +13134,23 @@ def shortlist_author_backlist(payload: AuthorBacklistShortlistIn):
         raise HTTPException(400, str(exc)) from exc
     except OpenLibraryBacklistConflictError as exc:
         raise HTTPException(409, str(exc)) from exc
+    decision_id: int | None = None
+    previous_status: str | None = None
     if not already_shortlisted:
+        with connect() as pre_connection:
+            pre_row = pre_connection.execute(
+                "SELECT status FROM candidates WHERE id=?",
+                (candidate_id,),
+            ).fetchone()
+            if pre_row is not None and pre_row["status"]:
+                previous_status = str(pre_row["status"])
         # The same save as everywhere else: clears snooze/DNF state and teaches ranking.
-        _apply_feedback(candidate_id, FeedbackIn(action="save"), source="ui")
+        feedback_result = _apply_feedback(
+            candidate_id, FeedbackIn(action="save"), source="ui"
+        )
+        raw_decision_id = feedback_result.get("decision_id")
+        if isinstance(raw_decision_id, int):
+            decision_id = raw_decision_id
 
     with connect() as connection:
         matched_rows = _recommendation_rows(
@@ -13163,11 +13177,16 @@ def shortlist_author_backlist(payload: AuthorBacklistShortlistIn):
             and isinstance(payload.first_publication_year, int)
         ):
             serialized["first_publication_year"] = payload.first_publication_year
-    return {
+    response: dict[str, Any] = {
         "candidate": serialized,
         "already_shortlisted": already_shortlisted,
         "work_id": payload.work_id or "",
     }
+    if decision_id is not None:
+        response["decision_id"] = decision_id
+    if previous_status is not None:
+        response["previous_status"] = previous_status
+    return response
 
 
 @app.put("/api/reading-history/{read_id}/loan")
