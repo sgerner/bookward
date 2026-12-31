@@ -260,6 +260,29 @@ def _format_libby_counterparty(library: str) -> str:
     return source[:MAX_LOAN_COUNTERPARTY_LENGTH]
 
 
+def _normalize_libby_counterparty(value: str) -> str:
+    return _WS_RE.sub(" ", (value or "")).strip().casefold()
+
+
+def _libby_counterparty_matches_return(
+    active_counterparty: str,
+    closed_counterparties: Sequence[str],
+) -> bool:
+    normalized_active = _normalize_libby_counterparty(active_counterparty)
+    if "libby" not in normalized_active:
+        return False
+    normalized_closed = [
+        _normalize_libby_counterparty(cp)
+        for cp in closed_counterparties
+        if str(cp or "").strip()
+    ]
+    if not normalized_closed:
+        return True
+    if normalized_active == "libby" or "libby" in normalized_closed:
+        return True
+    return normalized_active in normalized_closed
+
+
 def _libby_work_key(title: str, author: str) -> tuple[str, ...]:
     identity = book_identity(title, author)
     title_part, _, author_part = identity.partition("\x1f")
@@ -523,55 +546,81 @@ def _fold_libby_events(
         )
         isbn = next((ev["isbn"] for ev in events if ev["isbn"]), "")
         book_format = next((ev["book_format"] for ev in reversed(events) if ev["book_format"]), None)
-        latest_library = next((ev["library"] for ev in reversed(events) if ev["library"]), "")
 
         by_library: dict[str, list[dict[str, Any]]] = {}
         for ev in events:
-            by_library.setdefault(ev["library"].casefold(), []).append(ev)
+            lib_key = _format_libby_counterparty(ev["library"]).casefold()
+            by_library.setdefault(lib_key, []).append(ev)
 
-        # Determine active loan / hold status from the latest chronological event for this book.
-        latest_event = events[-1]
-        latest_act = latest_event["activity"]
-        latest_lib = latest_event["library"] or latest_library
-        counterparty = _format_libby_counterparty(latest_lib)
-        acq_source = format_libby_acquisition_source(latest_lib)
+        # Classify each library's latest state independently before merging across libraries.
+        active_loan_states: list[dict[str, Any]] = []
+        active_hold_states: list[dict[str, Any]] = []
+        closed_states: list[dict[str, Any]] = []
 
-        returned_on = None
-        if latest_act in {"returned", "canceled_hold"}:
-            returned_on = latest_event["iso_date"]
-        elif latest_act in {"borrowed", "renewed"} and _libby_loan_due(latest_event) < _today():
-            # Libby need not log a return when a loan simply lapses.
-            returned_on = _libby_loan_due(latest_event).isoformat()
-
-        if returned_on is not None:
-            # A return says nothing about reading, so it only closes the loan:
-            # no read, read date, completion or shelf entry.
-            loan_operations.append(
-                {
-                    "action": "return",
-                    "returned_at": returned_on,
-                    "title": title,
-                    "author": author,
-                    "isbn": isbn,
-                }
+        for lib_events in by_library.values():
+            lib_latest = lib_events[-1]
+            lib_act = lib_latest["activity"]
+            lib_name = next((ev["library"] for ev in reversed(lib_events) if ev["library"]), "")
+            lib_counterparty = _format_libby_counterparty(lib_name)
+            lib_acq_source = format_libby_acquisition_source(lib_name)
+            lib_format = (
+                next((ev["book_format"] for ev in reversed(lib_events) if ev["book_format"]), None)
+                or book_format
             )
-            if latest_act != "canceled_hold":
-                skipped += 1
-                _append_diagnostic(
-                    skip_reasons,
-                    row_number=latest_event["row_number"],
-                    title=title,
-                    reason=LIBBY_RETURNED_SKIP_REASON,
+
+            lib_returned_on: str | None = None
+            if lib_act in {"returned", "canceled_hold"}:
+                lib_returned_on = lib_latest["iso_date"]
+            elif lib_act in {"borrowed", "renewed"} and _libby_loan_due(lib_latest) < _today():
+                # Libby need not log a return when a loan simply lapses.
+                lib_returned_on = _libby_loan_due(lib_latest).isoformat()
+
+            if lib_returned_on is not None:
+                closed_states.append(
+                    {
+                        "latest_event": lib_latest,
+                        "counterparty": lib_counterparty,
+                        "acquisition_source": lib_acq_source,
+                        "book_format": lib_format,
+                        "returned_on": lib_returned_on,
+                        "is_returned_loan": lib_act != "canceled_hold",
+                    }
                 )
-        elif latest_act in {"borrowed", "renewed"}:
-            # Find the start of the active borrow cycle at this library.
-            active_borrow_date = latest_event["iso_date"]
-            for ev in reversed(by_library.get(latest_event["library"].casefold(), events)):
-                if ev["activity"] == "borrowed":
-                    active_borrow_date = ev["iso_date"]
-                    break
-                if ev["activity"] == "returned":
-                    break
+            elif lib_act in {"borrowed", "renewed"}:
+                # Find the start of the active borrow cycle at this library.
+                active_borrow_date = lib_latest["iso_date"]
+                for ev in reversed(lib_events):
+                    if ev["activity"] == "borrowed":
+                        active_borrow_date = ev["iso_date"]
+                        break
+                    if ev["activity"] == "returned":
+                        break
+                active_loan_states.append(
+                    {
+                        "latest_event": lib_latest,
+                        "counterparty": lib_counterparty,
+                        "acquisition_source": lib_acq_source,
+                        "book_format": lib_format,
+                        "active_borrow_date": active_borrow_date,
+                    }
+                )
+            elif lib_act == "hold":
+                active_hold_states.append(
+                    {
+                        "latest_event": lib_latest,
+                        "counterparty": lib_counterparty,
+                        "acquisition_source": lib_acq_source,
+                        "book_format": lib_format,
+                        "hold_date": lib_latest["iso_date"],
+                    }
+                )
+
+        def _state_recency(state: Mapping[str, Any]) -> tuple[datetime, int]:
+            ev = state["latest_event"]
+            return (ev["dt_utc"], ev["row_number"])
+
+        if active_loan_states:
+            winner = max(active_loan_states, key=_state_recency)
             shelf_rows.append(
                 (
                     "currently-reading",
@@ -579,10 +628,10 @@ def _fold_libby_events(
                     author,
                     "",
                     isbn or None,
-                    active_borrow_date,
+                    winner["active_borrow_date"],
                     "",
                     0,
-                    book_format,
+                    winner["book_format"],
                 )
             )
             shelf_counts["currently-reading"] += 1
@@ -590,19 +639,19 @@ def _fold_libby_events(
                 {
                     "action": "upsert",
                     "direction": "borrowed",
-                    "counterparty": counterparty,
-                    "loaned_at": active_borrow_date,
+                    "counterparty": winner["counterparty"],
+                    "loaned_at": winner["active_borrow_date"],
                     "hold_status": None,
                     "title": title,
                     "author": author,
                     "isbn": isbn,
-                    "book_format": book_format,
-                    "acquisition_source": acq_source,
+                    "book_format": winner["book_format"],
+                    "acquisition_source": winner["acquisition_source"],
                 }
             )
             active_loans += 1
-        elif latest_act == "hold":
-            hold_date = latest_event["iso_date"]
+        elif active_hold_states:
+            winner = max(active_hold_states, key=_state_recency)
             shelf_rows.append(
                 (
                     "to-read",
@@ -610,10 +659,10 @@ def _fold_libby_events(
                     author,
                     "",
                     isbn or None,
-                    hold_date,
+                    winner["hold_date"],
                     "",
                     0,
-                    book_format,
+                    winner["book_format"],
                 )
             )
             shelf_counts["to-read"] += 1
@@ -621,17 +670,47 @@ def _fold_libby_events(
                 {
                     "action": "upsert",
                     "direction": "hold",
-                    "counterparty": counterparty,
-                    "loaned_at": hold_date,
+                    "counterparty": winner["counterparty"],
+                    "loaned_at": winner["hold_date"],
                     "hold_status": "waiting",
                     "title": title,
                     "author": author,
                     "isbn": isbn,
-                    "book_format": book_format,
-                    "acquisition_source": acq_source,
+                    "book_format": winner["book_format"],
+                    "acquisition_source": winner["acquisition_source"],
                 }
             )
             active_holds += 1
+        elif closed_states:
+            winner = max(closed_states, key=_state_recency)
+            closed_counterparties = list(
+                dict.fromkeys(state["counterparty"] for state in closed_states)
+            )
+            # A return says nothing about reading, so it only closes the loan:
+            # no read, read date, completion or shelf entry.
+            loan_operations.append(
+                {
+                    "action": "return",
+                    "returned_at": winner["returned_on"],
+                    "title": title,
+                    "author": author,
+                    "isbn": isbn,
+                    "counterparty": winner["counterparty"],
+                    "counterparties": closed_counterparties,
+                }
+            )
+            returned_loan_states = [
+                state for state in closed_states if state["is_returned_loan"]
+            ]
+            if returned_loan_states:
+                returned_winner = max(returned_loan_states, key=_state_recency)
+                skipped += 1
+                _append_diagnostic(
+                    skip_reasons,
+                    row_number=returned_winner["latest_event"]["row_number"],
+                    title=title,
+                    reason=LIBBY_RETURNED_SKIP_REASON,
+                )
 
     return {
         "source": LIBBY_TIMELINE_SOURCE,
@@ -829,7 +908,7 @@ def persist_imported_book_loans(
         # Never overwrite or close a loan the user recorded themselves, or one
         # newer than this (possibly stale) export.
         active = con.execute(
-            "SELECT counterparty, loaned_at FROM book_loans "
+            "SELECT read_id, candidate_id, counterparty, loaned_at FROM book_loans "
             "WHERE returned_at IS NULL AND (read_id=? OR candidate_id=?)",
             (read_id, candidate_id),
         ).fetchall()
@@ -843,10 +922,27 @@ def persist_imported_book_loans(
 
         if action == "return":
             returned_at = str(op.get("returned_at") or "").strip() or None
-            if read_id is not None:
-                mark_active_loan_returned(con, read_id=read_id, returned_at=returned_at)
-            if candidate_id is not None:
-                mark_active_loan_returned(con, candidate_id=candidate_id, returned_at=returned_at)
+            raw_closed = op.get("counterparties")
+            if isinstance(raw_closed, Sequence) and not isinstance(raw_closed, (str, bytes)):
+                closed_counterparties = [str(cp) for cp in raw_closed if str(cp or "").strip()]
+            elif op.get("counterparty"):
+                closed_counterparties = [str(op["counterparty"])]
+            else:
+                closed_counterparties = []
+            for loan in active:
+                if not _libby_counterparty_matches_return(
+                    str(loan["counterparty"] or ""),
+                    closed_counterparties,
+                ):
+                    continue
+                if loan["read_id"] is not None:
+                    mark_active_loan_returned(
+                        con, read_id=int(loan["read_id"]), returned_at=returned_at
+                    )
+                elif loan["candidate_id"] is not None:
+                    mark_active_loan_returned(
+                        con, candidate_id=int(loan["candidate_id"]), returned_at=returned_at
+                    )
             continue
 
         if action == "upsert":
