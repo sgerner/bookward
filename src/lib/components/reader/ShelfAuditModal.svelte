@@ -160,7 +160,7 @@
   }
 
   $effect(() => {
-    if (pendingChangeCount === 0 && pendingCheckBookIsbn !== null) {
+    if (pendingCheckBookCount === 0 && pendingCheckBookIsbn !== null) {
       pendingCheckBookIsbn = null;
       checkBookReturnTrigger = null;
     }
