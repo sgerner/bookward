@@ -715,7 +715,12 @@
     {/if}
   </fieldset>
 
-  <form class="space-y-2.5" onsubmit={handleAddInputSubmit} novalidate>
+  <form
+    class="space-y-2.5"
+    aria-label="Add ISBNs to batch queue"
+    onsubmit={handleAddInputSubmit}
+    novalidate
+  >
     <p id="batch-isbn-guidance" class="text-xs text-surface-700-300">
       Scan barcodes continuously with your camera or USB scanner (press Enter after each ISBN), or paste a multi-line list of 10-digit or 13-digit ISBNs.
     </p>
