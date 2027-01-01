@@ -172,13 +172,231 @@ describe("batch ISBN server actions", () => {
     expect(result.batchIsbnCommit.skippedCount).toBe(1);
     expect(result.batchIsbnCommit.failedCount).toBe(0);
 
-    expect(calls[0]).toMatchObject({
+    expect(calls.map((c) => `${c.method} ${new URL(c.url).pathname}`)).toEqual([
+      "PUT /api/recommendations/101/metadata",
+      "PUT /api/recommendations/101/tags",
+      "PUT /api/recommendations/102/metadata",
+      "PUT /api/recommendations/102/tags",
+      "POST /api/recommendations/bulk-feedback",
+    ]);
+    expect(calls[calls.length - 1]).toMatchObject({
       method: "POST",
       body: { ids: [101, 102], action: "save" },
     });
-    expect(calls.some((c) => c.url.endsWith("/api/recommendations/101/metadata") && c.method === "PUT")).toBe(true);
-    expect(calls.some((c) => c.url.endsWith("/api/recommendations/101/tags") && c.method === "PUT")).toBe(true);
+    expect(
+      calls.find((c) => c.url.endsWith("/api/recommendations/101/tags")),
+    ).toMatchObject({
+      method: "PUT",
+      body: { tags: ["sci-fi", "signed"], merge: true },
+    });
     expect(calls.some((c) => c.url.includes("/103/"))).toBe(false);
+  });
+
+  it("commitBatchIsbn omits owned when false, skips metadata PUT when no metadata fields are set, and requests merge mode for tags", async () => {
+    const calls: Array<{ url: string; method: string; body?: unknown }> = [];
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      const parsedBody =
+        typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
+      calls.push({ url, method, body: parsedBody });
+
+      if (url.endsWith("/api/recommendations/bulk-feedback")) {
+        return new Response(
+          JSON.stringify({ updated: 1, positions: [{ id: 101, shortlist_position: 1 }] }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    // Case 1: owned=false and no other metadata -> skip metadata PUT, still merge tags
+    await actions.commitBatchIsbn({
+      request: formRequest("commitBatchIsbn", {
+        payload: JSON.stringify({
+          destination: "shortlist",
+          defaults: {
+            owned: false,
+            book_format: "",
+            shelf_location: "",
+            acquisition_source: "",
+            tags: ["batch-tag"],
+          },
+          items: [{ isbn: "9780441172719", candidate_id: 101, skip: false }],
+        }),
+      }),
+    } as never);
+
+    expect(calls.map((c) => `${c.method} ${new URL(c.url).pathname}`)).toEqual([
+      "PUT /api/recommendations/101/tags",
+      "POST /api/recommendations/bulk-feedback",
+    ]);
+    expect(calls[0]?.body).toEqual({ tags: ["batch-tag"], merge: true });
+
+    // Case 2: owned=false with other metadata -> metadata PUT omits owned
+    calls.length = 0;
+    await actions.commitBatchIsbn({
+      request: formRequest("commitBatchIsbn", {
+        payload: JSON.stringify({
+          destination: "shortlist",
+          defaults: {
+            owned: false,
+            book_format: "ebook",
+            shelf_location: "Kindle",
+            acquisition_source: "",
+            tags: [],
+          },
+          items: [{ isbn: "9780441172719", candidate_id: 101, skip: false }],
+        }),
+      }),
+    } as never);
+
+    expect(calls.map((c) => `${c.method} ${new URL(c.url).pathname}`)).toEqual([
+      "PUT /api/recommendations/101/metadata",
+      "POST /api/recommendations/bulk-feedback",
+    ]);
+    expect(calls[0]?.body).toEqual({
+      book_format: "ebook",
+      shelf_location: "Kindle",
+    });
+    expect("owned" in (calls[0]?.body as Record<string, unknown>)).toBe(false);
+  });
+
+  it("commitBatchIsbn excludes Shortlist items whose default updates fail from bulk-feedback", async () => {
+    const calls: Array<{ url: string; method: string; body?: unknown }> = [];
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      const parsedBody =
+        typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
+      calls.push({ url, method, body: parsedBody });
+
+      if (url.endsWith("/api/recommendations/102/tags")) {
+        return new Response(
+          JSON.stringify({ detail: "Use 20 personal tags or fewer per book." }),
+          { status: 400, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/api/recommendations/bulk-feedback")) {
+        return new Response(
+          JSON.stringify({ updated: 1, positions: [{ id: 101, shortlist_position: 1 }] }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const result = (await actions.commitBatchIsbn({
+      request: formRequest("commitBatchIsbn", {
+        payload: JSON.stringify({
+          destination: "shortlist",
+          defaults: {
+            owned: true,
+            book_format: "print",
+            shelf_location: "",
+            acquisition_source: "",
+            tags: ["overflow-tag"],
+          },
+          items: [
+            { isbn: "9780441172719", candidate_id: 101, skip: false },
+            { isbn: "9791032305690", candidate_id: 102, skip: false },
+          ],
+        }),
+      }),
+    } as never)) as {
+      delta?: { books?: Array<{ id: number; status: string }> };
+      batchIsbnCommit: {
+        addedCount: number;
+        failedCount: number;
+        results: Array<{ isbn: string; candidate_id: number; status: string; message: string }>;
+      };
+    };
+
+    const bulkCall = calls.find((c) => c.url.endsWith("/api/recommendations/bulk-feedback"));
+    expect(bulkCall?.body).toEqual({ ids: [101], action: "save" });
+    expect(result.delta?.books).toEqual([{ id: 101, status: "saved" }]);
+    expect(result.batchIsbnCommit.addedCount).toBe(1);
+    expect(result.batchIsbnCommit.failedCount).toBe(1);
+    expect(result.batchIsbnCommit.results).toEqual([
+      expect.objectContaining({
+        isbn: "9791032305690",
+        candidate_id: 102,
+        status: "failed",
+        message: "Use 20 personal tags or fewer per book.",
+      }),
+      expect.objectContaining({
+        isbn: "9780441172719",
+        candidate_id: 101,
+        status: "added",
+      }),
+    ]);
+  });
+
+  it("commitBatchIsbn emits a skipped result for duplicate-edition ISBNs sharing a candidate_id", async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/api/recommendations/bulk-feedback")) {
+        return new Response(
+          JSON.stringify({ updated: 1, positions: [{ id: 301, shortlist_position: 1 }] }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const result = (await actions.commitBatchIsbn({
+      request: formRequest("commitBatchIsbn", {
+        payload: JSON.stringify({
+          destination: "shortlist",
+          defaults: {
+            owned: false,
+            book_format: "",
+            shelf_location: "",
+            acquisition_source: "",
+            tags: [],
+          },
+          items: [
+            { isbn: "9780441172719", candidate_id: 301, skip: false },
+            { isbn: "9780141439518", candidate_id: 301, skip: false },
+          ],
+        }),
+      }),
+    } as never)) as {
+      batchIsbnCommit: {
+        addedCount: number;
+        skippedCount: number;
+        failedCount: number;
+        results: Array<{ isbn: string; candidate_id: number; status: string; message: string }>;
+      };
+    };
+
+    expect(result.batchIsbnCommit.addedCount).toBe(1);
+    expect(result.batchIsbnCommit.skippedCount).toBe(1);
+    expect(result.batchIsbnCommit.failedCount).toBe(0);
+    expect(result.batchIsbnCommit.results).toEqual([
+      expect.objectContaining({
+        isbn: "9780141439518",
+        candidate_id: 301,
+        status: "skipped",
+      }),
+      expect.objectContaining({
+        isbn: "9780441172719",
+        candidate_id: 301,
+        status: "added",
+      }),
+    ]);
   });
 
   it("commitBatchIsbn marks books as read after applying metadata and tags, preserving partial failures", async () => {
