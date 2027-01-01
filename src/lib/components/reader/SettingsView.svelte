@@ -44,6 +44,8 @@
   import StarRatingBadge from "#lib/components/StarRatingBadge.svelte";
   import StatusRegion from "#lib/components/StatusRegion.svelte";
   import SwitchControl from "#lib/components/SwitchControl.svelte";
+  import CustomFieldsManager from "./CustomFieldsManager.svelte";
+  import type { CustomFieldDefinition } from "#lib/custom-fields.js";
   import {
     formatQuoteLocationBadge,
   } from "#lib/reading-history-quotes.js";
@@ -221,6 +223,7 @@
     onHistoryItemRated,
     onRequestRemoveRead,
     onPersonalTagsMutated,
+    onCustomFieldDefinitionsChange,
     onOpenFindDuplicates,
     beginScoreMutation,
     onScoreJobQueued,
@@ -280,6 +283,9 @@
       mutation:
         | { kind: "rename"; result: TagRenameResult }
         | { kind: "delete"; result: TagDeleteResult },
+    ) => void;
+    onCustomFieldDefinitionsChange?: (
+      definitions: CustomFieldDefinition[],
     ) => void;
     onOpenFindDuplicates?: () => void;
     beginScoreMutation?: (actionKey: string) => {
@@ -7040,6 +7046,12 @@
         recommendations.
       </p>{/if}
   </section>
+  <CustomFieldsManager
+    hidden={visibleTab !== "library"}
+    paused={activeView !== "settings"}
+    {profileHeaders}
+    onDefinitionsChange={onCustomFieldDefinitionsChange}
+  />
   <section
     hidden={visibleTab !== "library"}
     id="personal-tags-settings"

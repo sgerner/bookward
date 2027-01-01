@@ -141,6 +141,13 @@
   import InlineAlert from "#lib/components/InlineAlert.svelte";
   import SegmentedTabs from "#lib/components/SegmentedTabs.svelte";
   import FilterSlot from "./FilterSlot.svelte";
+  import BookCustomFieldsSection from "./BookCustomFieldsSection.svelte";
+  import CustomFieldFilterControl from "./CustomFieldFilterControl.svelte";
+  import {
+    matchesCustomFieldFilter,
+    type CustomFieldDefinition,
+    type CustomFieldValuesMap,
+  } from "#lib/custom-fields.js";
   import LabeledSelect from "#lib/components/LabeledSelect.svelte";
   import DuplicateReviewModal from "./DuplicateReviewModal.svelte";
   import type { MergeReadResponse } from "#lib/reading-history-duplicates.js";
@@ -513,6 +520,9 @@
     bookRelationships = undefined,
     onRefreshBookRelationships = undefined,
     onNavigateToLinkedBook = undefined,
+    customFieldDefinitions = [],
+    customFieldReadValues = {},
+    onReadCustomFieldValuesSaved = undefined,
     onClearSearch = undefined,
     focusReadId = null,
     detailsNotice = null,
@@ -621,6 +631,12 @@
     bookRelationships?: readonly BookRelationshipRecord[];
     onRefreshBookRelationships?: () => Promise<void> | void;
     onNavigateToLinkedBook?: (book: BookRelationshipBookRef) => void;
+    customFieldDefinitions?: readonly CustomFieldDefinition[];
+    customFieldReadValues?: Record<string, CustomFieldValuesMap>;
+    onReadCustomFieldValuesSaved?: (
+      readId: number,
+      values: CustomFieldValuesMap,
+    ) => void;
     focusReadId?: number | null;
     /** Latest page notice, repeated inside the details dialog. */
     detailsNotice?: { id: number | string; message: string; isError: boolean } | null;
@@ -868,6 +884,8 @@
     readingHistoryMissingFilter = "";
     readingHistorySettingPlaceFilter = "";
     readingHistorySettingPeriodFilter = "";
+    readingHistoryCustomFieldSlug = "";
+    readingHistoryCustomFieldValue = "";
     onClearSearch?.();
   }
 
@@ -1061,6 +1079,13 @@
   });
   let readingHistorySettingPlaceFilter = $state("");
   let readingHistorySettingPeriodFilter = $state("");
+  let readingHistoryCustomFieldSlug = $state("");
+  let readingHistoryCustomFieldValue = $state("");
+  const activeReadingHistoryCustomFieldDef = $derived(
+    customFieldDefinitions.find(
+      (def) => def.slug === readingHistoryCustomFieldSlug,
+    ),
+  );
   let pendingReadMetadataIds = $state<Set<number>>(new Set());
   let readMetadataErrors = $state<Record<number, string>>({});
   let pendingReadLoanIds = $state<Set<number>>(new Set());
@@ -5759,6 +5784,11 @@
           item.setting_periods,
           readingHistorySettingPeriodFilter,
         ) &&
+        matchesCustomFieldFilter(
+          customFieldReadValues[String(item.id)],
+          activeReadingHistoryCustomFieldDef,
+          readingHistoryCustomFieldValue,
+        ) &&
         (activeReadingHistorySourceFilter === "all" ||
           item.source === activeReadingHistorySourceFilter) &&
         matchesPersonalTagFilters(item.tags, {
@@ -9538,6 +9568,30 @@
             {/if}
           </div>
         {/if}
+        {#if customFieldDefinitions.length > 0}
+          <div class="w-full pt-1">
+            <CustomFieldFilterControl
+              definitions={customFieldDefinitions}
+              fieldSlug={readingHistoryCustomFieldSlug}
+              filterValue={readingHistoryCustomFieldValue}
+              scope="history"
+              onFieldChange={(nextSlug) => {
+                readingHistoryCustomFieldSlug = nextSlug;
+                readingHistoryCustomFieldValue = "";
+                immediate = false;
+              }}
+              onValueChange={(nextValue) => {
+                readingHistoryCustomFieldValue = nextValue;
+                immediate = false;
+              }}
+              onClear={() => {
+                readingHistoryCustomFieldSlug = "";
+                readingHistoryCustomFieldValue = "";
+                immediate = false;
+              }}
+            />
+          </div>
+        {/if}
       </div>
     </FilterSlot>
     <FilterSlot id="reading-history-saved-views" show={savedViewsOpen}>
@@ -13159,6 +13213,16 @@
                   onError={announceActionError}
                 />
             </div>
+            <BookCustomFieldsSection
+              bookType="read"
+              bookId={item.id}
+              bookTitle={item.title}
+              definitions={customFieldDefinitions}
+              initialValues={customFieldReadValues[String(item.id)]}
+              {profileHeaders}
+              onSaved={(nextValues) =>
+                onReadCustomFieldValuesSaved?.(item.id, nextValues)}
+            />
                 </div>
               </BookDetailsModal>
             {/if}

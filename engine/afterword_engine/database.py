@@ -241,6 +241,7 @@ DNF_STOPPED_AT_MIGRATION_VERSION = 106
 OPENLIBRARY_AUTHOR_BACKLIST_CACHE_MIGRATION_VERSION = 107
 READING_CHALLENGES_CHECKLIST_MIGRATION_VERSION = 108
 PUBLISHER_IMPRINT_MIGRATION_VERSION = 109
+CUSTOM_FIELDS_MIGRATION_VERSION = 110
 CALIBRE_DB_EPUB_SHELF_SOURCES_MIGRATION_MARKER = (
     "-- DYNAMIC_CALIBRE_DB_EPUB_SHELF_SOURCES_V94"
 )
@@ -3921,6 +3922,52 @@ MIGRATIONS = [
         ALTER TABLE reads ADD COLUMN imprint TEXT;
         ALTER TABLE candidates ADD COLUMN publisher TEXT;
         ALTER TABLE candidates ADD COLUMN imprint TEXT;
+        """,
+    ),
+    (
+        CUSTOM_FIELDS_MIGRATION_VERSION,
+        """
+        CREATE TABLE IF NOT EXISTS custom_field_definitions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            slug TEXT NOT NULL UNIQUE,
+            label TEXT NOT NULL,
+            field_type TEXT NOT NULL CHECK(field_type IN ('text', 'boolean', 'number', 'date', 'select')),
+            options_json TEXT NOT NULL DEFAULT '[]',
+            sort_order INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_custom_field_definitions_sort
+            ON custom_field_definitions(sort_order, id);
+
+        CREATE TABLE IF NOT EXISTS book_custom_field_values (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            field_id INTEGER NOT NULL REFERENCES custom_field_definitions(id) ON DELETE CASCADE,
+            candidate_id INTEGER REFERENCES candidates(id) ON DELETE CASCADE,
+            read_id INTEGER REFERENCES reads(id) ON DELETE CASCADE,
+            value_text TEXT,
+            value_bool INTEGER CHECK(value_bool IS NULL OR value_bool IN (0, 1)),
+            value_number REAL,
+            value_date TEXT,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            CHECK(
+                (candidate_id IS NOT NULL AND read_id IS NULL)
+                OR (candidate_id IS NULL AND read_id IS NOT NULL)
+            )
+        );
+
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_book_custom_field_values_candidate_field
+            ON book_custom_field_values(candidate_id, field_id)
+            WHERE candidate_id IS NOT NULL;
+
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_book_custom_field_values_read_field
+            ON book_custom_field_values(read_id, field_id)
+            WHERE read_id IS NOT NULL;
+
+        CREATE INDEX IF NOT EXISTS idx_book_custom_field_values_field_id
+            ON book_custom_field_values(field_id);
         """,
     ),
 ]
@@ -10750,6 +10797,8 @@ _LEGACY_PERSONAL_TABLES = (
     "book_companion_links",
     "book_copies",
     "book_components",
+    "book_custom_field_values",
+    "custom_field_definitions",
     "predicted_ratings",
     "predicted_ratings_archive",
     "llm_pairwise_cache",
