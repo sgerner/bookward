@@ -299,7 +299,6 @@
     extractPrimaryFollowedAuthor,
     extractPrimaryMutedAuthor,
     findMatchedFollowedAuthor,
-    getMatchedAuthorRuleLabels,
     getMuteRuleMode,
     isAuthorFollowed,
     isAuthorMuted,
@@ -354,7 +353,6 @@
     buildMutedGenreKeySet,
     canonicalGenreKey,
     extractMutedGenreEntry,
-    getMatchedGenreRuleLabels,
     isBookGenreMuted,
     isGenreMuted,
   } from "#lib/muted-genres.js";
@@ -371,9 +369,9 @@
   import {
     buildMutedSeriesMap,
     extractMutedSeriesEntry,
-    getMatchedSeriesRuleLabels,
     isBookSeriesMuted,
   } from "#lib/muted-series.js";
+  import { reconcileBookPersonalRuleLabels } from "#lib/personal-rule-labels.js";
   import {
     formatLocalIsoDate,
     compareRecentReadsOrder,
@@ -6015,18 +6013,7 @@
     return book.matched_content_warnings ?? [];
   }
   function getBookMatchedPersonalLabels(book: PageBook): PersonalRuleLabel[] {
-    const hasClientRules =
-      Array.isArray(workspaceProfile.muted_authors) ||
-      Array.isArray(workspaceProfile.muted_series) ||
-      Array.isArray(workspaceProfile.muted_genres);
-    if (hasClientRules) {
-      return [
-        ...getMatchedAuthorRuleLabels(book.author, workspaceProfile.muted_authors),
-        ...getMatchedSeriesRuleLabels(book, workspaceProfile.muted_series),
-        ...getMatchedGenreRuleLabels(book, workspaceProfile.muted_genres),
-      ];
-    }
-    return book.matched_personal_labels ?? [];
+    return reconcileBookPersonalRuleLabels(book, workspaceProfile);
   }
   function isBookHiddenByContentWarnings(book: PageBook): boolean {
     if (contentWarningMode !== "hide" || contentWarningTerms.length === 0) {

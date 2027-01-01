@@ -557,7 +557,17 @@ def test_non_discover_slice_only_omits_sources_settings_and_skips_auth_connect_a
     assert len(connections) == 1
     # Middleware resolves the session once; overview_payload itself opens zero auth connections.
     assert auth_connect_calls == 1
-    assert not any("FROM settings" in stmt for stmt in statements)
+    settings_statements = [stmt for stmt in statements if "FROM settings" in stmt]
+    if params["view"] == "saved":
+        # Shortlist slices read only personal mute-rule keys to populate
+        # matched_personal_labels while still skipping full settings/secrets loads.
+        allowed_saved_settings = {
+            f"SELECT value FROM settings WHERE key='{key}'"
+            for key in ("muted_authors", "muted_series", "muted_genres")
+        }
+        assert set(settings_statements) <= allowed_saved_settings
+    else:
+        assert settings_statements == []
     assert not any("SELECT * FROM sources" in stmt for stmt in statements)
     assert not any("SELECT COUNT(*) count FROM sources" in stmt for stmt in statements)
     assert not any("notification_deliveries" in stmt for stmt in statements)
