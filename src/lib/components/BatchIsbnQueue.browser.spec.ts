@@ -1,4 +1,3 @@
-import { writeFileSync } from "node:fs";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   CdpBrowserSession,
@@ -385,14 +384,6 @@ describe("Continuous ISBN scanner and Batch ISBN staging queue in Chromium", () 
       { isbn: "9780141439518", status: "resolved", libraryStatus: null, skipChecked: false },
       { isbn: "9780596520687", status: "unresolved", libraryStatus: null, skipChecked: false },
     ]);
-
-    if (process.env.CAPTURE_BATCH_ISBN_SCREENSHOT === "1") {
-      const shot = (await session.send("Page.captureScreenshot", {
-        format: "png",
-        captureBeyondViewport: true,
-      })) as { data: string };
-      writeFileSync("/tmp/batch-isbn-queue-desktop.png", Buffer.from(shot.data, "base64"));
-    }
 
     // Remove the unresolved item and commit the remaining 4
     await session.evaluate(`document.querySelector('[data-batch-remove="9780596520687"]').click()`);
