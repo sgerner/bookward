@@ -385,7 +385,8 @@ describe("batch ISBN server actions", () => {
       isbn: "9780441172719",
       candidate_id: 101,
       status: "failed",
-      message: "Shortlist save timed out. Metadata or tags may have been partially saved.",
+      message:
+        "Bookward's recommendation engine is unavailable. Metadata or tags may have been partially saved.",
     });
     expect(result.message).toContain(
       "Metadata or tags may have been partially saved for failed books.",
