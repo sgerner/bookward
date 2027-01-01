@@ -570,4 +570,218 @@ describe("Personal mute rule label mode in Discover, Shortlist, card menu, and S
       ),
     ).toBe(true);
   });
+
+  it("reconciles backend personal labels for omitted metadata and updates immediately on rule edits, mode switches, and removals", async () => {
+    const discoverBook = makeBook(404, "This Is How You Lose the Time War", "Amal El-Mohtar", {
+      genres: ["Science Fiction", "Romance"],
+      series_name: null,
+      series_label: null,
+      matched_personal_labels: [
+        {
+          kind: "author",
+          key: "max gladstone",
+          name: "Max Gladstone",
+          label: "Co-author pick",
+        },
+        {
+          kind: "series",
+          key: "the locked tomb",
+          name: "The Locked Tomb",
+          label: "Derived series",
+        },
+        {
+          kind: "genre",
+          key: "epistolary",
+          name: "Epistolary",
+          label: "Beyond 8th genre",
+        },
+      ],
+    });
+    const shortlistBook = makeBook(405, "Saved Hidden Match", "Amal El-Mohtar", {
+      status: "saved",
+      genres: ["Science Fiction"],
+      series_name: null,
+      series_label: null,
+      matched_personal_labels: [
+        {
+          kind: "author",
+          key: "max gladstone",
+          name: "Max Gladstone",
+          label: "Co-author pick",
+        },
+        {
+          kind: "series",
+          key: "the locked tomb",
+          name: "The Locked Tomb",
+          label: "Derived series",
+        },
+        {
+          kind: "genre",
+          key: "epistolary",
+          name: "Epistolary",
+          label: "Beyond 8th genre",
+        },
+      ],
+    });
+
+    await session.evaluate(`(() => {
+      window.__mountReader({
+        books: ${JSON.stringify([discoverBook, shortlistBook])},
+        shortlistCount: 1,
+        profile: {
+          muted_authors: [{ key: "max gladstone", name: "Max Gladstone", mode: "label", label_text: "Co-author pick" }],
+          muted_series: [{ key: "the locked tomb", name: "The Locked Tomb", mode: "label", label_text: "Derived series" }],
+          muted_genres: [{ key: "epistolary", name: "Epistolary", mode: "label", label_text: "Beyond 8th genre" }],
+        },
+      }, "http://bookward.test/?view=discover");
+    })()`);
+
+    await waitForCondition(
+      `document.querySelectorAll('[data-personal-rule-badges="404"] [data-personal-rule-badge]').length === 3`,
+      "Discover card renders all 3 backend-matched personal rule badges",
+    );
+    const initialDiscoverBadges = await session.evaluate<string[]>(
+      `Array.from(document.querySelectorAll('[data-personal-rule-badges="404"] [data-personal-rule-badge]')).map((el) => el.textContent?.trim() ?? '')`,
+    );
+    expect(initialDiscoverBadges).toEqual(["Co-author pick", "Derived series", "Beyond 8th genre"]);
+
+    // Shortlist also renders all 3 backend-matched personal rule badges
+    await session.evaluate(`window.__navigateTo("http://bookward.test/?view=saved")`);
+    await waitForCondition(
+      `document.querySelectorAll('[data-personal-rule-badges="405"] [data-personal-rule-badge]').length === 3`,
+      "Shortlist card renders all 3 backend-matched personal rule badges",
+    );
+
+    // Go to Settings -> Preferences and edit genre text, toggle author to hide, and remove series rule
+    await session.evaluate(`window.__navigateTo("http://bookward.test/?view=settings")`);
+    await waitForCondition(
+      `Array.from(document.querySelectorAll('button[role="tab"]')).some((el) => el.textContent?.trim() === 'Preferences')`,
+      "Settings Preferences tab visible",
+    );
+    await session.evaluate(`(() => {
+      const tab = Array.from(document.querySelectorAll('button[role="tab"]')).find(
+        (el) => el.textContent?.trim() === 'Preferences',
+      );
+      tab?.click();
+    })()`);
+
+    await waitForCondition(
+      `Boolean(document.querySelector('[data-mute-rule-label-input="genre:epistolary"]')) && Boolean(document.querySelector('[data-mute-author-mode="max gladstone:hide"]'))`,
+      "Settings controls for all three rules rendered",
+    );
+
+    // 1) Edit Epistolary genre badge text
+    await session.evaluate(`(() => {
+      const input = document.querySelector('[data-mute-rule-label-input="genre:epistolary"]');
+      const form = input?.closest('form');
+      if (input instanceof HTMLInputElement && form instanceof HTMLFormElement) {
+        input.value = "Letter format";
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        form.requestSubmit();
+      }
+    })()`);
+    await waitForCondition(
+      `document.querySelector('[data-mute-rule-label-input="genre:epistolary"]')?.value === "Letter format"`,
+      "Updated genre badge text persisted",
+    );
+
+    // 2) Switch Max Gladstone author rule from label to hide
+    await session.evaluate(`(() => {
+      document.querySelector('[data-mute-author-mode="max gladstone:hide"]')?.click();
+    })()`);
+    await waitForCondition(
+      `document.querySelector('[data-mute-author-mode="max gladstone:hide"]')?.getAttribute('aria-pressed') === 'true'`,
+      "Author rule switched to hide mode",
+    );
+
+    // 3) Remove The Locked Tomb series rule
+    await session.evaluate(`(() => {
+      const removeBtn = Array.from(document.querySelectorAll('button')).find(
+        (btn) => btn.getAttribute('aria-label')?.toLowerCase().includes('the locked tomb') &&
+          (btn.getAttribute('aria-label')?.toLowerCase().includes('remove') || btn.getAttribute('aria-label')?.toLowerCase().includes('unmute')),
+      );
+      removeBtn?.click();
+    })()`);
+    await waitForCondition(
+      `!document.querySelector('[data-mute-rule-label-input="series:the locked tomb"]')`,
+      "Series rule removed from Settings",
+    );
+
+    // Navigate back to Shortlist: only the updated Epistolary badge remains
+    await session.evaluate(`window.__navigateTo("http://bookward.test/?view=saved")`);
+    await waitForCondition(
+      `document.querySelectorAll('[data-personal-rule-badges="405"] [data-personal-rule-badge]').length === 1`,
+      "Shortlist card immediately reflects edited, hidden, and removed rules",
+    );
+    const updatedShortlistBadges = await session.evaluate<string[]>(
+      `Array.from(document.querySelectorAll('[data-personal-rule-badges="405"] [data-personal-rule-badge]')).map((el) => el.textContent?.trim() ?? '')`,
+    );
+    expect(updatedShortlistBadges).toEqual(["Letter format"]);
+  });
+
+  it("creates an optimistic label rule from the card menu without duplicating existing backend badges", async () => {
+    const book = makeBook(506, "This Is How You Lose the Time War", "Susanna Clarke", {
+      genres: ["Science Fiction"],
+      matched_personal_labels: [
+        {
+          kind: "genre",
+          key: "epistolary",
+          name: "Epistolary",
+          label: "Beyond 8th genre",
+        },
+      ],
+    });
+
+    await session.evaluate(`(() => {
+      window.__mountReader({
+        books: ${JSON.stringify([book])},
+        profile: {
+          muted_authors: [],
+          muted_series: [],
+          muted_genres: [{ key: "epistolary", name: "Epistolary", mode: "label", label_text: "Beyond 8th genre" }],
+        },
+      }, "http://bookward.test/?view=discover");
+    })()`);
+
+    await waitForCondition(
+      `document.querySelectorAll('[data-personal-rule-badges="506"] [data-personal-rule-badge]').length === 1`,
+      "Existing backend genre badge rendered",
+    );
+
+    await session.evaluate(`(() => {
+      document.querySelector('button[aria-label="More options for This Is How You Lose the Time War"]')?.click();
+    })()`);
+    await waitForCondition(
+      `Boolean(document.querySelector('[data-card-action="label-author"]'))`,
+      "Label author menu item visible",
+    );
+    await session.evaluate(`(() => {
+      document.querySelector('[data-card-action="label-author"]')?.click();
+    })()`);
+    await waitForCondition(
+      `Boolean(document.querySelector('[data-card-label-rule-form="506"] input[name="label_text"]'))`,
+      "Inline label form visible",
+    );
+    await session.evaluate(`(() => {
+      const input = document.querySelector('[data-card-label-rule-form="506"] input[name="label_text"]');
+      if (input instanceof HTMLInputElement) {
+        input.value = "Primary author note";
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+      window.__flush();
+      const form = input?.closest('form');
+      if (form instanceof HTMLFormElement) {
+        form.requestSubmit();
+      }
+    })()`);
+
+    await waitForCondition(
+      `Array.from(document.querySelectorAll('[data-personal-rule-badges="506"] [data-personal-rule-badge]')).some((el) => el.textContent?.trim() === 'Primary author note')`,
+      "Both reconciled backend badge and new optimistic badge rendered",
+    );
+    const badges = await session.evaluate<string[]>(
+      `Array.from(document.querySelectorAll('[data-personal-rule-badges="506"] [data-personal-rule-badge]')).map((el) => el.textContent?.trim() ?? '')`,
+    );
+    expect(badges).toEqual(["Beyond 8th genre", "Primary author note"]);
+  });
 });

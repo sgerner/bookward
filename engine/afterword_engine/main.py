@@ -8037,6 +8037,7 @@ def _overview_recommendation_genres(
         statuses=("recommended",),
         include_imported=False,
         include_content_warnings=True,
+        include_personal_labels=False,
         private=private,
         include_enrichments=False,
     )
@@ -12046,6 +12047,7 @@ def overview_payload(
                 limit=None,
                 include_imported=True,
                 include_content_warnings=not slice_only,
+                include_personal_labels=True,
                 private=private,
             )
             save_run_ids = active_save_run_ids_in_connection(
@@ -12079,6 +12081,7 @@ def overview_payload(
                     identity_context=identity_context,
                     include_imported=True,
                     include_content_warnings=not slice_only,
+                    include_personal_labels=False,
                     private=private,
                 )
                 decisions_has_more = len(waiting_items) > decision_limit
@@ -15620,6 +15623,7 @@ def _library_search_candidate_sets(
         connection=connection,
         statuses=("recommended", "new"),
         identity_context=identity_context,
+        include_personal_labels=False,
         include_enrichments=False,
         candidate_ids=candidate_ids,
     )
@@ -15629,6 +15633,7 @@ def _library_search_candidate_sets(
         identity_context=identity_context,
         include_imported=True,
         include_content_warnings=False,
+        include_personal_labels=False,
         include_enrichments=False,
         candidate_ids=candidate_ids,
     )
@@ -15637,6 +15642,7 @@ def _library_search_candidate_sets(
         statuses=("waiting",),
         identity_context=identity_context,
         include_content_warnings=False,
+        include_personal_labels=False,
         include_enrichments=False,
         candidate_ids=candidate_ids,
     )
@@ -15645,6 +15651,7 @@ def _library_search_candidate_sets(
         statuses=("rejected", "maybe_later", "dnf"),
         identity_context=identity_context,
         include_content_warnings=False,
+        include_personal_labels=False,
         include_enrichments=False,
         candidate_ids=candidate_ids,
     )
@@ -20049,6 +20056,7 @@ def _eligible_recommendation_rows(
     candidate_ids: Sequence[int] | None = None,
     retain_digest_duplicates: bool = False,
     include_content_warnings: bool = True,
+    include_personal_labels: bool = True,
     private: dict[str, str] | None = None,
     include_enrichments: bool = True,
     eligibility_context: dict[str, Any] | None = None,
@@ -20207,7 +20215,7 @@ def _eligible_recommendation_rows(
     skip_mute_rules = (
         is_decision_archive
         or is_waiting_view
-        or (is_shortlist_only and not include_content_warnings)
+        or (is_shortlist_only and not include_personal_labels)
     )
     all_muted_authors = (
         ()
@@ -20247,15 +20255,21 @@ def _eligible_recommendation_rows(
             if mute_rule_mode(item) == "hide"
         )
     )
-    label_authors = [
-        item for item in all_muted_authors if mute_rule_mode(item) == "label"
-    ]
-    label_series = [
-        item for item in all_muted_series if mute_rule_mode(item) == "label"
-    ]
-    label_genres = [
-        item for item in all_muted_genres if mute_rule_mode(item) == "label"
-    ]
+    label_authors = (
+        [item for item in all_muted_authors if mute_rule_mode(item) == "label"]
+        if include_personal_labels
+        else []
+    )
+    label_series = (
+        [item for item in all_muted_series if mute_rule_mode(item) == "label"]
+        if include_personal_labels
+        else []
+    )
+    label_genres = (
+        [item for item in all_muted_genres if mute_rule_mode(item) == "label"]
+        if include_personal_labels
+        else []
+    )
     has_personal_label_rules = bool(label_authors or label_series or label_genres)
     cw_terms = (
         ()
@@ -20634,6 +20648,7 @@ def _recommendation_rows(
     candidate_ids: Sequence[int] | None = None,
     retain_digest_duplicates: bool = False,
     include_content_warnings: bool = True,
+    include_personal_labels: bool = True,
     private: dict[str, str] | None = None,
 ):
     _validate_similarity_anchor_params(
@@ -20668,6 +20683,7 @@ def _recommendation_rows(
         candidate_ids=clean_candidate_ids,
         retain_digest_duplicates=retain_digest_duplicates,
         include_content_warnings=include_content_warnings,
+        include_personal_labels=include_personal_labels,
         private=private,
         include_enrichments=True,
         eligibility_context=eligibility_context,
@@ -21203,6 +21219,7 @@ def recommendation_list(
     ]
     | None = None,
     include_content_warnings: bool = True,
+    include_personal_labels: bool = True,
     private: dict[str, str] | None = None,
 ):
     effective_include_imported = include_imported or status in {"saved", "imported", "all"}
@@ -21269,6 +21286,7 @@ def recommendation_list(
             candidate_match_keys=candidate_match_keys,
             candidate_ids=candidate_ids,
             include_content_warnings=include_content_warnings,
+            include_personal_labels=include_personal_labels,
             private=private,
         )
         result.extend(
@@ -21315,6 +21333,7 @@ def recommendation_list(
                 candidate_match_keys=candidate_match_keys,
                 candidate_ids=candidate_ids,
                 include_content_warnings=include_content_warnings,
+                include_personal_labels=include_personal_labels,
                 private=private,
             )
         )
@@ -21382,6 +21401,7 @@ def recommendation_list(
             candidate_ids=candidate_ids,
             retain_digest_duplicates=retain_digest_duplicates,
             include_content_warnings=include_content_warnings,
+            include_personal_labels=include_personal_labels,
             private=private,
         )
     for item in result:
