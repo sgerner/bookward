@@ -23481,19 +23481,19 @@
                           {/if}
                           {#if openLabelRuleForm?.bookId === book.id}
                             {const activeLabelForm = $derived(openLabelRuleForm)}
-                            {const labelFormAction = $derived(
+                            {const labelFormActionName = $derived(
                               activeLabelForm.kind === "author"
-                                ? "?/muteAuthor"
+                                ? "muteAuthor"
                                 : activeLabelForm.kind === "series"
-                                  ? "?/muteSeries"
-                                  : "?/muteGenre",
+                                  ? "muteSeries"
+                                  : "muteGenre",
                             )}
                             {const labelPendingKey = $derived(
                               `label-rule-${activeLabelForm.kind}-${book.id}`,
                             )}
                             <form
                               method="POST"
-                              action={labelFormAction}
+                              action="?/{labelFormActionName}"
                               data-card-label-rule-form={book.id}
                               class="mt-3 space-y-2 rounded-container border border-secondary-500/30 bg-surface-100-900/70 p-2.5"
                               {@attach enhance(setPending(
