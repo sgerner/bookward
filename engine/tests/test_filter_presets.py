@@ -908,3 +908,136 @@ def test_filter_presets_update_in_place_rename_and_overwrite():
         )
         assert dup.status_code == 400
         assert "already exists" in dup.json()["detail"].lower()
+
+
+def test_filter_presets_custom_field_round_trip_and_normalization():
+    with TestClient(main.app) as client:
+        headers = authenticated_headers()
+
+        # Shortlist preset normalizes field/operator/value and persists across reload
+        added_saved = client.post(
+            "/api/settings/filter-presets",
+            headers=headers,
+            json={
+                "operation": "add",
+                "name": "Signed shortlist",
+                "view": "saved",
+                "filters": {
+                    "custom_field": {
+                        "field": "  Signed_Copy ",
+                        "operator": "EQ",
+                        "value": " true ",
+                    },
+                },
+            },
+        )
+        assert added_saved.status_code == 200, added_saved.text
+        saved_filters = added_saved.json()["preset"]["filters"]
+        assert saved_filters["custom_field"] == {
+            "field": "signed_copy",
+            "operator": "eq",
+            "value": "true",
+        }
+
+        # History preset preserves contains operator and value
+        added_history = client.post(
+            "/api/settings/filter-presets",
+            headers=headers,
+            json={
+                "operation": "add",
+                "name": "Gifts from Alice",
+                "view": "history",
+                "filters": {
+                    "custom_field": {
+                        "field": "gift_giver",
+                        "operator": "contains",
+                        "value": "  Alice  ",
+                    },
+                },
+            },
+        )
+        assert added_history.status_code == 200, added_history.text
+        history_filters = added_history.json()["preset"]["filters"]
+        assert history_filters["custom_field"] == {
+            "field": "gift_giver",
+            "operator": "contains",
+            "value": "Alice",
+        }
+
+        # Reload verifies persistence in settings
+        reloaded = client.get("/api/settings", headers=headers)
+        assert reloaded.status_code == 200
+        by_name = {
+            p["name"]: p["filters"]
+            for p in reloaded.json()["saved_filter_presets"]
+        }
+        assert by_name["Signed shortlist"]["custom_field"] == {
+            "field": "signed_copy",
+            "operator": "eq",
+            "value": "true",
+        }
+        assert by_name["Gifts from Alice"]["custom_field"] == {
+            "field": "gift_giver",
+            "operator": "contains",
+            "value": "Alice",
+        }
+
+        # Empty custom_field value omits custom_field from persisted filters
+        empty_cf = client.post(
+            "/api/settings/filter-presets",
+            headers=headers,
+            json={
+                "operation": "add",
+                "name": "No custom field",
+                "view": "saved",
+                "filters": {
+                    "custom_field": {
+                        "field": "signed_copy",
+                        "operator": "eq",
+                        "value": "   ",
+                    },
+                },
+            },
+        )
+        assert empty_cf.status_code == 200
+        assert "custom_field" not in empty_cf.json()["preset"]["filters"]
+
+        # Discover presets ignore custom_field
+        discover_cf = client.post(
+            "/api/settings/filter-presets",
+            headers=headers,
+            json={
+                "operation": "add",
+                "name": "Discover ignores custom",
+                "view": "discover",
+                "filters": {
+                    "custom_field": {
+                        "field": "signed_copy",
+                        "operator": "eq",
+                        "value": "true",
+                    },
+                },
+            },
+        )
+        assert discover_cf.status_code == 200
+        assert "custom_field" not in discover_cf.json()["preset"]["filters"]
+
+        # Invalid operator is rejected with 400
+        bad_op = client.post(
+            "/api/settings/filter-presets",
+            headers=headers,
+            json={
+                "operation": "add",
+                "name": "Bad custom op",
+                "view": "history",
+                "filters": {
+                    "custom_field": {
+                        "field": "gift_giver",
+                        "operator": "regex",
+                        "value": "Alice",
+                    },
+                },
+            },
+        )
+        assert bad_op.status_code == 400
+        assert "operator" in bad_op.json()["detail"].lower()

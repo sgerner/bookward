@@ -18,9 +18,64 @@ export const CUSTOM_FIELD_TYPE_LABELS: Record<CustomFieldType, string> = {
 
 export const MAX_CUSTOM_FIELD_DEFINITIONS = 50;
 export const MAX_CUSTOM_FIELD_LABEL_LENGTH = 80;
+export const MAX_CUSTOM_FIELD_SLUG_LENGTH = 64;
 export const MAX_CUSTOM_FIELD_OPTIONS = 50;
 export const MAX_CUSTOM_FIELD_OPTION_LENGTH = 80;
 export const MAX_CUSTOM_FIELD_TEXT_LENGTH = 500;
+
+export const CUSTOM_FIELD_FILTER_OPERATORS = ["eq", "contains"] as const;
+export type CustomFieldFilterOperator =
+  (typeof CUSTOM_FIELD_FILTER_OPERATORS)[number];
+
+export type SavedCustomFieldFilter = {
+  field: string;
+  operator: CustomFieldFilterOperator;
+  value: string;
+};
+
+export function defaultCustomFieldFilterOperator(
+  fieldType: CustomFieldType | undefined,
+): CustomFieldFilterOperator {
+  return fieldType === "text" ? "contains" : "eq";
+}
+
+export function normalizeCustomFieldFilterOperator(
+  value: unknown,
+  fieldType?: CustomFieldType,
+): CustomFieldFilterOperator {
+  if (typeof value === "string") {
+    const cleaned = value.trim().toLowerCase();
+    if (cleaned === "eq" || cleaned === "contains") {
+      return cleaned;
+    }
+  }
+  return defaultCustomFieldFilterOperator(fieldType);
+}
+
+export function normalizeSavedCustomFieldFilter(
+  raw: unknown,
+): SavedCustomFieldFilter | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const record = raw as Record<string, unknown>;
+  const field =
+    typeof record.field === "string"
+      ? record.field.trim().toLowerCase().slice(0, MAX_CUSTOM_FIELD_SLUG_LENGTH)
+      : "";
+  let value = "";
+  if (typeof record.value === "string") {
+    value = record.value.trim().slice(0, MAX_CUSTOM_FIELD_TEXT_LENGTH);
+  } else if (typeof record.value === "boolean") {
+    value = record.value ? "true" : "false";
+  } else if (
+    typeof record.value === "number" &&
+    Number.isFinite(record.value)
+  ) {
+    value = String(record.value).slice(0, MAX_CUSTOM_FIELD_TEXT_LENGTH);
+  }
+  if (!field || !value) return undefined;
+  const operator = normalizeCustomFieldFilterOperator(record.operator);
+  return { field, operator, value };
+}
 
 export type CustomFieldDefinition = {
   id: number;
@@ -153,6 +208,7 @@ export function matchesCustomFieldFilter(
   values: CustomFieldValuesMap | undefined,
   definition: CustomFieldDefinition | undefined,
   filterValue: string,
+  operator?: CustomFieldFilterOperator,
 ): boolean {
   if (!definition) return true;
   const trimmed = filterValue.trim();
@@ -175,11 +231,16 @@ export function matchesCustomFieldFilter(
       if (!Number.isFinite(target)) return false;
       return typeof actual === "number" && actual === target;
     }
-    case "text":
-      return (
-        typeof actual === "string" &&
-        actual.toLocaleLowerCase().includes(trimmed.toLocaleLowerCase())
-      );
+    case "text": {
+      if (typeof actual !== "string") return false;
+      const effectiveOp = operator ?? "contains";
+      if (effectiveOp === "eq") {
+        return (
+          actual.trim().toLocaleLowerCase() === trimmed.toLocaleLowerCase()
+        );
+      }
+      return actual.toLocaleLowerCase().includes(trimmed.toLocaleLowerCase());
+    }
   }
 }
 

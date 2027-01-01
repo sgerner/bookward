@@ -1,9 +1,12 @@
 import { describe, expect, it } from "vitest";
 import {
+  defaultCustomFieldFilterOperator,
   matchesCustomFieldFilter,
   normalizeCustomFieldBookValuesIndex,
   normalizeCustomFieldDefinitions,
+  normalizeCustomFieldFilterOperator,
   normalizeCustomFieldValues,
+  normalizeSavedCustomFieldFilter,
   parseSelectOptionsInput,
   type CustomFieldDefinition,
 } from "./custom-fields.js";
@@ -135,5 +138,56 @@ describe("custom-fields helpers", () => {
         subtitle: "Author",
       }),
     ).toBe("Gift giver");
+  });
+
+  it("normalizes saved custom field filter field/operator/value and supports text eq vs contains", () => {
+    expect(defaultCustomFieldFilterOperator("text")).toBe("contains");
+    expect(defaultCustomFieldFilterOperator("boolean")).toBe("eq");
+    expect(normalizeCustomFieldFilterOperator(" CONTAINS ")).toBe("contains");
+    expect(normalizeCustomFieldFilterOperator("invalid", "text")).toBe(
+      "contains",
+    );
+    expect(normalizeCustomFieldFilterOperator("invalid", "number")).toBe("eq");
+
+    expect(
+      normalizeSavedCustomFieldFilter({
+        field: "  Signed_Copy ",
+        operator: "EQ",
+        value: true,
+      }),
+    ).toEqual({
+      field: "signed_copy",
+      operator: "eq",
+      value: "true",
+    });
+    expect(
+      normalizeSavedCustomFieldFilter({
+        field: "gift_giver",
+        operator: "contains",
+        value: "  Alice ",
+      }),
+    ).toEqual({
+      field: "gift_giver",
+      operator: "contains",
+      value: "Alice",
+    });
+    expect(
+      normalizeSavedCustomFieldFilter({
+        field: "gift_giver",
+        operator: "contains",
+        value: "   ",
+      }),
+    ).toBeUndefined();
+
+    const values = { gift_giver: "Aunt Claire" };
+    expect(matchesCustomFieldFilter(values, DEFS[0], "claire", "contains")).toBe(
+      true,
+    );
+    expect(matchesCustomFieldFilter(values, DEFS[0], "claire", "eq")).toBe(
+      false,
+    );
+    expect(
+      matchesCustomFieldFilter(values, DEFS[0], "  aunt claire ", "eq"),
+    ).toBe(true);
   });
 });

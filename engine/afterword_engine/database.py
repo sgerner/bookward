@@ -2,6 +2,7 @@ import calendar
 import functools
 import json
 import logging
+import math
 import os
 import re
 import sqlite3
@@ -9190,6 +9191,9 @@ MAX_FILTER_PRESET_TEXT_LENGTH = 120
 MAX_FILTER_PRESET_AUTHOR_LENGTH = 200
 MAX_FILTER_PRESET_SERIES_KEY_LENGTH = 200
 MAX_FILTER_PRESET_SOURCE_LENGTH = 64
+MAX_FILTER_PRESET_CUSTOM_FIELD_SLUG_LENGTH = 64
+MAX_FILTER_PRESET_CUSTOM_FIELD_VALUE_LENGTH = 500
+VALID_FILTER_PRESET_CUSTOM_FIELD_OPERATORS = ("eq", "contains")
 MIN_FILTER_PRESET_PUBLICATION_YEAR = 1000
 MAX_FILTER_PRESET_PUBLICATION_YEAR = 2100
 VALID_FILTER_PRESET_VIEWS = ("discover", "saved", "history")
@@ -9624,6 +9628,62 @@ def validate_saved_filter_preset(
     }
     normalized_filters["tags"] = tags
     normalized_filters["exclude_tags"] = exclude_tags
+
+    if view in ("saved", "history"):
+        custom_field_raw = filters_map.get("custom_field")
+        if custom_field_raw is not None:
+            if not isinstance(custom_field_raw, Mapping):
+                raise ValueError(
+                    "Custom field filter must be an object with field, operator, and value."
+                )
+            cf_field_raw = custom_field_raw.get("field")
+            if cf_field_raw is None:
+                cf_field = ""
+            elif isinstance(cf_field_raw, str):
+                cf_field = cf_field_raw.strip().lower()[
+                    :MAX_FILTER_PRESET_CUSTOM_FIELD_SLUG_LENGTH
+                ]
+            else:
+                raise ValueError("Custom field filter field must be a string.")
+
+            cf_operator_raw = custom_field_raw.get("operator")
+            if cf_operator_raw is None or (
+                isinstance(cf_operator_raw, str) and not cf_operator_raw.strip()
+            ):
+                cf_operator = "eq"
+            elif isinstance(cf_operator_raw, str):
+                cf_operator = cf_operator_raw.strip().lower()
+                if cf_operator not in VALID_FILTER_PRESET_CUSTOM_FIELD_OPERATORS:
+                    raise ValueError(
+                        "Custom field filter operator must be eq or contains."
+                    )
+            else:
+                raise ValueError(
+                    "Custom field filter operator must be eq or contains."
+                )
+
+            cf_value_raw = custom_field_raw.get("value")
+            if cf_value_raw is None:
+                cf_value = ""
+            elif isinstance(cf_value_raw, bool):
+                cf_value = "true" if cf_value_raw else "false"
+            elif isinstance(cf_value_raw, (int, float)):
+                if not math.isfinite(cf_value_raw):
+                    raise ValueError("Custom field filter value must be finite.")
+                cf_value = str(cf_value_raw)[:MAX_FILTER_PRESET_CUSTOM_FIELD_VALUE_LENGTH]
+            elif isinstance(cf_value_raw, str):
+                cf_value = cf_value_raw.strip()[
+                    :MAX_FILTER_PRESET_CUSTOM_FIELD_VALUE_LENGTH
+                ]
+            else:
+                raise ValueError("Custom field filter value must be a string.")
+
+            if cf_field and cf_value:
+                normalized_filters["custom_field"] = {
+                    "field": cf_field,
+                    "operator": cf_operator,
+                    "value": cf_value,
+                }
 
     if view == "saved":
         challenge_raw = filters_map.get("challenge_filter")

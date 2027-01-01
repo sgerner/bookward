@@ -31730,6 +31730,12 @@ def update_external_links(payload: ExternalLinkTemplatesUpdateIn):
     return {"external_link_templates": saved}
 
 
+class SavedFilterPresetCustomFieldIn(BaseModel):
+    field: str = Field(default="", max_length=64)
+    operator: str = Field(default="eq", max_length=16)
+    value: str = Field(default="", max_length=500)
+
+
 class SavedFilterPresetFiltersIn(BaseModel):
     q: str = Field(default="", max_length=200)
     genre: str = Field(default="", max_length=100)
@@ -31749,6 +31755,7 @@ class SavedFilterPresetFiltersIn(BaseModel):
     owned_only: bool = False
     book_format: str = Field(default="", max_length=32)
     challenge_filter: str | int | None = None
+    custom_field: SavedFilterPresetCustomFieldIn | None = None
     award: str = Field(default="", max_length=200)
     honor_level: str = Field(default="", max_length=32)
     search_mode: str = Field(default="literal", max_length=32)

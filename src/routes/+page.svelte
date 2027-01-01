@@ -93,11 +93,14 @@
   import BookCustomFieldsSection from "#lib/components/reader/BookCustomFieldsSection.svelte";
   import CustomFieldFilterControl from "#lib/components/reader/CustomFieldFilterControl.svelte";
   import {
+    defaultCustomFieldFilterOperator,
     matchesCustomFieldFilter,
     normalizeCustomFieldBookValuesIndex,
     normalizeCustomFieldDefinitions,
+    normalizeSavedCustomFieldFilter,
     type CustomFieldBookValuesIndex,
     type CustomFieldDefinition,
+    type CustomFieldFilterOperator,
     type CustomFieldValuesMap,
   } from "#lib/custom-fields.js";
   import {
@@ -1720,9 +1723,13 @@
     reads: {},
   });
   let savedCustomFieldSlug = $state("");
+  let savedCustomFieldOperator = $state<CustomFieldFilterOperator>("eq");
   let savedCustomFieldValue = $state("");
   const activeSavedCustomFieldDef = $derived(
     customFieldDefinitions.find((def) => def.slug === savedCustomFieldSlug),
+  );
+  const hasActiveSavedCustomFieldFilter = $derived(
+    Boolean(activeSavedCustomFieldDef && savedCustomFieldValue.trim()),
   );
 
   $effect(() => {
@@ -1763,6 +1770,7 @@
       !next.some((def) => def.slug === savedCustomFieldSlug)
     ) {
       savedCustomFieldSlug = "";
+      savedCustomFieldOperator = "eq";
       savedCustomFieldValue = "";
     }
   }
@@ -6723,6 +6731,7 @@
             customFieldBookValues.candidates[String(book.id)],
             activeSavedCustomFieldDef,
             savedCustomFieldValue,
+            savedCustomFieldOperator,
           ),
         );
       if (savedSemanticMeta?.effective_mode === "semantic") {
@@ -6793,6 +6802,7 @@
               customFieldBookValues.candidates[String(book.id)],
               activeSavedCustomFieldDef,
               savedCustomFieldValue,
+              savedCustomFieldOperator,
             ),
         ),
         shortlistSort,
@@ -6912,7 +6922,8 @@
         savedCountryFamiliarity !== "all" ||
         savedSettingPlace.trim() !== "" ||
         savedSettingPeriod.trim() !== "" ||
-        savedChallengeFilter !== "",
+        savedChallengeFilter !== "" ||
+        hasActiveSavedCustomFieldFilter,
     }),
   );
   // Semantic search is paged; a checklist of one page would silently omit books.
@@ -9509,6 +9520,15 @@
         ...(savedChallengeFilter
           ? { challenge_filter: savedChallengeFilter }
           : {}),
+        ...(savedCustomFieldSlug.trim() && savedCustomFieldValue.trim()
+          ? {
+              custom_field: {
+                field: savedCustomFieldSlug.trim(),
+                operator: savedCustomFieldOperator,
+                value: savedCustomFieldValue.trim(),
+              },
+            }
+          : {}),
         award: savedAward.trim(),
         honor_level: savedHonorLevel,
         search_mode: savedSearchMode,
@@ -9579,6 +9599,16 @@
       savedChallengeFilter = normalizeShortlistChallengeFilter(
         f.challenge_filter,
       );
+      const presetCustomField = normalizeSavedCustomFieldFilter(f.custom_field);
+      if (presetCustomField) {
+        savedCustomFieldSlug = presetCustomField.field;
+        savedCustomFieldOperator = presetCustomField.operator;
+        savedCustomFieldValue = presetCustomField.value;
+      } else {
+        savedCustomFieldSlug = "";
+        savedCustomFieldOperator = "eq";
+        savedCustomFieldValue = "";
+      }
       shortlistSort = normalizeShortlistSort(f.sort);
       syncViewFilterUrl("saved", {
         searchQuery: f.q,
@@ -9919,6 +9949,9 @@
       savedMissingMetadata = "";
       savedSettingPlace = "";
       savedSettingPeriod = "";
+      savedCustomFieldSlug = "";
+      savedCustomFieldOperator = "eq";
+      savedCustomFieldValue = "";
       usedShortlistFilters = [];
       if (hadSavedUrlFilters) {
         syncViewFilterUrl("saved", {
@@ -18625,7 +18658,8 @@
             savedCountryFamiliarity !== "all" ||
             savedMissingMetadata !== "" ||
             savedSettingPlace.trim() !== "" ||
-            savedSettingPeriod.trim() !== "")) ||
+            savedSettingPeriod.trim() !== "" ||
+            hasActiveSavedCustomFieldFilter)) ||
         (view === "decisions" &&
           decisionFilter === "dnf" &&
           dnfRevisitLaterOnly) ||
@@ -20371,6 +20405,11 @@
                   scope="shortlist"
                   onFieldChange={(nextSlug) => {
                     savedCustomFieldSlug = nextSlug;
+                    savedCustomFieldOperator = defaultCustomFieldFilterOperator(
+                      customFieldDefinitions.find(
+                        (def) => def.slug === nextSlug,
+                      )?.field_type,
+                    );
                     savedCustomFieldValue = "";
                   }}
                   onValueChange={(nextValue) => {
@@ -20378,6 +20417,7 @@
                   }}
                   onClear={() => {
                     savedCustomFieldSlug = "";
+                    savedCustomFieldOperator = "eq";
                     savedCustomFieldValue = "";
                   }}
                 />

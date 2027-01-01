@@ -770,4 +770,91 @@ describe("filter-presets helpers", () => {
     });
     expect("challenge_filter" in discoverFilters).toBe(false);
   });
+
+  it("persists, normalizes, and matches custom_field filters on shortlist and history presets while omitting empty defaults", () => {
+    const defaultSaved = normalizeFilterPresetFilters("saved", {});
+    expect("custom_field" in defaultSaved).toBe(false);
+    const defaultHistory = normalizeFilterPresetFilters("history", {});
+    expect("custom_field" in defaultHistory).toBe(false);
+
+    const savedPreset: SavedFilterPreset = {
+      id: "signed-shortlist",
+      name: "Signed shortlist",
+      view: "saved",
+      filters: normalizeFilterPresetFilters("saved", {
+        custom_field: {
+          field: "  Signed_Copy ",
+          operator: "EQ",
+          value: " true ",
+        },
+      }),
+    };
+    expect(savedPreset.filters.custom_field).toEqual({
+      field: "signed_copy",
+      operator: "eq",
+      value: "true",
+    });
+    expect(
+      doesPresetMatchCurrentFilters(savedPreset, {
+        ...savedPreset.filters,
+        custom_field: { field: "signed_copy", operator: "eq", value: "TRUE" },
+      }),
+    ).toBe(true);
+    expect(
+      doesPresetMatchCurrentFilters(savedPreset, {
+        ...savedPreset.filters,
+        custom_field: { field: "signed_copy", operator: "eq", value: "false" },
+      }),
+    ).toBe(false);
+    expect(
+      doesPresetMatchCurrentFilters(savedPreset, {
+        ...savedPreset.filters,
+        custom_field: undefined,
+      }),
+    ).toBe(false);
+
+    const historyPreset: SavedFilterPreset = {
+      id: "gifts-from-alice",
+      name: "Gifts from Alice",
+      view: "history",
+      filters: normalizeFilterPresetFilters("history", {
+        custom_field: {
+          field: "gift_giver",
+          operator: "contains",
+          value: "  Alice ",
+        },
+      }),
+    };
+    expect(historyPreset.filters.custom_field).toEqual({
+      field: "gift_giver",
+      operator: "contains",
+      value: "Alice",
+    });
+    expect(
+      doesPresetMatchCurrentFilters(historyPreset, {
+        ...historyPreset.filters,
+        custom_field: {
+          field: "gift_giver",
+          operator: "contains",
+          value: "alice",
+        },
+      }),
+    ).toBe(true);
+    expect(
+      doesPresetMatchCurrentFilters(historyPreset, {
+        ...historyPreset.filters,
+        custom_field: {
+          field: "gift_giver",
+          operator: "eq",
+          value: "alice",
+        },
+      }),
+    ).toBe(false);
+
+    // Discover presets strip custom_field
+    const discoverFilters = normalizeFilterPresetFilters("discover", {
+      custom_field: { field: "signed_copy", operator: "eq", value: "true" },
+    });
+    expect("custom_field" in discoverFilters).toBe(false);
+  });
 });

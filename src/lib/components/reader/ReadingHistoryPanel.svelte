@@ -144,8 +144,10 @@
   import BookCustomFieldsSection from "./BookCustomFieldsSection.svelte";
   import CustomFieldFilterControl from "./CustomFieldFilterControl.svelte";
   import {
+    defaultCustomFieldFilterOperator,
     matchesCustomFieldFilter,
     type CustomFieldDefinition,
+    type CustomFieldFilterOperator,
     type CustomFieldValuesMap,
   } from "#lib/custom-fields.js";
   import LabeledSelect from "#lib/components/LabeledSelect.svelte";
@@ -885,6 +887,7 @@
     readingHistorySettingPlaceFilter = "";
     readingHistorySettingPeriodFilter = "";
     readingHistoryCustomFieldSlug = "";
+    readingHistoryCustomFieldOperator = "eq";
     readingHistoryCustomFieldValue = "";
     onClearSearch?.();
   }
@@ -1080,10 +1083,17 @@
   let readingHistorySettingPlaceFilter = $state("");
   let readingHistorySettingPeriodFilter = $state("");
   let readingHistoryCustomFieldSlug = $state("");
+  let readingHistoryCustomFieldOperator = $state<CustomFieldFilterOperator>("eq");
   let readingHistoryCustomFieldValue = $state("");
   const activeReadingHistoryCustomFieldDef = $derived(
     customFieldDefinitions.find(
       (def) => def.slug === readingHistoryCustomFieldSlug,
+    ),
+  );
+  const hasActiveReadingHistoryCustomFieldFilter = $derived(
+    Boolean(
+      activeReadingHistoryCustomFieldDef &&
+        readingHistoryCustomFieldValue.trim(),
     ),
   );
   let pendingReadMetadataIds = $state<Set<number>>(new Set());
@@ -5523,7 +5533,8 @@
         readingHistoryAcquisitionSourceFilter.trim() ||
         readingHistoryRecommendedByFilter.trim() ||
         readingHistoryPublisherFilter.trim() ||
-        readingHistoryImprintFilter.trim(),
+        readingHistoryImprintFilter.trim() ||
+        hasActiveReadingHistoryCustomFieldFilter,
     ),
   );
 
@@ -5546,6 +5557,7 @@
       readingHistoryMoodFilters.length > 0,
       Boolean(readingHistorySettingPlaceFilter),
       Boolean(readingHistorySettingPeriodFilter),
+      hasActiveReadingHistoryCustomFieldFilter,
     ].filter(Boolean).length,
   );
   // Filters picked on the Stats tab that have no control on the Books tab.
@@ -5788,6 +5800,7 @@
           customFieldReadValues[String(item.id)],
           activeReadingHistoryCustomFieldDef,
           readingHistoryCustomFieldValue,
+          readingHistoryCustomFieldOperator,
         ) &&
         (activeReadingHistorySourceFilter === "all" ||
           item.source === activeReadingHistorySourceFilter) &&
@@ -5875,6 +5888,16 @@
       missing_metadata: readingHistoryMissingFilter,
       setting_place: readingHistorySettingPlaceFilter,
       setting_period: readingHistorySettingPeriodFilter,
+      ...(readingHistoryCustomFieldSlug.trim() &&
+      readingHistoryCustomFieldValue.trim()
+        ? {
+            custom_field: {
+              field: readingHistoryCustomFieldSlug.trim(),
+              operator: readingHistoryCustomFieldOperator,
+              value: readingHistoryCustomFieldValue.trim(),
+            },
+          }
+        : {}),
     }),
   );
 
@@ -5898,6 +5921,19 @@
     const onHoldOnly = Boolean(f.on_hold_only);
     const missingFilter = f.missing_metadata ?? "";
     const inventoryFilter = f.inventory_status ?? "all";
+    const presetCustomFieldDef = f.custom_field
+      ? customFieldDefinitions.find(
+          (def) => def.slug === f.custom_field?.field,
+        )
+      : undefined;
+    const matchesPresetCustomField = f.custom_field
+      ? matchesCustomFieldFilter(
+          customFieldReadValues[String(item.id)],
+          presetCustomFieldDef,
+          f.custom_field.value,
+          f.custom_field.operator,
+        )
+      : true;
 
     return (
       matchesReadingHistorySearch(item, f.q) &&
@@ -5930,6 +5966,7 @@
         item.setting_periods,
         f.setting_period ?? "",
       ) &&
+      matchesPresetCustomField &&
       (sourceFilter === "all" || item.source === sourceFilter) &&
       matchesPersonalTagFilters(item.tags, { tags: f.tags, excludeTags: f.exclude_tags }) &&
       (!missingFilter || matchesMissingMetadataFilter(item, missingFilter)) &&
@@ -5988,6 +6025,15 @@
     readingHistoryMissingFilter = f.missing_metadata ?? "";
     readingHistorySettingPlaceFilter = f.setting_place ?? "";
     readingHistorySettingPeriodFilter = f.setting_period ?? "";
+    if (f.custom_field) {
+      readingHistoryCustomFieldSlug = f.custom_field.field;
+      readingHistoryCustomFieldOperator = f.custom_field.operator;
+      readingHistoryCustomFieldValue = f.custom_field.value;
+    } else {
+      readingHistoryCustomFieldSlug = "";
+      readingHistoryCustomFieldOperator = "eq";
+      readingHistoryCustomFieldValue = "";
+    }
     readingHistorySort = normalizeReadingHistorySort(f.sort);
     immediate = false;
     announceActionSuccess(`Applied "${preset.name}" view.`);
@@ -9577,6 +9623,11 @@
               scope="history"
               onFieldChange={(nextSlug) => {
                 readingHistoryCustomFieldSlug = nextSlug;
+                readingHistoryCustomFieldOperator =
+                  defaultCustomFieldFilterOperator(
+                    customFieldDefinitions.find((def) => def.slug === nextSlug)
+                      ?.field_type,
+                  );
                 readingHistoryCustomFieldValue = "";
                 immediate = false;
               }}
@@ -9586,6 +9637,7 @@
               }}
               onClear={() => {
                 readingHistoryCustomFieldSlug = "";
+                readingHistoryCustomFieldOperator = "eq";
                 readingHistoryCustomFieldValue = "";
                 immediate = false;
               }}
