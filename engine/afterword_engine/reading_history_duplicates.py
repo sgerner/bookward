@@ -499,6 +499,7 @@ def scan_reading_history_duplicates(
     read_identity_index = ReadIdentityIndex.from_reads(
         projected_reads,
         retain_rows=True,
+        allow_unknown_author_read_title_wildcards=True,
     )
 
     parent = list(range(len(projected_reads)))

@@ -521,6 +521,38 @@ def test_match_candidates_by_read_id_skips_invalid_ids_and_preserves_candidate_o
     assert identity.match_candidates_by_read_id(reads, []) == {}
 
 
+def test_match_candidates_by_read_id_unknown_author_title_wildcards_default_and_opt_in():
+    reads = [
+        {"id": 1, "title": "Home", "author": ""},
+        {"id": 2, "title": "Home", "author": "Marilynne Robinson"},
+        {"id": 3, "title": "Exact ISBN", "author": "", "isbn": DUNE_ISBN13},
+    ]
+    candidates = [
+        {"id": 201, "title": "Home", "author": "Marilynne Robinson"},
+        {"id": 202, "title": "Home: A Novel", "author": "Toni Morrison"},
+        {"id": 203, "title": "Home", "author": ""},
+        {"id": 204, "title": "Exact ISBN", "author": "Frank Herbert", "isbn13": DUNE_ISBN13},
+    ]
+
+    # Default strict mode: authorless read 1 matches authorless candidate 203 only,
+    # NOT named-author candidates 201 or 202 (even though 201 matched read 2).
+    # Authorless read 3 still matches candidate 204 via verified ISBN.
+    strict_matches = identity.match_candidates_by_read_id(reads, candidates)
+    assert [cand["id"] for cand in strict_matches[1]] == [203]
+    assert [cand["id"] for cand in strict_matches[2]] == [201, 203]
+    assert [cand["id"] for cand in strict_matches[3]] == [204]
+
+    # Explicit opt-in enables unknown-author read title wildcards against named candidates.
+    wildcard_matches = identity.match_candidates_by_read_id(
+        reads,
+        candidates,
+        allow_unknown_author_read_title_wildcards=True,
+    )
+    assert [cand["id"] for cand in wildcard_matches[1]] == [201, 202, 203]
+    assert [cand["id"] for cand in wildcard_matches[2]] == [201, 203]
+    assert [cand["id"] for cand in wildcard_matches[3]] == [204]
+
+
 FIFTH_SEASON_ISBN13 = "9780316229296"
 FIFTH_SEASON_WORK_ID = "/works/OL17352669W"
 DUNE_WORK_ID = "/works/OL893415W"
