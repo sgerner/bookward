@@ -1,9 +1,19 @@
-import { extractAuthorMatchKeys } from './muted-authors.js';
+import {
+	extractAuthorMatchKeys,
+	getMuteRuleLabelDisplay,
+	getMuteRuleMode,
+	normalizeMuteRuleLabelText,
+	normalizeMuteRuleMode,
+	type MuteRuleMode,
+	type PersonalRuleLabel
+} from './muted-authors.js';
 
 export type MutedSeries = {
 	key: string;
 	name: string;
 	author_keys?: string[];
+	mode?: MuteRuleMode;
+	label_text?: string;
 };
 
 const SERIES_KEY_VOLUME_SUFFIX_RE =
@@ -63,31 +73,51 @@ export function normalizeMutedSeriesAuthorKeys(
 export function extractMutedSeriesEntry(
 	seriesName?: string | null,
 	author?: string | null,
-	seriesLabel?: string | null
+	seriesLabel?: string | null,
+	options?: { mode?: MuteRuleMode | null; label_text?: string | null }
 ): MutedSeries | null {
 	const key = canonicalSeriesKey(seriesName, seriesLabel);
 	if (!key) return null;
 	const name = String(seriesName ?? '').trim() || String(seriesLabel ?? '').trim() || key;
 	const authorKeys = normalizeMutedSeriesAuthorKeys(author);
-	return authorKeys.length > 0 ? { key, name, author_keys: authorKeys } : { key, name };
+	const mode = normalizeMuteRuleMode(options?.mode);
+	const labelText = normalizeMuteRuleLabelText(options?.label_text);
+	return {
+		key,
+		name,
+		...(authorKeys.length > 0 ? { author_keys: authorKeys } : {}),
+		...(mode === 'label' ? { mode } : {}),
+		...(labelText ? { label_text: labelText } : {})
+	};
 }
 
 export function buildMutedSeriesMap(
-	mutedSeries: ReadonlyArray<MutedSeries> | null | undefined
+	mutedSeries: ReadonlyArray<MutedSeries> | null | undefined,
+	options?: { includeLabelMode?: boolean }
 ): Map<string, MutedSeries> {
 	const map = new Map<string, MutedSeries>();
 	if (!Array.isArray(mutedSeries)) return map;
+	const includeLabelMode = options?.includeLabelMode === true;
 	for (const entry of mutedSeries) {
+		if (!includeLabelMode && getMuteRuleMode(entry) === 'label') continue;
 		const key = canonicalSeriesKey(entry?.key, entry?.name);
 		if (!key) continue;
 		const name = String(entry?.name ?? '').trim() || key;
 		const authorKeys = normalizeMutedSeriesAuthorKeys(undefined, entry?.author_keys);
+		const mode = getMuteRuleMode(entry);
+		const labelText = normalizeMuteRuleLabelText(entry?.label_text);
 		const existing = map.get(key);
 		if (existing) {
 			const merged = [...new Set([...(existing.author_keys ?? []), ...authorKeys])].sort();
 			map.set(key, merged.length > 0 ? { ...existing, author_keys: merged } : existing);
 		} else {
-			map.set(key, authorKeys.length > 0 ? { key, name, author_keys: authorKeys } : { key, name });
+			map.set(key, {
+				key,
+				name,
+				...(authorKeys.length > 0 ? { author_keys: authorKeys } : {}),
+				...(mode === 'label' ? { mode } : {}),
+				...(labelText ? { label_text: labelText } : {})
+			});
 		}
 	}
 	return map;
@@ -133,4 +163,35 @@ export function isStartedSeriesItemMuted(
 	mutedSeriesMap: ReadonlyMap<string, MutedSeries>
 ): boolean {
 	return isSeriesKeyMuted(item.series_key, item.author, mutedSeriesMap);
+}
+
+export function getMatchedSeriesRuleLabels(
+	book: {
+		series_name?: string | null;
+		series_label?: string | null;
+		author?: string | null;
+	},
+	mutedSeries: ReadonlyArray<MutedSeries> | null | undefined
+): PersonalRuleLabel[] {
+	if (!Array.isArray(mutedSeries) || mutedSeries.length === 0) return [];
+	const seriesKey = canonicalSeriesKey(book.series_name, book.series_label);
+	if (!seriesKey) return [];
+	const labelEntries = mutedSeries.filter((entry) => getMuteRuleMode(entry) === 'label');
+	if (labelEntries.length === 0) return [];
+	const matches: PersonalRuleLabel[] = [];
+	const seen = new Set<string>();
+	for (const entry of labelEntries) {
+		const entryKey = canonicalSeriesKey(entry?.key, entry?.name);
+		if (!entryKey || seen.has(entryKey)) continue;
+		const singleMap = buildMutedSeriesMap([entry], { includeLabelMode: true });
+		if (!isSeriesKeyMuted(seriesKey, book.author, singleMap)) continue;
+		seen.add(entryKey);
+		matches.push({
+			kind: 'series',
+			key: entryKey,
+			name: String(entry?.name ?? entryKey),
+			label: getMuteRuleLabelDisplay(entry)
+		});
+	}
+	return matches;
 }

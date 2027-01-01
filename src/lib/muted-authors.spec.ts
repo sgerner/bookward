@@ -6,9 +6,15 @@ import {
 	extractPrimaryFollowedAuthor,
 	extractPrimaryMutedAuthor,
 	findMatchedFollowedAuthor,
+	getMatchedAuthorRuleLabels,
+	getMuteRuleLabelDisplay,
+	getMuteRuleMode,
 	isAuthorFollowed,
 	isAuthorMuted,
-	normalizeMutedAuthorKey
+	MAX_MUTE_RULE_LABEL_TEXT_LENGTH,
+	normalizeMutedAuthorKey,
+	normalizeMuteRuleLabelText,
+	normalizeMuteRuleMode
 } from './muted-authors.js';
 import { createNotificationChannels } from './notification-channels.js';
 
@@ -252,6 +258,55 @@ describe('muted-authors utilities', () => {
 		expect(findMatchedFollowedAuthor('Alice Smith & Bob Jones', [])).toBeUndefined();
 		expect(findMatchedFollowedAuthor('', bobOnly)).toBeUndefined();
 		expect(findMatchedFollowedAuthor(null, bobOnly)).toBeUndefined();
+	});
+
+	it('normalizes mute rule mode and label text, skips label-mode entries in hide sets, and computes matched author labels', () => {
+		expect(normalizeMuteRuleMode(undefined)).toBe('hide');
+		expect(normalizeMuteRuleMode('other')).toBe('hide');
+		expect(normalizeMuteRuleMode('LABEL')).toBe('label');
+		expect(getMuteRuleMode({})).toBe('hide');
+		expect(getMuteRuleMode({ mode: 'label' })).toBe('label');
+
+		const overlong = '  ' + 'B'.repeat(100) + '  ';
+		expect(normalizeMuteRuleLabelText(overlong)).toBe('B'.repeat(MAX_MUTE_RULE_LABEL_TEXT_LENGTH));
+		expect(normalizeMuteRuleLabelText('   ')).toBe('');
+
+		expect(
+			getMuteRuleLabelDisplay({ key: 'tamsyn muir', name: 'Tamsyn Muir' })
+		).toBe('Tamsyn Muir');
+		expect(
+			getMuteRuleLabelDisplay({
+				key: 'tamsyn muir',
+				name: 'Tamsyn Muir',
+				label_text: '  Wait for paperback  '
+			})
+		).toBe('Wait for paperback');
+
+		const rules = [
+			{ key: 'tamsyn muir', name: 'Tamsyn Muir', mode: 'label' as const, label_text: 'Wait for paperback' },
+			{ key: 'nk jemisin', name: 'N. K. Jemisin', mode: 'label' as const },
+			{ key: 'jose saramago', name: 'José Saramago', mode: 'hide' as const }
+		];
+		const hideKeys = buildMutedAuthorKeySet(rules);
+		expect(hideKeys.has('jose saramago')).toBe(true);
+		expect(hideKeys.has('tamsyn muir')).toBe(false);
+		expect(hideKeys.has('nk jemisin')).toBe(false);
+
+		expect(getMatchedAuthorRuleLabels('Tamsyn Muir & N. K. Jemisin', rules)).toEqual([
+			{
+				kind: 'author',
+				key: 'tamsyn muir',
+				name: 'Tamsyn Muir',
+				label: 'Wait for paperback'
+			},
+			{
+				kind: 'author',
+				key: 'nk jemisin',
+				name: 'N. K. Jemisin',
+				label: 'N. K. Jemisin'
+			}
+		]);
+		expect(getMatchedAuthorRuleLabels('José Saramago', rules)).toEqual([]);
 	});
 });
 

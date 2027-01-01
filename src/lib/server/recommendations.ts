@@ -1,5 +1,9 @@
 import { normalizeAudioMinutes } from "#lib/audio-duration.js";
 import { normalizeBookFormat, type BookFormat } from "#lib/book-format.js";
+import {
+  normalizeMuteRuleLabelText,
+  type PersonalRuleLabel,
+} from "#lib/muted-authors.js";
 import { isSafePreviewUrl } from "#lib/openlibrary-availability.js";
 import { normalizeContributorCredit } from "#lib/reading-history-metadata.js";
 import {
@@ -123,6 +127,7 @@ export type Recommendation = {
   note?: string;
   content_warnings?: string | null;
   matched_content_warnings?: string[];
+  matched_personal_labels?: PersonalRuleLabel[];
   tags?: string[];
   owned?: boolean;
   book_format?: BookFormat | null;
@@ -212,6 +217,7 @@ export type PageBook = {
   note: string;
   content_warnings: string | null;
   matched_content_warnings: string[];
+  matched_personal_labels: PersonalRuleLabel[];
   tags: string[];
   owned: boolean;
   book_format: BookFormat | null;
@@ -705,6 +711,32 @@ export function toPageBook(book: Recommendation): PageBook {
       ? book.matched_content_warnings.filter(
           (entry): entry is string => typeof entry === "string" && entry.trim().length > 0,
         )
+      : [],
+    matched_personal_labels: Array.isArray(book.matched_personal_labels)
+      ? book.matched_personal_labels
+          .filter(
+            (entry): entry is PersonalRuleLabel =>
+              Boolean(
+                entry &&
+                  typeof entry === "object" &&
+                  (entry.kind === "author" ||
+                    entry.kind === "series" ||
+                    entry.kind === "genre") &&
+                  typeof entry.key === "string" &&
+                  entry.key.trim().length > 0 &&
+                  typeof entry.name === "string" &&
+                  typeof entry.label === "string",
+              ),
+          )
+          .map((entry) => ({
+            kind: entry.kind,
+            key: entry.key.trim(),
+            name: entry.name.trim() || entry.key.trim(),
+            label:
+              normalizeMuteRuleLabelText(entry.label) ||
+              entry.name.trim() ||
+              entry.key.trim(),
+          }))
       : [],
     tags: normalizePersonalTags(book.tags),
     owned: book.owned === true,

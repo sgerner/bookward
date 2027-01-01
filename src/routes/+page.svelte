@@ -279,14 +279,21 @@
     type ShelfRenameResult,
   } from "#lib/components/reader/ShelfPathBrowser.svelte";
   import {
+    MAX_MUTE_RULE_LABEL_TEXT_LENGTH,
     splitContributorCredit,
     buildFollowedAuthorKeySet,
     buildMutedAuthorKeySet,
     extractPrimaryFollowedAuthor,
     extractPrimaryMutedAuthor,
     findMatchedFollowedAuthor,
+    getMatchedAuthorRuleLabels,
+    getMuteRuleMode,
     isAuthorFollowed,
     isAuthorMuted,
+    normalizeMuteRuleLabelText,
+    normalizeMuteRuleMode,
+    type MuteRuleMode,
+    type PersonalRuleLabel,
   } from "#lib/muted-authors.js";
   import { formatReadingSourceProvider } from "#lib/reading-sources.js";
   import { actionResultMessage } from "#lib/action-result-message.js";
@@ -334,6 +341,7 @@
     buildMutedGenreKeySet,
     canonicalGenreKey,
     extractMutedGenreEntry,
+    getMatchedGenreRuleLabels,
     isBookGenreMuted,
     isGenreMuted,
   } from "#lib/muted-genres.js";
@@ -350,6 +358,7 @@
   import {
     buildMutedSeriesMap,
     extractMutedSeriesEntry,
+    getMatchedSeriesRuleLabels,
     isBookSeriesMuted,
   } from "#lib/muted-series.js";
   import {
@@ -2668,6 +2677,13 @@
   >({});
   let pendingClearDnfStoppedAtIds = $state<Set<number>>(new Set());
   let openDnfSelectorBookId = $state<number | null>(null);
+  let openLabelRuleForm = $state<{
+    bookId: number;
+    kind: "author" | "series" | "genre";
+    target: string;
+    author?: string;
+  } | null>(null);
+  let cardLabelRuleText = $state("");
   let openDeferBookId = $state<number | null>(null);
   let deferDraftDate = $state<string>("");
   let deferDraftReason = $state<DeferReason>("date");
@@ -5764,6 +5780,20 @@
       return matchedContentWarnings(effectiveBook, contentWarningTerms);
     }
     return book.matched_content_warnings ?? [];
+  }
+  function getBookMatchedPersonalLabels(book: PageBook): PersonalRuleLabel[] {
+    const hasClientRules =
+      Array.isArray(workspaceProfile.muted_authors) ||
+      Array.isArray(workspaceProfile.muted_series) ||
+      Array.isArray(workspaceProfile.muted_genres);
+    if (hasClientRules) {
+      return [
+        ...getMatchedAuthorRuleLabels(book.author, workspaceProfile.muted_authors),
+        ...getMatchedSeriesRuleLabels(book, workspaceProfile.muted_series),
+        ...getMatchedGenreRuleLabels(book, workspaceProfile.muted_genres),
+      ];
+    }
+    return book.matched_personal_labels ?? [];
   }
   function isBookHiddenByContentWarnings(book: PageBook): boolean {
     if (contentWarningMode !== "hide" || contentWarningTerms.length === 0) {
@@ -12944,6 +12974,21 @@
     let addedMutedGenre = false;
     let addedContentWarningHide = false;
     if (delta.profile) {
+      const previousHiddenAuthorKeys = new Set<string>(
+        (workspaceProfile.muted_authors ?? [])
+          .filter((entry) => getMuteRuleMode(entry) === "hide")
+          .map((entry) => entry.key),
+      );
+      const previousHiddenSeriesKeys = new Set<string>(
+        (workspaceProfile.muted_series ?? [])
+          .filter((entry) => getMuteRuleMode(entry) === "hide")
+          .map((entry) => entry.key),
+      );
+      const previousHiddenGenreKeys = new Set<string>(
+        (workspaceProfile.muted_genres ?? [])
+          .filter((entry) => getMuteRuleMode(entry) === "hide")
+          .map((entry) => entry.key),
+      );
       const previousMutedKeys = new Set<string>([
         ...committedMutedAuthorKeys,
         ...(workspaceProfile.muted_authors ?? []).map((entry) => entry.key),
@@ -13002,6 +13047,17 @@
           if (!nextMutedKeys.has(removedKey)) {
             notifications.clearUndoKey(`undo-mute-${removedKey}`);
             removedMutedAuthor = true;
+          }
+        }
+        const nextHiddenAuthorKeys = new Set(
+          delta.profile.muted_authors
+            .filter((entry) => getMuteRuleMode(entry) === "hide")
+            .map((entry) => entry.key),
+        );
+        for (const prevHiddenKey of previousHiddenAuthorKeys) {
+          if (!nextHiddenAuthorKeys.has(prevHiddenKey)) {
+            removedMutedAuthor = true;
+            break;
           }
         }
         committedMutedAuthorKeys = nextMutedKeys;
@@ -13083,6 +13139,18 @@
             notifications.clearUndoKey(`undo-mute-series-${removedKey}`);
           }
         }
+        const nextHiddenSeriesKeys = new Set(
+          delta.profile.muted_series
+            .filter((entry) => getMuteRuleMode(entry) === "hide")
+            .map((entry) => entry.key),
+        );
+        let unhidMutedSeries = false;
+        for (const prevHiddenKey of previousHiddenSeriesKeys) {
+          if (!nextHiddenSeriesKeys.has(prevHiddenKey)) {
+            unhidMutedSeries = true;
+            break;
+          }
+        }
         committedMutedSeriesKeys = nextMutedSeriesKeys;
         for (const nextKey of nextMutedSeriesKeys) {
           if (!previousCommittedMutedSeriesKeys.has(nextKey)) {
@@ -13122,6 +13190,18 @@
             reconciledMutedSeriesDiscover.filteredDiscoverOffset;
           prunedMutedDiscover = true;
         }
+        if (unhidMutedSeries) {
+          filteredDiscoverLoadedKey = "";
+          if (sliceHydrationErrors.discover) {
+            sliceHydrationErrors = {
+              ...sliceHydrationErrors,
+              discover: "",
+            };
+          }
+          if (hydratedSlices.discover) {
+            hydratedSlices = { ...hydratedSlices, discover: false };
+          }
+        }
       }
       if (Array.isArray(delta.profile.muted_genres)) {
         const nextMutedGenreKeys = new Set(
@@ -13130,6 +13210,18 @@
         for (const removedKey of previousMutedGenreKeys) {
           if (!nextMutedGenreKeys.has(removedKey)) {
             notifications.clearUndoKey(`undo-mute-genre-${removedKey}`);
+          }
+        }
+        const nextHiddenGenreKeys = new Set(
+          delta.profile.muted_genres
+            .filter((entry) => getMuteRuleMode(entry) === "hide")
+            .map((entry) => entry.key),
+        );
+        let unhidMutedGenre = false;
+        for (const prevHiddenKey of previousHiddenGenreKeys) {
+          if (!nextHiddenGenreKeys.has(prevHiddenKey)) {
+            unhidMutedGenre = true;
+            break;
           }
         }
         committedMutedGenreKeys = nextMutedGenreKeys;
@@ -13170,6 +13262,18 @@
           filteredDiscoverOffset =
             reconciledMutedGenresDiscover.filteredDiscoverOffset;
           prunedMutedDiscover = true;
+        }
+        if (unhidMutedGenre) {
+          filteredDiscoverLoadedKey = "";
+          if (sliceHydrationErrors.discover) {
+            sliceHydrationErrors = {
+              ...sliceHydrationErrors,
+              discover: "",
+            };
+          }
+          if (hydratedSlices.discover) {
+            hydratedSlices = { ...hydratedSlices, discover: false };
+          }
         }
       }
       const hasContentWarningTermsDelta = Array.isArray(
@@ -14839,37 +14943,59 @@
     };
   }
 
-  function optimisticMuteAuthorByName(authorName: string, closeMenu?: () => void) {
+  function optimisticMuteAuthorByName(
+    authorName: string,
+    closeMenu?: () => void,
+    options?: { mode?: MuteRuleMode; label_text?: string | null },
+  ) {
     return () => {
       closeMenu?.();
-      const primary = extractPrimaryMutedAuthor(authorName);
+      const targetMode = normalizeMuteRuleMode(options?.mode);
+      const primary = extractPrimaryMutedAuthor(authorName, {
+        mode: targetMode,
+        label_text: options?.label_text,
+      });
       if (!primary) return undefined;
       const previous = [...(workspaceProfile.muted_authors ?? [])];
       const previousFollowed = [...(workspaceProfile.followed_authors ?? [])];
-      const wasAlreadyMuted = previous.some((entry) => entry.key === primary.key);
-      const nextFollowed = previousFollowed.filter(
-        (entry) => entry.key !== primary.key,
-      );
-      if (!wasAlreadyMuted || nextFollowed.length !== previousFollowed.length) {
-        workspaceProfile = {
-          ...workspaceProfile,
-          ...(!wasAlreadyMuted ? { muted_authors: [...previous, primary] } : {}),
-          ...(nextFollowed.length !== previousFollowed.length
-            ? { followed_authors: nextFollowed }
-            : {}),
+      const existingIndex = previous.findIndex((entry) => entry.key === primary.key);
+      const nextFollowed =
+        targetMode === "hide"
+          ? previousFollowed.filter((entry) => entry.key !== primary.key)
+          : previousFollowed;
+      let nextMuted = previous;
+      if (existingIndex === -1) {
+        nextMuted = [...previous, primary];
+      } else {
+        const existing = previous[existingIndex];
+        const nextLabel =
+          options?.label_text !== undefined
+            ? normalizeMuteRuleLabelText(options.label_text)
+            : normalizeMuteRuleLabelText(existing.label_text);
+        const updatedEntry = {
+          key: existing.key,
+          name: existing.name,
+          ...(targetMode === "label" ? { mode: "label" as const } : {}),
+          ...(nextLabel ? { label_text: nextLabel } : {}),
         };
+        nextMuted = [
+          ...previous.slice(0, existingIndex),
+          updatedEntry,
+          ...previous.slice(existingIndex + 1),
+        ];
       }
+      workspaceProfile = {
+        ...workspaceProfile,
+        muted_authors: nextMuted,
+        ...(nextFollowed.length !== previousFollowed.length
+          ? { followed_authors: nextFollowed }
+          : {}),
+      };
       return {
         rollback() {
           workspaceProfile = {
             ...workspaceProfile,
-            ...(!wasAlreadyMuted
-              ? {
-                  muted_authors: (workspaceProfile.muted_authors ?? []).filter(
-                    (entry) => entry.key !== primary.key,
-                  ),
-                }
-              : {}),
+            muted_authors: previous,
             ...(nextFollowed.length !== previousFollowed.length
               ? { followed_authors: previousFollowed }
               : {}),
@@ -14879,8 +15005,12 @@
     };
   }
 
-  function optimisticMuteAuthor(book: PageBook, closeMenu?: () => void) {
-    return optimisticMuteAuthorByName(book.author, closeMenu);
+  function optimisticMuteAuthor(
+    book: PageBook,
+    closeMenu?: () => void,
+    options?: { mode?: MuteRuleMode; label_text?: string | null },
+  ) {
+    return optimisticMuteAuthorByName(book.author, closeMenu, options);
   }
 
   function optimisticUnmuteAuthor(key: string, bannerKey?: string) {
@@ -14991,10 +15121,15 @@
     seriesName: string,
     author?: string | null,
     closeMenu?: () => void,
+    options?: { mode?: MuteRuleMode; label_text?: string | null },
   ) {
     return () => {
       closeMenu?.();
-      const entry = extractMutedSeriesEntry(seriesName, author);
+      const targetMode = normalizeMuteRuleMode(options?.mode);
+      const entry = extractMutedSeriesEntry(seriesName, author, undefined, {
+        mode: targetMode,
+        label_text: options?.label_text,
+      });
       if (!entry) return undefined;
       const previous = [...(workspaceProfile.muted_series ?? [])];
       const existingIndex = previous.findIndex((item) => item.key === entry.key);
@@ -15008,10 +15143,17 @@
         const mergedAuthors = [
           ...new Set([...(existing.author_keys ?? []), ...(entry.author_keys ?? [])]),
         ].sort();
-        const updatedEntry =
-          mergedAuthors.length > 0
-            ? { ...existing, author_keys: mergedAuthors }
-            : existing;
+        const nextLabel =
+          options?.label_text !== undefined
+            ? normalizeMuteRuleLabelText(options.label_text)
+            : normalizeMuteRuleLabelText(existing.label_text);
+        const updatedEntry = {
+          key: existing.key,
+          name: existing.name,
+          ...(mergedAuthors.length > 0 ? { author_keys: mergedAuthors } : {}),
+          ...(targetMode === "label" ? { mode: "label" as const } : {}),
+          ...(nextLabel ? { label_text: nextLabel } : {}),
+        };
         workspaceProfile = {
           ...workspaceProfile,
           muted_series: [
@@ -15056,16 +15198,45 @@
     };
   }
 
-  function optimisticMuteGenre(genreName: string, onApplied?: () => void) {
+  function optimisticMuteGenre(
+    genreName: string,
+    onApplied?: () => void,
+    options?: { mode?: MuteRuleMode; label_text?: string | null },
+  ) {
     return () => {
       onApplied?.();
-      const entry = extractMutedGenreEntry(genreName);
+      const targetMode = normalizeMuteRuleMode(options?.mode);
+      const entry = extractMutedGenreEntry(genreName, undefined, {
+        mode: targetMode,
+        label_text: options?.label_text,
+      });
       if (!entry) return undefined;
       const previous = [...(workspaceProfile.muted_genres ?? [])];
-      if (!previous.some((item) => item.key === entry.key)) {
+      const existingIndex = previous.findIndex((item) => item.key === entry.key);
+      if (existingIndex === -1) {
         workspaceProfile = {
           ...workspaceProfile,
           muted_genres: [...previous, entry],
+        };
+      } else {
+        const existing = previous[existingIndex];
+        const nextLabel =
+          options?.label_text !== undefined
+            ? normalizeMuteRuleLabelText(options.label_text)
+            : normalizeMuteRuleLabelText(existing.label_text);
+        const updatedEntry = {
+          key: existing.key,
+          name: existing.name,
+          ...(targetMode === "label" ? { mode: "label" as const } : {}),
+          ...(nextLabel ? { label_text: nextLabel } : {}),
+        };
+        workspaceProfile = {
+          ...workspaceProfile,
+          muted_genres: [
+            ...previous.slice(0, existingIndex),
+            updatedEntry,
+            ...previous.slice(existingIndex + 1),
+          ],
         };
       }
       return {
@@ -22355,6 +22526,26 @@
                 {#if (view === "discover" || view === "saved")}
                   {const matchedWarnings = $derived(getBookMatchedContentWarnings(book))}
                   {const savedContentWarnings = $derived(normalizeContentWarningsNote(book.content_warnings))}
+                  {const matchedPersonalLabels = $derived(getBookMatchedPersonalLabels(book))}
+                  {#if matchedPersonalLabels.length > 0}
+                    <ul
+                      data-personal-rule-badges={book.id}
+                      aria-label={`Personal rule badges for ${book.title}`}
+                      class="flex flex-wrap gap-1.5"
+                    >
+                      {#each matchedPersonalLabels as ruleLabel (`${ruleLabel.kind}:${ruleLabel.key}`)}
+                        <li
+                          data-personal-rule-badge={`${ruleLabel.kind}:${ruleLabel.key}`}
+                          data-personal-rule-kind={ruleLabel.kind}
+                          title={`${ruleLabel.kind === "author" ? "Author" : ruleLabel.kind === "series" ? "Series" : "Genre"} label: ${ruleLabel.name}`}
+                          class="badge badge-sm preset-tonal-secondary max-w-full gap-1 text-xs font-medium"
+                        >
+                          <Tag size={12} class="shrink-0" aria-hidden="true" />
+                          <span class="text-reflow">{ruleLabel.label}</span>
+                        </li>
+                      {/each}
+                    </ul>
+                  {/if}
                   {#if matchedWarnings.length > 0 || savedContentWarnings}
                     <details
                       data-content-warning-badge={book.id}
@@ -23129,6 +23320,27 @@
                                     aria-busy={isPending(`mute-series-${book.id}`)}
                                   >{#if isPending(`mute-series-${book.id}`)}<RefreshCw size={14} class="animate-spin" aria-hidden="true" />{:else}<VolumeX size={14} aria-hidden="true" />{/if} Mute series</button>
                                 </form>
+                                <button
+                                  type="button"
+                                  data-card-action="label-series"
+                                  class="btn btn-sm btn-reflow min-h-10 w-full preset-tonal-secondary"
+                                  aria-label={`Label series ${book.series_name}`}
+                                  aria-expanded={openLabelRuleForm?.bookId === book.id && openLabelRuleForm.kind === "series"}
+                                  onclick={() => {
+                                    if (openLabelRuleForm?.bookId === book.id && openLabelRuleForm.kind === "series") {
+                                      openLabelRuleForm = null;
+                                      cardLabelRuleText = "";
+                                    } else {
+                                      openLabelRuleForm = {
+                                        bookId: book.id,
+                                        kind: "series",
+                                        target: book.series_name ?? "",
+                                        author: book.author,
+                                      };
+                                      cardLabelRuleText = "";
+                                    }
+                                  }}
+                                ><Tag size={14} aria-hidden="true" /> Label series</button>
                               {/if}
                               {#each book.genres.slice(0, 2) as genre (genre)}
                                 {const genreKey = $derived(canonicalGenreKey(genre))}
@@ -23151,6 +23363,31 @@
                                     aria-busy={isPending(`mute-genre-${book.id}-${genreKey}`)}
                                   >{#if isPending(`mute-genre-${book.id}-${genreKey}`)}<RefreshCw size={14} class="animate-spin" aria-hidden="true" />{:else}<VolumeX size={14} aria-hidden="true" />{/if} Mute {genre}</button>
                                 </form>
+                                <button
+                                  type="button"
+                                  data-card-action="label-genre"
+                                  data-label-genre={genre}
+                                  class="btn btn-sm btn-reflow min-h-10 w-full preset-tonal-secondary"
+                                  aria-label={`Label genre ${genre}`}
+                                  aria-expanded={openLabelRuleForm?.bookId === book.id && openLabelRuleForm.kind === "genre" && openLabelRuleForm.target === genre}
+                                  onclick={() => {
+                                    if (
+                                      openLabelRuleForm?.bookId === book.id &&
+                                      openLabelRuleForm.kind === "genre" &&
+                                      openLabelRuleForm.target === genre
+                                    ) {
+                                      openLabelRuleForm = null;
+                                      cardLabelRuleText = "";
+                                    } else {
+                                      openLabelRuleForm = {
+                                        bookId: book.id,
+                                        kind: "genre",
+                                        target: genre,
+                                      };
+                                      cardLabelRuleText = "";
+                                    }
+                                  }}
+                                ><Tag size={14} aria-hidden="true" /> Label {genre}</button>
                               {/each}
                           {#if book.author.trim()}
                             {const primaryBookAuthor = $derived(extractPrimaryFollowedAuthor(book.author))}
@@ -23220,7 +23457,132 @@
                                   aria-busy={isPending(`mute-author-${book.id}`)}
                                 >{#if isPending(`mute-author-${book.id}`)}<RefreshCw size={14} class="animate-spin" aria-hidden="true" />{:else}<VolumeX size={14} aria-hidden="true" />{/if} Mute author</button>
                               </form>
+                              <button
+                                type="button"
+                                data-card-action="label-author"
+                                class="btn btn-sm btn-reflow min-h-10 w-full preset-tonal-secondary"
+                                aria-label={`Label author ${book.author}`}
+                                aria-expanded={openLabelRuleForm?.bookId === book.id && openLabelRuleForm.kind === "author"}
+                                onclick={() => {
+                                  if (openLabelRuleForm?.bookId === book.id && openLabelRuleForm.kind === "author") {
+                                    openLabelRuleForm = null;
+                                    cardLabelRuleText = "";
+                                  } else {
+                                    openLabelRuleForm = {
+                                      bookId: book.id,
+                                      kind: "author",
+                                      target: book.author,
+                                    };
+                                    cardLabelRuleText = "";
+                                  }
+                                }}
+                              ><Tag size={14} aria-hidden="true" /> Label author</button>
                             </div>
+                          {/if}
+                          {#if openLabelRuleForm?.bookId === book.id}
+                            {const activeLabelForm = $derived(openLabelRuleForm)}
+                            {const labelFormActionName = $derived(
+                              activeLabelForm.kind === "author"
+                                ? "muteAuthor"
+                                : activeLabelForm.kind === "series"
+                                  ? "muteSeries"
+                                  : "muteGenre",
+                            )}
+                            {const labelPendingKey = $derived(
+                              `label-rule-${activeLabelForm.kind}-${book.id}`,
+                            )}
+                            <form
+                              method="POST"
+                              action="?/{labelFormActionName}"
+                              data-card-label-rule-form={book.id}
+                              class="mt-3 space-y-2 rounded-container border border-secondary-500/30 bg-surface-100-900/70 p-2.5"
+                              {@attach enhance(setPending(
+                                labelPendingKey,
+                                activeLabelForm.kind === "author"
+                                  ? optimisticMuteAuthorByName(
+                                      activeLabelForm.target,
+                                      () => {
+                                        openLabelRuleForm = null;
+                                        cardLabelRuleText = "";
+                                        close(true);
+                                      },
+                                      { mode: "label", label_text: cardLabelRuleText },
+                                    )
+                                  : activeLabelForm.kind === "series"
+                                    ? optimisticMuteSeries(
+                                        activeLabelForm.target,
+                                        activeLabelForm.author,
+                                        () => {
+                                          openLabelRuleForm = null;
+                                          cardLabelRuleText = "";
+                                          close(true);
+                                        },
+                                        { mode: "label", label_text: cardLabelRuleText },
+                                      )
+                                    : optimisticMuteGenre(
+                                        activeLabelForm.target,
+                                        () => {
+                                          openLabelRuleForm = null;
+                                          cardLabelRuleText = "";
+                                          close(true);
+                                        },
+                                        { mode: "label", label_text: cardLabelRuleText },
+                                      ),
+                              ))}
+                            >
+                              <ProfileField profileId={data.user?.profile_id} view={activeView} />
+                              {#if activeLabelForm.kind === "author"}
+                                <input type="hidden" name="author" value={activeLabelForm.target} />
+                              {:else if activeLabelForm.kind === "series"}
+                                <input type="hidden" name="series" value={activeLabelForm.target} />
+                                {#if activeLabelForm.author?.trim()}
+                                  <input type="hidden" name="author" value={activeLabelForm.author} />
+                                {/if}
+                              {:else}
+                                <input type="hidden" name="genre" value={activeLabelForm.target} />
+                              {/if}
+                              <input type="hidden" name="mode" value="label" />
+                              <label
+                                for={`card-label-rule-input-${book.id}`}
+                                class="block text-xs font-medium text-surface-700-300"
+                              >
+                                Badge text for {activeLabelForm.target} (optional)
+                              </label>
+                              <input
+                                id={`card-label-rule-input-${book.id}`}
+                                name="label_text"
+                                type="text"
+                                maxlength={MAX_MUTE_RULE_LABEL_TEXT_LENGTH}
+                                bind:value={cardLabelRuleText}
+                                placeholder="e.g. Wait for paperback"
+                                data-card-label-rule-input={book.id}
+                                class="input min-h-9 w-full rounded-lg px-2 py-1 text-xs preset-tonal-surface focus-ring"
+                              />
+                              <div class="flex flex-wrap items-center gap-2 pt-0.5">
+                                <button
+                                  type="submit"
+                                  data-card-label-rule-submit={book.id}
+                                  class="btn btn-sm btn-reflow min-h-9 flex-1 preset-filled-secondary-500"
+                                  aria-busy={isPending(labelPendingKey)}
+                                  disabled={isPending(labelPendingKey)}
+                                >
+                                  {#if isPending(labelPendingKey)}
+                                    <RefreshCw size={14} class="animate-spin" aria-hidden="true" />
+                                  {:else}
+                                    <Tag size={14} aria-hidden="true" />
+                                  {/if}
+                                  Save label
+                                </button>
+                                <button
+                                  type="button"
+                                  class="btn btn-sm min-h-9 preset-tonal-surface"
+                                  onclick={() => {
+                                    openLabelRuleForm = null;
+                                    cardLabelRuleText = "";
+                                  }}
+                                >Cancel</button>
+                              </div>
+                            </form>
                           {/if}
                         </div>
                       {/snippet}
@@ -24805,6 +25167,9 @@
                 bind:feedTokenCopyStatus
                 {setPending}
                 {isPending}
+                onOptimisticMuteAuthor={optimisticMuteAuthorByName}
+                onOptimisticUnmuteAuthor={optimisticUnmuteAuthor}
+                onOptimisticMuteSeries={optimisticMuteSeries}
                 onOptimisticUnmuteSeries={optimisticUnmuteSeries}
                 onOptimisticMuteGenre={optimisticMuteGenre}
                 onOptimisticUnmuteGenre={optimisticUnmuteGenre}

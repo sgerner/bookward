@@ -180,7 +180,12 @@ import {
   type ApiTokenScope,
 } from "#lib/api-tokens.js";
 import { fallbackBackupStatus, type BackupStatus } from "#lib/backup-status.js";
-import type { FollowedAuthor, MutedAuthor } from "#lib/muted-authors.js";
+import {
+  normalizeMuteRuleLabelText,
+  normalizeMuteRuleMode,
+  type FollowedAuthor,
+  type MutedAuthor,
+} from "#lib/muted-authors.js";
 import {
   INVALID_LLM_RERANK_MODE_MESSAGE,
   parseLlmRerankMode,
@@ -3447,6 +3452,13 @@ export const actions: Actions = {
     if (!author.success) {
       return fail(400, { message: "Author name is required." });
     }
+    const rawMode = data.get("mode");
+    const mode = rawMode !== null ? normalizeMuteRuleMode(rawMode) : undefined;
+    const hasLabelText = data.has("label_text");
+    const labelText = hasLabelText
+      ? normalizeMuteRuleLabelText(data.get("label_text"))
+      : undefined;
+    const isUpdateIntent = String(data.get("intent") ?? "").trim() === "update";
     try {
       const result = await engine<{
         muted?: MutedAuthor;
@@ -3455,7 +3467,11 @@ export const actions: Actions = {
         followed_authors?: FollowedAuthor[];
       }>("/api/settings/muted-authors", {
         method: "POST",
-        body: JSON.stringify({ author: author.data }),
+        body: JSON.stringify({
+          author: author.data,
+          ...(mode !== undefined ? { mode } : {}),
+          ...(hasLabelText ? { label_text: labelText } : {}),
+        }),
       });
       const mutedAuthors = Array.isArray(result?.muted_authors)
         ? result.muted_authors
@@ -3466,11 +3482,26 @@ export const actions: Actions = {
       const muted = result?.muted ?? {
         key: author.data.toLowerCase(),
         name: author.data,
+        ...(mode === "label" ? { mode: "label" as const } : {}),
+        ...(labelText ? { label_text: labelText } : {}),
       };
+      const effectiveMode = normalizeMuteRuleMode(muted.mode);
+      const badgePreview = muted.label_text ? ` (“${muted.label_text}”)` : "";
+      const responseMessage =
+        effectiveMode === "label"
+          ? `Labeled ${muted.name}${badgePreview}. Matching books stay visible with this badge.`
+          : `Muted ${muted.name}. Hidden from Discover and weekly digests.`;
       return {
-        message: `Muted ${muted.name}. Hidden from Discover and weekly digests.`,
-        undo_muted_author: muted,
-        undo_label: `muting ${muted.name}`,
+        message: responseMessage,
+        ...(!isUpdateIntent
+          ? {
+              undo_muted_author: muted,
+              undo_label:
+                effectiveMode === "label"
+                  ? `labeling ${muted.name}`
+                  : `muting ${muted.name}`,
+            }
+          : {}),
         delta: {
           profile: {
             muted_authors: mutedAuthors,
@@ -3661,6 +3692,13 @@ export const actions: Actions = {
     if (!series.success) {
       return fail(400, { message: "Series name is required." });
     }
+    const rawMode = data.get("mode");
+    const mode = rawMode !== null ? normalizeMuteRuleMode(rawMode) : undefined;
+    const hasLabelText = data.has("label_text");
+    const labelText = hasLabelText
+      ? normalizeMuteRuleLabelText(data.get("label_text"))
+      : undefined;
+    const isUpdateIntent = String(data.get("intent") ?? "").trim() === "update";
     try {
       const result = await engine<{
         muted?: MutedSeries;
@@ -3671,6 +3709,8 @@ export const actions: Actions = {
         body: JSON.stringify({
           series: series.data,
           ...(author ? { author } : {}),
+          ...(mode !== undefined ? { mode } : {}),
+          ...(hasLabelText ? { label_text: labelText } : {}),
         }),
       });
       const mutedSeries = Array.isArray(result?.muted_series)
@@ -3679,11 +3719,26 @@ export const actions: Actions = {
       const muted = result?.muted ?? {
         key: canonicalSeriesKey(series.data) || series.data.toLowerCase(),
         name: series.data,
+        ...(mode === "label" ? { mode: "label" as const } : {}),
+        ...(labelText ? { label_text: labelText } : {}),
       };
+      const effectiveMode = normalizeMuteRuleMode(muted.mode);
+      const badgePreview = muted.label_text ? ` (“${muted.label_text}”)` : "";
+      const responseMessage =
+        effectiveMode === "label"
+          ? `Labeled ${muted.name}${badgePreview}. Matching books stay visible with this badge.`
+          : `Muted ${muted.name}. Hidden from Started series, Discover, and digests.`;
       return {
-        message: `Muted ${muted.name}. Hidden from Started series, Discover, and digests.`,
-        undo_muted_series: muted,
-        undo_label: `muting ${muted.name}`,
+        message: responseMessage,
+        ...(!isUpdateIntent
+          ? {
+              undo_muted_series: muted,
+              undo_label:
+                effectiveMode === "label"
+                  ? `labeling ${muted.name}`
+                  : `muting ${muted.name}`,
+            }
+          : {}),
         delta: {
           profile: {
             muted_series: mutedSeries,
@@ -3830,6 +3885,13 @@ export const actions: Actions = {
     if (!genre.success) {
       return fail(400, { message: "Genre name is required." });
     }
+    const rawMode = data.get("mode");
+    const mode = rawMode !== null ? normalizeMuteRuleMode(rawMode) : undefined;
+    const hasLabelText = data.has("label_text");
+    const labelText = hasLabelText
+      ? normalizeMuteRuleLabelText(data.get("label_text"))
+      : undefined;
+    const isUpdateIntent = String(data.get("intent") ?? "").trim() === "update";
     try {
       const result = await engine<{
         muted?: MutedGenre;
@@ -3837,7 +3899,11 @@ export const actions: Actions = {
         muted_genres?: MutedGenre[];
       }>("/api/settings/muted-genres", {
         method: "POST",
-        body: JSON.stringify({ genre: genre.data }),
+        body: JSON.stringify({
+          genre: genre.data,
+          ...(mode !== undefined ? { mode } : {}),
+          ...(hasLabelText ? { label_text: labelText } : {}),
+        }),
       });
       const mutedGenres = Array.isArray(result?.muted_genres)
         ? result.muted_genres
@@ -3845,11 +3911,26 @@ export const actions: Actions = {
       const muted = result?.muted ?? {
         key: canonicalGenreKey(genre.data) || genre.data.toLowerCase(),
         name: genre.data,
+        ...(mode === "label" ? { mode: "label" as const } : {}),
+        ...(labelText ? { label_text: labelText } : {}),
       };
+      const effectiveMode = normalizeMuteRuleMode(muted.mode);
+      const badgePreview = muted.label_text ? ` (“${muted.label_text}”)` : "";
+      const responseMessage =
+        effectiveMode === "label"
+          ? `Labeled ${muted.name}${badgePreview}. Matching books stay visible with this badge.`
+          : `Muted ${muted.name}. Hidden from Discover and weekly digests.`;
       return {
-        message: `Muted ${muted.name}. Hidden from Discover and weekly digests.`,
-        undo_muted_genre: muted,
-        undo_label: `muting ${muted.name}`,
+        message: responseMessage,
+        ...(!isUpdateIntent
+          ? {
+              undo_muted_genre: muted,
+              undo_label:
+                effectiveMode === "label"
+                  ? `labeling ${muted.name}`
+                  : `muting ${muted.name}`,
+            }
+          : {}),
         delta: {
           profile: {
             muted_genres: mutedGenres,
