@@ -8,10 +8,10 @@ import json
 import re
 import sqlite3
 from typing import Any
-import unicodedata
 
 from .book_quotes import MAX_ENTITY_NOTE_LENGTH
 from .database import (
+    DEFAULT_MUTE_RULE_MODE,
     MAX_CONTRIBUTOR_CREDIT_LENGTH,
     MUTED_SERIES_SETTING_KEY,
     _normalize_muted_series_author_keys,
@@ -20,6 +20,8 @@ from .database import (
     held_series_list,
     muted_series_list,
     normalize_contributor_credit,
+    normalize_mute_rule_label_text,
+    normalize_mute_rule_mode,
     normalize_muted_author_entry,
     normalize_muted_series_entry,
     save_saved_filter_presets,
@@ -670,25 +672,9 @@ def _rename_held_series_in_connection(
     return updated
 
 
-_DEFAULT_MUTE_RULE_MODE = "hide"
-_MAX_MUTE_RULE_LABEL_TEXT_LENGTH = 80
 _KNOWN_MUTE_SERIES_KEYS = frozenset(
     {"key", "name", "author", "author_keys", "mode", "label_text"}
 )
-
-
-def _mute_rule_mode(entry: Mapping[str, Any]) -> str:
-    cleaned = str(entry.get("mode") or "").strip().casefold()
-    return cleaned or _DEFAULT_MUTE_RULE_MODE
-
-
-def _normalize_mute_rule_label_text(raw: object) -> str:
-    if raw is None:
-        return ""
-    cleaned = " ".join(unicodedata.normalize("NFKC", str(raw)).split()).strip()
-    if len(cleaned) > _MAX_MUTE_RULE_LABEL_TEXT_LENGTH:
-        cleaned = cleaned[:_MAX_MUTE_RULE_LABEL_TEXT_LENGTH].strip()
-    return cleaned
 
 
 def _load_muted_series_entries(con: sqlite3.Connection) -> list[dict[str, Any]]:
@@ -724,10 +710,10 @@ def _load_muted_series_entries(con: sqlite3.Connection) -> list[dict[str, Any]]:
             )
             if not entry:
                 continue
-            mode = _mute_rule_mode(item)
-            if mode != _DEFAULT_MUTE_RULE_MODE:
+            mode = normalize_mute_rule_mode(item.get("mode"))
+            if mode != DEFAULT_MUTE_RULE_MODE:
                 entry["mode"] = mode
-            label_text = _normalize_mute_rule_label_text(item.get("label_text"))
+            label_text = normalize_mute_rule_label_text(item.get("label_text"))
             if label_text:
                 entry["label_text"] = label_text
             for extra_key, extra_val in item.items():
@@ -767,8 +753,8 @@ def _merge_muted_series_entry(
     source_name = str(source_entry.get("name") or source_entry.get("key") or "")
     target_name = str(target_entry.get("name") or target_entry.get("key") or to_value)
 
-    source_mode = _mute_rule_mode(source_entry)
-    target_mode = _mute_rule_mode(target_entry)
+    source_mode = normalize_mute_rule_mode(source_entry.get("mode"))
+    target_mode = normalize_mute_rule_mode(target_entry.get("mode"))
     if source_mode != target_mode:
         raise ValueError(
             f"Cannot merge series rules for '{source_name}' ({source_mode}) and "
@@ -776,8 +762,8 @@ def _merge_muted_series_entry(
             "Update or remove one of the series rules in Settings before merging."
         )
 
-    source_label = _normalize_mute_rule_label_text(source_entry.get("label_text"))
-    target_label = _normalize_mute_rule_label_text(target_entry.get("label_text"))
+    source_label = normalize_mute_rule_label_text(source_entry.get("label_text"))
+    target_label = normalize_mute_rule_label_text(target_entry.get("label_text"))
     if source_label != target_label:
         raise ValueError(
             f"Cannot merge series rules for '{source_name}' and '{target_name}' "
@@ -814,7 +800,7 @@ def _merge_muted_series_entry(
         target_entry["author_keys"] = merged_authors
     else:
         target_entry.pop("author_keys", None)
-    if target_mode != _DEFAULT_MUTE_RULE_MODE:
+    if target_mode != DEFAULT_MUTE_RULE_MODE:
         target_entry["mode"] = target_mode
     else:
         target_entry.pop("mode", None)
