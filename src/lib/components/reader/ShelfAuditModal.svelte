@@ -84,6 +84,9 @@
       missingCopyKeys.size
     );
   });
+  const pendingCheckBookCount = $derived(
+    pendingChangeCount + (auditState?.uncataloged.length ?? 0),
+  );
 
   function resetSession() {
     loading = false;
@@ -323,7 +326,7 @@
       return;
     }
     event.preventDefault();
-    if (pendingChangeCount > 0) {
+    if (pendingCheckBookCount > 0) {
       checkBookReturnTrigger =
         event.currentTarget instanceof HTMLElement ? event.currentTarget : null;
       pendingCheckBookIsbn = isbn;
@@ -508,7 +511,7 @@
         <InlineAlert tone="warning" size="sm">
           <div class="space-y-2.5">
             <p class="font-semibold">
-              You have {pendingChangeCount} unsaved {pendingChangeCount === 1
+              You have {pendingCheckBookCount} unsaved scan or audit {pendingCheckBookCount === 1
                 ? "change"
                 : "changes"} in this shelf audit.
             </p>

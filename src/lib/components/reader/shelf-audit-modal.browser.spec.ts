@@ -621,6 +621,7 @@ describe("ShelfAuditModal continuous scan-to-verify workflow in Chromium", () =>
       reviewGuardVisible: boolean;
       discardNavigatedIsbn: string;
       discardClosedModal: boolean;
+      uncatalogedOnlyGuardVisible: boolean;
       warningClearedWhenMissingCleared: boolean;
       cleanClickNavigatedIsbn: string;
       cleanClickClosedModal: boolean;
@@ -746,6 +747,13 @@ describe("ShelfAuditModal continuous scan-to-verify workflow in Chromium", () =>
       await waitFor(() =>
         document.querySelector('[data-shelf-audit-check-book-link="9780140449136"]')
       );
+      document.querySelector('[data-shelf-audit-check-book-link="9780140449136"]').click();
+      const uncatalogedOnlyGuard = await waitFor(() =>
+        document.querySelector("[data-shelf-audit-check-book-guard]"),
+      );
+      const uncatalogedOnlyGuardVisible = Boolean(uncatalogedOnlyGuard);
+      uncatalogedOnlyGuard.querySelector("[data-shelf-audit-check-book-keep]").click();
+      await waitFor(() => !document.querySelector("[data-shelf-audit-check-book-guard]"));
       document.querySelector("[data-shelf-audit-review-trigger]").click();
       await waitFor(() => document.querySelector('[data-shelf-audit-missing-checkbox="read:10:101"]'));
 
@@ -783,6 +791,7 @@ describe("ShelfAuditModal continuous scan-to-verify workflow in Chromium", () =>
         reviewGuardVisible,
         discardNavigatedIsbn,
         discardClosedModal,
+        uncatalogedOnlyGuardVisible,
         warningClearedWhenMissingCleared,
         cleanClickNavigatedIsbn,
         cleanClickClosedModal,
@@ -804,6 +813,7 @@ describe("ShelfAuditModal continuous scan-to-verify workflow in Chromium", () =>
     expect(result.reviewGuardVisible).toBe(true);
     expect(result.discardNavigatedIsbn).toBe("9780140449136");
     expect(result.discardClosedModal).toBe(true);
+    expect(result.uncatalogedOnlyGuardVisible).toBe(true);
     expect(result.warningClearedWhenMissingCleared).toBe(true);
     expect(result.cleanClickNavigatedIsbn).toBe("9780140449136");
     expect(result.cleanClickClosedModal).toBe(true);
