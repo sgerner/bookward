@@ -3,15 +3,19 @@ from pathlib import Path
 
 from fastapi.testclient import TestClient
 
+from afterword_engine.book_quotes import MAX_ENTITY_NOTE_LENGTH
 from afterword_engine.config import settings
 from afterword_engine.database import (
     connect,
     fetch_entity_notes_map,
     held_series_list,
     hold_series,
+    mute_series,
+    muted_series_list,
     save_saved_filter_presets,
     saved_filter_presets_list,
     upsert_entity_note,
+    upsert_setting,
 )
 from afterword_engine.main import app
 from afterword_engine.taxonomy import TAXONOMY_MAX_LENGTHS
@@ -514,3 +518,248 @@ def test_taxonomy_validation_errors_return_400_without_modifying_data(
         pub_by_val = {item["value"].casefold(): item for item in pub.json()["values"]}
         assert pub_by_val["tor"]["total_count"] == 3
         assert pub_by_val["tor books"]["total_count"] == 2
+
+
+def test_taxonomy_merge_rejects_oversized_entity_notes_and_rolls_back(
+    tmp_path: Path, monkeypatch
+):
+    monkeypatch.setattr(settings, "db", str(tmp_path / "taxonomy_note_rollback.db"))
+    monkeypatch.setattr(settings, "backup_dir", "")
+
+    long_source_note = "S" * (MAX_ENTITY_NOTE_LENGTH - 50)
+    long_target_note = "T" * (MAX_ENTITY_NOTE_LENGTH - 50)
+
+    with TestClient(app) as client:
+        headers = authenticated_headers()
+        with connect() as con:
+            _seed_taxonomy_library(con)
+            mute_series("Stormlight", author="Brandon Sanderson", connection=con)
+            save_saved_filter_presets(
+                [
+                    {
+                        "id": "stormlight-view",
+                        "name": "Stormlight Reads",
+                        "view": "history",
+                        "filters": {
+                            "series_key": "stormlight",
+                            "author": "Brandon Sanderson",
+                        },
+                    }
+                ],
+                connection=con,
+            )
+            upsert_entity_note(
+                con,
+                entity_type="series",
+                entity_key="stormlight",
+                display_name="Stormlight",
+                note=long_source_note,
+            )
+            upsert_entity_note(
+                con,
+                entity_type="series",
+                entity_key="the stormlight archive",
+                display_name="The Stormlight Archive",
+                note=long_target_note,
+            )
+            upsert_entity_note(
+                con,
+                entity_type="narrator",
+                entity_key="michael krammer",
+                display_name="Michael Krammer",
+                note=long_source_note,
+            )
+            upsert_entity_note(
+                con,
+                entity_type="narrator",
+                entity_key="michael kramer",
+                display_name="Michael Kramer",
+                note=long_target_note,
+            )
+            con.commit()
+
+        # 1. Series merge with two long notes fails with 400 and rolls back everything
+        ser_res = client.post(
+            "/api/taxonomy/rename",
+            json={
+                "field": "series",
+                "from_value": "Stormlight",
+                "to_value": "The Stormlight Archive",
+            },
+            headers=headers,
+        )
+        assert ser_res.status_code == 400
+        assert str(MAX_ENTITY_NOTE_LENGTH) in ser_res.json()["detail"]
+
+        with connect() as con:
+            c1_genres = json.loads(
+                con.execute(
+                    "SELECT genres FROM candidates WHERE title = 'Oathbringer'"
+                ).fetchone()["genres"]
+            )
+            assert "series:Stormlight #3" in c1_genres
+            assert "series:The Stormlight Archive #3" not in c1_genres
+
+            held_keys = {entry["key"] for entry in held_series_list(connection=con)}
+            assert held_keys == {"stormlight", "the stormlight archive"}
+
+            muted = muted_series_list(connection=con)
+            assert len(muted) == 1
+            assert muted[0]["key"] == "stormlight"
+
+            presets = saved_filter_presets_list(connection=con)
+            assert presets[0]["filters"]["series_key"] == "stormlight"
+
+            series_notes = fetch_entity_notes_map(con, "series")
+            assert set(series_notes.keys()) == {"stormlight", "the stormlight archive"}
+            assert series_notes["stormlight"]["note"] == long_source_note
+            assert series_notes["the stormlight archive"]["note"] == long_target_note
+
+        # 2. Narrator merge with two long notes also fails with 400 and rolls back reads/completions/notes
+        nar_res = client.post(
+            "/api/taxonomy/rename",
+            json={
+                "field": "narrator",
+                "from_value": "Michael Krammer",
+                "to_value": "Michael Kramer",
+            },
+            headers=headers,
+        )
+        assert nar_res.status_code == 400
+        assert str(MAX_ENTITY_NOTE_LENGTH) in nar_res.json()["detail"]
+
+        with connect() as con:
+            read_narrators = {
+                row["narrator"]
+                for row in con.execute("SELECT narrator FROM reads").fetchall()
+            }
+            assert "Michael Krammer" in read_narrators
+            comp_narrator = con.execute(
+                "SELECT narrator FROM read_completions LIMIT 1"
+            ).fetchone()["narrator"]
+            assert comp_narrator == "Michael Krammer"
+            narrator_notes = fetch_entity_notes_map(con, "narrator")
+            assert set(narrator_notes.keys()) == {"michael krammer", "michael kramer"}
+            assert narrator_notes["michael krammer"]["note"] == long_source_note
+            assert narrator_notes["michael kramer"]["note"] == long_target_note
+
+
+def test_taxonomy_series_rename_updates_muted_series_and_saved_views_atomically(
+    tmp_path: Path, monkeypatch
+):
+    monkeypatch.setattr(settings, "db", str(tmp_path / "taxonomy_series_mute_view.db"))
+    monkeypatch.setattr(settings, "backup_dir", "")
+
+    with TestClient(app) as client:
+        headers = authenticated_headers()
+        with connect() as con:
+            _seed_taxonomy_library(con)
+            mute_series("Stormlight", author="Brandon Sanderson", connection=con)
+            mute_series("Wayfarers", author="Becky Chambers", connection=con)
+            save_saved_filter_presets(
+                [
+                    {
+                        "id": "stormlight-view",
+                        "name": "Stormlight Five-Star",
+                        "view": "history",
+                        "filters": {
+                            "series_key": "stormlight",
+                            "author": "Brandon Sanderson",
+                            "rating": "5",
+                        },
+                    },
+                    {
+                        "id": "wayfarers-view",
+                        "name": "Wayfarers Cozy",
+                        "view": "history",
+                        "filters": {
+                            "series_key": "wayfarers",
+                            "rating": "4",
+                        },
+                    },
+                ],
+                connection=con,
+            )
+            upsert_setting("unrelated_setting_key", "preserve-me", connection=con)
+            con.commit()
+
+        summary_res = client.get("/api/taxonomy?field=series", headers=headers)
+        assert summary_res.status_code == 200
+        by_val = {
+            item["value"].casefold(): item for item in summary_res.json()["values"]
+        }
+        assert by_val["stormlight"]["muted_series_count"] == 1
+        assert by_val["stormlight"]["preset_count"] == 1
+
+        rename_res = client.post(
+            "/api/taxonomy/rename",
+            json={
+                "field": "series",
+                "from_value": "Stormlight",
+                "to_value": "The Stormlight Archive",
+            },
+            headers=headers,
+        )
+        assert rename_res.status_code == 200
+        body = rename_res.json()
+        assert body["updated_candidates"] == 1
+        assert body["updated_held_series"] == 1
+        assert body["updated_muted_series"] == 1
+        assert body["updated_presets"] == 1
+        assert body["updated_entity_notes"] == 1
+        assert body["total_updated"] == 5
+
+        with connect() as con:
+            muted = {entry["key"]: entry for entry in muted_series_list(connection=con)}
+            assert set(muted.keys()) == {"the stormlight archive", "wayfarers"}
+            assert muted["the stormlight archive"]["name"] == "The Stormlight Archive"
+            assert "brandon sanderson" in set(
+                muted["the stormlight archive"].get("author_keys") or []
+            )
+            assert muted["wayfarers"]["name"] == "Wayfarers"
+            assert "becky chambers" in set(
+                muted["wayfarers"].get("author_keys") or []
+            )
+
+            presets = {
+                str(p["id"]): p for p in saved_filter_presets_list(connection=con)
+            }
+            stormlight_filters = presets["stormlight-view"]["filters"]
+            assert stormlight_filters["series_key"] == "the stormlight archive"
+            assert stormlight_filters["author"] == "Brandon Sanderson"
+            assert stormlight_filters["rating"] == "5"
+
+            wayfarers_filters = presets["wayfarers-view"]["filters"]
+            assert wayfarers_filters["series_key"] == "wayfarers"
+            assert wayfarers_filters["rating"] == "4"
+
+            unrelated = con.execute(
+                "SELECT value FROM settings WHERE key = ?",
+                ("unrelated_setting_key",),
+            ).fetchone()
+            assert unrelated is not None
+            assert unrelated["value"] == "preserve-me"
+
+        # Merging a second muted series into an already-muted target unions author constraints
+        with connect() as con:
+            mute_series("Archive", author="B. Sanderson", connection=con)
+            con.commit()
+
+        merge_mute_res = client.post(
+            "/api/taxonomy/rename",
+            json={
+                "field": "series",
+                "from_value": "Archive",
+                "to_value": "The Stormlight Archive",
+            },
+            headers=headers,
+        )
+        assert merge_mute_res.status_code == 200
+        assert merge_mute_res.json()["updated_muted_series"] == 1
+        with connect() as con:
+            muted = {entry["key"]: entry for entry in muted_series_list(connection=con)}
+            assert set(muted.keys()) == {"the stormlight archive", "wayfarers"}
+            assert {"brandon sanderson", "b sanderson"} <= set(
+                muted["the stormlight archive"].get("author_keys") or []
+            )
+

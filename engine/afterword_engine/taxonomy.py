@@ -12,15 +12,18 @@ from typing import Any
 from .book_quotes import MAX_ENTITY_NOTE_LENGTH
 from .database import (
     MAX_CONTRIBUTOR_CREDIT_LENGTH,
+    MUTED_SERIES_SETTING_KEY,
     _normalize_muted_series_author_keys,
     _table_exists,
     connect,
     held_series_list,
+    muted_series_list,
     normalize_contributor_credit,
     normalize_muted_author_entry,
     save_saved_filter_presets,
     saved_filter_presets_list,
     transaction,
+    upsert_setting,
 )
 from .identity import (
     _folded_author_match_key,
@@ -209,19 +212,33 @@ def _resolve_entity_key_for_field(field: str, value: str) -> str:
 
 
 def _merge_entity_note_text(target_note: str, source_note: str) -> str:
-    """Preserve target note text and append non-empty distinct source note text."""
+    """Preserve target note text and append non-empty distinct source note text.
+
+    Raises ValueError if the merged note would exceed MAX_ENTITY_NOTE_LENGTH so
+    the caller rolls back the rename instead of silently truncating text.
+    """
     clean_target = target_note.strip()
     clean_source = source_note.strip()
     if not clean_source:
         return clean_target
     if not clean_target:
-        return clean_source[:MAX_ENTITY_NOTE_LENGTH]
+        if len(clean_source) > MAX_ENTITY_NOTE_LENGTH:
+            raise ValueError(
+                f"Cannot merge notes because the note exceeds the "
+                f"{MAX_ENTITY_NOTE_LENGTH}-character limit ({len(clean_source)} characters). "
+                "Shorten the note before merging."
+            )
+        return clean_source
     if clean_source == clean_target or clean_source in clean_target:
         return clean_target
     combined = f"{clean_target}\n\n{clean_source}"
-    if len(combined) <= MAX_ENTITY_NOTE_LENGTH:
-        return combined
-    return combined[:MAX_ENTITY_NOTE_LENGTH].rstrip()
+    if len(combined) > MAX_ENTITY_NOTE_LENGTH:
+        raise ValueError(
+            f"Cannot merge notes because the combined note would exceed the "
+            f"{MAX_ENTITY_NOTE_LENGTH}-character limit ({len(combined)} characters). "
+            "Shorten one of the notes before merging."
+        )
+    return combined
 
 
 def _summarize_in_connection(
@@ -242,6 +259,7 @@ def _summarize_in_connection(
                 "completion_count": 0,
                 "entity_note_count": 0,
                 "held_series_count": 0,
+                "muted_series_count": 0,
                 "preset_count": 0,
                 "variants": {},
             }
@@ -344,6 +362,21 @@ def _summarize_in_connection(
                 if val:
                     _ensure_entry(val)["held_series_count"] += 1
 
+        for muted in muted_series_list(connection=con):
+            val = normalize_taxonomy_stored_value(
+                "series", muted.get("name") or muted.get("key")
+            )
+            if val:
+                _ensure_entry(val)["muted_series_count"] += 1
+
+        for preset in saved_filter_presets_list(connection=con):
+            filters = preset.get("filters")
+            if not isinstance(filters, Mapping):
+                continue
+            val = normalize_taxonomy_stored_value("series", filters.get("series_key"))
+            if val:
+                _ensure_entry(val)["preset_count"] += 1
+
     if field in ("series", "narrator", "translator") and _table_exists(
         con, "entity_notes"
     ):
@@ -373,6 +406,7 @@ def _summarize_in_connection(
         completion_count = int(entry["completion_count"])
         entity_note_count = int(entry["entity_note_count"])
         held_series_count = int(entry["held_series_count"])
+        muted_series_count = int(entry["muted_series_count"])
         preset_count = int(entry["preset_count"])
         book_count = read_count + candidate_count
         total_count = (
@@ -382,6 +416,7 @@ def _summarize_in_connection(
             + completion_count
             + entity_note_count
             + held_series_count
+            + muted_series_count
             + preset_count
         )
         results.append(
@@ -394,6 +429,7 @@ def _summarize_in_connection(
                 "completion_count": completion_count,
                 "entity_note_count": entity_note_count,
                 "held_series_count": held_series_count,
+                "muted_series_count": muted_series_count,
                 "preset_count": preset_count,
                 "book_count": book_count,
                 "total_count": total_count,
@@ -632,6 +668,102 @@ def _rename_held_series_in_connection(
     return updated
 
 
+def _rename_muted_series_in_connection(
+    con: sqlite3.Connection,
+    from_value: str,
+    to_value: str,
+) -> tuple[int, list[dict[str, Any]]]:
+    current = muted_series_list(connection=con)
+    if not current:
+        return 0, current
+    from_fold = from_value.casefold()
+    from_key = canonical_series_key(from_value)
+    to_key = canonical_series_key(to_value)
+    if not to_key:
+        return 0, current
+
+    def _matches_source(entry: Mapping[str, Any]) -> bool:
+        entry_key = str(entry.get("key") or "")
+        display_norm = normalize_taxonomy_stored_value(
+            "series", entry.get("name") or entry_key
+        )
+        return bool(
+            (from_key and entry_key == from_key)
+            or (display_norm and display_norm.casefold() == from_fold)
+        )
+
+    updated = 0
+    if from_key == to_key:
+        next_muted: list[dict[str, Any]] = []
+        for entry in current:
+            copied = dict(entry)
+            if _matches_source(copied) and copied.get("name") != to_value:
+                copied["name"] = to_value
+                updated += 1
+            next_muted.append(copied)
+        if updated > 0:
+            upsert_setting(
+                MUTED_SERIES_SETTING_KEY,
+                json.dumps(next_muted, separators=(",", ":")),
+                connection=con,
+            )
+            return updated, muted_series_list(connection=con)
+        return 0, current
+
+    existing_target: dict[str, Any] | None = None
+    for entry in current:
+        if str(entry.get("key") or "") == to_key:
+            existing_target = dict(entry)
+            break
+
+    next_muted = []
+    target_entry: dict[str, Any] | None = existing_target
+    for entry in current:
+        entry_key = str(entry.get("key") or "")
+        if existing_target is not None and entry_key == to_key:
+            next_muted.append(target_entry if target_entry is not None else dict(entry))
+            continue
+
+        if not _matches_source(entry):
+            next_muted.append(dict(entry))
+            continue
+
+        src_authors = _normalize_muted_series_author_keys(
+            author_keys=entry.get("author_keys")
+        )
+        if target_entry is not None:
+            merged_authors = sorted(
+                set(
+                    _normalize_muted_series_author_keys(
+                        author_keys=target_entry.get("author_keys")
+                    )
+                )
+                | set(src_authors)
+            )
+            target_entry["name"] = to_value or str(target_entry.get("name") or to_key)
+            if merged_authors:
+                target_entry["author_keys"] = merged_authors
+            else:
+                target_entry.pop("author_keys", None)
+            updated += 1
+        else:
+            renamed: dict[str, Any] = {"key": to_key, "name": to_value}
+            if src_authors:
+                renamed["author_keys"] = src_authors
+            target_entry = renamed
+            next_muted.append(renamed)
+            updated += 1
+
+    if updated > 0:
+        upsert_setting(
+            MUTED_SERIES_SETTING_KEY,
+            json.dumps(next_muted, separators=(",", ":")),
+            connection=con,
+        )
+        return updated, muted_series_list(connection=con)
+    return 0, current
+
+
 def _rewrite_candidate_series_genres(
     raw_genres: object,
     from_value: str,
@@ -707,9 +839,11 @@ def rename_metadata_taxonomy(
         updated_completions = 0
         updated_entity_notes = 0
         updated_held_series = 0
+        updated_muted_series = 0
         updated_presets = 0
         saved_presets: list[dict[str, Any]] | None = None
         current_held_series: list[dict[str, Any]] | None = None
+        current_muted_series: list[dict[str, Any]] | None = None
 
         if resolved_field in (
             "publisher",
@@ -841,6 +975,33 @@ def rename_metadata_taxonomy(
             )
             current_held_series = held_series_list(connection=con)
 
+            updated_muted_series, current_muted_series = (
+                _rename_muted_series_in_connection(con, cleaned_from, cleaned_to)
+            )
+
+            from_series_key = canonical_series_key(cleaned_from)
+            to_series_key = canonical_series_key(cleaned_to)
+            presets = saved_filter_presets_list(connection=con)
+            if to_series_key:
+                for preset in presets:
+                    filters = preset.get("filters")
+                    if not isinstance(filters, dict):
+                        continue
+                    raw_series_key = filters.get("series_key")
+                    if not isinstance(raw_series_key, str) or not raw_series_key.strip():
+                        continue
+                    preset_series_key = canonical_series_key(raw_series_key)
+                    raw_norm = normalize_taxonomy_stored_value("series", raw_series_key)
+                    if (
+                        (from_series_key and preset_series_key == from_series_key)
+                        or (raw_norm and raw_norm.casefold() == from_fold)
+                    ) and raw_series_key != to_series_key:
+                        filters["series_key"] = to_series_key
+                        updated_presets += 1
+                if updated_presets > 0:
+                    presets = save_saved_filter_presets(presets, connection=con)
+            saved_presets = presets
+
         if resolved_field in ("series", "narrator", "translator"):
             updated_entity_notes = _rename_entity_notes_in_connection(
                 con, resolved_field, cleaned_from, cleaned_to
@@ -854,6 +1015,7 @@ def rename_metadata_taxonomy(
             + updated_completions
             + updated_entity_notes
             + updated_held_series
+            + updated_muted_series
             + updated_presets
         )
         result: dict[str, object] = {
@@ -868,6 +1030,7 @@ def rename_metadata_taxonomy(
             "updated_completions": updated_completions,
             "updated_entity_notes": updated_entity_notes,
             "updated_held_series": updated_held_series,
+            "updated_muted_series": updated_muted_series,
             "updated_presets": updated_presets,
             "total_updated": total_updated,
             "values": values_summary,
@@ -876,9 +1039,19 @@ def rename_metadata_taxonomy(
             result["saved_filter_presets"] = saved_presets
         if current_held_series is not None:
             result["held_series"] = current_held_series
+        if current_muted_series is not None:
+            result["muted_series"] = current_muted_series
         return result
 
     if connection is not None:
-        return _apply(connection)
+        connection.execute("SAVEPOINT taxonomy_rename")
+        try:
+            res = _apply(connection)
+        except Exception:
+            connection.execute("ROLLBACK TO SAVEPOINT taxonomy_rename")
+            connection.execute("RELEASE SAVEPOINT taxonomy_rename")
+            raise
+        connection.execute("RELEASE SAVEPOINT taxonomy_rename")
+        return res
     with transaction() as con:
         return _apply(con)

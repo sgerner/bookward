@@ -1079,6 +1079,7 @@
         updated_completions: Number(payload.updated_completions ?? 0),
         updated_entity_notes: Number(payload.updated_entity_notes ?? 0),
         updated_held_series: Number(payload.updated_held_series ?? 0),
+        updated_muted_series: Number(payload.updated_muted_series ?? 0),
         updated_presets: Number(payload.updated_presets ?? 0),
         total_updated: Number(payload.total_updated ?? 0),
         saved_filter_presets: Array.isArray(payload.saved_filter_presets)
@@ -1086,6 +1087,9 @@
           : undefined,
         held_series: Array.isArray(payload.held_series)
           ? payload.held_series
+          : undefined,
+        muted_series: Array.isArray(payload.muted_series)
+          ? payload.muted_series
           : undefined,
         values: normalizeMetadataTaxonomySummaries(payload.values),
       };

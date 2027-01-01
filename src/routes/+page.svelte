@@ -12056,16 +12056,20 @@
       decisions: false,
     };
 
-    if (
-      result.field === "acquisition_source" &&
-      Array.isArray(result.saved_filter_presets)
-    ) {
+    if (Array.isArray(result.saved_filter_presets)) {
       const nextPresets = normalizeSavedFilterPresets(
         result.saved_filter_presets,
       );
       workspaceProfile = {
         ...workspaceProfile,
         saved_filter_presets: nextPresets,
+      };
+    }
+
+    if (Array.isArray(result.muted_series)) {
+      workspaceProfile = {
+        ...workspaceProfile,
+        muted_series: result.muted_series,
       };
     }
 

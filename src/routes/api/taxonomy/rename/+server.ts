@@ -79,6 +79,7 @@ export const POST: RequestHandler = async ({ request }) => {
     const updatedCompletions = Number(result.updated_completions ?? 0);
     const updatedEntityNotes = Number(result.updated_entity_notes ?? 0);
     const updatedHeldSeries = Number(result.updated_held_series ?? 0);
+    const updatedMutedSeries = Number(result.updated_muted_series ?? 0);
     const updatedPresets = Number(result.updated_presets ?? 0);
     const totalUpdated = Number(
       result.total_updated ??
@@ -88,6 +89,7 @@ export const POST: RequestHandler = async ({ request }) => {
           updatedCompletions +
           updatedEntityNotes +
           updatedHeldSeries +
+          updatedMutedSeries +
           updatedPresets,
     );
 
@@ -103,6 +105,7 @@ export const POST: RequestHandler = async ({ request }) => {
       updated_completions: updatedCompletions,
       updated_entity_notes: updatedEntityNotes,
       updated_held_series: updatedHeldSeries,
+      updated_muted_series: updatedMutedSeries,
       updated_presets: updatedPresets,
       total_updated: totalUpdated,
       values: normalizeMetadataTaxonomySummaries(result.values),
@@ -112,6 +115,9 @@ export const POST: RequestHandler = async ({ request }) => {
     }
     if (Array.isArray(result.held_series)) {
       responseBody.held_series = result.held_series;
+    }
+    if (Array.isArray(result.muted_series)) {
+      responseBody.muted_series = result.muted_series;
     }
     return Response.json(responseBody);
   } catch (error) {

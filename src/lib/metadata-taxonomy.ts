@@ -107,6 +107,7 @@ export type MetadataTaxonomyEntry = {
   completion_count: number;
   entity_note_count: number;
   held_series_count: number;
+  muted_series_count?: number;
   preset_count: number;
   book_count: number;
   total_count: number;
@@ -130,10 +131,12 @@ export type MetadataTaxonomyRenameResult = {
   updated_completions: number;
   updated_entity_notes: number;
   updated_held_series: number;
+  updated_muted_series?: number;
   updated_presets: number;
   total_updated: number;
   saved_filter_presets?: unknown[];
   held_series?: { key: string; name: string; author_keys?: string[]; created_at?: string }[];
+  muted_series?: { key: string; name: string; author_keys?: string[] }[];
   values: MetadataTaxonomyEntry[];
 };
 
@@ -224,6 +227,7 @@ export function normalizeMetadataTaxonomySummaries(
     const completionCount = toNonNegativeInt(record.completion_count);
     const entityNoteCount = toNonNegativeInt(record.entity_note_count);
     const heldSeriesCount = toNonNegativeInt(record.held_series_count);
+    const mutedSeriesCount = toNonNegativeInt(record.muted_series_count);
     const presetCount = toNonNegativeInt(record.preset_count);
     const bookCount =
       record.book_count !== undefined
@@ -238,6 +242,7 @@ export function normalizeMetadataTaxonomySummaries(
           completionCount +
           entityNoteCount +
           heldSeriesCount +
+          mutedSeriesCount +
           presetCount;
     entries.push({
       value: rawValue,
@@ -248,6 +253,7 @@ export function normalizeMetadataTaxonomySummaries(
       completion_count: completionCount,
       entity_note_count: entityNoteCount,
       held_series_count: heldSeriesCount,
+      muted_series_count: mutedSeriesCount,
       preset_count: presetCount,
       book_count: bookCount,
       total_count: totalCount,
@@ -330,6 +336,11 @@ export function formatTaxonomyUsageCounts(entry: MetadataTaxonomyEntry): string 
   if (entry.held_series_count > 0) {
     parts.push(pluralize(entry.held_series_count, "held series", "held series"));
   }
+  if ((entry.muted_series_count ?? 0) > 0) {
+    parts.push(
+      pluralize(entry.muted_series_count ?? 0, "muted series", "muted series"),
+    );
+  }
   if (entry.entity_note_count > 0) {
     parts.push(pluralize(entry.entity_note_count, "note"));
   }
@@ -355,6 +366,11 @@ export function formatTaxonomyImpactList(entry: MetadataTaxonomyEntry): string {
   }
   if (entry.held_series_count > 0) {
     parts.push(pluralize(entry.held_series_count, "held series", "held series"));
+  }
+  if ((entry.muted_series_count ?? 0) > 0) {
+    parts.push(
+      pluralize(entry.muted_series_count ?? 0, "muted series", "muted series"),
+    );
   }
   if (entry.entity_note_count > 0) {
     parts.push(pluralize(entry.entity_note_count, "entity note"));
@@ -390,6 +406,15 @@ export function formatTaxonomyRenameSummary(
   if (result.updated_held_series > 0) {
     parts.push(
       pluralize(result.updated_held_series, "held series", "held series"),
+    );
+  }
+  if ((result.updated_muted_series ?? 0) > 0) {
+    parts.push(
+      pluralize(
+        result.updated_muted_series ?? 0,
+        "muted series",
+        "muted series",
+      ),
     );
   }
   if (result.updated_entity_notes > 0) {
