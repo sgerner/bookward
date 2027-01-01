@@ -42,9 +42,8 @@ from . import google_books_access
 from .author_releases import (
     AUTHOR_RELEASES_NAME,
     AUTHOR_RELEASES_URL,
-    load_rated_works,
     collect_author_releases,
-    has_rated_reads,
+    load_release_scan_seeds,
 )
 from .catalog_ratings import attach_catalog_rating
 from .book_awards import (
@@ -10068,12 +10067,17 @@ async def _fetch_and_parse_source(
 ):
     effective_lifecycle = "one_time" if lifecycle == "one_time" else "permanent"
     if url == AUTHOR_RELEASES_URL:
-        works = await asyncio.to_thread(load_rated_works)
-        if not works:
-            _AWAITING_WORK_IDS.set(await asyncio.to_thread(has_rated_reads))
+        seeds = await asyncio.to_thread(load_release_scan_seeds)
+        if not seeds.rated_works and not seeds.author_seeds:
+            _AWAITING_WORK_IDS.set(seeds.has_unverified_rated_reads)
+        else:
+            _AWAITING_WORK_IDS.set(False)
         async with _shared_or_owned_source_client() as client:
             documents = await collect_author_releases(
-                lambda path: _request_openlibrary_json(client, path), works
+                lambda path: _request_openlibrary_json(client, path),
+                seeds.rated_works,
+                author_seeds=seeds.author_seeds,
+                muted_authors=seeds.muted_author_keys,
             )
         _LAST_SOURCE_PARSE_URL.set(url)
         _LAST_SOURCE_PARSE_TITLE.set(AUTHOR_RELEASES_NAME)

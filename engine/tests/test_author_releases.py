@@ -663,3 +663,554 @@ def test_collect_author_releases_accepts_string_read_author():
         )
     )
     assert [doc["title"] for doc in docs] == ["Marquez Release"]
+
+
+def test_zero_rated_reads_followed_author_scans_and_populates_discover(library, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from afterword_engine.main import app
+    from auth_helpers import authenticated_headers
+
+    _stub_enrichment(monkeypatch)
+    with transaction() as con:
+        con.execute("DELETE FROM reads")
+        con.execute("DELETE FROM candidates")
+
+    author_search_queries = []
+
+    async def request(_client, path):
+        parsed = urlsplit(path)
+        query = {key: value[0] for key, value in parse_qs(parsed.query).items()}
+        if parsed.path == "/search/authors.json":
+            author_search_queries.append(query)
+            return SimpleNamespace(
+                json=lambda: {
+                    "numFound": 2,
+                    "docs": [
+                        {
+                            "key": "OL888A",
+                            "name": "Becky Chambers",
+                            "work_count": 2,
+                        },
+                        {
+                            "key": "OL777A",
+                            "name": "Becky Chambers",
+                            "work_count": 18,
+                        },
+                    ],
+                }
+            )
+        assert "OL777A" in query["q"]
+        return SimpleNamespace(
+            json=lambda: {
+                "numFound": 2,
+                "docs": [
+                    {
+                        "key": "/works/OL701W",
+                        "title": "Upcoming Wayfarers Novel",
+                        "author_key": ["OL777A"],
+                        "author_name": ["Becky Chambers"],
+                        "first_publish_year": YEAR + 1,
+                        "language": ["eng"],
+                    },
+                    {
+                        "key": "/works/OL702W",
+                        "title": "Edition Francaise",
+                        "author_key": ["OL777A"],
+                        "author_name": ["Becky Chambers"],
+                        "first_publish_year": YEAR,
+                        "language": ["fre"],
+                    },
+                ],
+            }
+        )
+
+    monkeypatch.setattr(ingestion, "_request_openlibrary_json", request)
+
+    headers = authenticated_headers()
+    with TestClient(app) as client:
+        follow_res = client.post(
+            "/api/settings/followed-authors",
+            json={"author": "Becky Chambers"},
+            headers=headers,
+        )
+        assert follow_res.status_code == 200
+
+        source = _author_releases_source()
+        collected = asyncio.run(ingestion.scan_source(source))
+        assert collected == 1
+        assert _status(source) == "ok:1"
+        assert len(author_search_queries) == 1
+        assert author_search_queries[0]["q"] == "Becky Chambers"
+
+        with transaction() as con:
+            cand = con.execute(
+                "SELECT id FROM candidates WHERE title='Upcoming Wayfarers Novel'"
+            ).fetchone()
+            assert cand is not None
+            con.execute(
+                "UPDATE candidates SET status='recommended', score=0.9 WHERE id=?",
+                (cand["id"],),
+            )
+            con.execute(
+                "INSERT OR REPLACE INTO candidate_quality"
+                "(candidate_id, quality_status, quality_score, metadata_confidence) "
+                "VALUES (?, 'accepted', 0.95, 0.95)",
+                (cand["id"],),
+            )
+
+        discover_res = client.get(
+            "/api/recommendations",
+            params={"status": "recommended", "author_familiarity": "followed_authors"},
+            headers=headers,
+        )
+        assert discover_res.status_code == 200
+        assert [item["title"] for item in discover_res.json()] == [
+            "Upcoming Wayfarers Novel"
+        ]
+
+
+def test_unrated_started_series_populates_discover_digest_and_upcoming_ics(
+    library, monkeypatch
+):
+    from datetime import date, timedelta
+
+    from fastapi.testclient import TestClient
+
+    from afterword_engine import digest
+    from afterword_engine.main import app
+    from auth_helpers import authenticated_headers
+
+    _stub_enrichment(monkeypatch)
+    with transaction() as con:
+        con.execute("DELETE FROM reads")
+        con.execute("DELETE FROM candidates")
+        con.execute(
+            "INSERT INTO reads(title, author, rating, source, openlibrary_work_id) "
+            "VALUES(?, ?, NULL, 'test', '')",
+            ("Dune (Dune Chronicles #1)", "Frank Herbert"),
+        )
+
+    async def request(_client, path):
+        parsed = urlsplit(path)
+        query = {key: value[0] for key, value in parse_qs(parsed.query).items()}
+        if parsed.path == "/search/authors.json":
+            assert query["q"] == "Frank Herbert"
+            return SimpleNamespace(
+                json=lambda: {
+                    "numFound": 1,
+                    "docs": [
+                        {
+                            "key": "/authors/OL79034A",
+                            "name": "Frank Herbert",
+                            "work_count": 45,
+                        }
+                    ],
+                }
+            )
+        assert "OL79034A" in query["q"]
+        return SimpleNamespace(
+            json=lambda: {
+                "numFound": 1,
+                "docs": [
+                    {
+                        "key": "/works/OL893416W",
+                        "title": "Dune Messiah (Dune Chronicles #2)",
+                        "author_key": ["OL79034A"],
+                        "author_name": ["Frank Herbert"],
+                        "first_publish_year": YEAR + 1,
+                        "language": ["eng"],
+                    }
+                ],
+            }
+        )
+
+    monkeypatch.setattr(ingestion, "_request_openlibrary_json", request)
+
+    source = _author_releases_source()
+    assert asyncio.run(ingestion.scan_source(source)) == 1
+    assert _status(source) == "ok:1"
+
+    upcoming_date = (date.today() + timedelta(days=45)).isoformat()
+    with transaction() as con:
+        cand = con.execute(
+            "SELECT id FROM candidates WHERE title='Dune Messiah (Dune Chronicles #2)'"
+        ).fetchone()
+        assert cand is not None
+        con.execute(
+            "UPDATE candidates SET status='recommended', score=92.0, "
+            "release_date=?, date_kind='exact' WHERE id=?",
+            (upcoming_date, cand["id"]),
+        )
+        con.execute(
+            "INSERT OR REPLACE INTO candidate_quality"
+            "(candidate_id, quality_status, quality_score, metadata_confidence) "
+            "VALUES (?, 'accepted', 0.95, 0.95)",
+            (cand["id"],),
+        )
+
+    headers = authenticated_headers()
+    with TestClient(app) as client:
+        discover_res = client.get(
+            "/api/recommendations",
+            params={"status": "recommended", "series_mode": "started_series"},
+            headers=headers,
+        )
+        assert discover_res.status_code == 200
+        assert [item["title"] for item in discover_res.json()] == [
+            "Dune Messiah (Dune Chronicles #2)"
+        ]
+
+        ics_res = client.get(
+            "/api/export/upcoming-releases.ics?scope=discover",
+            headers=headers,
+        )
+        assert ics_res.status_code == 200
+        assert "Dune Messiah (Dune Chronicles #2)" in ics_res.text
+
+    digest_items = digest._candidate_rows(
+        digest.safe_digest_settings(),
+        include_seen=True,
+        preset={"filters": {"series_mode": "started_series"}},
+    )
+    assert [item["title"] for item in digest_items] == [
+        "Dune Messiah (Dune Chronicles #2)"
+    ]
+
+
+def test_followed_author_bypasses_rating_floor_and_ranks_alongside_top_rated(
+    library, monkeypatch
+):
+    from afterword_engine.database import follow_author
+
+    # Disliked Writer is rated 1.0 (< MIN_AUTHOR_AVERAGE = 2.5) on /works/OL2W.
+    # Following Disliked Writer bypasses the floor and reuses OL2A from verified works.
+    follow_author("Disliked Writer")
+
+    author_search_calls = []
+
+    async def request(_client, path):
+        parsed = urlsplit(path)
+        query = {key: value[0] for key, value in parse_qs(parsed.query).items()}
+        if parsed.path == "/search/authors.json":
+            author_search_calls.append(query)
+            return SimpleNamespace(json=lambda: {"numFound": 0, "docs": []})
+        if query["q"].startswith("key:"):
+            docs = [
+                {"key": key, "author_key": keys, "author_name": names}
+                for key, (keys, names) in AUTHORS.items()
+                if key in query["q"]
+            ]
+            return SimpleNamespace(json=lambda: {"numFound": len(docs), "docs": docs})
+        assert "OL1A" in query["q"]
+        assert "OL2A" in query["q"]
+        assert "OL3A" in query["q"]
+        docs = [
+            release(50, "OL3A", "Fair Book", isbn=["9780306406157"]),
+            release(51, "OL1A", "Great Book", language=["eng"]),
+            {
+                "key": "/works/OL55W",
+                "title": "Followed Comeback",
+                "author_key": ["OL2A"],
+                "author_name": ["Disliked Writer"],
+                "first_publish_year": YEAR,
+                "language": ["eng"],
+            },
+        ]
+        return SimpleNamespace(json=lambda: {"numFound": len(docs), "docs": docs})
+
+    monkeypatch.setattr(ingestion, "_request_openlibrary_json", request)
+
+    items = fetch()
+    # Resolved via rated verified works -> zero /search/authors.json calls needed.
+    assert author_search_calls == []
+    # Followed author (priority 5.0) ranks ahead of 4-star (OL1A) and 3-star (OL3A).
+    assert [(item["title"], item["author"]) for item in items] == [
+        ("Followed Comeback", "Disliked Writer"),
+        ("Great Book", "Liked Writer"),
+        ("Fair Book", "Other Writer"),
+    ]
+
+
+def test_followed_author_clears_awaiting_work_ids_when_rated_reads_lack_work_ids(
+    library, monkeypatch
+):
+    from afterword_engine.database import follow_author
+
+    _stub_enrichment(monkeypatch)
+    with transaction() as con:
+        con.execute("UPDATE reads SET openlibrary_work_id=''")
+    follow_author("Unverified Followed Writer")
+
+    async def request(_client, path):
+        parsed = urlsplit(path)
+        if parsed.path == "/search/authors.json":
+            return SimpleNamespace(
+                json=lambda: {
+                    "numFound": 1,
+                    "docs": [
+                        {
+                            "key": "OL555A",
+                            "name": "Unverified Followed Writer",
+                            "work_count": 7,
+                        }
+                    ],
+                }
+            )
+        return SimpleNamespace(
+            json=lambda: {
+                "numFound": 1,
+                "docs": [
+                    {
+                        "key": "/works/OL555W",
+                        "title": "Followed Without Rated Work IDs",
+                        "author_key": ["OL555A"],
+                        "author_name": ["Unverified Followed Writer"],
+                        "first_publish_year": YEAR,
+                        "language": ["eng"],
+                    }
+                ],
+            }
+        )
+
+    monkeypatch.setattr(ingestion, "_request_openlibrary_json", request)
+
+    source = _author_releases_source()
+    assert asyncio.run(ingestion.scan_source(source)) == 1
+    assert _status(source) == "ok:1"
+
+
+def test_muted_authors_and_muted_series_are_excluded_before_openlibrary_queries(
+    library, monkeypatch
+):
+    from afterword_engine.database import mute_author, mute_series
+
+    with transaction() as con:
+        con.execute("DELETE FROM reads")
+        # Rated verified read by a muted author
+        con.execute(
+            "INSERT INTO reads(title, author, rating, source, openlibrary_work_id) "
+            "VALUES('Muted Hit', 'Muted Writer', 5, 'test', '/works/OL1W')"
+        )
+        # Unrated read in a muted series
+        con.execute(
+            "INSERT INTO reads(title, author, rating, source, openlibrary_work_id) "
+            "VALUES('Book One (Muted Saga #1)', 'Series Writer', NULL, 'test', '')"
+        )
+        # Unrated read in an active (unmuted) series, but author is muted
+        con.execute(
+            "INSERT INTO reads(title, author, rating, source, openlibrary_work_id) "
+            "VALUES('First Entry (Active Saga #1)', 'Muted Writer', NULL, 'test', '')"
+        )
+
+    mute_author("Muted Writer")
+    mute_series("Muted Saga", author="Series Writer")
+
+    queries = []
+
+    async def request(_client, path):
+        queries.append(path)
+        return SimpleNamespace(json=lambda: {"numFound": 0, "docs": []})
+
+    monkeypatch.setattr(ingestion, "_request_openlibrary_json", request)
+
+    assert fetch() == []
+    assert queries == []
+
+
+def test_repeated_scans_reuse_positive_and_negative_author_resolution_cache(
+    library, monkeypatch
+):
+    from afterword_engine.database import follow_author
+
+    with transaction() as con:
+        con.execute("DELETE FROM reads")
+
+    follow_author("Cached Author")
+    follow_author("Missing Author")
+
+    author_search_calls = []
+
+    async def request(_client, path):
+        parsed = urlsplit(path)
+        query = {key: value[0] for key, value in parse_qs(parsed.query).items()}
+        if parsed.path == "/search/authors.json":
+            author_search_calls.append(query["q"])
+            if query["q"] == "Cached Author":
+                return SimpleNamespace(
+                    json=lambda: {
+                        "numFound": 1,
+                        "docs": [
+                            {"key": "OL321A", "name": "Cached Author", "work_count": 10}
+                        ],
+                    }
+                )
+            return SimpleNamespace(json=lambda: {"numFound": 0, "docs": []})
+        assert "OL321A" in query["q"]
+        return SimpleNamespace(
+            json=lambda: {
+                "numFound": 1,
+                "docs": [
+                    {
+                        "key": "/works/OL321W",
+                        "title": "Cached Release",
+                        "author_key": ["OL321A"],
+                        "author_name": ["Cached Author"],
+                        "first_publish_year": YEAR,
+                        "language": ["eng"],
+                    }
+                ],
+            }
+        )
+
+    monkeypatch.setattr(ingestion, "_request_openlibrary_json", request)
+
+    # First scan populates both positive and negative cache entries.
+    first_items = fetch()
+    assert [item["title"] for item in first_items] == ["Cached Release"]
+    assert sorted(author_search_calls) == ["Cached Author", "Missing Author"]
+
+    pos_row = row(
+        "SELECT ol_author_id, resolution_source FROM openlibrary_author_backlist_cache "
+        "WHERE cache_key='resolve:cached author'"
+    )
+    miss_row = row(
+        "SELECT ol_author_id, resolution_source FROM openlibrary_author_backlist_cache "
+        "WHERE cache_key='resolve:missing author'"
+    )
+    assert pos_row == {"ol_author_id": "OL321A", "resolution_source": "author_search"}
+    assert miss_row == {"ol_author_id": "", "resolution_source": ""}
+
+    # Second scan within TTL makes zero /search/authors.json requests.
+    author_search_calls.clear()
+    second_items = fetch()
+    assert [item["title"] for item in second_items] == ["Cached Release"]
+    assert author_search_calls == []
+
+
+def test_unrated_verified_read_resolves_via_verified_works_before_author_search(
+    library, monkeypatch
+):
+    with transaction() as con:
+        con.execute("DELETE FROM reads")
+        con.execute(
+            "INSERT INTO reads(title, author, rating, source, openlibrary_work_id) "
+            "VALUES('Book One (Star Cycle #1)', 'Verified Series Author', NULL, 'test', '/works/OL900W')"
+        )
+
+    seen_paths = []
+
+    async def request(_client, path):
+        seen_paths.append(path)
+        parsed = urlsplit(path)
+        query = {key: value[0] for key, value in parse_qs(parsed.query).items()}
+        assert parsed.path != "/search/authors.json"
+        if query["q"].startswith("key:"):
+            return SimpleNamespace(
+                json=lambda: {
+                    "numFound": 1,
+                    "docs": [
+                        {
+                            "key": "/works/OL900W",
+                            "author_key": ["OL900A"],
+                            "author_name": ["Verified Series Author"],
+                        }
+                    ],
+                }
+            )
+        assert "OL900A" in query["q"]
+        return SimpleNamespace(
+            json=lambda: {
+                "numFound": 1,
+                "docs": [
+                    {
+                        "key": "/works/OL901W",
+                        "title": "Book Two (Star Cycle #2)",
+                        "author_key": ["OL900A"],
+                        "author_name": ["Verified Series Author"],
+                        "first_publish_year": YEAR,
+                        "language": ["eng"],
+                    }
+                ],
+            }
+        )
+
+    monkeypatch.setattr(ingestion, "_request_openlibrary_json", request)
+
+    items = fetch()
+    assert [item["title"] for item in items] == ["Book Two (Star Cycle #2)"]
+    cached = row(
+        "SELECT ol_author_id, resolution_source FROM openlibrary_author_backlist_cache "
+        "WHERE cache_key='resolve:verified series author'"
+    )
+    assert cached == {"ol_author_id": "OL900A", "resolution_source": "verified_work"}
+
+
+def test_malformed_author_search_response_fails_the_scan(library, monkeypatch):
+    from afterword_engine.database import follow_author
+
+    with transaction() as con:
+        con.execute("DELETE FROM reads")
+    follow_author("Broken Search Author")
+
+    async def degraded(_client, _path):
+        return SimpleNamespace(json=lambda: {"error": "unexpected"})
+
+    monkeypatch.setattr(ingestion, "_request_openlibrary_json", degraded)
+
+    with pytest.raises(ValueError, match="Open Library author search"):
+        fetch()
+
+
+def test_uncached_author_lookup_cap_limits_requests_per_scan():
+    seeds = tuple(
+        author_releases.AuthorReleaseSeed(
+            canonical_key=f"author {index}",
+            display_name=f"Author {index}",
+            match_keys=frozenset({f"author {index}"}),
+            is_followed=True,
+        )
+        for index in range(5)
+    )
+    cache: dict[str, dict[str, str]] = {
+        "resolve:author 4": {"ol_author_id": "OL404A", "ol_author_name": "Author 4"}
+    }
+    search_calls = []
+
+    async def stub_fetch(path):
+        parsed = urlsplit(path)
+        query = {key: value[0] for key, value in parse_qs(parsed.query).items()}
+        if parsed.path == "/search/authors.json":
+            search_calls.append(query["q"])
+            idx = int(query["q"].split()[-1])
+            return SimpleNamespace(
+                json=lambda: {
+                    "numFound": 1,
+                    "docs": [
+                        {"key": f"OL{idx}A", "name": f"Author {idx}", "work_count": 5}
+                    ],
+                }
+            )
+        # Only the 2 capped uncached seeds + 1 cached seed should be queried.
+        assert "OL0A" in query["q"]
+        assert "OL1A" in query["q"]
+        assert "OL404A" in query["q"]
+        assert "OL2A" not in query["q"]
+        assert "OL3A" not in query["q"]
+        return SimpleNamespace(json=lambda: {"numFound": 0, "docs": []})
+
+    docs = asyncio.run(
+        author_releases.collect_author_releases(
+            stub_fetch,
+            {},
+            author_seeds=seeds,
+            max_uncached_lookups=2,
+            read_cache=lambda key: cache.get(key),
+            write_cache=lambda **kwargs: cache.setdefault(
+                kwargs["cache_key"], {"ol_author_id": kwargs["ol_author_id"]}
+            ),
+        )
+    )
+    assert docs == []
+    assert search_calls == ["Author 0", "Author 1"]
+
