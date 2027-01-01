@@ -15311,6 +15311,66 @@
     };
   }
 
+  function findExistingCardMuteRule(
+    kind: "author" | "series" | "genre",
+    target: string,
+  ): { key: string; name: string; mode?: MuteRuleMode; label_text?: string } | null {
+    if (kind === "author") {
+      const primary = extractPrimaryMutedAuthor(target);
+      if (!primary) return null;
+      return (
+        (workspaceProfile.muted_authors ?? []).find(
+          (entry) => entry.key === primary.key,
+        ) ?? null
+      );
+    }
+    if (kind === "series") {
+      const key = canonicalSeriesKey(target);
+      if (!key) return null;
+      return (
+        (workspaceProfile.muted_series ?? []).find(
+          (entry) => entry.key === key,
+        ) ?? null
+      );
+    }
+    const key = canonicalGenreKey(target);
+    if (!key) return null;
+    return (
+      (workspaceProfile.muted_genres ?? []).find(
+        (entry) => entry.key === key,
+      ) ?? null
+    );
+  }
+
+  function resetCardLabelRuleForm() {
+    openLabelRuleForm = null;
+    cardLabelRuleText = "";
+  }
+
+  function toggleCardLabelRuleForm(
+    bookId: number,
+    kind: "author" | "series" | "genre",
+    target: string,
+    author?: string,
+  ) {
+    if (
+      openLabelRuleForm?.bookId === bookId &&
+      openLabelRuleForm.kind === kind &&
+      openLabelRuleForm.target === target
+    ) {
+      resetCardLabelRuleForm();
+      return;
+    }
+    const existingRule = findExistingCardMuteRule(kind, target);
+    openLabelRuleForm = {
+      bookId,
+      kind,
+      target,
+      ...(author !== undefined ? { author } : {}),
+    };
+    cardLabelRuleText = normalizeMuteRuleLabelText(existingRule?.label_text);
+  }
+
   function optimisticMuteAuthorByName(
     authorName: string,
     closeMenu?: () => void,
@@ -17212,6 +17272,7 @@
       };
     }
     openReadMenuId = null;
+    resetCardLabelRuleForm();
     markReadChunkError = "";
     markReadChunkErrorRequest = null;
     markReadInitialHistorical = Boolean(options.historical);
@@ -23534,8 +23595,13 @@
                     {@render snoozeButton()}
                     <PopoverDialog
                       bind:open={() => openReadMenuId === book.id, (next) => {
-                        if (next) openReadMenuId = book.id;
-                        else if (openReadMenuId === book.id) openReadMenuId = null;
+                        if (next) {
+                          if (openReadMenuId !== book.id) resetCardLabelRuleForm();
+                          openReadMenuId = book.id;
+                        } else if (openReadMenuId === book.id) {
+                          openReadMenuId = null;
+                          resetCardLabelRuleForm();
+                        }
                       }}
                       topLayer
                       panelId={`read-menu-panel-${book.id}`}
@@ -23722,20 +23788,14 @@
                                   class="btn btn-sm btn-reflow min-h-10 w-full preset-tonal-secondary"
                                   aria-label={`Label series ${book.series_name}`}
                                   aria-expanded={openLabelRuleForm?.bookId === book.id && openLabelRuleForm.kind === "series"}
-                                  onclick={() => {
-                                    if (openLabelRuleForm?.bookId === book.id && openLabelRuleForm.kind === "series") {
-                                      openLabelRuleForm = null;
-                                      cardLabelRuleText = "";
-                                    } else {
-                                      openLabelRuleForm = {
-                                        bookId: book.id,
-                                        kind: "series",
-                                        target: book.series_name ?? "",
-                                        author: book.author,
-                                      };
-                                      cardLabelRuleText = "";
-                                    }
-                                  }}
+                                  onclick={() =>
+                                    toggleCardLabelRuleForm(
+                                      book.id,
+                                      "series",
+                                      book.series_name ?? "",
+                                      book.author,
+                                    )
+                                  }
                                 ><Tag size={14} aria-hidden="true" /> Label series</button>
                               {/if}
                               {#each book.genres.slice(0, 2) as genre (genre)}
@@ -23766,23 +23826,9 @@
                                   class="btn btn-sm btn-reflow min-h-10 w-full preset-tonal-secondary"
                                   aria-label={`Label genre ${genre}`}
                                   aria-expanded={openLabelRuleForm?.bookId === book.id && openLabelRuleForm.kind === "genre" && openLabelRuleForm.target === genre}
-                                  onclick={() => {
-                                    if (
-                                      openLabelRuleForm?.bookId === book.id &&
-                                      openLabelRuleForm.kind === "genre" &&
-                                      openLabelRuleForm.target === genre
-                                    ) {
-                                      openLabelRuleForm = null;
-                                      cardLabelRuleText = "";
-                                    } else {
-                                      openLabelRuleForm = {
-                                        bookId: book.id,
-                                        kind: "genre",
-                                        target: genre,
-                                      };
-                                      cardLabelRuleText = "";
-                                    }
-                                  }}
+                                  onclick={() =>
+                                    toggleCardLabelRuleForm(book.id, "genre", genre)
+                                  }
                                 ><Tag size={14} aria-hidden="true" /> Label {genre}</button>
                               {/each}
                           {#if book.author.trim()}
@@ -23859,24 +23905,22 @@
                                 class="btn btn-sm btn-reflow min-h-10 w-full preset-tonal-secondary"
                                 aria-label={`Label author ${book.author}`}
                                 aria-expanded={openLabelRuleForm?.bookId === book.id && openLabelRuleForm.kind === "author"}
-                                onclick={() => {
-                                  if (openLabelRuleForm?.bookId === book.id && openLabelRuleForm.kind === "author") {
-                                    openLabelRuleForm = null;
-                                    cardLabelRuleText = "";
-                                  } else {
-                                    openLabelRuleForm = {
-                                      bookId: book.id,
-                                      kind: "author",
-                                      target: book.author,
-                                    };
-                                    cardLabelRuleText = "";
-                                  }
-                                }}
+                                onclick={() =>
+                                  toggleCardLabelRuleForm(book.id, "author", book.author)
+                                }
                               ><Tag size={14} aria-hidden="true" /> Label author</button>
                             </div>
                           {/if}
                           {#if openLabelRuleForm?.bookId === book.id}
                             {const activeLabelForm = $derived(openLabelRuleForm)}
+                            {const activeLabelFormHasExistingRule = $derived(
+                              Boolean(
+                                findExistingCardMuteRule(
+                                  activeLabelForm.kind,
+                                  activeLabelForm.target,
+                                ),
+                              ),
+                            )}
                             {const labelFormActionName = $derived(
                               activeLabelForm.kind === "author"
                                 ? "muteAuthor"
@@ -23898,8 +23942,7 @@
                                   ? optimisticMuteAuthorByName(
                                       activeLabelForm.target,
                                       () => {
-                                        openLabelRuleForm = null;
-                                        cardLabelRuleText = "";
+                                        resetCardLabelRuleForm();
                                         close(true);
                                       },
                                       { mode: "label", label_text: cardLabelRuleText },
@@ -23909,8 +23952,7 @@
                                         activeLabelForm.target,
                                         activeLabelForm.author,
                                         () => {
-                                          openLabelRuleForm = null;
-                                          cardLabelRuleText = "";
+                                          resetCardLabelRuleForm();
                                           close(true);
                                         },
                                         { mode: "label", label_text: cardLabelRuleText },
@@ -23918,8 +23960,7 @@
                                     : optimisticMuteGenre(
                                         activeLabelForm.target,
                                         () => {
-                                          openLabelRuleForm = null;
-                                          cardLabelRuleText = "";
+                                          resetCardLabelRuleForm();
                                           close(true);
                                         },
                                         { mode: "label", label_text: cardLabelRuleText },
@@ -23938,6 +23979,9 @@
                                 <input type="hidden" name="genre" value={activeLabelForm.target} />
                               {/if}
                               <input type="hidden" name="mode" value="label" />
+                              {#if activeLabelFormHasExistingRule}
+                                <input type="hidden" name="intent" value="update" />
+                              {/if}
                               <label
                                 for={`card-label-rule-input-${book.id}`}
                                 class="block text-xs font-medium text-surface-700-300"
@@ -23972,10 +24016,7 @@
                                 <button
                                   type="button"
                                   class="btn btn-sm min-h-9 preset-tonal-surface"
-                                  onclick={() => {
-                                    openLabelRuleForm = null;
-                                    cardLabelRuleText = "";
-                                  }}
+                                  onclick={resetCardLabelRuleForm}
                                 >Cancel</button>
                               </div>
                             </form>
