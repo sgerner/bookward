@@ -33,6 +33,7 @@ from .identity import (
     _folded_author_match_key,
     book_author_identity_keys,
     book_canonical_author_key,
+    book_row_author_display_map,
     book_row_author_identity_keys_readonly,
     folded_author_matches,
 )
@@ -417,19 +418,13 @@ def load_rated_works() -> dict[str, list[tuple[tuple[str, str], float]]]:
 def _register_read_author_display_names(
     read: Mapping[str, Any], display_names: dict[str, str]
 ) -> None:
-    raw_fields = [str(read.get("author") or "")]
-    additional = str(read.get("additional_authors") or "")
-    if additional:
-        raw_fields.extend(part.strip() for part in additional.split(",") if part.strip())
-    for raw in raw_fields:
-        entry = normalize_muted_author_entry(raw)
-        if not entry:
+    for author_key, display_name in book_row_author_display_map(read).items():
+        if not author_key or not display_name:
             continue
-        display_names.setdefault(entry["key"], entry["name"])
-        for candidate_key in book_author_identity_keys(raw):
-            folded = _folded_author_match_key(candidate_key) or candidate_key
-            if folded:
-                display_names.setdefault(folded, entry["name"])
+        display_names.setdefault(author_key, display_name)
+        folded = _folded_author_match_key(author_key) or author_key
+        if folded:
+            display_names.setdefault(folded, display_name)
 
 
 def load_release_scan_seeds() -> ReleaseScanSeeds:

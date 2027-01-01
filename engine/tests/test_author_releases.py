@@ -1214,3 +1214,171 @@ def test_uncached_author_lookup_cap_limits_requests_per_scan():
     assert docs == []
     assert search_calls == ["Author 0", "Author 1"]
 
+
+def test_started_series_coauthors_emit_independent_seeds_and_respect_per_author_mutes(
+    library,
+):
+    from afterword_engine.database import mute_author
+
+    with transaction() as con:
+        con.execute("DELETE FROM reads")
+        con.execute(
+            "INSERT INTO reads(title, author, additional_authors, rating, source, openlibrary_work_id) "
+            "VALUES(?, ?, ?, NULL, 'test', '')",
+            ("Illuminae (The Illuminae Files #1)", "Amie Kaufman & Jay Kristoff", ""),
+        )
+        con.execute(
+            "INSERT INTO reads(title, author, additional_authors, rating, source, openlibrary_work_id) "
+            "VALUES(?, ?, ?, NULL, 'test', '')",
+            ("Good Omens (Omens #1)", "Neil Gaiman", "Pratchett, Terry"),
+        )
+        con.execute(
+            "INSERT INTO reads(title, author, additional_authors, rating, source, openlibrary_work_id) "
+            "VALUES(?, ?, ?, NULL, 'test', '')",
+            ("Three-Way Saga (Trio #1)", "Alice Author", "Bob Writer & Carol Coauthor"),
+        )
+
+    seeds = author_releases.load_release_scan_seeds().author_seeds
+    by_key = {seed.canonical_key: seed for seed in seeds}
+
+    assert set(by_key) == {
+        "alice author",
+        "amie kaufman",
+        "bob writer",
+        "carol coauthor",
+        "jay kristoff",
+        "neil gaiman",
+        "terry pratchett",
+    }
+    assert by_key["amie kaufman"].display_name == "Amie Kaufman"
+    assert by_key["amie kaufman"].match_keys == frozenset({"amie kaufman"})
+    assert by_key["jay kristoff"].display_name == "Jay Kristoff"
+    assert by_key["jay kristoff"].match_keys == frozenset({"jay kristoff"})
+    assert by_key["neil gaiman"].display_name == "Neil Gaiman"
+    assert by_key["terry pratchett"].display_name == "Pratchett, Terry"
+    assert by_key["terry pratchett"].match_keys == frozenset({"terry pratchett"})
+    assert by_key["alice author"].display_name == "Alice Author"
+    assert by_key["bob writer"].display_name == "Bob Writer"
+    assert by_key["bob writer"].match_keys == frozenset({"bob writer"})
+    assert by_key["carol coauthor"].display_name == "Carol Coauthor"
+    assert by_key["carol coauthor"].match_keys == frozenset({"carol coauthor"})
+    assert all(seed.is_started_series for seed in seeds)
+
+    # Muting the first author must not drop unmuted co-authors.
+    mute_author("Amie Kaufman")
+    mute_author("Alice Author")
+
+    after_mute = {
+        seed.canonical_key: seed
+        for seed in author_releases.load_release_scan_seeds().author_seeds
+    }
+    assert set(after_mute) == {
+        "bob writer",
+        "carol coauthor",
+        "jay kristoff",
+        "neil gaiman",
+        "terry pratchett",
+    }
+    assert after_mute["jay kristoff"].display_name == "Jay Kristoff"
+    assert after_mute["bob writer"].display_name == "Bob Writer"
+    assert after_mute["carol coauthor"].display_name == "Carol Coauthor"
+
+
+def test_started_series_coauthors_cache_separate_openlibrary_resolutions(
+    library, monkeypatch
+):
+    from afterword_engine.database import mute_author
+
+    with transaction() as con:
+        con.execute("DELETE FROM reads")
+        con.execute(
+            "INSERT INTO reads(title, author, additional_authors, rating, source, openlibrary_work_id) "
+            "VALUES(?, ?, '', NULL, 'test', '/works/OL910W')",
+            ("Illuminae (The Illuminae Files #1)", "Amie Kaufman & Jay Kristoff"),
+        )
+
+    release_queries: list[str] = []
+
+    async def request(_client, path):
+        parsed = urlsplit(path)
+        query = {key: value[0] for key, value in parse_qs(parsed.query).items()}
+        assert parsed.path != "/search/authors.json"
+        if query["q"].startswith("key:"):
+            return SimpleNamespace(
+                json=lambda: {
+                    "numFound": 1,
+                    "docs": [
+                        {
+                            "key": "/works/OL910W",
+                            "author_key": ["OL10A", "OL20A"],
+                            "author_name": ["Amie Kaufman", "Jay Kristoff"],
+                        }
+                    ],
+                }
+            )
+        release_queries.append(query["q"])
+        docs = []
+        if "OL10A" in query["q"]:
+            docs.append(
+                {
+                    "key": "/works/OL911W",
+                    "title": "Amie Solo Release",
+                    "author_key": ["OL10A"],
+                    "author_name": ["Amie Kaufman"],
+                    "first_publish_year": YEAR,
+                    "language": ["eng"],
+                }
+            )
+        if "OL20A" in query["q"]:
+            docs.append(
+                {
+                    "key": "/works/OL912W",
+                    "title": "Jay Solo Release",
+                    "author_key": ["OL20A"],
+                    "author_name": ["Jay Kristoff"],
+                    "first_publish_year": YEAR,
+                    "language": ["eng"],
+                }
+            )
+        return SimpleNamespace(json=lambda: {"numFound": len(docs), "docs": docs})
+
+    monkeypatch.setattr(ingestion, "_request_openlibrary_json", request)
+
+    items = fetch()
+    assert sorted(item["title"] for item in items) == [
+        "Amie Solo Release",
+        "Jay Solo Release",
+    ]
+    assert len(release_queries) == 1
+    assert "OL10A" in release_queries[0]
+    assert "OL20A" in release_queries[0]
+
+    amie_cache = row(
+        "SELECT ol_author_id, ol_author_name, resolution_source "
+        "FROM openlibrary_author_backlist_cache WHERE cache_key='resolve:amie kaufman'"
+    )
+    jay_cache = row(
+        "SELECT ol_author_id, ol_author_name, resolution_source "
+        "FROM openlibrary_author_backlist_cache WHERE cache_key='resolve:jay kristoff'"
+    )
+    assert amie_cache == {
+        "ol_author_id": "OL10A",
+        "ol_author_name": "Amie Kaufman",
+        "resolution_source": "verified_work",
+    }
+    assert jay_cache == {
+        "ol_author_id": "OL20A",
+        "ol_author_name": "Jay Kristoff",
+        "resolution_source": "verified_work",
+    }
+
+    # Muting the first author still scans the unmuted co-author using its own cached resolution.
+    mute_author("Amie Kaufman")
+    release_queries.clear()
+    after_mute_items = fetch()
+    assert [item["title"] for item in after_mute_items] == ["Jay Solo Release"]
+    assert len(release_queries) == 1
+    assert "OL10A" not in release_queries[0]
+    assert "OL20A" in release_queries[0]
+
+
