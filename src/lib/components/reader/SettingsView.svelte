@@ -86,6 +86,21 @@
     clientFetchErrorMessage,
     payloadErrorMessage,
   } from "#lib/client-errors.js";
+  import {
+    METADATA_TAXONOMY_CATEGORIES,
+    filterAndSortTaxonomyEntries,
+    findTaxonomyMergeTarget,
+    formatTaxonomyImpactList,
+    formatTaxonomyRenameSummary,
+    formatTaxonomyUsageCounts,
+    getTaxonomyCategoryConfig,
+    normalizeMetadataTaxonomySummaries,
+    normalizeTaxonomyValue,
+    type MetadataTaxonomyEntry,
+    type MetadataTaxonomyField,
+    type MetadataTaxonomyRenameResult,
+    type MetadataTaxonomySort,
+  } from "#lib/metadata-taxonomy.js";
   import { downloadCsvTemplate } from "#lib/csv-template.js";
   import {
     canRunDigestNow,
@@ -221,6 +236,7 @@
     onHistoryItemRated,
     onRequestRemoveRead,
     onPersonalTagsMutated,
+    onMetadataTaxonomyMutated,
     onOpenFindDuplicates,
     beginScoreMutation,
     onScoreJobQueued,
@@ -281,6 +297,7 @@
         | { kind: "rename"; result: TagRenameResult }
         | { kind: "delete"; result: TagDeleteResult },
     ) => void;
+    onMetadataTaxonomyMutated?: (result: MetadataTaxonomyRenameResult) => void;
     onOpenFindDuplicates?: () => void;
     beginScoreMutation?: (actionKey: string) => {
       seq: number;
@@ -815,6 +832,288 @@
     } finally {
       if (capturedSession === sessionKey) {
         personalTagMutating = false;
+      }
+    }
+  }
+
+  let taxonomyCategory = $state<MetadataTaxonomyField>("publisher");
+  let taxonomyEntries = $state<MetadataTaxonomyEntry[]>([]);
+  let taxonomyState = $state<"idle" | "loading" | "ready" | "error">("idle");
+  let taxonomyError = $state("");
+  let taxonomyStatus = $state("");
+  let taxonomyFilterQuery = $state("");
+  let taxonomySort = $state<MetadataTaxonomySort>("most-books");
+  let editingTaxonomyKey = $state<string | null>(null);
+  let renameTaxonomyDraft = $state("");
+  let renameTaxonomyError = $state("");
+  let taxonomyMutating = $state(false);
+  let taxonomyLoadGeneration = 0;
+  let taxonomyLoadedSession: object | null = null;
+  let taxonomyLoadedField: MetadataTaxonomyField | null = null;
+  let lastCsvImportForTaxonomy: object | null = null;
+
+  const activeTaxonomyCategory = $derived(
+    getTaxonomyCategoryConfig(taxonomyCategory),
+  );
+
+  const filteredTaxonomyEntries = $derived.by(() =>
+    filterAndSortTaxonomyEntries(
+      taxonomyEntries,
+      taxonomyFilterQuery,
+      taxonomySort,
+    ),
+  );
+
+  async function loadMetadataTaxonomy(
+    field: MetadataTaxonomyField = taxonomyCategory,
+    options: { force?: boolean } = {},
+  ) {
+    if (typeof window === "undefined") return;
+    if (
+      !options.force &&
+      taxonomyLoadedSession === sessionKey &&
+      taxonomyLoadedField === field &&
+      (taxonomyState === "ready" || taxonomyState === "loading")
+    ) {
+      return;
+    }
+    const generation = ++taxonomyLoadGeneration;
+    const capturedSession = sessionKey;
+    taxonomyLoadedSession = capturedSession;
+    taxonomyLoadedField = field;
+    taxonomyState = "loading";
+    taxonomyError = "";
+    try {
+      const response = await fetch(
+        `/api/taxonomy?field=${encodeURIComponent(field)}`,
+        {
+          headers: { ...profileHeaders },
+        },
+      );
+      const payload = (await response.json().catch(() => ({}))) as {
+        values?: MetadataTaxonomyEntry[];
+        message?: string;
+        detail?: string;
+      };
+      if (
+        generation !== taxonomyLoadGeneration ||
+        capturedSession !== sessionKey ||
+        field !== taxonomyCategory
+      ) {
+        return;
+      }
+      if (!response.ok) {
+        throw new Error(
+          payloadErrorMessage(
+            payload,
+            "Metadata taxonomy values could not be loaded.",
+          ),
+        );
+      }
+      taxonomyEntries = normalizeMetadataTaxonomySummaries(payload.values);
+      taxonomyState = "ready";
+    } catch (error) {
+      if (
+        generation !== taxonomyLoadGeneration ||
+        capturedSession !== sessionKey ||
+        field !== taxonomyCategory
+      ) {
+        return;
+      }
+      taxonomyError = clientFetchErrorMessage(
+        error,
+        "Metadata taxonomy values could not be loaded.",
+      );
+      taxonomyState = "error";
+    }
+  }
+
+  $effect(() => {
+    const currentSession = sessionKey;
+    const currentField = taxonomyCategory;
+    if (activeView === "settings") {
+      if (
+        taxonomyLoadedSession !== currentSession ||
+        taxonomyLoadedField !== currentField
+      ) {
+        editingTaxonomyKey = null;
+        renameTaxonomyDraft = "";
+        renameTaxonomyError = "";
+        if (taxonomyLoadedSession !== currentSession) {
+          taxonomyFilterQuery = "";
+          taxonomyStatus = "";
+        }
+        void loadMetadataTaxonomy(currentField, { force: true });
+      }
+    }
+  });
+
+  $effect(() => {
+    if (activeCsvImport && activeCsvImport !== lastCsvImportForTaxonomy) {
+      lastCsvImportForTaxonomy = activeCsvImport;
+      if (activeView === "settings") {
+        void loadMetadataTaxonomy(taxonomyCategory, { force: true });
+      }
+    }
+  });
+
+  function selectTaxonomyCategory(nextField: MetadataTaxonomyField) {
+    if (nextField === taxonomyCategory) return;
+    taxonomyCategory = nextField;
+    editingTaxonomyKey = null;
+    renameTaxonomyDraft = "";
+    renameTaxonomyError = "";
+    taxonomyFilterQuery = "";
+    taxonomyStatus = "";
+    taxonomyEntries = [];
+    taxonomyState = "loading";
+    taxonomyError = "";
+    void loadMetadataTaxonomy(nextField, { force: true });
+  }
+
+  async function startTaxonomyRename(entry: MetadataTaxonomyEntry) {
+    if (restoreFenced || taxonomyMutating) return;
+    editingTaxonomyKey = entry.value.toLowerCase();
+    renameTaxonomyDraft = entry.value;
+    renameTaxonomyError = "";
+    await tick();
+    const input = document.getElementById("metadata-taxonomy-rename-input");
+    if (input instanceof HTMLInputElement) {
+      input.focus();
+      input.select();
+    }
+  }
+
+  async function restoreTaxonomyManagerFocus(preferredValue?: string | null) {
+    await tick();
+    if (typeof document === "undefined") return;
+    if (preferredValue) {
+      const btn = document.querySelector<HTMLElement>(
+        `[data-rename-taxonomy-value="${CSS.escape(preferredValue)}"]`,
+      );
+      if (btn) {
+        btn.focus();
+        return;
+      }
+    }
+    const firstRowBtn = document.querySelector<HTMLElement>(
+      "#metadata-taxonomy-settings [data-rename-taxonomy-value]",
+    );
+    if (firstRowBtn) {
+      firstRowBtn.focus();
+      return;
+    }
+    const filterEl = document.getElementById("settings-metadata-taxonomy-filter");
+    if (filterEl instanceof HTMLElement) {
+      filterEl.focus();
+      return;
+    }
+    document.getElementById("metadata-taxonomy-settings")?.focus();
+  }
+
+  function cancelTaxonomyEditor(valueName: string) {
+    editingTaxonomyKey = null;
+    renameTaxonomyDraft = "";
+    renameTaxonomyError = "";
+    void restoreTaxonomyManagerFocus(valueName);
+  }
+
+  async function submitTaxonomyRename(entry: MetadataTaxonomyEntry) {
+    if (restoreFenced || taxonomyMutating) return;
+    const category = activeTaxonomyCategory;
+    const cleanedTo = normalizeTaxonomyValue(category.field, renameTaxonomyDraft);
+    if (!cleanedTo) {
+      renameTaxonomyError = `Enter a new ${category.singularLabel.toLowerCase()} name.`;
+      return;
+    }
+    if (cleanedTo.length > category.maxLength) {
+      renameTaxonomyError = `${category.singularLabel} must be ${category.maxLength} characters or fewer.`;
+      return;
+    }
+    if (cleanedTo === entry.value) {
+      renameTaxonomyError = `Enter a different ${category.singularLabel.toLowerCase()} name.`;
+      return;
+    }
+
+    taxonomyMutating = true;
+    renameTaxonomyError = "";
+    const capturedSession = sessionKey;
+    const capturedField = category.field;
+    try {
+      const response = await fetch("/api/taxonomy/rename", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          ...profileHeaders,
+        },
+        body: JSON.stringify({
+          field: capturedField,
+          from_value: entry.value,
+          to_value: cleanedTo,
+        }),
+      });
+      const payload = (await response.json().catch(() => ({}))) as Partial<MetadataTaxonomyRenameResult> & {
+        message?: string;
+        detail?: string;
+      };
+      if (capturedSession !== sessionKey || capturedField !== taxonomyCategory) {
+        return;
+      }
+      if (!response.ok) {
+        throw new Error(
+          payloadErrorMessage(
+            payload,
+            `${category.singularLabel} could not be renamed.`,
+          ),
+        );
+      }
+      const normalizedResult: MetadataTaxonomyRenameResult = {
+        field: payload.field ?? capturedField,
+        from_value: payload.from_value ?? entry.value,
+        to_value: payload.to_value ?? cleanedTo,
+        merged: Boolean(payload.merged),
+        updated_reads: Number(payload.updated_reads ?? 0),
+        updated_candidates: Number(payload.updated_candidates ?? 0),
+        updated_shortlist: Number(payload.updated_shortlist ?? 0),
+        updated_copies: Number(payload.updated_copies ?? 0),
+        updated_completions: Number(payload.updated_completions ?? 0),
+        updated_entity_notes: Number(payload.updated_entity_notes ?? 0),
+        updated_held_series: Number(payload.updated_held_series ?? 0),
+        updated_presets: Number(payload.updated_presets ?? 0),
+        total_updated: Number(payload.total_updated ?? 0),
+        saved_filter_presets: Array.isArray(payload.saved_filter_presets)
+          ? payload.saved_filter_presets
+          : undefined,
+        held_series: Array.isArray(payload.held_series)
+          ? payload.held_series
+          : undefined,
+        values: normalizeMetadataTaxonomySummaries(payload.values),
+      };
+      taxonomyEntries = normalizedResult.values;
+      taxonomyState = "ready";
+      editingTaxonomyKey = null;
+      renameTaxonomyDraft = "";
+      renameTaxonomyError = "";
+      const summaryMessage = formatTaxonomyRenameSummary(normalizedResult);
+      taxonomyStatus = summaryMessage;
+      announceActionSuccess(summaryMessage);
+      onMetadataTaxonomyMutated?.(normalizedResult);
+      const targetEntry = normalizedResult.values.find(
+        (item) =>
+          item.value.toLowerCase() === normalizedResult.to_value.toLowerCase(),
+      );
+      void restoreTaxonomyManagerFocus(targetEntry?.value ?? null);
+    } catch (error) {
+      if (capturedSession !== sessionKey) return;
+      const message = clientFetchErrorMessage(
+        error,
+        `${category.singularLabel} could not be renamed.`,
+      );
+      renameTaxonomyError = message;
+      announceActionError(message);
+    } finally {
+      if (capturedSession === sessionKey) {
+        taxonomyMutating = false;
       }
     }
   }
@@ -7342,6 +7641,300 @@
                     onclick={() => void startTagDelete(entry)}
                   >
                     Delete
+                  </button>
+                </div>
+              </li>
+            {/if}
+          {/each}
+        </ul>
+      {/if}
+    {/if}
+  </section>
+  <section
+    hidden={visibleTab !== "library"}
+    id="metadata-taxonomy-settings"
+    tabindex="-1"
+    aria-labelledby="settings-metadata-taxonomy-heading"
+    class="card bg-surface-50-950/60 p-5 sm:p-6 lg:col-span-2"
+  >
+    <div class="mb-4 flex items-start gap-3">
+      <span
+        class="grid size-10 shrink-0 place-items-center rounded-container bg-surface-500/10 text-surface-700-300"
+        aria-hidden="true"
+      >
+        <Library size={19} />
+      </span>
+      <div class="min-w-0 flex-1">
+        <div class="flex flex-wrap items-center gap-3">
+          <h2
+            id="settings-metadata-taxonomy-heading"
+            class="text-lg font-semibold text-surface-950-50"
+          >
+            Metadata taxonomy
+          </h2>
+          {#if taxonomyState === "ready"}
+            <span
+              class="badge preset-tonal-surface font-mono tabular-nums"
+              data-taxonomy-count
+            >
+              {taxonomyEntries.length === 1
+                ? `1 ${activeTaxonomyCategory.singularLabel.toLowerCase()}`
+                : `${taxonomyEntries.length} ${activeTaxonomyCategory.pluralLabel}`}
+            </span>
+          {/if}
+        </div>
+        <p class="mt-1 text-sm leading-6 text-surface-700-300">
+          {activeTaxonomyCategory.description}
+        </p>
+      </div>
+    </div>
+
+    <div
+      class="mb-4 flex flex-wrap gap-2"
+      data-taxonomy-category-switcher
+    >
+      {#each METADATA_TAXONOMY_CATEGORIES as category (category.field)}
+        <button
+          type="button"
+          data-taxonomy-category={category.field}
+          aria-pressed={taxonomyCategory === category.field}
+          class={`btn btn-sm focus-ring min-h-10 ${
+            taxonomyCategory === category.field
+              ? "preset-filled-primary-500"
+              : "preset-tonal-surface"
+          }`}
+          onclick={() => selectTaxonomyCategory(category.field)}
+        >
+          {category.label}
+        </button>
+      {/each}
+    </div>
+
+    <StatusRegion message={taxonomyStatus} class="sr-only" />
+
+    {#if taxonomyStatus}
+      <div
+        class="mb-4 flex items-center justify-between gap-3 rounded-container preset-tonal-success px-3.5 py-2.5 text-xs leading-5"
+        data-taxonomy-status-summary
+      >
+        <div class="flex min-w-0 items-center gap-2">
+          <Check size={15} class="shrink-0" aria-hidden="true" />
+          <p class="text-reflow">{taxonomyStatus}</p>
+        </div>
+        <button
+          type="button"
+          class="btn btn-xs focus-ring min-h-9 shrink-0 preset-tonal-surface"
+          aria-label="Dismiss taxonomy status message"
+          onclick={() => (taxonomyStatus = "")}
+        >
+          <X size={14} aria-hidden="true" />
+        </button>
+      </div>
+    {/if}
+
+    {#if taxonomyState === "loading" && taxonomyEntries.length === 0}
+      <p class="text-sm text-surface-700-300" data-taxonomy-loading>
+        Loading {activeTaxonomyCategory.pluralLabel}…
+      </p>
+    {:else if taxonomyState === "error"}
+      <div class="space-y-3" data-taxonomy-error>
+        <InlineAlert message={taxonomyError} />
+        <button
+          type="button"
+          class="btn btn-sm min-h-9 preset-tonal-surface"
+          onclick={() =>
+            void loadMetadataTaxonomy(taxonomyCategory, { force: true })}
+        >
+          <RefreshCw size={14} aria-hidden="true" /> Try again
+        </button>
+      </div>
+    {:else if taxonomyEntries.length === 0}
+      <p class="text-sm text-surface-700-300" data-taxonomy-empty>
+        {activeTaxonomyCategory.emptyHint}
+      </p>
+    {:else}
+      <div class="mb-4 flex flex-col gap-3 sm:flex-row sm:items-center">
+        <div class="relative min-w-0 flex-1">
+          <label for="settings-metadata-taxonomy-filter" class="sr-only">
+            Filter {activeTaxonomyCategory.pluralLabel}
+          </label>
+          <Search
+            size={16}
+            class="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-surface-700-300"
+            aria-hidden="true"
+          />
+          <input
+            id="settings-metadata-taxonomy-filter"
+            type="search"
+            bind:value={taxonomyFilterQuery}
+            placeholder={`Filter ${activeTaxonomyCategory.pluralLabel}...`}
+            class="input min-h-10 w-full pl-9 pr-3 text-sm preset-tonal-surface"
+          />
+        </div>
+        <div class="sm:w-48">
+          <label for="settings-metadata-taxonomy-sort" class="sr-only">
+            Sort {activeTaxonomyCategory.pluralLabel}
+          </label>
+          <select
+            id="settings-metadata-taxonomy-sort"
+            bind:value={taxonomySort}
+            class="select min-h-10 w-full text-sm preset-tonal-surface"
+          >
+            <option value="most-books">Most books</option>
+            <option value="alphabetical">Alphabetical (A–Z)</option>
+            <option value="least-books">Least books</option>
+          </select>
+        </div>
+      </div>
+
+      {#if filteredTaxonomyEntries.length === 0}
+        <p class="text-sm text-surface-700-300" data-taxonomy-no-matches>
+          No {activeTaxonomyCategory.pluralLabel} match "{taxonomyFilterQuery.trim()}".
+        </p>
+      {:else}
+        <ul
+          class="divide-y divide-surface-300-700/50 overflow-hidden rounded-container bg-surface-500/10"
+          aria-label={`Metadata taxonomy ${activeTaxonomyCategory.pluralLabel}`}
+          data-taxonomy-list
+        >
+          {#each filteredTaxonomyEntries as entry (entry.value.toLowerCase())}
+            {const entryKey = $derived(entry.value.toLowerCase())}
+            {const isEditing = $derived(editingTaxonomyKey === entryKey)}
+            {#if isEditing}
+              {const mergeTarget = $derived(
+                findTaxonomyMergeTarget(
+                  taxonomyEntries,
+                  taxonomyCategory,
+                  entry.value,
+                  renameTaxonomyDraft,
+                ),
+              )}
+              <li
+                class="border-l-2 border-primary-500 bg-surface-100-900/70 px-4 py-3.5"
+                data-taxonomy-row={entry.value}
+                data-editing="true"
+              >
+                <form
+                  onsubmit={(event) => {
+                    event.preventDefault();
+                    void submitTaxonomyRename(entry);
+                  }}
+                >
+                  <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                    <div class="flex min-w-0 flex-1 flex-wrap items-center gap-2.5">
+                      <span
+                        class="inline-flex max-w-full items-center rounded-full bg-surface-500/10 px-2.5 py-1 font-mono text-xs text-surface-700-300 line-through"
+                      >
+                        {entry.value}
+                      </span>
+                      <ArrowRight
+                        size={15}
+                        class="shrink-0 text-surface-700-300"
+                        aria-hidden="true"
+                      />
+                      <div class="min-w-0 flex-1 sm:max-w-xs">
+                        <label
+                          for="metadata-taxonomy-rename-input"
+                          class="sr-only"
+                        >
+                          New {activeTaxonomyCategory.singularLabel.toLowerCase()} name
+                        </label>
+                        <input
+                          id="metadata-taxonomy-rename-input"
+                          type="text"
+                          maxlength={activeTaxonomyCategory.maxLength}
+                          bind:value={renameTaxonomyDraft}
+                          oninput={() => {
+                            if (renameTaxonomyError) renameTaxonomyError = "";
+                          }}
+                          onkeydown={(event) => {
+                            if (event.key === "Escape") {
+                              event.preventDefault();
+                              cancelTaxonomyEditor(entry.value);
+                            }
+                          }}
+                          class="input min-h-9 w-full border-primary-500 bg-surface-50-950 px-3 py-1.5 font-mono text-xs text-surface-950-50"
+                        />
+                      </div>
+                    </div>
+                    <div class="flex shrink-0 items-center gap-2">
+                      <button
+                        type="submit"
+                        data-pending-trigger
+                        data-submit-rename-taxonomy={entry.value}
+                        class="btn btn-sm focus-ring min-h-9 preset-filled-primary-500"
+                        disabled={restoreFenced}
+                        aria-disabled={taxonomyMutating}
+                        aria-busy={taxonomyMutating}
+                      >
+                        {#if taxonomyMutating}
+                          <RefreshCw size={14} class="animate-spin" aria-hidden="true" />
+                        {/if}
+                        {mergeTarget ? "Merge values" : "Save"}
+                      </button>
+                      <button
+                        type="button"
+                        data-cancel-rename-taxonomy={entry.value}
+                        class="btn btn-sm focus-ring min-h-9 preset-tonal-surface"
+                        onclick={() => cancelTaxonomyEditor(entry.value)}
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  </div>
+                  {#if mergeTarget}
+                    <div
+                      class="mt-3 flex items-start gap-2 rounded-container preset-tonal-warning px-3.5 py-2.5 text-xs leading-5"
+                      data-taxonomy-merge-notice
+                    >
+                      <TriangleAlert
+                        size={16}
+                        class="mt-0.5 shrink-0"
+                        aria-hidden="true"
+                      />
+                      <p class="text-reflow">
+                        Matches existing {activeTaxonomyCategory.singularLabel.toLowerCase()}
+                        <span class="font-mono font-semibold">{mergeTarget.value}</span>.
+                        Saving will merge {formatTaxonomyImpactList(entry)} into
+                        <span class="font-mono font-semibold">{mergeTarget.value}</span>{#if entry.entity_note_count > 0 || entry.held_series_count > 0}
+                          {" "}(existing notes and held series data will be preserved){/if}.
+                      </p>
+                    </div>
+                  {/if}
+                  {#if renameTaxonomyError}
+                    <div class="mt-2.5">
+                      <InlineAlert message={renameTaxonomyError} />
+                    </div>
+                  {/if}
+                </form>
+              </li>
+            {:else}
+              <li
+                class="flex flex-wrap items-center justify-between gap-3 px-4 py-3 transition-colors hover:bg-surface-100-900/50"
+                data-taxonomy-row={entry.value}
+              >
+                <div class="flex min-w-0 flex-wrap items-center gap-3">
+                  <span
+                    class="inline-flex max-w-full items-center rounded-full bg-surface-500/10 px-2.5 py-1 font-mono text-xs font-medium text-surface-950-50 text-reflow"
+                  >
+                    {entry.value}
+                  </span>
+                  <span class="text-xs text-surface-700-300 tabular-nums">
+                    {formatTaxonomyUsageCounts(entry)}
+                  </span>
+                </div>
+                <div class="flex shrink-0 items-center gap-1">
+                  <button
+                    type="button"
+                    data-pending-trigger
+                    data-rename-taxonomy-value={entry.value}
+                    class="btn btn-sm focus-ring min-h-9 preset-tonal-surface"
+                    aria-label={`Rename ${activeTaxonomyCategory.singularLabel.toLowerCase()} ${entry.value}`}
+                    disabled={restoreFenced}
+                    aria-disabled={taxonomyMutating}
+                    onclick={() => void startTaxonomyRename(entry)}
+                  >
+                    Rename
                   </button>
                 </div>
               </li>

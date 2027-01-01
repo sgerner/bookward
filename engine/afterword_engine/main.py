@@ -417,6 +417,11 @@ from .quote_import import (
     commit_quote_import,
     preview_quote_import,
 )
+from .taxonomy import (
+    rename_metadata_taxonomy,
+    summarize_metadata_taxonomy,
+    validate_taxonomy_field,
+)
 from .backups import (
     BackupError,
     RESTORE_FENCE_DETAIL,
@@ -6329,6 +6334,34 @@ class TagRenameIn(BaseModel):
         return _validate_single_personal_tag(
             value, empty_message="New tag name is required."
         )
+
+
+class TaxonomyRenameIn(BaseModel):
+    field: str
+    from_value: str
+    to_value: str
+
+    @field_validator("field", mode="before")
+    @classmethod
+    def check_field(cls, value: Any) -> str:
+        try:
+            return validate_taxonomy_field(value)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @field_validator("from_value", mode="before")
+    @classmethod
+    def check_from_value(cls, value: Any) -> str:
+        if not isinstance(value, str):
+            raise HTTPException(400, "Source value is required.")
+        return value
+
+    @field_validator("to_value", mode="before")
+    @classmethod
+    def check_to_value(cls, value: Any) -> str:
+        if not isinstance(value, str):
+            raise HTTPException(400, "New value is required.")
+        return value
 
 
 class CustomListCreateIn(BaseModel):
@@ -24080,6 +24113,28 @@ def delete_personal_tag_endpoint(payload: TagDeleteIn):
     """Atomically remove a personal tag from reads, candidates, saved filter presets, and smart lists."""
     try:
         return delete_personal_tag(payload.tag)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@app.get("/api/taxonomy")
+def list_metadata_taxonomy(field: str = ""):
+    """Return every unique value and usage counts for a metadata taxonomy category."""
+    try:
+        return summarize_metadata_taxonomy(field)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@app.post("/api/taxonomy/rename")
+def rename_metadata_taxonomy_endpoint(payload: TaxonomyRenameIn):
+    """Atomically rename or merge a metadata value across all relevant tables."""
+    try:
+        return rename_metadata_taxonomy(
+            payload.field,
+            payload.from_value,
+            payload.to_value,
+        )
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
 

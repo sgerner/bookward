@@ -379,6 +379,7 @@
     type TagDeleteResult,
     type TagRenameResult,
   } from "#lib/personal-tags.js";
+  import type { MetadataTaxonomyRenameResult } from "#lib/metadata-taxonomy.js";
   import { tokenForView } from "#lib/api-token-ui.js";
   import {
     clientFetchErrorMessage,
@@ -11980,6 +11981,99 @@
           excludeTags: savedExcludedTags,
         });
       }
+    }
+
+    if (customListsLoaded || customListsLoading || shortlistPanel === "lists") {
+      customListsLoaded = false;
+      void loadCustomLists(true);
+    }
+  }
+
+  function handleMetadataTaxonomyMutated(result: MetadataTaxonomyRenameResult) {
+    const fromKey = result.from_value.trim().toLowerCase();
+    const toValue = result.to_value;
+
+    const mapBookMetadata = (book: PageBook): PageBook => {
+      if (
+        result.field === "publisher" ||
+        result.field === "imprint" ||
+        result.field === "narrator" ||
+        result.field === "translator" ||
+        result.field === "acquisition_source"
+      ) {
+        const current = book[result.field];
+        if (
+          typeof current === "string" &&
+          current.trim().toLowerCase() === fromKey &&
+          current !== toValue
+        ) {
+          return { ...book, [result.field]: toValue };
+        }
+        return book;
+      }
+      if (result.field === "series") {
+        const currentName =
+          typeof book.series_name === "string" ? book.series_name : "";
+        if (
+          currentName &&
+          currentName.trim().toLowerCase() === fromKey &&
+          currentName !== toValue
+        ) {
+          const nextLabel =
+            typeof book.series_volume === "string" && book.series_volume.trim()
+              ? `${toValue} #${book.series_volume.trim()}`
+              : toValue;
+          return {
+            ...book,
+            series_name: toValue,
+            series_label: nextLabel,
+          };
+        }
+      }
+      return book;
+    };
+
+    workspaceShortlistBooks = workspaceShortlistBooks.map(mapBookMetadata);
+    workspaceDiscoverBooks = workspaceDiscoverBooks.map(mapBookMetadata);
+    workspaceDecisions = workspaceDecisions.map(mapBookMetadata);
+    additionalDiscoverBooks = additionalDiscoverBooks.map(mapBookMetadata);
+    additionalDecisionBooks = additionalDecisionBooks.map(mapBookMetadata);
+    queriedDecisionBooks = queriedDecisionBooks.map(mapBookMetadata);
+    if (detachedBooks.size > 0) {
+      const nextDetached = new Map<number, PageBook>();
+      for (const [id, book] of detachedBooks.entries()) {
+        nextDetached.set(id, mapBookMetadata(book));
+      }
+      detachedBooks = nextDetached;
+    }
+
+    // Clear cached reading history pages and mark library slices for fresh hydration.
+    resetReadingHistory();
+    hydratedSlices = {
+      ...hydratedSlices,
+      saved: false,
+      discover: false,
+      decisions: false,
+    };
+
+    if (
+      result.field === "acquisition_source" &&
+      Array.isArray(result.saved_filter_presets)
+    ) {
+      const nextPresets = normalizeSavedFilterPresets(
+        result.saved_filter_presets,
+      );
+      workspaceProfile = {
+        ...workspaceProfile,
+        saved_filter_presets: nextPresets,
+      };
+    }
+
+    if (
+      result.field === "acquisition_source" &&
+      savedAcquisitionSourceFilter.trim().toLowerCase() === fromKey
+    ) {
+      savedAcquisitionSourceFilter = toValue;
     }
 
     if (customListsLoaded || customListsLoading || shortlistPanel === "lists") {
@@ -24817,6 +24911,7 @@
                 onHistoryItemRated={handleHistoryItemRated}
                 onRequestRemoveRead={openRemoveRead}
                 onPersonalTagsMutated={handlePersonalTagsMutated}
+                onMetadataTaxonomyMutated={handleMetadataTaxonomyMutated}
                 onOpenFindDuplicates={openFindDuplicatesInReadingHistory}
                 beginScoreMutation={beginReaderScoreMutation}
                 onScoreJobQueued={handleReaderScoreJobQueued}
