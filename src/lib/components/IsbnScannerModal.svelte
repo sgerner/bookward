@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { onDestroy, untrack } from 'svelte';
+	import { onDestroy, untrack, type Snippet } from 'svelte';
 	import { CameraOff, RefreshCw, ScanBarcode, X } from '@lucide/svelte';
 	import type { FocusTarget } from '#lib/actions/modal-focus.js';
 	import {
@@ -11,25 +11,56 @@
 		type CameraScannerErrorReason,
 		type IsbnScannerCloseReason,
 	} from '#lib/barcode-scanner.js';
+	import {
+		DEFAULT_CONTINUOUS_SCAN_COOLDOWN_MS,
+		shouldAcceptContinuousScan,
+	} from '#lib/shelf-audit.js';
 	import InlineAlert from '#lib/components/InlineAlert.svelte';
 	import ModalDialog from '#lib/components/ModalDialog.svelte';
 	import StatusRegion from '#lib/components/StatusRegion.svelte';
 
 	const SCAN_INTERVAL_MS = 160;
 	const NON_ISBN_ANNOUNCEMENT_COOLDOWN_MS = 2500;
+	const CONTINUOUS_FLASH_MS = 650;
 
 	let {
 		open = false,
+		mode = 'single',
+		cooldownMs = DEFAULT_CONTINUOUS_SCAN_COOLDOWN_MS,
+		pauseCamera = false,
 		opener = undefined,
 		fallback = undefined,
+		restoreFocus = undefined,
+		dialogId = 'isbn-scanner-dialog',
+		title = 'Scan ISBN barcode',
+		description = 'Point your camera at the 13-digit ISBN barcode on the back cover.',
+		closeAriaLabel = 'Close ISBN barcode scanner',
+		dialogClass = 'relative isolate max-h-[min(44rem,calc(100dvh-2rem))] w-[min(32rem,calc(100vw-2rem))] rounded-[2rem] border border-surface-300-700/60 preset-filled-surface-50-950 shadow-2xl shadow-surface-950/60 [@media(min-height:28rem)]:flex [@media(min-height:28rem)]:flex-col [@media(min-height:28rem)]:overflow-y-hidden',
+		statusFeedback = '',
+		statusFeedbackSeq = 0,
 		onDetected,
 		onClose,
+		children = undefined,
+		footer = undefined,
 	}: {
 		open?: boolean;
+		mode?: 'single' | 'continuous';
+		cooldownMs?: number;
+		pauseCamera?: boolean;
 		opener?: Element | null;
 		fallback?: FocusTarget | readonly FocusTarget[];
+		restoreFocus?: boolean;
+		dialogId?: string;
+		title?: string;
+		description?: string;
+		closeAriaLabel?: string;
+		dialogClass?: string;
+		statusFeedback?: string;
+		statusFeedbackSeq?: number;
 		onDetected: (isbn: string) => void;
 		onClose: (reason?: IsbnScannerCloseReason) => void;
+		children?: Snippet;
+		footer?: Snippet;
 	} = $props();
 
 	let videoEl = $state<HTMLVideoElement | null>(null);
@@ -39,11 +70,40 @@
 	let canRetry = $state(false);
 	let statusMessage = $state('');
 	let statusSeq = $state(0);
+	let scanFlashActive = $state(false);
 
 	let activeStream: MediaStream | null = null;
 	let scanTimerId: ReturnType<typeof setTimeout> | null = null;
+	let flashTimerId: ReturnType<typeof setTimeout> | null = null;
 	let activeSessionId = 0;
 	let lastNonIsbnNoticeAt = 0;
+	let lastDetectedAtByIsbn = new Map<string, number>();
+
+	const effectiveStatusMessage = $derived(
+		statusFeedbackSeq > 0 && statusFeedback ? statusFeedback : statusMessage,
+	);
+	const effectiveStatusKey = $derived(
+		statusFeedbackSeq > 0 && statusFeedback
+			? `${dialogId}-feedback-${statusFeedbackSeq}`
+			: statusSeq > 0
+				? `${dialogId}-${statusSeq}`
+				: undefined,
+	);
+	const effectiveRestoreFocus = $derived(
+		restoreFocus !== undefined ? restoreFocus : errorReason !== 'denied',
+	);
+
+	function triggerScanFlash() {
+		if (flashTimerId !== null) {
+			clearTimeout(flashTimerId);
+			flashTimerId = null;
+		}
+		scanFlashActive = true;
+		flashTimerId = setTimeout(() => {
+			scanFlashActive = false;
+			flashTimerId = null;
+		}, CONTINUOUS_FLASH_MS);
+	}
 
 	function announceStatus(message: string) {
 		statusMessage = message;
@@ -60,6 +120,11 @@
 	function stopScanner(options?: { resetState?: boolean }) {
 		activeSessionId += 1;
 		clearScanTimer();
+		if (flashTimerId !== null) {
+			clearTimeout(flashTimerId);
+			flashTimerId = null;
+		}
+		scanFlashActive = false;
 		if (activeStream) {
 			stopMediaStream(activeStream);
 			activeStream = null;
@@ -79,6 +144,7 @@
 			canRetry = false;
 			statusMessage = '';
 			lastNonIsbnNoticeAt = 0;
+			lastDetectedAtByIsbn.clear();
 		}
 	}
 
@@ -154,6 +220,23 @@
 
 			const { isbn, sawNonIsbnBarcode } = extractScannedIsbn(detected);
 			if (isbn) {
+				if (mode === 'continuous') {
+					if (
+						shouldAcceptContinuousScan(
+							isbn,
+							lastDetectedAtByIsbn,
+							Date.now(),
+							cooldownMs,
+						)
+					) {
+						triggerScanFlash();
+						onDetected(isbn);
+					}
+					if (sessionId === activeSessionId) {
+						scheduleScanTick(sessionId, detector);
+					}
+					return;
+				}
 				stopScanner({ resetState: true });
 				onDetected(isbn);
 				return;
@@ -281,6 +364,10 @@
 			untrack(() => stopScanner({ resetState: true }));
 			return;
 		}
+		if (pauseCamera) {
+			untrack(() => stopScanner({ resetState: false }));
+			return;
+		}
 		if (!videoEl) return;
 
 		untrack(() => {
@@ -314,15 +401,15 @@
 </script>
 
 <ModalDialog
-	id="isbn-scanner-dialog"
+	id={dialogId}
 	{open}
 	{opener}
 	{fallback}
-	restoreFocus={errorReason !== 'denied'}
-	ariaLabelledby="isbn-scanner-title"
-	ariaDescribedby="isbn-scanner-description"
+	restoreFocus={effectiveRestoreFocus}
+	ariaLabelledby={`${dialogId}-title`}
+	ariaDescribedby={`${dialogId}-description`}
 	onClose={() => handleDismiss()}
-	class="relative isolate max-h-[min(44rem,calc(100dvh-2rem))] w-[min(32rem,calc(100vw-2rem))] rounded-[2rem] border border-surface-300-700/60 preset-filled-surface-50-950 shadow-2xl shadow-surface-950/60 [@media(min-height:28rem)]:flex [@media(min-height:28rem)]:flex-col [@media(min-height:28rem)]:overflow-y-hidden"
+	class={dialogClass}
 >
 	<div
 		class="flex shrink-0 items-start justify-between gap-3 border-b border-surface-200-800/70 p-4 sm:p-5"
@@ -336,16 +423,16 @@
 			</span>
 			<div class="min-w-0 flex-1">
 				<h2
-					id="isbn-scanner-title"
+					id={`${dialogId}-title`}
 					class="text-reflow text-lg font-semibold leading-snug tracking-tight text-surface-950-50 sm:text-xl"
 				>
-					Scan ISBN barcode
+					{title}
 				</h2>
 				<p
-					id="isbn-scanner-description"
+					id={`${dialogId}-description`}
 					class="text-reflow mt-0.5 text-sm text-surface-700-300"
 				>
-					Point your camera at the 13-digit ISBN barcode on the back cover.
+					{description}
 				</p>
 			</div>
 		</div>
@@ -353,7 +440,7 @@
 			type="button"
 			data-modal-initial-focus
 			class="btn btn-icon btn-sm min-h-11 min-w-11 shrink-0 rounded-full preset-tonal-surface"
-			aria-label="Close ISBN barcode scanner"
+			aria-label={closeAriaLabel}
 			onclick={() => handleDismiss()}
 		>
 			<X size={17} />
@@ -364,81 +451,115 @@
 		class="min-w-0 space-y-4 p-4 sm:p-5 [@media(min-height:28rem)]:min-h-0 [@media(min-height:28rem)]:flex-1 [@media(min-height:28rem)]:overflow-y-auto"
 	>
 		<StatusRegion
-			message={statusMessage}
-			contextKey={statusSeq > 0 ? `isbn-scanner-${statusSeq}` : undefined}
+			message={effectiveStatusMessage}
+			contextKey={effectiveStatusKey}
 			immediate={true}
 			announceOnMount={true}
 		/>
 
-		<div
-			class="relative aspect-[4/3] w-full overflow-hidden rounded-2xl border border-surface-300-700/60 bg-surface-950"
-		>
-			<video
-				bind:this={videoEl}
-				autoplay
-				playsinline
-				muted
-				class={['h-full w-full object-cover', { 'opacity-0': scannerState === 'error' }]}
-				aria-label="Camera viewfinder for ISBN barcode scanning"
-			></video>
+		{#if !pauseCamera}
+			<div
+				class={[
+					'relative aspect-[4/3] w-full overflow-hidden rounded-2xl border bg-surface-950 transition-colors',
+					scanFlashActive
+						? 'border-success-500 ring-2 ring-success-500/60'
+						: 'border-surface-300-700/60',
+				]}
+				data-scanner-viewfinder
+				data-scanner-mode={mode}
+			>
+				<video
+					bind:this={videoEl}
+					autoplay
+					playsinline
+					muted
+					class={['h-full w-full object-cover', { 'opacity-0': scannerState === 'error' }]}
+					aria-label="Camera viewfinder for ISBN barcode scanning"
+				></video>
 
-			{#if scannerState === 'starting'}
-				<div
-					class="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-surface-950/85 p-4 text-center text-surface-50"
-				>
-					<RefreshCw size={22} class="animate-spin motion-reduce:animate-none" aria-hidden="true" />
-					<p class="text-sm font-medium">Starting camera…</p>
-				</div>
-			{:else if scannerState === 'scanning'}
-				<div
-					class="pointer-events-none absolute inset-0 flex items-center justify-center p-6"
-					aria-hidden="true"
-				>
+				{#if scannerState === 'starting'}
 					<div
-						class="relative h-32 w-full max-w-[18rem] rounded-xl border-2 border-primary-400/90 shadow-[0_0_0_9999px_rgba(9,9,11,0.45)]"
+						class="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-surface-950/85 p-4 text-center text-surface-50"
+					>
+						<RefreshCw size={22} class="animate-spin motion-reduce:animate-none" aria-hidden="true" />
+						<p class="text-sm font-medium">Starting camera…</p>
+					</div>
+				{:else if scannerState === 'scanning'}
+					<div
+						class="pointer-events-none absolute inset-0 flex items-center justify-center p-6"
+						aria-hidden="true"
 					>
 						<div
-							class="absolute inset-x-3 top-1/2 h-0.5 -translate-y-1/2 rounded-full bg-primary-400/90 animate-pulse motion-reduce:animate-none"
-						></div>
+							class={[
+								'relative h-32 w-full max-w-[18rem] rounded-xl border-2 shadow-[0_0_0_9999px_rgba(9,9,11,0.45)] transition-colors',
+								scanFlashActive ? 'border-success-400' : 'border-primary-400/90',
+							]}
+						>
+							<div
+								class="absolute inset-x-3 top-1/2 h-0.5 -translate-y-1/2 rounded-full bg-primary-400/90 animate-pulse motion-reduce:animate-none"
+							></div>
+						</div>
 					</div>
-				</div>
-			{:else if scannerState === 'error'}
-				<div
-					class="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-surface-950/90 p-5 text-center text-surface-200"
-					aria-hidden="true"
-				>
-					<CameraOff size={28} class="text-surface-400" />
-					<p class="text-xs font-medium text-surface-300">Camera unavailable</p>
-				</div>
-			{/if}
-		</div>
+				{:else if scannerState === 'error'}
+					<div
+						class="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-surface-950/90 p-5 text-center text-surface-200"
+						aria-hidden="true"
+					>
+						<CameraOff size={28} class="text-surface-400" />
+						<p class="text-xs font-medium text-surface-300">Camera unavailable</p>
+					</div>
+				{/if}
+			</div>
 
-		{#if scannerState === 'error' && errorMessage}
-			<InlineAlert size="sm" message={errorMessage} />
-		{:else if statusMessage && scannerState === 'scanning'}
-			<p class="text-reflow text-xs text-surface-700-300">{statusMessage}</p>
+			{#if scannerState === 'error' && errorMessage}
+				<div class="flex flex-wrap items-center justify-between gap-2">
+					<div class="min-w-0 flex-1">
+						<InlineAlert size="sm" message={errorMessage} />
+					</div>
+					{#if mode === 'continuous' && canRetry}
+						<button
+							type="button"
+							class="btn btn-sm btn-reflow min-h-10 preset-tonal-secondary"
+							onclick={() => void startScanner()}
+						>
+							<RefreshCw size={15} />
+							Retry camera
+						</button>
+					{/if}
+				</div>
+			{:else if statusMessage && scannerState === 'scanning' && mode === 'single'}
+				<p class="text-reflow text-xs text-surface-700-300">{statusMessage}</p>
+			{/if}
+		{/if}
+
+		{#if children}
+			{@render children()}
 		{/if}
 	</div>
 
 	<div
 		class="flex shrink-0 flex-col-reverse gap-2 border-t border-surface-200-800/70 bg-surface-950/5 p-4 sm:flex-row sm:justify-end sm:px-5 sm:py-4"
 	>
-		{#if scannerState === 'error' && canRetry}
+		{#if footer}
+			{@render footer()}
+		{:else}
+			{#if scannerState === 'error' && canRetry}
+				<button
+					type="button"
+					class="btn btn-reflow min-h-11 preset-tonal-secondary"
+					onclick={() => void startScanner()}
+				>
+					<RefreshCw size={16} />
+					Try again
+				</button>
+			{/if}
 			<button
 				type="button"
-				class="btn btn-reflow min-h-11 preset-tonal-secondary"
-				onclick={() => void startScanner()}
+				class="btn btn-reflow min-h-11 preset-tonal-surface"
+				onclick={() => handleDismiss()}
 			>
-				<RefreshCw size={16} />
-				Try again
+				{scannerState === 'error' ? 'Type ISBN manually' : 'Cancel'}
 			</button>
 		{/if}
-		<button
-			type="button"
-			class="btn btn-reflow min-h-11 preset-tonal-surface"
-			onclick={() => handleDismiss()}
-		>
-			{scannerState === 'error' ? 'Type ISBN manually' : 'Cancel'}
-		</button>
 	</div>
 </ModalDialog>
