@@ -934,6 +934,31 @@ def test_two_admins_deleting_each_other_concurrently_retains_active_admin_and_bl
     assert profiles.account_by_id(survivor["id"])["status"] == "active"
 
 
+def test_admin_deleted_before_password_confirmation_gets_401(identity_store, monkeypatch):
+    owner_cred = _fake_cred("owner")
+    admin2 = profiles.create_account(
+        "admin2", _fake_cred("admin2-01"), "Admin Two", role="admin"
+    )
+    owner_session, _ = profiles.create_session(identity_store["id"])
+    original_auth_methods = profiles.auth_methods
+
+    def delete_actor_first(account_id: str):
+        profiles.delete_account(account_id)
+        return original_auth_methods(account_id)
+
+    monkeypatch.setattr(profiles, "auth_methods", delete_actor_first)
+    with TestClient(app) as client:
+        response = client.request(
+            "DELETE",
+            f"/admin/accounts/{admin2['id']}",
+            headers={"x-bookward-session": owner_session},
+            json=_admin_delete_payload("admin2", owner_cred),
+        )
+
+    assert response.status_code == 401
+    assert profiles.account_by_id(admin2["id"])["status"] == "active"
+
+
 def test_erasing_legacy_wipes_personal_rows_and_snapshots_while_preserving_shared_key_and_auth_backups(
     identity_store,
 ):

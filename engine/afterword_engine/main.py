@@ -1353,7 +1353,11 @@ async def _verify_account_confirmation(
     *,
     require_enrollment_when_unconfigured: bool = False,
 ) -> dict:
-    methods = await asyncio.to_thread(identity_store.auth_methods, account["id"])
+    try:
+        methods = await asyncio.to_thread(identity_store.auth_methods, account["id"])
+    except LookupError as exc:
+        # The account can be deleted after this request was authenticated.
+        raise HTTPException(401, "Authentication required") from exc
     local_username = bool(
         methods.get(
             "has_local_username",
