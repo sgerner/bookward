@@ -12470,6 +12470,10 @@
       );
     }
 
+    if (activeView === "saved" || activeView === "discover") {
+      syncViewFilterUrl(activeView);
+    }
+
     if (customListsLoaded || customListsLoading || shortlistPanel === "lists") {
       customListsLoaded = false;
       void loadCustomLists(true);

@@ -478,7 +478,9 @@ describe("Metadata taxonomy rename reconciles overrides and active filters acros
             series: [],
             narrator: [],
             translator: [],
-            acquisition_source: [],
+            acquisition_source: [
+              { value: "Powell's", read_count: 0, candidate_count: 0, shortlist_count: 1, copy_count: 1, completion_count: 0, entity_note_count: 0, held_series_count: 0, preset_count: 0, book_count: 1, total_count: 2 },
+            ],
           };
 
           const recommendationQueries: string[] = [];
@@ -739,16 +741,19 @@ describe("Metadata taxonomy rename reconciles overrides and active filters acros
     await session?.close();
   });
 
-  it("updates edited book overrides and active Shortlist and Discover publisher/imprint filters after Settings rename", async () => {
+  it("updates renamed publisher, imprint, and acquisition filters and supported URLs", async () => {
     const result = await session.evaluate<{
       shortlistPublisherFilterAfterRename: string;
       shortlistImprintFilterAfterRename: string;
+      shortlistAcquisitionFilterAfterRename: string;
+      shortlistUrlAfterRename: string;
       shortlistBookPublisherInputAfterRename: string;
       shortlistBookImprintInputAfterRename: string;
       shortlistBookNarratorInputAfterRename: string;
       shortlistVisibleTitles: string[];
       discoverPublisherFilterAfterRename: string;
       discoverImprintFilterAfterRename: string;
+      discoverUrlAfterRename: string;
       discoverVisibleTitles: string[];
       recommendationQueries: string[];
     }>(`(async () => {
@@ -819,6 +824,12 @@ describe("Metadata taxonomy rename reconciles overrides and active filters acros
       await waitFor(() => Boolean(document.querySelector("[data-publisher-filter]")), "shortlist publisher filter");
       setInputValue(document.querySelector("[data-publisher-filter]"), "Tor", "input");
       setInputValue(document.querySelector("[data-imprint-filter]"), "Tordotcom", "input");
+      document.querySelector('[data-shortlist-filter-option="acquired"]').click();
+      await waitFor(
+        () => Boolean(document.querySelector("[data-shortlist-acquisition-source-filter]")),
+        "shortlist acquisition source filter",
+      );
+      setInputValue(document.querySelector("[data-shortlist-acquisition-source-filter]"), "Powell's", "input");
       await waitFor(
         () =>
           (document.body.textContent ?? "").includes("Piranesi") &&
@@ -865,12 +876,29 @@ describe("Metadata taxonomy rename reconciles overrides and active filters acros
         "imprint renamed to Tor.com",
       );
 
+      document.querySelector('[data-taxonomy-category="acquisition_source"]').click();
+      const oldSourceRenameSelector = '[data-rename-taxonomy-value="' + "Powell's" + '"]';
+      const newSourceRowSelector = '[data-taxonomy-row="' + "Powell's Books" + '"]';
+      await waitFor(
+        () => Boolean(document.querySelector(oldSourceRenameSelector)),
+        "settings taxonomy acquisition source Powell's row",
+      );
+      document.querySelector(oldSourceRenameSelector).click();
+      await waitFor(() => Boolean(document.getElementById("metadata-taxonomy-rename-input")), "acquisition source rename input");
+      setInputValue(document.getElementById("metadata-taxonomy-rename-input"), "Powell's Books", "input");
+      document.querySelector('[data-submit-rename-taxonomy="' + "Powell's" + '"]').click();
+      await waitFor(
+        () => Boolean(document.querySelector(newSourceRowSelector)),
+        "acquisition source renamed to Powell's Books",
+      );
+
       // 5. Return to Shortlist and verify active filters + edited book overrides + unrelated override preserved.
       clickNav("Shortlist");
       await waitFor(
         () =>
           document.querySelector("[data-publisher-filter]")?.value === "Tor Books" &&
           document.querySelector("[data-imprint-filter]")?.value === "Tor.com" &&
+          document.querySelector("[data-shortlist-acquisition-source-filter]")?.value === "Powell's Books" &&
           (document.body.textContent ?? "").includes("Piranesi"),
         "shortlist updated after rename",
       );
@@ -878,6 +906,9 @@ describe("Metadata taxonomy rename reconciles overrides and active filters acros
         document.querySelector("[data-publisher-filter]")?.value ?? "";
       const shortlistImprintFilterAfterRename =
         document.querySelector("[data-imprint-filter]")?.value ?? "";
+      const shortlistAcquisitionFilterAfterRename =
+        document.querySelector("[data-shortlist-acquisition-source-filter]")?.value ?? "";
+      const shortlistUrlAfterRename = window.location.search;
       const shortlistVisibleTitles = Array.from(
         document.querySelectorAll("[data-shortlist-card] h2, [data-book-card] h2, article h2"),
       ).map((el) => el.textContent?.trim() ?? "");
@@ -906,6 +937,8 @@ describe("Metadata taxonomy rename reconciles overrides and active filters acros
         () =>
           document.querySelector("[data-publisher-filter]")?.value === "Tor Books" &&
           document.querySelector("[data-imprint-filter]")?.value === "Tor.com" &&
+          window.location.search.includes("publisher=Tor+Books") &&
+          window.location.search.includes("imprint=Tor.com") &&
           (document.body.textContent ?? "").includes("The Way of Kings") &&
           (window.__recommendationQueries ?? []).some(
             (q) => q.includes("publisher=Tor+Books") && q.includes("imprint=Tor.com"),
@@ -916,6 +949,7 @@ describe("Metadata taxonomy rename reconciles overrides and active filters acros
         document.querySelector("[data-publisher-filter]")?.value ?? "";
       const discoverImprintFilterAfterRename =
         document.querySelector("[data-imprint-filter]")?.value ?? "";
+      const discoverUrlAfterRename = window.location.search;
       const discoverVisibleTitles = Array.from(
         document.querySelectorAll("[data-book-card] h2, [data-book-card] h3, article h2"),
       ).map((el) => el.textContent?.trim() ?? "");
@@ -923,12 +957,15 @@ describe("Metadata taxonomy rename reconciles overrides and active filters acros
       return {
         shortlistPublisherFilterAfterRename,
         shortlistImprintFilterAfterRename,
+        shortlistAcquisitionFilterAfterRename,
+        shortlistUrlAfterRename,
         shortlistBookPublisherInputAfterRename,
         shortlistBookImprintInputAfterRename,
         shortlistBookNarratorInputAfterRename,
         shortlistVisibleTitles,
         discoverPublisherFilterAfterRename,
         discoverImprintFilterAfterRename,
+        discoverUrlAfterRename,
         discoverVisibleTitles,
         recommendationQueries: window.__recommendationQueries ?? [],
       };
@@ -936,12 +973,17 @@ describe("Metadata taxonomy rename reconciles overrides and active filters acros
 
     expect(result.shortlistPublisherFilterAfterRename).toBe("Tor Books");
     expect(result.shortlistImprintFilterAfterRename).toBe("Tor.com");
+    expect(result.shortlistAcquisitionFilterAfterRename).toBe("Powell's Books");
+    expect(result.shortlistUrlAfterRename).toContain("publisher=Tor+Books");
+    expect(result.shortlistUrlAfterRename).toContain("imprint=Tor.com");
     expect(result.shortlistBookPublisherInputAfterRename).toBe("Tor Books");
     expect(result.shortlistBookImprintInputAfterRename).toBe("Tor.com");
     expect(result.shortlistBookNarratorInputAfterRename).toBe("Michael Krammer");
     expect(result.shortlistVisibleTitles.some((t) => t.includes("Piranesi"))).toBe(true);
     expect(result.discoverPublisherFilterAfterRename).toBe("Tor Books");
     expect(result.discoverImprintFilterAfterRename).toBe("Tor.com");
+    expect(result.discoverUrlAfterRename).toContain("publisher=Tor+Books");
+    expect(result.discoverUrlAfterRename).toContain("imprint=Tor.com");
     expect(result.discoverVisibleTitles.some((t) => t.includes("The Way of Kings"))).toBe(true);
     expect(
       result.recommendationQueries.some(
