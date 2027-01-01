@@ -134,3 +134,59 @@ def test_retry_resends_stored_html(tmp_path, monkeypatch):
     delivery = row("SELECT id,payload FROM notification_deliveries WHERE channel='email'")
     assert asyncio.run(digest.retry_delivery(delivery["id"], values))["status"] == "sent"
     assert sent[0] and sent == [json.loads(delivery["payload"])["html"]] * 2
+
+
+def test_email_html_renders_and_omits_personal_labels():
+    labeled = _book(
+        matched_personal_labels=[
+            {
+                "kind": "author",
+                "key": "ann patchett",
+                "name": "Ann Patchett",
+                "label": "Wait for paperback",
+            },
+            {
+                "kind": "genre",
+                "key": "family",
+                "name": "Family",
+                "label": "Audio only",
+            },
+            {
+                "kind": "genre",
+                "key": "fiction",
+                "name": "Fiction",
+                "label": "Wait for paperback",
+            },
+        ]
+    )
+    unlabeled = _book(id=2, title="State of Wonder", matched_personal_labels=[])
+
+    html = digest._email_html([labeled, unlabeled], CONFIG, "2026-W52")
+    assert "Labels: Wait for paperback, Audio only" in html
+    assert html.count("Labels: ") == 1
+
+    unlabeled_only = digest._email_html([unlabeled], CONFIG, "2026-W52")
+    assert "Labels:" not in unlabeled_only
+
+
+def test_email_html_escapes_untrusted_personal_labels():
+    attack = '"><script>alert(1)</script>'
+    html = digest._email_html(
+        [
+            _book(
+                matched_personal_labels=[
+                    {
+                        "kind": "author",
+                        "key": "ann patchett",
+                        "name": "Ann Patchett",
+                        "label": attack,
+                    }
+                ]
+            )
+        ],
+        CONFIG,
+        "2026-W52",
+    )
+    assert "<script" not in html
+    assert "Labels: &quot;&gt;&lt;script&gt;alert(1)&lt;/script&gt;" in html
+

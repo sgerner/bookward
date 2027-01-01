@@ -2358,3 +2358,29 @@ def test_merge_explicit_page_count_override_wins(database):
         assert keeper_row["isbn"] == "9780486284736"
         assert keeper_row["page_count"] == 272
 
+
+def test_duplicate_scan_detects_authorless_and_named_author_same_title(database):
+    with transaction() as con:
+        authorless_id = _insert_read(
+            con,
+            title="Home",
+            author="",
+            rating=4.0,
+            read_at="2024-03-01",
+        )
+        named_id = _insert_read(
+            con,
+            title="Home",
+            author="Marilynne Robinson",
+            rating=5.0,
+            read_at="2025-03-01",
+        )
+
+    with connect() as con:
+        result = reading_history_duplicates.scan_reading_history_duplicates(con)
+
+    assert result["total_groups"] == 1
+    group_member_ids = {int(entry["id"]) for entry in result["groups"][0]["reads"]}
+    assert group_member_ids == {authorless_id, named_id}
+
+

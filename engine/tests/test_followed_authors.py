@@ -153,6 +153,97 @@ def test_follow_and_unfollow_author_persistence_and_mutual_exclusivity(isolated_
         unfollow_author("   ")
 
 
+def test_follow_author_preserves_label_rule_and_removes_hide_rule(isolated_db):
+    mute_author("Fonda Lee", mode="label", label_text="Wait for paperback")
+    mute_author("José Saramago", mode="hide")
+
+    followed_entry, followed_list, added = follow_author("Fonda Lee")
+    assert added is True
+    assert followed_entry == {"key": "fonda lee", "name": "Fonda Lee"}
+    assert [item["key"] for item in followed_list] == ["fonda lee"]
+    assert muted_authors_list() == [
+        {
+            "key": "fonda lee",
+            "name": "Fonda Lee",
+            "mode": "label",
+            "label_text": "Wait for paperback",
+        },
+        {"key": "jose saramago", "name": "José Saramago"},
+    ]
+    assert json.loads(private_setting(MUTED_AUTHORS_SETTING_KEY)) == [
+        {
+            "key": "fonda lee",
+            "name": "Fonda Lee",
+            "mode": "label",
+            "label_text": "Wait for paperback",
+        },
+        {"key": "jose saramago", "name": "José Saramago"},
+    ]
+
+    # Following a hide-muted author removes the hide rule while leaving label rules intact
+    hide_followed, _, hide_added = follow_author("José Saramago")
+    assert hide_added is True
+    assert hide_followed == {"key": "jose saramago", "name": "José Saramago"}
+    assert [item["key"] for item in followed_authors_list()] == [
+        "fonda lee",
+        "jose saramago",
+    ]
+    assert muted_authors_list() == [
+        {
+            "key": "fonda lee",
+            "name": "Fonda Lee",
+            "mode": "label",
+            "label_text": "Wait for paperback",
+        }
+    ]
+
+
+def test_follow_author_endpoint_preserves_label_rule(isolated_db):
+    with TestClient(app) as client:
+        headers = authenticated_headers()
+
+        label_res = client.post(
+            "/api/settings/muted-authors",
+            json={
+                "author": "Tamsyn Muir",
+                "mode": "label",
+                "label_text": "Wait for paperback",
+            },
+            headers=headers,
+        )
+        assert label_res.status_code == 200
+
+        follow_res = client.post(
+            "/api/settings/followed-authors",
+            json={"author": "Tamsyn Muir"},
+            headers=headers,
+        )
+        assert follow_res.status_code == 200
+        payload = follow_res.json()
+        assert payload["added"] is True
+        assert payload["followed_authors"] == [
+            {"key": "tamsyn muir", "name": "Tamsyn Muir"}
+        ]
+        assert payload["muted_authors"] == [
+            {
+                "key": "tamsyn muir",
+                "name": "Tamsyn Muir",
+                "mode": "label",
+                "label_text": "Wait for paperback",
+            }
+        ]
+
+        summary_res = client.get(
+            "/api/authors/summary",
+            params={"author": "Tamsyn Muir"},
+            headers=headers,
+        )
+        assert summary_res.status_code == 200
+        summary = summary_res.json()
+        assert summary["followed"] is True
+        assert summary["muted"] is False
+
+
 def test_saved_filter_preset_accepts_followed_authors():
     preset = validate_saved_filter_preset(
         {

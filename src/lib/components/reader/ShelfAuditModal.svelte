@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { untrack } from "svelte";
+  import { tick, untrack } from "svelte";
   import {
     AlertTriangle,
     ArrowLeft,
@@ -56,6 +56,7 @@
 
   let loading = $state(false);
   let loadError = $state("");
+  let loadAttempt = $state(0);
   let auditState = $state<ShelfAuditSessionState | null>(null);
   let step = $state<"scan" | "review">("scan");
   let manualIsbn = $state("");
@@ -64,8 +65,10 @@
   let lastFeedbackOutcome = $state<ShelfAuditScanOutcome | null>(null);
   let feedbackSeq = $state(0);
   let missingCopyKeys = $state<Set<string>>(new Set());
+  let pendingCheckBookIsbn = $state<string | null>(null);
   let savePending = $state(false);
   let saveError = $state("");
+  let checkBookReturnTrigger: HTMLElement | null = null;
 
   const liveCounts = $derived(
     auditState ? computeLiveAuditCounts(auditState, missingCopyKeys) : null,
@@ -81,6 +84,9 @@
       missingCopyKeys.size
     );
   });
+  const pendingCheckBookCount = $derived(
+    pendingChangeCount + (auditState?.uncataloged.length ?? 0),
+  );
 
   function resetSession() {
     loading = false;
@@ -93,9 +99,72 @@
     lastFeedbackOutcome = null;
     feedbackSeq = 0;
     missingCopyKeys = new Set();
+    pendingCheckBookIsbn = null;
+    checkBookReturnTrigger = null;
     savePending = false;
     saveError = "";
   }
+
+  function keepFocusInDialog(preferredTarget?: HTMLElement | null) {
+    const dialog =
+      typeof document !== "undefined"
+        ? document.getElementById("shelf-audit-dialog")
+        : null;
+    if (!dialog) return;
+    if (
+      preferredTarget &&
+      preferredTarget.isConnected &&
+      dialog.contains(preferredTarget)
+    ) {
+      preferredTarget.focus({ preventScroll: true });
+      return;
+    }
+    const fallbackTarget =
+      dialog.querySelector<HTMLElement>("[data-modal-initial-focus]") ?? dialog;
+    fallbackTarget.focus({ preventScroll: true });
+  }
+
+  function retryCatalogLoad() {
+    if (loading) return;
+    loading = true;
+    loadError = "";
+    keepFocusInDialog();
+    loadAttempt += 1;
+  }
+
+  async function focusPendingCheckBookGuard() {
+    await tick();
+    const dialog =
+      typeof document !== "undefined"
+        ? document.getElementById("shelf-audit-dialog")
+        : null;
+    const keepButton = dialog?.querySelector<HTMLElement>(
+      "[data-shelf-audit-check-book-keep]",
+    );
+    keepFocusInDialog(keepButton);
+  }
+
+  function dismissCheckBookGuard() {
+    pendingCheckBookIsbn = null;
+    const trigger = checkBookReturnTrigger;
+    checkBookReturnTrigger = null;
+    keepFocusInDialog(trigger);
+  }
+
+  function confirmDiscardAndOpenCheckBook() {
+    const isbn = pendingCheckBookIsbn;
+    if (!isbn || savePending || !onOpenCheckBook) return;
+    pendingCheckBookIsbn = null;
+    checkBookReturnTrigger = null;
+    onOpenCheckBook(isbn);
+  }
+
+  $effect(() => {
+    if (pendingCheckBookCount === 0 && pendingCheckBookIsbn !== null) {
+      pendingCheckBookIsbn = null;
+      checkBookReturnTrigger = null;
+    }
+  });
 
   function announceFeedback(
     message: string,
@@ -113,6 +182,7 @@
     }
     const targetPath = shelfPath.trim();
     if (!targetPath) return;
+    void loadAttempt;
 
     const controller = new AbortController();
     untrack(() => {
@@ -241,6 +311,10 @@
   }
 
   function handleCheckUncataloged(event: MouseEvent, isbn: string) {
+    if (savePending) {
+      event.preventDefault();
+      return;
+    }
     if (!onOpenCheckBook) return;
     if (
       event.button !== 0 ||
@@ -252,11 +326,20 @@
       return;
     }
     event.preventDefault();
+    if (pendingCheckBookCount > 0) {
+      checkBookReturnTrigger =
+        event.currentTarget instanceof HTMLElement ? event.currentTarget : null;
+      pendingCheckBookIsbn = isbn;
+      void focusPendingCheckBookGuard();
+      return;
+    }
     onOpenCheckBook(isbn);
   }
 
   async function submitReconcile() {
     if (savePending || !auditState) return;
+    pendingCheckBookIsbn = null;
+    checkBookReturnTrigger = null;
     const payload = buildReconcilePayload(auditState, {
       missingCopyKeys,
       verifiedAt: formatLocalIsoDate(),
@@ -340,7 +423,22 @@
       <span>Loading books for “{shelfPath}”…</span>
     </div>
   {:else if loadError}
-    <InlineAlert size="sm" message={loadError} />
+    <div
+      data-shelf-audit-error
+      class="flex flex-col items-start gap-3 rounded-2xl border border-surface-200-800 bg-surface-500/5 p-4"
+    >
+      <InlineAlert size="sm" message={loadError} />
+      <button
+        type="button"
+        data-shelf-audit-retry
+        disabled={loading}
+        class="btn btn-sm btn-reflow min-h-10 gap-1.5 preset-filled-primary-500"
+        onclick={retryCatalogLoad}
+      >
+        <RefreshCw size={14} aria-hidden="true" />
+        <span>Try again</span>
+      </button>
+    </div>
   {:else if auditState && liveCounts}
     <div
       data-shelf-audit-summary
@@ -405,6 +503,52 @@
           <Search size={15} class="shrink-0" aria-hidden="true" />
         {/if}
         <span class="min-w-0 flex-1">{lastFeedbackMessage}</span>
+      </div>
+    {/if}
+
+    {#if pendingCheckBookIsbn}
+      <div data-shelf-audit-check-book-guard>
+        <InlineAlert tone="warning" size="sm">
+          <div class="space-y-2.5">
+            <p class="font-semibold">
+              You have {pendingCheckBookCount} unsaved scan or audit {pendingCheckBookCount === 1
+                ? "change"
+                : "changes"} in this shelf audit.
+            </p>
+            <p>
+              Opening ISBN <span class="font-mono font-medium">{pendingCheckBookIsbn}</span> in Sources here will close this audit and discard your unsaved scans.
+            </p>
+            <div class="flex flex-wrap items-center gap-2 pt-0.5">
+              <a
+                href={buildCheckBookHref(pendingCheckBookIsbn)}
+                target="_blank"
+                rel="noopener noreferrer"
+                data-shelf-audit-check-book-new-tab
+                class="btn btn-xs btn-reflow min-h-9 gap-1 preset-tonal-surface"
+              >
+                <ExternalLink size={12} aria-hidden="true" />
+                <span>Open in new tab</span>
+              </a>
+              <button
+                type="button"
+                data-shelf-audit-check-book-discard
+                disabled={savePending}
+                class="btn btn-xs btn-reflow min-h-9 preset-filled-warning-500"
+                onclick={confirmDiscardAndOpenCheckBook}
+              >
+                Discard &amp; open Sources
+              </button>
+              <button
+                type="button"
+                data-shelf-audit-check-book-keep
+                class="btn btn-xs btn-reflow min-h-9 preset-tonal-surface"
+                onclick={dismissCheckBookGuard}
+              >
+                Keep auditing
+              </button>
+            </div>
+          </div>
+        </InlineAlert>
       </div>
     {/if}
 

@@ -2450,23 +2450,25 @@
                       inert={checkMode !== "batch"}
                       aria-hidden={checkMode !== "batch"}
                     >
-                      <BatchIsbnQueue
-                        bind:this={batchQueueRef}
-                        profileId={data.user?.profile_id}
-                        {activeView}
-                        {canScanIsbn}
-                        onOpenScanner={(opener) => {
-                          scannerOpener = opener;
-                          scannerContinuous = true;
-                          scannerOpen = true;
-                        }}
-                        onQueueCountChange={(count) => {
-                          batchQueueCount = count;
-                        }}
-                        onCommitSuccess={(responseData) => {
-                          onSourceEditSuccess(responseData);
-                        }}
-                      />
+                      {#key data.user?.profile_id ?? ""}
+                        <BatchIsbnQueue
+                          bind:this={batchQueueRef}
+                          profileId={data.user?.profile_id}
+                          {activeView}
+                          {canScanIsbn}
+                          onOpenScanner={(opener) => {
+                            scannerOpener = opener;
+                            scannerContinuous = true;
+                            scannerOpen = true;
+                          }}
+                          onQueueCountChange={(count) => {
+                            batchQueueCount = count;
+                          }}
+                          onCommitSuccess={(responseData) => {
+                            onSourceEditSuccess(responseData);
+                          }}
+                        />
+                      {/key}
                     </div>
                     {#if checkMode === "single"}
                     <form

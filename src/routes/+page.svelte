@@ -299,7 +299,6 @@
     extractPrimaryFollowedAuthor,
     extractPrimaryMutedAuthor,
     findMatchedFollowedAuthor,
-    getMatchedAuthorRuleLabels,
     getMuteRuleMode,
     isAuthorFollowed,
     isAuthorMuted,
@@ -354,7 +353,6 @@
     buildMutedGenreKeySet,
     canonicalGenreKey,
     extractMutedGenreEntry,
-    getMatchedGenreRuleLabels,
     isBookGenreMuted,
     isGenreMuted,
   } from "#lib/muted-genres.js";
@@ -371,9 +369,9 @@
   import {
     buildMutedSeriesMap,
     extractMutedSeriesEntry,
-    getMatchedSeriesRuleLabels,
     isBookSeriesMuted,
   } from "#lib/muted-series.js";
+  import { reconcileBookPersonalRuleLabels } from "#lib/personal-rule-labels.js";
   import {
     formatLocalIsoDate,
     compareRecentReadsOrder,
@@ -401,7 +399,14 @@
     type TagDeleteResult,
     type TagRenameResult,
   } from "#lib/personal-tags.js";
-  import type { MetadataTaxonomyRenameResult } from "#lib/metadata-taxonomy.js";
+  import {
+    rewriteBookCopiesAcquisitionSource,
+    rewriteBookCopyOverrides,
+    rewriteNullableStringOverrides,
+    rewriteShelfAcquisitionOverrides,
+    rewriteTaxonomyFilterValue,
+    type MetadataTaxonomyRenameResult,
+  } from "#lib/metadata-taxonomy.js";
   import { tokenForView } from "#lib/api-token-ui.js";
   import {
     clientFetchErrorMessage,
@@ -1874,9 +1879,11 @@
 
   $effect(() => {
     void sessionKey;
+    const capturedProfileId = data.user?.profile_id ?? "";
     if (
+      activeView !== "discover" &&
       activeView !== "saved" &&
-      !(activeView === "decisions" && decisionFilter === "read")
+      activeView !== "decisions"
     ) {
       return;
     }
@@ -1889,7 +1896,13 @@
       .then(async (response) => {
         if (!response.ok) return;
         const payload = await response.json().catch(() => null);
-        if (controller.signal.aborted || !payload) return;
+        if (
+          controller.signal.aborted ||
+          capturedProfileId !== (data.user?.profile_id ?? "") ||
+          !payload
+        ) {
+          return;
+        }
         customFieldDefinitions = normalizeCustomFieldDefinitions(
           payload.definitions,
         );
@@ -3439,6 +3452,20 @@
     bookRelationships = [];
     bookRelationshipsFetchSeq += 1;
     pendingShortlistFocus = null;
+  });
+
+  // Derived so a workspace reload for the same profile keeps the Shortlist filter.
+  const customFieldsProfileId = $derived(data.user?.profile_id ?? "");
+  $effect(() => {
+    void customFieldsProfileId;
+    customFieldDefinitions = [];
+    customFieldBookValues = {
+      candidates: {},
+      reads: {},
+    };
+    savedCustomFieldSlug = "";
+    savedCustomFieldOperator = "eq";
+    savedCustomFieldValue = "";
   });
 
   $effect(() => {
@@ -6015,18 +6042,7 @@
     return book.matched_content_warnings ?? [];
   }
   function getBookMatchedPersonalLabels(book: PageBook): PersonalRuleLabel[] {
-    const hasClientRules =
-      Array.isArray(workspaceProfile.muted_authors) ||
-      Array.isArray(workspaceProfile.muted_series) ||
-      Array.isArray(workspaceProfile.muted_genres);
-    if (hasClientRules) {
-      return [
-        ...getMatchedAuthorRuleLabels(book.author, workspaceProfile.muted_authors),
-        ...getMatchedSeriesRuleLabels(book, workspaceProfile.muted_series),
-        ...getMatchedGenreRuleLabels(book, workspaceProfile.muted_genres),
-      ];
-    }
-    return book.matched_personal_labels ?? [];
+    return reconcileBookPersonalRuleLabels(book, workspaceProfile);
   }
   function isBookHiddenByContentWarnings(book: PageBook): boolean {
     if (contentWarningMode !== "hide" || contentWarningTerms.length === 0) {
@@ -12295,8 +12311,7 @@
         result.field === "publisher" ||
         result.field === "imprint" ||
         result.field === "narrator" ||
-        result.field === "translator" ||
-        result.field === "acquisition_source"
+        result.field === "translator"
       ) {
         const current = book[result.field];
         if (
@@ -12305,6 +12320,29 @@
           current !== toValue
         ) {
           return { ...book, [result.field]: toValue };
+        }
+        return book;
+      }
+      if (result.field === "acquisition_source") {
+        const current = book.acquisition_source;
+        const sourceChanged =
+          typeof current === "string" &&
+          current.trim().toLowerCase() === fromKey &&
+          current !== toValue;
+        const nextCopies = Array.isArray(book.copies)
+          ? rewriteBookCopiesAcquisitionSource(
+              book.copies,
+              result.from_value,
+              toValue,
+            )
+          : book.copies;
+        const copiesChanged = nextCopies !== book.copies;
+        if (sourceChanged || copiesChanged) {
+          return {
+            ...book,
+            ...(sourceChanged ? { acquisition_source: toValue } : {}),
+            ...(copiesChanged ? { copies: nextCopies } : {}),
+          };
         }
         return book;
       }
@@ -12332,6 +12370,7 @@
 
     workspaceShortlistBooks = workspaceShortlistBooks.map(mapBookMetadata);
     workspaceDiscoverBooks = workspaceDiscoverBooks.map(mapBookMetadata);
+    filteredDiscoverBooks = filteredDiscoverBooks.map(mapBookMetadata);
     workspaceDecisions = workspaceDecisions.map(mapBookMetadata);
     additionalDiscoverBooks = additionalDiscoverBooks.map(mapBookMetadata);
     additionalDecisionBooks = additionalDecisionBooks.map(mapBookMetadata);
@@ -12342,6 +12381,43 @@
         nextDetached.set(id, mapBookMetadata(book));
       }
       detachedBooks = nextDetached;
+    }
+
+    if (result.field === "publisher") {
+      bookPublisherOverrides = rewriteNullableStringOverrides(
+        bookPublisherOverrides,
+        result.from_value,
+        toValue,
+      );
+    } else if (result.field === "imprint") {
+      bookImprintOverrides = rewriteNullableStringOverrides(
+        bookImprintOverrides,
+        result.from_value,
+        toValue,
+      );
+    } else if (result.field === "narrator") {
+      bookNarratorOverrides = rewriteNullableStringOverrides(
+        bookNarratorOverrides,
+        result.from_value,
+        toValue,
+      );
+    } else if (result.field === "translator") {
+      bookTranslatorOverrides = rewriteNullableStringOverrides(
+        bookTranslatorOverrides,
+        result.from_value,
+        toValue,
+      );
+    } else if (result.field === "acquisition_source") {
+      bookShelfAcquisitionOverrides = rewriteShelfAcquisitionOverrides(
+        bookShelfAcquisitionOverrides,
+        result.from_value,
+        toValue,
+      );
+      bookCopyOverrides = rewriteBookCopyOverrides(
+        bookCopyOverrides,
+        result.from_value,
+        toValue,
+      );
     }
 
     // Clear cached reading history pages and mark library slices for fresh hydration.
@@ -12370,11 +12446,38 @@
       };
     }
 
-    if (
-      result.field === "acquisition_source" &&
-      savedAcquisitionSourceFilter.trim().toLowerCase() === fromKey
-    ) {
-      savedAcquisitionSourceFilter = toValue;
+    if (result.field === "publisher") {
+      discoverPublisher = rewriteTaxonomyFilterValue(
+        discoverPublisher,
+        result.from_value,
+        toValue,
+      );
+      savedPublisher = rewriteTaxonomyFilterValue(
+        savedPublisher,
+        result.from_value,
+        toValue,
+      );
+    } else if (result.field === "imprint") {
+      discoverImprint = rewriteTaxonomyFilterValue(
+        discoverImprint,
+        result.from_value,
+        toValue,
+      );
+      savedImprint = rewriteTaxonomyFilterValue(
+        savedImprint,
+        result.from_value,
+        toValue,
+      );
+    } else if (result.field === "acquisition_source") {
+      savedAcquisitionSourceFilter = rewriteTaxonomyFilterValue(
+        savedAcquisitionSourceFilter,
+        result.from_value,
+        toValue,
+      );
+    }
+
+    if (activeView === "saved" || activeView === "discover") {
+      syncViewFilterUrl(activeView);
     }
 
     if (customListsLoaded || customListsLoading || shortlistPanel === "lists") {
@@ -14776,7 +14879,10 @@
       responseData,
       sourceId ?? null,
     );
-    applyActionDelta(responseData?.delta);
+    const unknownBookIds = applyActionDelta(responseData?.delta);
+    if (responseData?.reloadWorkspace === true || unknownBookIds.length > 0) {
+      void runCoordinatedWorkspaceRefresh();
+    }
     if (
       !trackedUuidJob &&
       typeof responseData?.message === "string" &&
@@ -15308,6 +15414,66 @@
     };
   }
 
+  function findExistingCardMuteRule(
+    kind: "author" | "series" | "genre",
+    target: string,
+  ): { key: string; name: string; mode?: MuteRuleMode; label_text?: string } | null {
+    if (kind === "author") {
+      const primary = extractPrimaryMutedAuthor(target);
+      if (!primary) return null;
+      return (
+        (workspaceProfile.muted_authors ?? []).find(
+          (entry) => entry.key === primary.key,
+        ) ?? null
+      );
+    }
+    if (kind === "series") {
+      const key = canonicalSeriesKey(target);
+      if (!key) return null;
+      return (
+        (workspaceProfile.muted_series ?? []).find(
+          (entry) => entry.key === key,
+        ) ?? null
+      );
+    }
+    const key = canonicalGenreKey(target);
+    if (!key) return null;
+    return (
+      (workspaceProfile.muted_genres ?? []).find(
+        (entry) => entry.key === key,
+      ) ?? null
+    );
+  }
+
+  function resetCardLabelRuleForm() {
+    openLabelRuleForm = null;
+    cardLabelRuleText = "";
+  }
+
+  function toggleCardLabelRuleForm(
+    bookId: number,
+    kind: "author" | "series" | "genre",
+    target: string,
+    author?: string,
+  ) {
+    if (
+      openLabelRuleForm?.bookId === bookId &&
+      openLabelRuleForm.kind === kind &&
+      openLabelRuleForm.target === target
+    ) {
+      resetCardLabelRuleForm();
+      return;
+    }
+    const existingRule = findExistingCardMuteRule(kind, target);
+    openLabelRuleForm = {
+      bookId,
+      kind,
+      target,
+      ...(author !== undefined ? { author } : {}),
+    };
+    cardLabelRuleText = normalizeMuteRuleLabelText(existingRule?.label_text);
+  }
+
   function optimisticMuteAuthorByName(
     authorName: string,
     closeMenu?: () => void,
@@ -15417,7 +15583,8 @@
         (entry) => entry.key === primary.key,
       );
       const nextMuted = previousMuted.filter(
-        (entry) => entry.key !== primary.key,
+        (entry) =>
+          !(entry.key === primary.key && getMuteRuleMode(entry) === "hide"),
       );
       if (!wasAlreadyFollowed || nextMuted.length !== previousMuted.length) {
         workspaceProfile = {
@@ -17209,6 +17376,7 @@
       };
     }
     openReadMenuId = null;
+    resetCardLabelRuleForm();
     markReadChunkError = "";
     markReadChunkErrorRequest = null;
     markReadInitialHistorical = Boolean(options.historical);
@@ -23531,8 +23699,13 @@
                     {@render snoozeButton()}
                     <PopoverDialog
                       bind:open={() => openReadMenuId === book.id, (next) => {
-                        if (next) openReadMenuId = book.id;
-                        else if (openReadMenuId === book.id) openReadMenuId = null;
+                        if (next) {
+                          if (openReadMenuId !== book.id) resetCardLabelRuleForm();
+                          openReadMenuId = book.id;
+                        } else if (openReadMenuId === book.id) {
+                          openReadMenuId = null;
+                          resetCardLabelRuleForm();
+                        }
                       }}
                       topLayer
                       panelId={`read-menu-panel-${book.id}`}
@@ -23719,20 +23892,14 @@
                                   class="btn btn-sm btn-reflow min-h-10 w-full preset-tonal-secondary"
                                   aria-label={`Label series ${book.series_name}`}
                                   aria-expanded={openLabelRuleForm?.bookId === book.id && openLabelRuleForm.kind === "series"}
-                                  onclick={() => {
-                                    if (openLabelRuleForm?.bookId === book.id && openLabelRuleForm.kind === "series") {
-                                      openLabelRuleForm = null;
-                                      cardLabelRuleText = "";
-                                    } else {
-                                      openLabelRuleForm = {
-                                        bookId: book.id,
-                                        kind: "series",
-                                        target: book.series_name ?? "",
-                                        author: book.author,
-                                      };
-                                      cardLabelRuleText = "";
-                                    }
-                                  }}
+                                  onclick={() =>
+                                    toggleCardLabelRuleForm(
+                                      book.id,
+                                      "series",
+                                      book.series_name ?? "",
+                                      book.author,
+                                    )
+                                  }
                                 ><Tag size={14} aria-hidden="true" /> Label series</button>
                               {/if}
                               {#each book.genres.slice(0, 2) as genre (genre)}
@@ -23763,23 +23930,9 @@
                                   class="btn btn-sm btn-reflow min-h-10 w-full preset-tonal-secondary"
                                   aria-label={`Label genre ${genre}`}
                                   aria-expanded={openLabelRuleForm?.bookId === book.id && openLabelRuleForm.kind === "genre" && openLabelRuleForm.target === genre}
-                                  onclick={() => {
-                                    if (
-                                      openLabelRuleForm?.bookId === book.id &&
-                                      openLabelRuleForm.kind === "genre" &&
-                                      openLabelRuleForm.target === genre
-                                    ) {
-                                      openLabelRuleForm = null;
-                                      cardLabelRuleText = "";
-                                    } else {
-                                      openLabelRuleForm = {
-                                        bookId: book.id,
-                                        kind: "genre",
-                                        target: genre,
-                                      };
-                                      cardLabelRuleText = "";
-                                    }
-                                  }}
+                                  onclick={() =>
+                                    toggleCardLabelRuleForm(book.id, "genre", genre)
+                                  }
                                 ><Tag size={14} aria-hidden="true" /> Label {genre}</button>
                               {/each}
                           {#if book.author.trim()}
@@ -23856,24 +24009,22 @@
                                 class="btn btn-sm btn-reflow min-h-10 w-full preset-tonal-secondary"
                                 aria-label={`Label author ${book.author}`}
                                 aria-expanded={openLabelRuleForm?.bookId === book.id && openLabelRuleForm.kind === "author"}
-                                onclick={() => {
-                                  if (openLabelRuleForm?.bookId === book.id && openLabelRuleForm.kind === "author") {
-                                    openLabelRuleForm = null;
-                                    cardLabelRuleText = "";
-                                  } else {
-                                    openLabelRuleForm = {
-                                      bookId: book.id,
-                                      kind: "author",
-                                      target: book.author,
-                                    };
-                                    cardLabelRuleText = "";
-                                  }
-                                }}
+                                onclick={() =>
+                                  toggleCardLabelRuleForm(book.id, "author", book.author)
+                                }
                               ><Tag size={14} aria-hidden="true" /> Label author</button>
                             </div>
                           {/if}
                           {#if openLabelRuleForm?.bookId === book.id}
                             {const activeLabelForm = $derived(openLabelRuleForm)}
+                            {const activeLabelFormHasExistingRule = $derived(
+                              Boolean(
+                                findExistingCardMuteRule(
+                                  activeLabelForm.kind,
+                                  activeLabelForm.target,
+                                ),
+                              ),
+                            )}
                             {const labelFormActionName = $derived(
                               activeLabelForm.kind === "author"
                                 ? "muteAuthor"
@@ -23895,8 +24046,7 @@
                                   ? optimisticMuteAuthorByName(
                                       activeLabelForm.target,
                                       () => {
-                                        openLabelRuleForm = null;
-                                        cardLabelRuleText = "";
+                                        resetCardLabelRuleForm();
                                         close(true);
                                       },
                                       { mode: "label", label_text: cardLabelRuleText },
@@ -23906,8 +24056,7 @@
                                         activeLabelForm.target,
                                         activeLabelForm.author,
                                         () => {
-                                          openLabelRuleForm = null;
-                                          cardLabelRuleText = "";
+                                          resetCardLabelRuleForm();
                                           close(true);
                                         },
                                         { mode: "label", label_text: cardLabelRuleText },
@@ -23915,8 +24064,7 @@
                                     : optimisticMuteGenre(
                                         activeLabelForm.target,
                                         () => {
-                                          openLabelRuleForm = null;
-                                          cardLabelRuleText = "";
+                                          resetCardLabelRuleForm();
                                           close(true);
                                         },
                                         { mode: "label", label_text: cardLabelRuleText },
@@ -23935,6 +24083,9 @@
                                 <input type="hidden" name="genre" value={activeLabelForm.target} />
                               {/if}
                               <input type="hidden" name="mode" value="label" />
+                              {#if activeLabelFormHasExistingRule}
+                                <input type="hidden" name="intent" value="update" />
+                              {/if}
                               <label
                                 for={`card-label-rule-input-${book.id}`}
                                 class="block text-xs font-medium text-surface-700-300"
@@ -23969,10 +24120,7 @@
                                 <button
                                   type="button"
                                   class="btn btn-sm min-h-9 preset-tonal-surface"
-                                  onclick={() => {
-                                    openLabelRuleForm = null;
-                                    cardLabelRuleText = "";
-                                  }}
+                                  onclick={resetCardLabelRuleForm}
                                 >Cancel</button>
                               </div>
                             </form>

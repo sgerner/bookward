@@ -4,10 +4,12 @@
     ArrowUp,
     Pencil,
     Plus,
+    RefreshCw,
     SlidersHorizontal,
     Trash,
   } from "@lucide/svelte";
-  import { onMount } from "svelte";
+  import { onMount, tick, untrack } from "svelte";
+  import InlineAlert from "#lib/components/InlineAlert.svelte";
   import StatusRegion from "#lib/components/StatusRegion.svelte";
   import {
     clientFetchErrorMessage,
@@ -45,7 +47,11 @@
   let loading = $state(false);
   let pending = $state(false);
   let error = $state("");
+  let loadError = $state("");
   let notice = $state("");
+  let activeLoadController: AbortController | null = null;
+  let activeLoadSeq = 0;
+  let activeProfileGeneration = 0;
 
   // Create form state
   let newLabel = $state("");
@@ -62,21 +68,52 @@
 
   const atLimit = $derived(definitions.length >= maxDefinitions);
 
+  function captureMutationContext() {
+    const profile = profileHeaders["x-bookward-profile"] ?? "";
+    return {
+      generation: activeProfileGeneration,
+      profile,
+      headers: { ...profileHeaders },
+    };
+  }
+
+  function isCurrentMutation(generation: number, profile: string) {
+    return (
+      generation === activeProfileGeneration &&
+      profile === (profileHeaders["x-bookward-profile"] ?? "")
+    );
+  }
+
   function notifyParent(next: CustomFieldDefinition[]) {
     definitions = next;
+    loadError = "";
     onDefinitionsChange?.(next);
   }
 
   async function loadDefinitions() {
+    activeLoadController?.abort();
+    const controller = new AbortController();
+    activeLoadController = controller;
+    const seq = ++activeLoadSeq;
+    const capturedProfile = profileHeaders["x-bookward-profile"] ?? "";
+    const headers = { ...profileHeaders };
     loading = true;
-    error = "";
+    loadError = "";
     try {
       const response = await fetch("/api/custom-fields", {
-        headers: { ...profileHeaders },
+        headers,
+        signal: controller.signal,
       });
       const payload = await response.json().catch(() => null);
+      if (
+        controller.signal.aborted ||
+        seq !== activeLoadSeq ||
+        capturedProfile !== (profileHeaders["x-bookward-profile"] ?? "")
+      ) {
+        return;
+      }
       if (!response.ok) {
-        error = payloadErrorMessage(
+        loadError = payloadErrorMessage(
           payload,
           "Custom fields could not be loaded.",
         );
@@ -87,14 +124,53 @@
       }
       notifyParent(normalizeCustomFieldDefinitions(payload?.definitions));
     } catch (err) {
-      error = clientFetchErrorMessage(err, "Custom fields could not be loaded.");
+      if (
+        controller.signal.aborted ||
+        seq !== activeLoadSeq ||
+        capturedProfile !== (profileHeaders["x-bookward-profile"] ?? "")
+      ) {
+        return;
+      }
+      loadError = clientFetchErrorMessage(
+        err,
+        "Custom fields could not be loaded.",
+      );
     } finally {
-      loading = false;
+      if (seq === activeLoadSeq) {
+        if (activeLoadController === controller) {
+          activeLoadController = null;
+        }
+        loading = false;
+      }
     }
   }
 
-  onMount(() => {
-    void loadDefinitions();
+  // Derived so a workspace reload for the same profile keeps open edits.
+  const activeProfileId = $derived(profileHeaders["x-bookward-profile"] ?? "");
+
+  $effect(() => {
+    void activeProfileId;
+    const generation = ++activeProfileGeneration;
+    definitions = [];
+    pending = false;
+    editingId = null;
+    editLabel = "";
+    editOptionsText = "";
+    confirmingDeleteId = null;
+    error = "";
+    loadError = "";
+    notice = "";
+    untrack(() => {
+      void loadDefinitions();
+    });
+    return () => {
+      activeLoadController?.abort();
+      activeLoadController = null;
+      activeLoadSeq += 1;
+      if (activeProfileGeneration === generation) {
+        activeProfileGeneration += 1;
+      }
+    };
   });
 
   async function handleCreate(event: SubmitEvent) {
@@ -116,13 +192,14 @@
       return;
     }
 
+    const mutation = captureMutationContext();
     pending = true;
     error = "";
     notice = "";
     try {
       const response = await fetch("/api/custom-fields", {
         method: "POST",
-        headers: { "content-type": "application/json", ...profileHeaders },
+        headers: { "content-type": "application/json", ...mutation.headers },
         body: JSON.stringify({
           label: trimmedLabel,
           field_type: newType,
@@ -130,6 +207,7 @@
         }),
       });
       const payload = await response.json().catch(() => null);
+      if (!isCurrentMutation(mutation.generation, mutation.profile)) return;
       if (!response.ok) {
         error = payloadErrorMessage(
           payload,
@@ -142,35 +220,137 @@
         notifyParent([...definitions, created]);
       } else {
         await loadDefinitions();
+        if (!isCurrentMutation(mutation.generation, mutation.profile)) return;
       }
+      if (!isCurrentMutation(mutation.generation, mutation.profile)) return;
       newLabel = "";
       newType = "text";
       newOptionsText = "";
       notice = `Added custom field "${trimmedLabel}".`;
     } catch (err) {
+      if (!isCurrentMutation(mutation.generation, mutation.profile)) return;
       error = clientFetchErrorMessage(
         err,
         "Custom field could not be created.",
       );
     } finally {
-      pending = false;
+      if (isCurrentMutation(mutation.generation, mutation.profile)) {
+        pending = false;
+      }
     }
   }
 
+  async function focusCustomFieldsControl(
+    selector?: string | null,
+    options?: { selectText?: boolean },
+  ) {
+    await tick();
+    if (typeof document === "undefined") return;
+    const section = document.getElementById("custom-fields-settings");
+    if (!section) return;
+
+    const canFocus = (el: Element | null): el is HTMLElement => {
+      if (!(el instanceof HTMLElement)) return false;
+      if (
+        (el instanceof HTMLInputElement ||
+          el instanceof HTMLButtonElement ||
+          el instanceof HTMLSelectElement ||
+          el instanceof HTMLTextAreaElement) &&
+        el.disabled
+      ) {
+        return false;
+      }
+      return true;
+    };
+
+    if (selector) {
+      const target = section.querySelector(selector);
+      if (canFocus(target)) {
+        target.focus();
+        if (options?.selectText && target instanceof HTMLInputElement) {
+          target.select();
+        }
+        return;
+      }
+    }
+
+    const newLabelInput = section.querySelector("#new-custom-field-label");
+    if (canFocus(newLabelInput)) {
+      newLabelInput.focus();
+      return;
+    }
+
+    section.focus();
+  }
+
   function startEdit(field: CustomFieldDefinition) {
+    if (pending) return;
     confirmingDeleteId = null;
     editingId = field.id;
     editLabel = field.label;
     editOptionsText = field.options.join("\n");
     error = "";
     notice = "";
+    void focusCustomFieldsControl(`#edit-custom-field-label-${field.id}`, {
+      selectText: true,
+    });
   }
 
-  function cancelEdit() {
+  function cancelEdit(fieldId: number | null = editingId) {
+    if (pending) return;
     editingId = null;
     editLabel = "";
     editOptionsText = "";
     error = "";
+    void focusCustomFieldsControl(
+      fieldId !== null ? `[data-custom-field-edit="${fieldId}"]` : null,
+    );
+  }
+
+  function handleEditKeydown(event: KeyboardEvent, fieldId: number) {
+    if (
+      event.key !== "Escape" ||
+      event.isComposing ||
+      event.defaultPrevented ||
+      pending
+    ) {
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    cancelEdit(fieldId);
+  }
+
+  function startDeleteConfirm(fieldId: number) {
+    if (pending) return;
+    editingId = null;
+    confirmingDeleteId = fieldId;
+    void focusCustomFieldsControl(
+      `[data-custom-field-cancel-delete="${fieldId}"]`,
+    );
+  }
+
+  function cancelDeleteConfirm(fieldId: number | null = confirmingDeleteId) {
+    if (pending) return;
+    confirmingDeleteId = null;
+    void focusCustomFieldsControl(
+      fieldId !== null ? `[data-custom-field-delete="${fieldId}"]` : null,
+    );
+  }
+
+  function handleDeleteConfirmKeydown(event: KeyboardEvent, fieldId: number) {
+    if (
+      event.key !== "Escape" ||
+      event.isComposing ||
+      event.defaultPrevented ||
+      pending ||
+      confirmingDeleteId !== fieldId
+    ) {
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    cancelDeleteConfirm(fieldId);
   }
 
   async function saveEdit(field: CustomFieldDefinition) {
@@ -189,19 +369,22 @@
       return;
     }
 
+    let saved = false;
+    const mutation = captureMutationContext();
     pending = true;
     error = "";
     notice = "";
     try {
       const response = await fetch(`/api/custom-fields/${field.id}`, {
         method: "PUT",
-        headers: { "content-type": "application/json", ...profileHeaders },
+        headers: { "content-type": "application/json", ...mutation.headers },
         body: JSON.stringify({
           label: trimmedLabel,
           ...(field.field_type === "select" ? { options } : {}),
         }),
       });
       const payload = await response.json().catch(() => null);
+      if (!isCurrentMutation(mutation.generation, mutation.profile)) return;
       if (!response.ok) {
         error = payloadErrorMessage(
           payload,
@@ -216,16 +399,24 @@
         );
       } else {
         await loadDefinitions();
+        if (!isCurrentMutation(mutation.generation, mutation.profile)) return;
       }
       editingId = null;
       notice = `Updated custom field "${trimmedLabel}".`;
+      saved = true;
     } catch (err) {
+      if (!isCurrentMutation(mutation.generation, mutation.profile)) return;
       error = clientFetchErrorMessage(
         err,
         "Custom field could not be updated.",
       );
     } finally {
-      pending = false;
+      if (isCurrentMutation(mutation.generation, mutation.profile)) {
+        pending = false;
+      }
+    }
+    if (saved && isCurrentMutation(mutation.generation, mutation.profile)) {
+      await focusCustomFieldsControl(`[data-custom-field-edit="${field.id}"]`);
     }
   }
 
@@ -237,18 +428,20 @@
     const [moved] = nextOrder.splice(index, 1);
     nextOrder.splice(target, 0, moved);
 
+    const mutation = captureMutationContext();
     pending = true;
     error = "";
     notice = "";
     try {
       const response = await fetch("/api/custom-fields/reorder", {
         method: "PUT",
-        headers: { "content-type": "application/json", ...profileHeaders },
+        headers: { "content-type": "application/json", ...mutation.headers },
         body: JSON.stringify({
           ordered_ids: nextOrder.map((item) => item.id),
         }),
       });
       const payload = await response.json().catch(() => null);
+      if (!isCurrentMutation(mutation.generation, mutation.profile)) return;
       if (!response.ok) {
         error = payloadErrorMessage(
           payload,
@@ -259,26 +452,34 @@
       notifyParent(normalizeCustomFieldDefinitions(payload?.definitions));
       notice = `Moved "${moved.label}".`;
     } catch (err) {
+      if (!isCurrentMutation(mutation.generation, mutation.profile)) return;
       error = clientFetchErrorMessage(
         err,
         "Custom fields could not be reordered.",
       );
     } finally {
-      pending = false;
+      if (isCurrentMutation(mutation.generation, mutation.profile)) {
+        pending = false;
+      }
     }
   }
 
   async function confirmDelete(field: CustomFieldDefinition) {
     if (pending) return;
+    const deletedIndex = definitions.findIndex((item) => item.id === field.id);
+    let deleted = false;
+    let nextFocusSelector: string | null = null;
+    const mutation = captureMutationContext();
     pending = true;
     error = "";
     notice = "";
     try {
       const response = await fetch(`/api/custom-fields/${field.id}`, {
         method: "DELETE",
-        headers: { ...profileHeaders },
+        headers: mutation.headers,
       });
       const payload = await response.json().catch(() => null);
+      if (!isCurrentMutation(mutation.generation, mutation.profile)) return;
       if (!response.ok) {
         error = payloadErrorMessage(
           payload,
@@ -290,15 +491,30 @@
       if (editingId === field.id) {
         editingId = null;
       }
-      notifyParent(definitions.filter((item) => item.id !== field.id));
+      const remaining = definitions.filter((item) => item.id !== field.id);
+      notifyParent(remaining);
       notice = `Deleted custom field "${field.label}" and its book values.`;
+      if (remaining.length > 0) {
+        const targetIndex =
+          deletedIndex >= 0
+            ? Math.min(deletedIndex, remaining.length - 1)
+            : 0;
+        nextFocusSelector = `[data-custom-field-delete="${remaining[targetIndex].id}"]`;
+      }
+      deleted = true;
     } catch (err) {
+      if (!isCurrentMutation(mutation.generation, mutation.profile)) return;
       error = clientFetchErrorMessage(
         err,
         "Custom field could not be deleted.",
       );
     } finally {
-      pending = false;
+      if (isCurrentMutation(mutation.generation, mutation.profile)) {
+        pending = false;
+      }
+    }
+    if (deleted && isCurrentMutation(mutation.generation, mutation.profile)) {
+      await focusCustomFieldsControl(nextFocusSelector);
     }
   }
 </script>
@@ -312,7 +528,7 @@
   class="card bg-surface-50-950/60 p-5 sm:p-6 lg:col-span-2"
 >
   <StatusRegion message={notice} immediate {paused} />
-  <StatusRegion role="alert" message={error} immediate {paused} />
+  <StatusRegion role="alert" message={error || loadError} immediate {paused} />
 
   <div class="mb-5 flex items-start gap-3">
     <span class="grid size-10 shrink-0 place-items-center preset-tonal-primary">
@@ -336,13 +552,13 @@
     </div>
   </div>
 
-  {#if error}
+  {#if error || (loadError && definitions.length > 0)}
     <p
       role="alert"
       data-custom-fields-error
       class="mb-4 rounded-lg border border-error-500/40 bg-error-500/10 px-3 py-2 text-xs font-medium text-error-700-300"
     >
-      {error}
+      {error || loadError}
     </p>
   {/if}
 
@@ -432,9 +648,23 @@
   </form>
 
   {#if loading && definitions.length === 0}
-    <p class="text-sm text-surface-700-300">Loading custom fields…</p>
+    <p class="text-sm text-surface-700-300" data-custom-fields-loading>
+      Loading custom fields…
+    </p>
+  {:else if loadError && definitions.length === 0}
+    <div class="space-y-3" data-custom-fields-load-error>
+      <InlineAlert message={loadError} />
+      <button
+        type="button"
+        data-custom-fields-retry
+        class="btn btn-sm min-h-9 preset-tonal-surface"
+        onclick={() => void loadDefinitions()}
+      >
+        <RefreshCw size={14} aria-hidden="true" /> Try again
+      </button>
+    </div>
   {:else if definitions.length === 0}
-    <p class="text-sm text-surface-700-300">
+    <p class="text-sm text-surface-700-300" data-custom-fields-empty>
       No custom fields defined yet. Add one above to start tracking personal book attributes.
     </p>
   {:else}
@@ -445,7 +675,11 @@
           class="rounded-xl border border-surface-300-700/60 bg-surface-100-900/40 p-3.5"
         >
           {#if editingId === field.id}
-            <div class="grid gap-3">
+            <!-- svelte-ignore a11y_no_static_element_interactions -->
+            <div
+              class="grid gap-3"
+              onkeydown={(event) => handleEditKeydown(event, field.id)}
+            >
               <div>
                 <label
                   for={`edit-custom-field-label-${field.id}`}
@@ -494,7 +728,7 @@
                 <button
                   type="button"
                   disabled={pending}
-                  onclick={cancelEdit}
+                  onclick={() => cancelEdit(field.id)}
                   class="btn btn-sm btn-reflow min-h-9 preset-tonal-surface"
                 >
                   Cancel
@@ -553,34 +787,39 @@
                   Edit
                 </button>
                 {#if confirmingDeleteId === field.id}
-                  <button
-                    type="button"
-                    aria-label={`Confirm delete custom field ${field.label}`}
-                    data-custom-field-confirm-delete={field.id}
-                    disabled={pending}
-                    onclick={() => void confirmDelete(field)}
-                    class="btn btn-xs btn-reflow min-h-9 preset-filled-error-500"
+                  <!-- svelte-ignore a11y_no_static_element_interactions -->
+                  <div
+                    class="contents"
+                    onkeydown={(event) =>
+                      handleDeleteConfirmKeydown(event, field.id)}
                   >
-                    Confirm delete
-                  </button>
-                  <button
-                    type="button"
-                    disabled={pending}
-                    onclick={() => (confirmingDeleteId = null)}
-                    class="btn btn-xs btn-reflow min-h-9 preset-tonal-surface"
-                  >
-                    Cancel
-                  </button>
+                    <button
+                      type="button"
+                      aria-label={`Confirm delete custom field ${field.label}`}
+                      data-custom-field-confirm-delete={field.id}
+                      disabled={pending}
+                      onclick={() => void confirmDelete(field)}
+                      class="btn btn-xs btn-reflow min-h-9 preset-filled-error-500"
+                    >
+                      Confirm delete
+                    </button>
+                    <button
+                      type="button"
+                      data-custom-field-cancel-delete={field.id}
+                      disabled={pending}
+                      onclick={() => cancelDeleteConfirm(field.id)}
+                      class="btn btn-xs btn-reflow min-h-9 preset-tonal-surface"
+                    >
+                      Cancel
+                    </button>
+                  </div>
                 {:else}
                   <button
                     type="button"
                     aria-label={`Delete custom field ${field.label}`}
                     data-custom-field-delete={field.id}
                     disabled={pending}
-                    onclick={() => {
-                      editingId = null;
-                      confirmingDeleteId = field.id;
-                    }}
+                    onclick={() => startDeleteConfirm(field.id)}
                     class="btn btn-xs btn-reflow min-h-9 preset-tonal-error"
                   >
                     <Trash size={13} aria-hidden="true" />

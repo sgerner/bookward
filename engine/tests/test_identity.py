@@ -36,18 +36,35 @@ from identity_fixtures import (
 
 
 def test_read_identity_matches_precomputed_keys_with_unknown_author_fallback():
-    index = ReadIdentityIndex.from_reads([
+    reads = [
         {"title": "Dune", "author": "Frank Herbert"},
         {"title": "A Book Without Attribution", "author": "Unknown author"},
-    ])
+    ]
+    strict_index = ReadIdentityIndex.from_reads(reads)
+    assert not strict_index.unknown_author_title_keys
+    assert not strict_index.unknown_author_exact_title_keys
+    for candidate, expected in [
+        ({"title": "Dune: A Novel", "author": "Frank Herbert"}, True),
+        ({"title": "Dune: Messiah", "author": "Frank Herbert"}, False),
+        ({"title": "A Book Without Attribution", "author": "Example Author"}, False),
+        ({"title": "A Book Without Attribution", "author": ""}, True),
+    ]:
+        keys = book_row_exact_and_prefix_match_keys(candidate)
+        assert strict_index.matches(candidate) is expected
+        assert strict_index.matches(candidate, candidate_keys=keys) is expected
+
+    wildcard_index = ReadIdentityIndex.from_reads(
+        reads,
+        allow_unknown_author_read_title_wildcards=True,
+    )
     for candidate, expected in [
         ({"title": "Dune: A Novel", "author": "Frank Herbert"}, True),
         ({"title": "Dune: Messiah", "author": "Frank Herbert"}, False),
         ({"title": "A Book Without Attribution", "author": "Example Author"}, True),
     ]:
         keys = book_row_exact_and_prefix_match_keys(candidate)
-        assert index.matches(candidate) is expected
-        assert index.matches(candidate, candidate_keys=keys) is expected
+        assert wildcard_index.matches(candidate) is expected
+        assert wildcard_index.matches(candidate, candidate_keys=keys) is expected
 
 
 @pytest.fixture()
@@ -402,16 +419,18 @@ def test_recommendations_use_title_fallback_for_reads_without_an_author(database
             "INSERT INTO reads(title,author,source) VALUES(?,?,?)",
             ("The Unnamed Book", "Unknown author", "test"),
         )
-    candidate_id = add_candidate("The Unnamed Book", "A Cataloged Writer")
+    named_candidate_id = add_candidate("The Unnamed Book", "A Cataloged Writer")
+    authorless_candidate_id = add_candidate("The Unnamed Book", "")
     with transaction() as con:
-        con.execute(
+        con.executemany(
             "UPDATE candidate_quality SET quality_status='accepted' WHERE candidate_id=?",
-            (candidate_id,),
+            [(named_candidate_id,), (authorless_candidate_id,)],
         )
 
     visible_ids = {item["id"] for item in recommendation_list(status="recommended", limit=None)}
 
-    assert candidate_id not in visible_ids
+    assert named_candidate_id in visible_ids
+    assert authorless_candidate_id not in visible_ids
 
 
 def test_recommendations_deduplicate_edition_title_variants(database):
@@ -585,11 +604,20 @@ def test_read_identity_index_uses_provider_ids_isbns_and_conservative_title_fall
 
 @pytest.mark.parametrize("read_author", ["", "Unknown author"])
 def test_read_identity_index_keeps_unknown_history_author_title_fallback(read_author):
-    indexed = ReadIdentityIndex.from_reads([
+    strict_index = ReadIdentityIndex.from_reads([
         {"title": "Title Collision", "author": read_author},
     ])
-    assert indexed.matches({"title": "Title Collision", "author": "Known Author"})
-    assert not indexed.matches({"title": "A Different Title", "author": "Known Author"})
+    assert not strict_index.unknown_author_title_keys
+    assert not strict_index.unknown_author_exact_title_keys
+    assert not strict_index.matches({"title": "Title Collision", "author": "Known Author"})
+    assert strict_index.matches({"title": "Title Collision", "author": ""})
+
+    wildcard_index = ReadIdentityIndex.from_reads(
+        [{"title": "Title Collision", "author": read_author}],
+        allow_unknown_author_read_title_wildcards=True,
+    )
+    assert wildcard_index.matches({"title": "Title Collision", "author": "Known Author"})
+    assert not wildcard_index.matches({"title": "A Different Title", "author": "Known Author"})
 
 
 def test_scoring_filters_known_read_with_missing_author_before_embedding(database):
@@ -599,15 +627,20 @@ def test_scoring_filters_known_read_with_missing_author_before_embedding(databas
             "INSERT INTO reads(title,author,rating,source) VALUES(?,?,4,'test')",
             ("Known Work Without Read Author", "Unknown author"),
         )
-    candidate_id = add_candidate(
+    named_candidate_id = add_candidate(
         "Known Work Without Read Author",
         "Catalog Author",
         status="new",
     )
+    authorless_candidate_id = add_candidate(
+        "Known Work Without Read Author",
+        "",
+        status="new",
+    )
     with transaction() as con:
-        con.execute(
+        con.executemany(
             "UPDATE candidate_quality SET quality_status='accepted' WHERE candidate_id=?",
-            (candidate_id,),
+            [(named_candidate_id,), (authorless_candidate_id,)],
         )
 
     class FakeEmbedder:
@@ -622,8 +655,21 @@ def test_scoring_filters_known_read_with_missing_author_before_embedding(databas
 
     embedder = FakeEmbedder()
 
-    assert asyncio.run(score_all(embedder=embedder)) == 0
-    assert not any("Known Work Without Read Author" in text for text in embedder.texts)
+    assert asyncio.run(score_all(embedder=embedder)) == 1
+    assert any(
+        "Known Work Without Read Author" in text and "Catalog Author" in text
+        for text in embedder.texts
+    )
+    with transaction() as con:
+        statuses = {
+            row["id"]: row["status"]
+            for row in con.execute(
+                "SELECT id, status FROM candidates WHERE id IN (?,?)",
+                (named_candidate_id, authorless_candidate_id),
+            ).fetchall()
+        }
+    assert statuses[named_candidate_id] == "recommended"
+    assert statuses[authorless_candidate_id] == "new"
 
 
 def test_read_identity_matches_canonical_number_title_aliases(database):
@@ -1705,8 +1751,10 @@ def test_single_pass_matching_parity_across_exact_prefix_unknown_and_coauthor_ca
             False,
         ),
         # Unknown-author fallback vs non-author placeholders
-        ({"title": "Mystery Without Attribution", "author": "Discovered Author"}, True, False),
-        ({"title": "Blank Attribution Chronicle: A Novel", "author": "Discovered Author"}, True, False),
+        # Default strict mode does not match authorless reads against named-author candidates.
+        ({"title": "Mystery Without Attribution", "author": "Discovered Author"}, False, False),
+        ({"title": "Blank Attribution Chronicle: A Novel", "author": "Discovered Author"}, False, False),
+        ({"title": "Mystery Without Attribution", "author": ""}, True, False),
         ({"title": "Piranesi", "author": "Unknown author"}, True, False),
         ({"title": "Piranesi", "author": ""}, True, False),
         ({"title": "Piranesi", "author": "Various"}, False, False),
@@ -1730,6 +1778,18 @@ def test_single_pass_matching_parity_across_exact_prefix_unknown_and_coauthor_ca
             any(book_rows_match_asymmetrically(read, candidate) for read in reads)
             is expected_asymmetric_match
         ), candidate
+
+    wildcard_read_index = ReadIdentityIndex.from_reads(
+        reads,
+        allow_unknown_author_read_title_wildcards=True,
+    )
+    for candidate in (
+        {"title": "Mystery Without Attribution", "author": "Discovered Author"},
+        {"title": "Blank Attribution Chronicle: A Novel", "author": "Discovered Author"},
+    ):
+        candidate_keys = book_row_exact_and_prefix_match_keys(candidate)
+        assert wildcard_read_index.matches(candidate) is True, candidate
+        assert wildcard_read_index.matches(candidate, candidate_keys=candidate_keys) is True, candidate
 
 
 def test_read_identity_matches_skips_title_fallback_when_no_unknown_author_reads(
@@ -1776,7 +1836,6 @@ def test_read_identity_disabling_unknown_author_read_title_wildcards():
     strict_index = ReadIdentityIndex.from_reads(
         reads,
         retain_rows=True,
-        allow_unknown_author_read_title_wildcards=False,
     )
     assert not strict_index.unknown_author_title_keys
     assert not strict_index.unknown_author_exact_title_keys
@@ -4079,12 +4138,25 @@ def test_read_identity_index_matching_rows_parity_order_and_guards():
     assert not index.matches(sequel_query)
     assert index.matching_rows(sequel_query) == []
 
-    # Unknown-author title fallback in both directions:
-    # 1) Known-author query against unknown-author indexed row.
+    # Unknown-author title fallback:
+    # 1) Known-author query against unknown-author indexed row is disabled by default
+    #    and requires explicit opt-in via allow_unknown_author_read_title_wildcards=True.
     known_query = {"title": "Mystery Monograph", "author": "Jane Doe"}
-    assert index.matches(known_query)
-    assert index.matching_rows(known_query) == [row_unknown_author]
+    assert not index.matches(known_query)
+    assert index.matching_rows(known_query) == []
     assert index.matching_rows(
+        known_query,
+        candidate_keys=WorkIdentityIndex.from_items([known_query]),
+    ) == []
+
+    wildcard_index = ReadIdentityIndex.from_reads(
+        iter(indexed_rows),
+        retain_rows=True,
+        allow_unknown_author_read_title_wildcards=True,
+    )
+    assert wildcard_index.matches(known_query)
+    assert wildcard_index.matching_rows(known_query) == [row_unknown_author]
+    assert wildcard_index.matching_rows(
         known_query,
         candidate_keys=WorkIdentityIndex.from_items([known_query]),
     ) == [row_unknown_author]
@@ -4745,3 +4817,126 @@ def test_discover_and_dedupe_hide_promotional_and_descriptive_subtitle_reads(dat
         bad_blood_cid: "hidden",
         unseen_cid: "recommended",
     }
+
+
+def test_authorless_read_does_not_suppress_named_author_candidates_end_to_end(database):
+    from afterword_engine import digest as digest_mod
+    from afterword_engine import openlibrary_author_backlist as ol_backlist
+    from afterword_engine import scoring as scoring_mod
+
+    with transaction() as con:
+        con.execute("UPDATE sources SET enabled=1 WHERE url='builtin://upcoming'")
+        con.execute("UPDATE candidates SET status='rejected'")
+        con.execute("DELETE FROM reads")
+        con.execute(
+            "INSERT INTO reads(title,author,rating,source) VALUES(?,?,5,'test')",
+            ("Home", ""),
+        )
+        con.execute(
+            "INSERT INTO reads(title,author,rating,source,isbn) VALUES(?,?,5,'test',?)",
+            ("Exact ISBN Book", "", "9780374172541"),
+        )
+        con.execute(
+            "INSERT INTO reads(title,author,rating,source,openlibrary_work_id) VALUES(?,?,5,'test',?)",
+            ("Exact Work Book", "", "/works/OL777W"),
+        )
+
+    robinson_cid = add_candidate("Home", "Marilynne Robinson", status="new")
+    morrison_cid = add_candidate("Home: A Novel", "Toni Morrison", status="new")
+    isbn_match_cid = add_candidate("Exact ISBN Book", "Some Named Author", status="new")
+    work_match_cid = add_candidate("Exact Work Book", "Another Named Author", status="new")
+    authorless_cid = add_candidate("Home", "", status="new")
+
+    with transaction() as con:
+        con.execute(
+            "UPDATE candidates SET isbn13=? WHERE id=?",
+            ("9780374172541", isbn_match_cid),
+        )
+        con.execute(
+            "UPDATE candidate_quality SET openlibrary_work_id=? WHERE candidate_id=?",
+            ("/works/OL777W", work_match_cid),
+        )
+        con.executemany(
+            "UPDATE candidate_quality SET quality_status='accepted' WHERE candidate_id=?",
+            [
+                (robinson_cid,),
+                (morrison_cid,),
+                (isbn_match_cid,),
+                (work_match_cid,),
+                (authorless_cid,),
+            ],
+        )
+
+    class FakeEmbedder:
+        name, model = "test", "authorless-e2e"
+
+        async def embed(self, texts):
+            return [[1.0, 0.0] for _ in texts]
+
+    # 1. Scoring scores both named-author "Home" books and suppresses verified ISBN,
+    #    verified work ID, and authorless-to-authorless matches.
+    scored_count = asyncio.run(score_all(embedder=FakeEmbedder()))
+    assert scored_count == 2
+    with transaction() as con:
+        statuses = {
+            r["id"]: r["status"]
+            for r in con.execute(
+                "SELECT id, status FROM candidates WHERE id IN (?,?,?,?,?)",
+                (robinson_cid, morrison_cid, isbn_match_cid, work_match_cid, authorless_cid),
+            ).fetchall()
+        }
+    assert statuses[robinson_cid] == "recommended"
+    assert statuses[morrison_cid] == "recommended"
+    assert statuses[isbn_match_cid] == "new"
+    assert statuses[work_match_cid] == "new"
+    assert statuses[authorless_cid] == "new"
+
+    # 2. Discover (/api/recommendations) serves both named-author "Home" books.
+    visible_ids = {item["id"] for item in recommendation_list(status="recommended", limit=None)}
+    assert {robinson_cid, morrison_cid}.issubset(visible_ids)
+
+    # 3. Weekly Digest candidate filtering returns both named-author "Home" books.
+    digest_config = {**digest_mod.digest_config(), "minimum_score": 0, "only_new": False}
+    digest_ids = {int(item["id"]) for item in digest_mod._candidate_rows(digest_config)}
+    assert {robinson_cid, morrison_cid}.issubset(digest_ids)
+
+    # 4. Check-a-Book library status does not misclassify them as read,
+    #    while verified ISBN / work ID still report library_status='read'.
+    annotated = scoring_mod.annotate_catalog_matches_with_library_status(
+        [
+            {"title": "Home", "author": "Marilynne Robinson"},
+            {"title": "Home: A Novel", "author": "Toni Morrison"},
+            {
+                "title": "Exact ISBN Book",
+                "author": "Some Named Author",
+                "isbn13": "9780374172541",
+            },
+            {
+                "title": "Exact Work Book",
+                "author": "Another Named Author",
+                "openlibrary_work_id": "/works/OL777W",
+            },
+            {"title": "Home", "author": ""},
+        ]
+    )
+    assert annotated[0]["library_status"] != "read"
+    assert annotated[1]["library_status"] != "read"
+    assert annotated[2]["library_status"] == "read"
+    assert annotated[3]["library_status"] == "read"
+    assert annotated[4]["library_status"] == "read"
+
+    # 5. Author Backlist shortlists both named-author "Home" books without raising
+    #    OpenLibraryBacklistConflictError.
+    cid_robinson, _ = ol_backlist.shortlist_author_backlist_work(
+        title="Home",
+        author="Marilynne Robinson",
+        first_publication_year=2008,
+    )
+    cid_morrison, _ = ol_backlist.shortlist_author_backlist_work(
+        title="Home: A Novel",
+        author="Toni Morrison",
+        first_publication_year=2012,
+    )
+    assert cid_robinson == robinson_cid
+    assert cid_morrison == morrison_cid
+

@@ -3,7 +3,7 @@ import json
 import pytest
 from fastapi.testclient import TestClient
 
-from afterword_engine import database, digest
+from afterword_engine import database, digest, main as main_module
 from afterword_engine.database import (
     MAX_MUTE_RULE_LABEL_TEXT_LENGTH,
     MUTED_AUTHORS_SETTING_KEY,
@@ -30,7 +30,13 @@ from afterword_engine.database import (
     private_setting,
 )
 from afterword_engine.identity import is_series_key_muted
-from afterword_engine.main import _recommendation_rows, app
+from afterword_engine.main import (
+    _eligible_recommendation_rows,
+    _library_search_candidate_sets,
+    _recommendation_rows,
+    app,
+    recommendation_list,
+)
 from auth_helpers import authenticated_headers
 
 
@@ -468,3 +474,319 @@ def test_http_endpoints_create_and_update_label_mode_rules(isolated_db):
         )
         assert [entry["kind"] for entry in labels] == ["series", "genre"]
         assert labels[1]["label"] == "Daytime only"
+
+
+def test_digest_formatters_include_matched_personal_labels():
+    config = {"app_url": "https://bookward.example", "webhook_format": "json"}
+    structured_labels = [
+        {
+            "kind": "author",
+            "key": "tamsyn muir",
+            "name": "Tamsyn Muir",
+            "label": "Wait for paperback",
+        },
+        {
+            "kind": "series",
+            "key": "the locked tomb",
+            "name": "The Locked Tomb",
+            "label": "Audio only",
+        },
+        {
+            "kind": "genre",
+            "key": "horror",
+            "name": "Horror",
+            "label": "wait for paperback",
+        },
+    ]
+    items = [
+        {
+            "id": 201,
+            "title": "Gideon the Ninth",
+            "author": "Tamsyn Muir",
+            "score": 96.4,
+            "explanation": ["Matches your taste"],
+            "source_name": "Test Source",
+            "release_date": "2026-06-01",
+            "genres": ["Horror"],
+            "matched_content_warnings": ["Grief"],
+            "matched_personal_labels": structured_labels,
+        },
+        {
+            "id": 202,
+            "title": "Quiet Harbor",
+            "author": "Author B",
+            "score": 88.0,
+            "explanation": ["Matches your taste"],
+            "source_name": "Test Source",
+            "release_date": "2026-06-15",
+            "genres": ["Fiction"],
+            "matched_content_warnings": [],
+            "matched_personal_labels": [],
+        },
+    ]
+
+    text = digest._lines(items, config, "2026-W24")
+    book_lines = [line for line in text.splitlines() if line.startswith("• ")]
+    assert len(book_lines) == 2
+    assert "[Labels: Wait for paperback, Audio only]" in book_lines[0]
+    assert "[Content warnings: Grief]" in book_lines[0]
+    assert "[Labels:" not in book_lines[1]
+
+    html = digest._email_html(items, config, "2026-W24")
+    assert "Labels: Wait for paperback, Audio only" in html
+    assert html.count("Labels: ") == 1
+
+    discord_payload = digest._discord_payload(items, config, "2026-W24")
+    assert discord_payload["allowed_mentions"] == {"parse": []}
+    assert "[Labels: Wait for paperback, Audio only]" in discord_payload["content"]
+    assert len(discord_payload["content"]) <= 1990
+
+    # Long personal label lists stay bounded by the 1,990-character Discord guard.
+    long_items = [
+        {
+            **items[0],
+            "matched_personal_labels": [
+                {
+                    "kind": "genre",
+                    "key": f"genre-{idx:03d}",
+                    "name": f"Genre {idx:03d}",
+                    "label": f"personal-label-{idx:03d}",
+                }
+                for idx in range(200)
+            ],
+        }
+    ]
+    long_discord = digest._discord_payload(long_items, config, "2026-W24")
+    assert len(long_discord["content"]) == 1990
+    assert long_discord["allowed_mentions"] == {"parse": []}
+
+    json_webhook = digest._webhook_payload(items, config, "2026-W24")
+    assert json_webhook["format"] == "json"
+    webhook_books = json_webhook["body"]["books"]
+    assert webhook_books[0]["matched_personal_labels"] == structured_labels
+    assert webhook_books[1]["matched_personal_labels"] == []
+
+    text_webhook = digest._webhook_payload(
+        items,
+        {**config, "webhook_format": "text"},
+        "2026-W24",
+    )
+    assert text_webhook["format"] == "text"
+    text_webhook_lines = [
+        line for line in text_webhook["body"].splitlines() if line.startswith("• ")
+    ]
+    assert "[Labels: Wait for paperback, Audio only]" in text_webhook_lines[0]
+    assert "[Labels:" not in text_webhook_lines[1]
+
+
+def test_weekly_digest_preview_and_formatters_emit_personal_labels_end_to_end(isolated_db):
+    mute_author("Tamsyn Muir", mode="label", label_text="Wait for paperback")
+    mute_genre("Horror", mode="label", label_text="Daytime read only")
+
+    with database.transaction() as con:
+        labeled_id = _insert_candidate(
+            con,
+            title="Gideon the Ninth",
+            author="Tamsyn Muir",
+            genres=["Horror"],
+            score=96.0,
+            status="recommended",
+        )
+        plain_id = _insert_candidate(
+            con,
+            title="Quiet Harbor",
+            author="Jane Plain",
+            genres=["Fiction"],
+            score=89.0,
+            status="recommended",
+        )
+
+    preview = digest.digest_preview({"minimum_score": 50, "maximum_books": 10})
+    items = preview["items"]
+    by_id = {item["id"]: item for item in items}
+    assert labeled_id in by_id
+    assert plain_id in by_id
+
+    config = {"app_url": "https://bookward.example", "webhook_format": "json"}
+    expected_labels = by_id[labeled_id]["matched_personal_labels"]
+    assert expected_labels == [
+        {
+            "kind": "author",
+            "key": "tamsyn muir",
+            "name": "Tamsyn Muir",
+            "label": "Wait for paperback",
+        },
+        {
+            "kind": "genre",
+            "key": "horror",
+            "name": "Horror",
+            "label": "Daytime read only",
+        },
+    ]
+
+    plain_text = digest._lines(items, config, "2026-W24")
+    assert "[Labels: Wait for paperback, Daytime read only]" in plain_text
+
+    html = digest._email_html(items, config, "2026-W24")
+    assert "Labels: Wait for paperback, Daytime read only" in html
+    assert html.count("Labels: ") == 1
+
+    discord_payload = digest._discord_payload(items, config, "2026-W24")
+    assert "[Labels: Wait for paperback, Daytime read only]" in discord_payload["content"]
+
+    text_webhook = digest._webhook_payload(
+        items,
+        {**config, "webhook_format": "text"},
+        "2026-W24",
+    )
+    assert "[Labels: Wait for paperback, Daytime read only]" in text_webhook["body"]
+
+    json_webhook = digest._webhook_payload(items, config, "2026-W24")
+    webhook_by_id = {book["id"]: book for book in json_webhook["body"]["books"]}
+    assert webhook_by_id[labeled_id]["matched_personal_labels"] == expected_labels
+    assert webhook_by_id[plain_id]["matched_personal_labels"] == []
+
+
+def test_shortlist_slice_recommendation_list_and_overview_return_personal_labels_for_hidden_metadata(
+    isolated_db,
+):
+    mute_author("Max Gladstone", mode="label", label_text="Co-author pick")
+    mute_series("The Locked Tomb", author="Amal El-Mohtar", mode="label", label_text="Series badge")
+    mute_genre("Epistolary", mode="label", label_text="Beyond 8th genre")
+
+    nine_genres = [
+        "Science Fiction",
+        "Fantasy",
+        "Romance",
+        "Adventure",
+        "Mystery",
+        "Thriller",
+        "Drama",
+        "Historical Fiction",
+        "Epistolary",
+    ]
+    with database.transaction() as con:
+        saved_id = _insert_candidate(
+            con,
+            title="This Is How You Lose the Time War (The Locked Tomb, #4)",
+            author="Amal El-Mohtar, Max Gladstone",
+            genres=nine_genres,
+            status="saved",
+        )
+
+    expected_labels = [
+        {
+            "kind": "author",
+            "key": "max gladstone",
+            "name": "Max Gladstone",
+            "label": "Co-author pick",
+        },
+        {
+            "kind": "series",
+            "key": "the locked tomb",
+            "name": "The Locked Tomb",
+            "label": "Series badge",
+        },
+        {
+            "kind": "genre",
+            "key": "epistolary",
+            "name": "Epistolary",
+            "label": "Beyond 8th genre",
+        },
+    ]
+
+    assert (
+        matched_personal_rule_labels(
+            {
+                "title": "This Is How You Lose the Time War (The Locked Tomb, #4)",
+                "author": "Amal El-Mohtar",
+                "additional_authors": "Max Gladstone",
+                "genres": nine_genres,
+            },
+            muted_authors=muted_authors_list(),
+            muted_series=muted_series_list(),
+            muted_genres=muted_genres_list(),
+        )
+        == expected_labels
+    )
+
+    with connect() as con:
+        items = recommendation_list(
+            con,
+            status="saved",
+            include_imported=True,
+            include_content_warnings=False,
+        )
+    by_id = {item["id"]: item for item in items}
+    assert saved_id in by_id
+    assert len(by_id[saved_id]["genres"]) == 8
+    assert "Epistolary" not in by_id[saved_id]["genres"]
+    assert by_id[saved_id]["matched_personal_labels"] == expected_labels
+
+    with TestClient(app) as client:
+        headers = authenticated_headers()
+        res = client.get("/api/overview?view=saved&slice_only=true", headers=headers)
+        assert res.status_code == 200
+        overview_items = {item["id"]: item for item in res.json()["recommendations"]}
+        assert saved_id in overview_items
+        assert len(overview_items[saved_id]["genres"]) == 8
+        assert overview_items[saved_id]["matched_personal_labels"] == expected_labels
+
+
+def test_visibility_id_queries_skip_mute_rules_when_personal_labels_disabled(
+    isolated_db, monkeypatch
+):
+    mute_author("Tamsyn Muir", mode="label", label_text="Wait for paperback")
+    mute_series("The Locked Tomb", author="Tamsyn Muir", mode="label", label_text="Series badge")
+    mute_genre("Horror", mode="label", label_text="Daytime only")
+
+    with database.transaction() as con:
+        saved_id = _insert_candidate(
+            con,
+            title="Nona the Ninth (The Locked Tomb, #3)",
+            author="Tamsyn Muir",
+            genres=["Horror"],
+            status="saved",
+        )
+
+    calls = {"authors": 0, "series": 0, "genres": 0}
+    orig_authors = main_module.muted_authors_list
+    orig_series = main_module.muted_series_list
+    orig_genres = main_module.muted_genres_list
+
+    def tracked_authors(*args, **kwargs):
+        calls["authors"] += 1
+        return orig_authors(*args, **kwargs)
+
+    def tracked_series(*args, **kwargs):
+        calls["series"] += 1
+        return orig_series(*args, **kwargs)
+
+    def tracked_genres(*args, **kwargs):
+        calls["genres"] += 1
+        return orig_genres(*args, **kwargs)
+
+    monkeypatch.setattr(main_module, "muted_authors_list", tracked_authors)
+    monkeypatch.setattr(main_module, "muted_series_list", tracked_series)
+    monkeypatch.setattr(main_module, "muted_genres_list", tracked_genres)
+
+    with connect() as con:
+        shortlist_rows = _eligible_recommendation_rows(
+            connection=con,
+            statuses=("saved", "imported"),
+            include_imported=True,
+            include_content_warnings=False,
+            include_personal_labels=False,
+            include_enrichments=False,
+        )
+        assert [row["id"] for row in shortlist_rows] == [saved_id]
+        assert shortlist_rows[0]["matched_personal_labels"] == []
+        assert calls == {"authors": 0, "series": 0, "genres": 0}
+
+        allowed_ids, waiting_ids = _library_search_candidate_sets(con, "Nona")
+        assert saved_id in allowed_ids
+        assert waiting_ids == frozenset()
+        # Only the discover pass (for hide-mode filtering) should load mute rules;
+        # shortlist, waiting, and decision passes skip mute-rule loading entirely.
+        assert calls == {"authors": 1, "series": 1, "genres": 1}
+

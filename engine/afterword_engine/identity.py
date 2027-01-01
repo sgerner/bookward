@@ -3117,7 +3117,7 @@ class ReadIdentityIndex:
         *,
         row_keys_out: list[tuple[set[tuple[str, ...]], set[tuple[str, ...]]]] | None = None,
         retain_rows: bool = False,
-        allow_unknown_author_read_title_wildcards: bool = True,
+        allow_unknown_author_read_title_wildcards: bool = False,
     ) -> "ReadIdentityIndex":
         all_match_keys: set[tuple[str, ...]] = set()
         exact_match_keys: set[tuple[str, ...]] = set()
@@ -3859,12 +3859,17 @@ def enrich_candidates_with_quality_identity(
 def match_candidates_by_read_id(
     projected_reads: Sequence[Mapping[str, Any]],
     candidates: Sequence[dict[str, Any]],
+    *,
+    allow_unknown_author_read_title_wildcards: bool = False,
 ) -> dict[int, list[dict[str, Any]]]:
     """Match candidate rows to projected read rows, preserving candidate order."""
 
     if not projected_reads or not candidates:
         return {}
-    slice_index = ReadIdentityIndex.from_reads(projected_reads)
+    slice_index = ReadIdentityIndex.from_reads(
+        projected_reads,
+        allow_unknown_author_read_title_wildcards=allow_unknown_author_read_title_wildcards,
+    )
     indexed_candidates: list[
         tuple[int, dict[str, Any], set[tuple[str, ...]], set[tuple[str, ...]]]
     ] = []
@@ -3897,7 +3902,9 @@ def match_candidates_by_read_id(
                 unknown_cand_by_any_title[title_key].append(entry)
             for title_key in cand_prefix_titles:
                 unknown_cand_by_any_title[title_key].append(entry)
-        elif book_row_author_identity_keys(candidate):
+        elif allow_unknown_author_read_title_wildcards and book_row_author_identity_keys(
+            candidate
+        ):
             for title_key in cand_exact_titles:
                 known_cand_by_exact_title[title_key].append(entry)
                 known_cand_by_any_title[title_key].append(entry)
@@ -3927,7 +3934,7 @@ def match_candidates_by_read_id(
             for order_idx, candidate in unknown_cand_by_exact_title.get(title_key, ()):
                 matched_by_order[order_idx] = candidate
 
-        if _is_unknown_author_row(read):
+        if allow_unknown_author_read_title_wildcards and _is_unknown_author_row(read):
             for title_key in read_exact_titles:
                 for order_idx, candidate in known_cand_by_any_title.get(title_key, ()):
                     matched_by_order[order_idx] = candidate

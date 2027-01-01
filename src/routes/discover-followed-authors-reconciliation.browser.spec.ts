@@ -12,8 +12,19 @@ describe("Discover Followed authors reloads cleanly on followed_authors workspac
   const muteRequests: Array<{ author: string }> = [];
 
   type AuthorEntry = { key: string; name: string };
+  type MutedAuthorEntry = AuthorEntry & {
+    mode?: "hide" | "label";
+    label_text?: string;
+  };
   let followedAuthorsState: AuthorEntry[] = [];
-  let mutedAuthorsState: AuthorEntry[] = [];
+  let mutedAuthorsState: MutedAuthorEntry[] = [];
+  let deferFollowResponse: (() => void) | null = null;
+  let shouldDeferFollow = false;
+  function releaseDeferredFollow() {
+    const release = deferFollowResponse;
+    deferFollowResponse = null;
+    release?.();
+  }
   let catalogPool: Array<ReturnType<typeof makeBook>> = [];
   let pageSize = 2;
 
@@ -371,6 +382,15 @@ describe("Discover Followed authors reloads cleanly on followed_authors workspac
                 { key: primaryKey, name: primaryName },
               ];
             }
+            mutedAuthorsState = mutedAuthorsState.filter(
+              (entry) =>
+                !(entry.key === primaryKey && (entry.mode ?? "hide") === "hide"),
+            );
+            if (shouldDeferFollow) {
+              await new Promise<void>((resolve) => {
+                deferFollowResponse = resolve;
+              });
+            }
 
             return {
               status: 200,
@@ -388,6 +408,7 @@ describe("Discover Followed authors reloads cleanly on followed_authors workspac
                   delta: {
                     profile: {
                       followed_authors: followedAuthorsState,
+                      muted_authors: mutedAuthorsState,
                     },
                   },
                 },
@@ -446,7 +467,9 @@ describe("Discover Followed authors reloads cleanly on followed_authors workspac
               followedAuthorsState.map((entry) => entry.key),
             );
             const mutedKeys = new Set(
-              mutedAuthorsState.map((entry) => entry.key),
+              mutedAuthorsState
+                .filter((entry) => (entry.mode ?? "hide") === "hide")
+                .map((entry) => entry.key),
             );
             const matchingPool = catalogPool.filter((book) => {
               const key = normalizeAuthorKey(book.author);
@@ -796,5 +819,79 @@ describe("Discover Followed authors reloads cleanly on followed_authors workspac
 
     expect(followRequests).toEqual([{ author: "Bob Jones" }]);
     expect(followedAuthorsState).toEqual([{ key: "bob jones", name: "Bob Jones" }]);
+  });
+
+  it("preserves label-mode author rules and custom badges optimistically and after following an author", async () => {
+    recommendationsRequests.length = 0;
+    unfollowRequests.length = 0;
+    followRequests.length = 0;
+    muteRequests.length = 0;
+    followedAuthorsState = [];
+    mutedAuthorsState = [
+      {
+        key: "tamsyn muir",
+        name: "Tamsyn Muir",
+        mode: "label",
+        label_text: "Wait for paperback",
+      },
+    ];
+    pageSize = 2;
+    catalogPool = [makeBook(601, "Gideon the Ninth", "Tamsyn Muir")];
+
+    await session.evaluate(`window.__mountReader(${JSON.stringify({
+      books: [makeBook(601, "Gideon the Ninth", "Tamsyn Muir")],
+      recommendations_has_more: false,
+      profile: {
+        followed_authors: followedAuthorsState,
+        muted_authors: mutedAuthorsState,
+      },
+    })})`);
+
+    await waitForCondition(
+      `document.querySelector('[data-personal-rule-badges="601"]')?.textContent?.includes("Wait for paperback")`,
+      "Initial custom label badge rendered on book card",
+    );
+
+    shouldDeferFollow = true;
+    deferFollowResponse = null;
+    try {
+      await clickCardMenuAction("Gideon the Ninth", "follow-author");
+
+      // While the follow action is still in flight, the optimistic update must
+      // mark the author as followed without dropping the custom label badge.
+      await waitForCondition(
+        `Boolean(document.querySelector('[data-following-author-badge]'))`,
+        "Optimistic Following badge rendered while follow request is in flight",
+      );
+      const badgeWhileInFlight = await session.evaluate<string>(
+        `document.querySelector('[data-personal-rule-badges="601"]')?.textContent ?? ""`,
+      );
+      expect(badgeWhileInFlight).toContain("Wait for paperback");
+    } finally {
+      shouldDeferFollow = false;
+      releaseDeferredFollow();
+    }
+
+    await waitForCondition(
+      `Boolean(document.querySelector('button[data-undo-button]'))`,
+      "Follow action completed with undo banner",
+    );
+
+    const badgeAfterCommit = await session.evaluate<string>(
+      `document.querySelector('[data-personal-rule-badges="601"]')?.textContent ?? ""`,
+    );
+    expect(badgeAfterCommit).toContain("Wait for paperback");
+    expect(followRequests).toEqual([{ author: "Tamsyn Muir" }]);
+    expect(followedAuthorsState).toEqual([
+      { key: "tamsyn muir", name: "Tamsyn Muir" },
+    ]);
+    expect(mutedAuthorsState).toEqual([
+      {
+        key: "tamsyn muir",
+        name: "Tamsyn Muir",
+        mode: "label",
+        label_text: "Wait for paperback",
+      },
+    ]);
   });
 });

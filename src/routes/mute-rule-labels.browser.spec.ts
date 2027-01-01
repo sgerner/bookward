@@ -287,6 +287,7 @@ describe("Personal mute rule label mode in Discover, Shortlist, card menu, and S
               const key = name.trim().toLowerCase();
               const mode = fields.mode === "label" ? "label" : "hide";
               const labelText = (fields.label_text ?? "").trim();
+              const isUpdate = fields.intent === "update";
               const entry = {
                 key,
                 name,
@@ -303,8 +304,56 @@ describe("Personal mute rule label mode in Discover, Shortlist, card menu, and S
                       mode === "label"
                         ? `Label rule saved for ${name}.`
                         : `Muted ${name}.`,
+                    ...(!isUpdate
+                      ? {
+                          undo_muted_author: entry,
+                          undo_label:
+                            mode === "label"
+                              ? `labeling ${name}`
+                              : `muting ${name}`,
+                        }
+                      : {}),
                     delta: {
                       profile: { muted_authors: [entry] },
+                    },
+                  },
+                }),
+              };
+            }
+
+            if (action === "muteSeries") {
+              const name = fields.series ?? "";
+              const key = name.trim().toLowerCase();
+              const mode = fields.mode === "label" ? "label" : "hide";
+              const labelText = (fields.label_text ?? "").trim();
+              const isUpdate = fields.intent === "update";
+              const entry = {
+                key,
+                name,
+                ...(mode === "label" ? { mode: "label" } : {}),
+                ...(labelText ? { label_text: labelText } : {}),
+              };
+              return {
+                status: 200,
+                body: JSON.stringify({
+                  type: "success",
+                  status: 200,
+                  data: {
+                    message:
+                      mode === "label"
+                        ? `Label rule saved for ${name}.`
+                        : `Muted ${name}.`,
+                    ...(!isUpdate
+                      ? {
+                          undo_muted_series: entry,
+                          undo_label:
+                            mode === "label"
+                              ? `labeling ${name}`
+                              : `muting ${name}`,
+                        }
+                      : {}),
+                    delta: {
+                      profile: { muted_series: [entry] },
                     },
                   },
                 }),
@@ -316,6 +365,7 @@ describe("Personal mute rule label mode in Discover, Shortlist, card menu, and S
               const key = name.trim().toLowerCase();
               const mode = fields.mode === "label" ? "label" : "hide";
               const labelText = (fields.label_text ?? "").trim();
+              const isUpdate = fields.intent === "update";
               const entry = {
                 key,
                 name,
@@ -332,6 +382,15 @@ describe("Personal mute rule label mode in Discover, Shortlist, card menu, and S
                       mode === "label"
                         ? `Label rule saved for ${name}.`
                         : `Muted ${name}.`,
+                    ...(!isUpdate
+                      ? {
+                          undo_muted_genre: entry,
+                          undo_label:
+                            mode === "label"
+                              ? `labeling ${name}`
+                              : `muting ${name}`,
+                        }
+                      : {}),
                     delta: {
                       profile: { muted_genres: [entry] },
                     },
@@ -489,9 +548,326 @@ describe("Personal mute rule label mode in Discover, Shortlist, card menu, and S
         (a) =>
           a.action === "muteAuthor" &&
           a.fields.mode === "label" &&
-          a.fields.label_text === "Library hold",
+          a.fields.label_text === "Library hold" &&
+          a.fields.intent === undefined,
       ),
     ).toBe(true);
+
+    // Creating a brand-new card label rule keeps the Undo banner available
+    await waitForCondition(
+      `Array.from(document.querySelectorAll('form[action="?/unmuteAuthor"] button[type="submit"]')).some((el) => el.textContent?.trim() === 'Undo')`,
+      "Undo banner appears for newly created card label rule",
+    );
+  });
+
+  it("pre-fills existing badge text and sends intent=update without destructive Undo when editing card label rules", async () => {
+    submittedFormActions.length = 0;
+    const book = makeBook(304, "Harrow the Ninth", "Tamsyn Muir", {
+      genres: ["Horror", "Science Fiction"],
+      series_label: "The Locked Tomb #2",
+      series_name: "The Locked Tomb",
+    });
+
+    await session.evaluate(`(() => {
+      window.__mountReader({
+        books: ${JSON.stringify([book])},
+        profile: {
+          muted_authors: [
+            { key: "tamsyn muir", name: "Tamsyn Muir", mode: "label", label_text: "Wait for paperback" },
+          ],
+          muted_series: [
+            { key: "the locked tomb", name: "The Locked Tomb", author_keys: ["tamsyn muir"], mode: "label", label_text: "Finish trilogy" },
+          ],
+          muted_genres: [
+            { key: "horror", name: "Horror", mode: "label", label_text: "Daytime read" },
+          ],
+        },
+      }, "http://bookward.test/?view=discover");
+    })()`);
+
+    await waitForCondition(
+      `Boolean(document.querySelector('button[aria-label="More options for Harrow the Ninth"]'))`,
+      "Card overflow menu trigger rendered",
+    );
+
+    // Open overflow menu and click "Label author" -> pre-fills saved badge text and includes intent=update
+    await session.evaluate(`(() => {
+      document.querySelector('button[aria-label="More options for Harrow the Ninth"]')?.click();
+    })()`);
+    await waitForCondition(
+      `Boolean(document.querySelector('[data-card-action="label-author"]'))`,
+      "Label author menu item visible",
+    );
+    await session.evaluate(`(() => {
+      document.querySelector('[data-card-action="label-author"]')?.click();
+    })()`);
+    await waitForCondition(
+      `Boolean(document.querySelector('[data-card-label-rule-form="304"] input[name="label_text"]'))`,
+      "Author label form visible",
+    );
+
+    const authorPrefill = await session.evaluate<{ labelText: string; intent: string | null }>(`(() => {
+      const form = document.querySelector('[data-card-label-rule-form="304"]');
+      const input = form?.querySelector('input[name="label_text"]');
+      const intent = form?.querySelector('input[name="intent"]');
+      return {
+        labelText: input instanceof HTMLInputElement ? input.value : "",
+        intent: intent instanceof HTMLInputElement ? intent.value : null,
+      };
+    })()`);
+    expect(authorPrefill).toEqual({
+      labelText: "Wait for paperback",
+      intent: "update",
+    });
+
+    // Submit updated author badge text
+    await session.evaluate(`(() => {
+      const form = document.querySelector('[data-card-label-rule-form="304"]');
+      const input = form?.querySelector('input[name="label_text"]');
+      if (input instanceof HTMLInputElement && form instanceof HTMLFormElement) {
+        input.value = "Library hardcover";
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        form.requestSubmit();
+      }
+    })()`);
+
+    await waitForCondition(
+      `Array.from(document.querySelectorAll('[data-personal-rule-badge]')).some((el) => el.textContent?.trim() === 'Library hardcover')`,
+      "Updated author badge appears on card",
+    );
+    expect(
+      submittedFormActions.some(
+        (a) =>
+          a.action === "muteAuthor" &&
+          a.fields.mode === "label" &&
+          a.fields.label_text === "Library hardcover" &&
+          a.fields.intent === "update",
+      ),
+    ).toBe(true);
+    const hasAuthorUndo = await session.evaluate<boolean>(
+      `Boolean(document.querySelector('form[action="?/unmuteAuthor"]'))`,
+    );
+    expect(hasAuthorUndo).toBe(false);
+
+    // Reopen menu, check "Label genre" pre-fill, then switch to "Label series" and deliberately clear text to revert to default name
+    await session.evaluate(`(() => {
+      document.querySelector('button[aria-label="More options for Harrow the Ninth"]')?.click();
+    })()`);
+    await waitForCondition(
+      `Boolean(document.querySelector('[data-card-action="label-genre"][data-label-genre="Horror"]'))`,
+      "Label genre menu item visible",
+    );
+    await session.evaluate(`(() => {
+      document.querySelector('[data-card-action="label-genre"][data-label-genre="Horror"]')?.click();
+    })()`);
+    await waitForCondition(
+      `document.querySelector('[data-card-label-rule-form="304"] input[name="genre"]')?.value === "Horror"`,
+      "Genre label form visible",
+    );
+    const genrePrefill = await session.evaluate<{ labelText: string; intent: string | null }>(`(() => {
+      const form = document.querySelector('[data-card-label-rule-form="304"]');
+      const input = form?.querySelector('input[name="label_text"]');
+      const intent = form?.querySelector('input[name="intent"]');
+      return {
+        labelText: input instanceof HTMLInputElement ? input.value : "",
+        intent: intent instanceof HTMLInputElement ? intent.value : null,
+      };
+    })()`);
+    expect(genrePrefill).toEqual({
+      labelText: "Daytime read",
+      intent: "update",
+    });
+
+    await session.evaluate(`(() => {
+      document.querySelector('[data-card-action="label-series"]')?.click();
+    })()`);
+    await waitForCondition(
+      `document.querySelector('[data-card-label-rule-form="304"] input[name="series"]')?.value === "The Locked Tomb"`,
+      "Series label form visible",
+    );
+    const seriesPrefill = await session.evaluate<{ labelText: string; intent: string | null }>(`(() => {
+      const form = document.querySelector('[data-card-label-rule-form="304"]');
+      const input = form?.querySelector('input[name="label_text"]');
+      const intent = form?.querySelector('input[name="intent"]');
+      return {
+        labelText: input instanceof HTMLInputElement ? input.value : "",
+        intent: intent instanceof HTMLInputElement ? intent.value : null,
+      };
+    })()`);
+    expect(seriesPrefill).toEqual({
+      labelText: "Finish trilogy",
+      intent: "update",
+    });
+
+    // Deliberately clear the series badge text to revert to default series name
+    await session.evaluate(`(() => {
+      const form = document.querySelector('[data-card-label-rule-form="304"]');
+      const input = form?.querySelector('input[name="label_text"]');
+      if (input instanceof HTMLInputElement && form instanceof HTMLFormElement) {
+        input.value = "";
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        form.requestSubmit();
+      }
+    })()`);
+
+    await waitForCondition(
+      `Array.from(document.querySelectorAll('[data-personal-rule-badge]')).some((el) => el.textContent?.trim() === 'The Locked Tomb')`,
+      "Series badge reverted to default name",
+    );
+    expect(
+      submittedFormActions.some(
+        (a) =>
+          a.action === "muteSeries" &&
+          a.fields.mode === "label" &&
+          a.fields.label_text === "" &&
+          a.fields.intent === "update",
+      ),
+    ).toBe(true);
+    const hasSeriesUndo = await session.evaluate<boolean>(
+      `Boolean(document.querySelector('form[action="?/unmuteSeries"]'))`,
+    );
+    expect(hasSeriesUndo).toBe(false);
+  });
+
+  it("resets card label form state on Escape, outside click, and switching card menus", async () => {
+    const bookA = makeBook(305, "Piranesi", "Susanna Clarke", {
+      genres: ["Fantasy"],
+    });
+    const bookB = makeBook(306, "The Goblin Emperor", "Katherine Addison", {
+      genres: ["Fantasy"],
+    });
+
+    await session.evaluate(`(() => {
+      window.__mountReader({
+        books: ${JSON.stringify([bookA, bookB])},
+        profile: {
+          muted_authors: [],
+          muted_series: [],
+          muted_genres: [],
+        },
+      }, "http://bookward.test/?view=discover");
+    })()`);
+
+    await waitForCondition(
+      `Boolean(document.querySelector('button[aria-label="More options for Piranesi"]')) && Boolean(document.querySelector('button[aria-label="More options for The Goblin Emperor"]'))`,
+      "Both card overflow triggers rendered",
+    );
+
+    // 1. Dismiss with Escape while the label input has focus
+    await session.evaluate(`(() => {
+      document.querySelector('button[aria-label="More options for Piranesi"]')?.click();
+    })()`);
+    await waitForCondition(
+      `Boolean(document.querySelector('#read-menu-panel-305 [data-card-action="label-author"]'))`,
+      "Card A label-author button visible",
+    );
+    await session.evaluate(`(() => {
+      document.querySelector('#read-menu-panel-305 [data-card-action="label-author"]')?.click();
+    })()`);
+    await waitForCondition(
+      `Boolean(document.querySelector('[data-card-label-rule-form="305"] input[name="label_text"]'))`,
+      "Card A label form visible",
+    );
+    await session.evaluate(`(() => {
+      const input = document.querySelector('[data-card-label-rule-form="305"] input[name="label_text"]');
+      if (input instanceof HTMLInputElement) {
+        input.focus();
+        input.value = "Unsaved escape draft";
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    })()`);
+    await waitForCondition(
+      `!document.querySelector('[data-card-label-rule-form="305"]')`,
+      "Card A label form closed and reset on Escape",
+    );
+
+    // Reopen Card A menu: form should stay closed and reopening it should have empty text
+    await session.evaluate(`(() => {
+      document.querySelector('button[aria-label="More options for Piranesi"]')?.click();
+    })()`);
+    await waitForCondition(
+      `document.querySelector('#read-menu-panel-305')?.hasAttribute('hidden') === false`,
+      "Card A menu reopened",
+    );
+    expect(
+      await session.evaluate<boolean>(
+        `Boolean(document.querySelector('[data-card-label-rule-form="305"]'))`,
+      ),
+    ).toBe(false);
+
+    // 2. Dismiss with an outside pointerdown click
+    await session.evaluate(`(() => {
+      document.querySelector('#read-menu-panel-305 [data-card-action="label-author"]')?.click();
+    })()`);
+    await waitForCondition(
+      `Boolean(document.querySelector('[data-card-label-rule-form="305"] input[name="label_text"]'))`,
+      "Card A label form reopened",
+    );
+    expect(
+      await session.evaluate<string>(
+        `document.querySelector('[data-card-label-rule-form="305"] input[name="label_text"]')?.value ?? ""`,
+      ),
+    ).toBe("");
+
+    await session.evaluate(`(() => {
+      const input = document.querySelector('[data-card-label-rule-form="305"] input[name="label_text"]');
+      if (input instanceof HTMLInputElement) {
+        input.value = "Unsaved outside draft";
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+      document.body.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true }));
+    })()`);
+    await waitForCondition(
+      `!document.querySelector('[data-card-label-rule-form="305"]')`,
+      "Card A label form reset on outside click",
+    );
+
+    // 3. Open Card A label form, enter draft text, then switch directly to Card B overflow menu
+    await session.evaluate(`(() => {
+      document.querySelector('button[aria-label="More options for Piranesi"]')?.click();
+    })()`);
+    await waitForCondition(
+      `document.querySelector('#read-menu-panel-305')?.hasAttribute('hidden') === false`,
+      "Card A menu open before switching",
+    );
+    await session.evaluate(`(() => {
+      document.querySelector('#read-menu-panel-305 [data-card-action="label-author"]')?.click();
+    })()`);
+    await waitForCondition(
+      `Boolean(document.querySelector('[data-card-label-rule-form="305"] input[name="label_text"]'))`,
+      "Card A label form open before switching",
+    );
+    await session.evaluate(`(() => {
+      const input = document.querySelector('[data-card-label-rule-form="305"] input[name="label_text"]');
+      if (input instanceof HTMLInputElement) {
+        input.value = "Card A stale draft";
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+      document.querySelector('button[aria-label="More options for The Goblin Emperor"]')?.click();
+    })()`);
+    await waitForCondition(
+      `document.querySelector('#read-menu-panel-306')?.hasAttribute('hidden') === false`,
+      "Card B menu opened directly",
+    );
+    expect(
+      await session.evaluate<boolean>(
+        `Boolean(document.querySelector('[data-card-label-rule-form]'))`,
+      ),
+    ).toBe(false);
+
+    await session.evaluate(`(() => {
+      document.querySelector('#read-menu-panel-306 [data-card-action="label-author"]')?.click();
+    })()`);
+    await waitForCondition(
+      `Boolean(document.querySelector('[data-card-label-rule-form="306"] input[name="label_text"]'))`,
+      "Card B label form opened",
+    );
+    expect(
+      await session.evaluate<string>(
+        `document.querySelector('[data-card-label-rule-form="306"] input[name="label_text"]')?.value ?? ""`,
+      ),
+    ).toBe("");
   });
 
   it("toggles Hide vs Label mode and edits custom badge text in Settings", async () => {
@@ -569,5 +945,219 @@ describe("Personal mute rule label mode in Discover, Shortlist, card menu, and S
           a.fields.label_text === "October mood",
       ),
     ).toBe(true);
+  });
+
+  it("reconciles backend personal labels for omitted metadata and updates immediately on rule edits, mode switches, and removals", async () => {
+    const discoverBook = makeBook(404, "This Is How You Lose the Time War", "Amal El-Mohtar", {
+      genres: ["Science Fiction", "Romance"],
+      series_name: null,
+      series_label: null,
+      matched_personal_labels: [
+        {
+          kind: "author",
+          key: "max gladstone",
+          name: "Max Gladstone",
+          label: "Co-author pick",
+        },
+        {
+          kind: "series",
+          key: "the locked tomb",
+          name: "The Locked Tomb",
+          label: "Derived series",
+        },
+        {
+          kind: "genre",
+          key: "epistolary",
+          name: "Epistolary",
+          label: "Beyond 8th genre",
+        },
+      ],
+    });
+    const shortlistBook = makeBook(405, "Saved Hidden Match", "Amal El-Mohtar", {
+      status: "saved",
+      genres: ["Science Fiction"],
+      series_name: null,
+      series_label: null,
+      matched_personal_labels: [
+        {
+          kind: "author",
+          key: "max gladstone",
+          name: "Max Gladstone",
+          label: "Co-author pick",
+        },
+        {
+          kind: "series",
+          key: "the locked tomb",
+          name: "The Locked Tomb",
+          label: "Derived series",
+        },
+        {
+          kind: "genre",
+          key: "epistolary",
+          name: "Epistolary",
+          label: "Beyond 8th genre",
+        },
+      ],
+    });
+
+    await session.evaluate(`(() => {
+      window.__mountReader({
+        books: ${JSON.stringify([discoverBook, shortlistBook])},
+        shortlistCount: 1,
+        profile: {
+          muted_authors: [{ key: "max gladstone", name: "Max Gladstone", mode: "label", label_text: "Co-author pick" }],
+          muted_series: [{ key: "the locked tomb", name: "The Locked Tomb", mode: "label", label_text: "Derived series" }],
+          muted_genres: [{ key: "epistolary", name: "Epistolary", mode: "label", label_text: "Beyond 8th genre" }],
+        },
+      }, "http://bookward.test/?view=discover");
+    })()`);
+
+    await waitForCondition(
+      `document.querySelectorAll('[data-personal-rule-badges="404"] [data-personal-rule-badge]').length === 3`,
+      "Discover card renders all 3 backend-matched personal rule badges",
+    );
+    const initialDiscoverBadges = await session.evaluate<string[]>(
+      `Array.from(document.querySelectorAll('[data-personal-rule-badges="404"] [data-personal-rule-badge]')).map((el) => el.textContent?.trim() ?? '')`,
+    );
+    expect(initialDiscoverBadges).toEqual(["Co-author pick", "Derived series", "Beyond 8th genre"]);
+
+    // Shortlist also renders all 3 backend-matched personal rule badges
+    await session.evaluate(`window.__navigateTo("http://bookward.test/?view=saved")`);
+    await waitForCondition(
+      `document.querySelectorAll('[data-personal-rule-badges="405"] [data-personal-rule-badge]').length === 3`,
+      "Shortlist card renders all 3 backend-matched personal rule badges",
+    );
+
+    // Go to Settings -> Preferences and edit genre text, toggle author to hide, and remove series rule
+    await session.evaluate(`window.__navigateTo("http://bookward.test/?view=settings")`);
+    await waitForCondition(
+      `Array.from(document.querySelectorAll('button[role="tab"]')).some((el) => el.textContent?.trim() === 'Preferences')`,
+      "Settings Preferences tab visible",
+    );
+    await session.evaluate(`(() => {
+      const tab = Array.from(document.querySelectorAll('button[role="tab"]')).find(
+        (el) => el.textContent?.trim() === 'Preferences',
+      );
+      tab?.click();
+    })()`);
+
+    await waitForCondition(
+      `Boolean(document.querySelector('[data-mute-rule-label-input="genre:epistolary"]')) && Boolean(document.querySelector('[data-mute-author-mode="max gladstone:hide"]'))`,
+      "Settings controls for all three rules rendered",
+    );
+
+    // 1) Edit Epistolary genre badge text
+    await session.evaluate(`(() => {
+      const input = document.querySelector('[data-mute-rule-label-input="genre:epistolary"]');
+      const form = input?.closest('form');
+      if (input instanceof HTMLInputElement && form instanceof HTMLFormElement) {
+        input.value = "Letter format";
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        form.requestSubmit();
+      }
+    })()`);
+    await waitForCondition(
+      `document.querySelector('[data-mute-rule-label-input="genre:epistolary"]')?.value === "Letter format"`,
+      "Updated genre badge text persisted",
+    );
+
+    // 2) Switch Max Gladstone author rule from label to hide
+    await session.evaluate(`(() => {
+      document.querySelector('[data-mute-author-mode="max gladstone:hide"]')?.click();
+    })()`);
+    await waitForCondition(
+      `document.querySelector('[data-mute-author-mode="max gladstone:hide"]')?.getAttribute('aria-pressed') === 'true'`,
+      "Author rule switched to hide mode",
+    );
+
+    // 3) Remove The Locked Tomb series rule
+    await session.evaluate(`(() => {
+      const removeBtn = Array.from(document.querySelectorAll('button')).find(
+        (btn) => btn.getAttribute('aria-label')?.toLowerCase().includes('the locked tomb') &&
+          (btn.getAttribute('aria-label')?.toLowerCase().includes('remove') || btn.getAttribute('aria-label')?.toLowerCase().includes('unmute')),
+      );
+      removeBtn?.click();
+    })()`);
+    await waitForCondition(
+      `!document.querySelector('[data-mute-rule-label-input="series:the locked tomb"]')`,
+      "Series rule removed from Settings",
+    );
+
+    // Navigate back to Shortlist: only the updated Epistolary badge remains
+    await session.evaluate(`window.__navigateTo("http://bookward.test/?view=saved")`);
+    await waitForCondition(
+      `document.querySelectorAll('[data-personal-rule-badges="405"] [data-personal-rule-badge]').length === 1`,
+      "Shortlist card immediately reflects edited, hidden, and removed rules",
+    );
+    const updatedShortlistBadges = await session.evaluate<string[]>(
+      `Array.from(document.querySelectorAll('[data-personal-rule-badges="405"] [data-personal-rule-badge]')).map((el) => el.textContent?.trim() ?? '')`,
+    );
+    expect(updatedShortlistBadges).toEqual(["Letter format"]);
+  });
+
+  it("creates an optimistic label rule from the card menu without duplicating existing backend badges", async () => {
+    const book = makeBook(506, "This Is How You Lose the Time War", "Susanna Clarke", {
+      genres: ["Science Fiction"],
+      matched_personal_labels: [
+        {
+          kind: "genre",
+          key: "epistolary",
+          name: "Epistolary",
+          label: "Beyond 8th genre",
+        },
+      ],
+    });
+
+    await session.evaluate(`(() => {
+      window.__mountReader({
+        books: ${JSON.stringify([book])},
+        profile: {
+          muted_authors: [],
+          muted_series: [],
+          muted_genres: [{ key: "epistolary", name: "Epistolary", mode: "label", label_text: "Beyond 8th genre" }],
+        },
+      }, "http://bookward.test/?view=discover");
+    })()`);
+
+    await waitForCondition(
+      `document.querySelectorAll('[data-personal-rule-badges="506"] [data-personal-rule-badge]').length === 1`,
+      "Existing backend genre badge rendered",
+    );
+
+    await session.evaluate(`(() => {
+      document.querySelector('button[aria-label="More options for This Is How You Lose the Time War"]')?.click();
+    })()`);
+    await waitForCondition(
+      `Boolean(document.querySelector('[data-card-action="label-author"]'))`,
+      "Label author menu item visible",
+    );
+    await session.evaluate(`(() => {
+      document.querySelector('[data-card-action="label-author"]')?.click();
+    })()`);
+    await waitForCondition(
+      `Boolean(document.querySelector('[data-card-label-rule-form="506"] input[name="label_text"]'))`,
+      "Inline label form visible",
+    );
+    await session.evaluate(`(() => {
+      const input = document.querySelector('[data-card-label-rule-form="506"] input[name="label_text"]');
+      if (input instanceof HTMLInputElement) {
+        input.value = "Primary author note";
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+      window.__flush();
+      const form = input?.closest('form');
+      if (form instanceof HTMLFormElement) {
+        form.requestSubmit();
+      }
+    })()`);
+
+    await waitForCondition(
+      `Array.from(document.querySelectorAll('[data-personal-rule-badges="506"] [data-personal-rule-badge]')).some((el) => el.textContent?.trim() === 'Primary author note')`,
+      "Both reconciled backend badge and new optimistic badge rendered",
+    );
+    const badges = await session.evaluate<string[]>(
+      `Array.from(document.querySelectorAll('[data-personal-rule-badges="506"] [data-personal-rule-badge]')).map((el) => el.textContent?.trim() ?? '')`,
+    );
+    expect(badges).toEqual(["Beyond 8th genre", "Primary author note"]);
   });
 });

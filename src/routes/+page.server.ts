@@ -4907,12 +4907,24 @@ export const actions: Actions = {
     };
     const items: CommitInputItem[] = [];
     const seenCandidateIds = new Set<number>();
+    const seenIsbns = new Set<string>();
+    const results: BatchIsbnCommitItemResult[] = [];
     for (const rawItem of parsed.items) {
       if (!rawItem || typeof rawItem !== "object") continue;
       const record = rawItem as Record<string, unknown>;
       const parsedId = idSchema.safeParse(record.candidate_id);
       const isbn = normalizeBookBatchIsbn(String(record.isbn ?? ""));
-      if (!parsedId.success || !isbn || seenCandidateIds.has(parsedId.data)) continue;
+      if (!parsedId.success || !isbn || seenIsbns.has(isbn)) continue;
+      seenIsbns.add(isbn);
+      if (seenCandidateIds.has(parsedId.data)) {
+        results.push({
+          isbn,
+          candidate_id: parsedId.data,
+          status: "skipped",
+          message: "Skipped (duplicate edition of an earlier queued book).",
+        });
+        continue;
+      }
       seenCandidateIds.add(parsedId.data);
       items.push({
         isbn,
@@ -4924,7 +4936,10 @@ export const actions: Actions = {
       return fail(400, { message: "No valid resolved books were provided to commit." });
     }
 
-    const metadataPayload: Record<string, unknown> = { owned };
+    const metadataPayload: Record<string, unknown> = {};
+    if (owned) {
+      metadataPayload.owned = true;
+    }
     if (parsedBookFormat.value !== null) {
       metadataPayload.book_format = parsedBookFormat.value;
     }
@@ -4934,9 +4949,14 @@ export const actions: Actions = {
     if (parsedAcquisition.value !== null) {
       metadataPayload.acquisition_source = parsedAcquisition.value;
     }
+    const hasMetadataUpdates = Object.keys(metadataPayload).length > 0;
     const tagsToApply = parsedTags.value;
+    const hasDefaultWrites = hasMetadataUpdates || tagsToApply.length > 0;
+    const defaultWriteFailureMessage = (detail: string) =>
+      hasDefaultWrites
+        ? `${detail} Metadata or tags may have been partially saved.`
+        : detail;
 
-    const results: BatchIsbnCommitItemResult[] = [];
     const activeItems: CommitInputItem[] = [];
     for (const item of items) {
       if (item.skip) {
@@ -4952,14 +4972,16 @@ export const actions: Actions = {
     }
 
     const applyDefaultsToCandidate = async (candidateId: number) => {
-      await engine(`/api/recommendations/${candidateId}/metadata`, {
-        method: "PUT",
-        body: JSON.stringify(metadataPayload),
-      });
+      if (hasMetadataUpdates) {
+        await engine(`/api/recommendations/${candidateId}/metadata`, {
+          method: "PUT",
+          body: JSON.stringify(metadataPayload),
+        });
+      }
       if (tagsToApply.length > 0) {
         await engine(`/api/recommendations/${candidateId}/tags`, {
           method: "PUT",
-          body: JSON.stringify({ tags: tagsToApply }),
+          body: JSON.stringify({ tags: tagsToApply, merge: true }),
         });
       }
     };
@@ -4971,38 +4993,52 @@ export const actions: Actions = {
 
     if (activeItems.length > 0) {
       if (destination === "shortlist") {
-        let bulkSucceeded = false;
-        let bulkError = "Could not add books to Shortlist.";
-        try {
-          const bulkResult = await engine<{ positions?: unknown }>(
-            "/api/recommendations/bulk-feedback",
-            {
-              method: "POST",
-              body: JSON.stringify({
-                ids: activeItems.map((item) => item.candidate_id),
-                action: "save",
-              }),
-            },
-          );
-          shortlistPositions = parseShortlistPositions(bulkResult?.positions);
-          bulkSucceeded = true;
-        } catch (error) {
-          bulkError = message(error);
-        }
-
-        if (!bulkSucceeded) {
-          for (const item of activeItems) {
+        const readyForShortlist: CommitInputItem[] = [];
+        for (const item of activeItems) {
+          try {
+            await applyDefaultsToCandidate(item.candidate_id);
+            readyForShortlist.push(item);
+          } catch (error) {
             results.push({
               isbn: item.isbn,
               candidate_id: item.candidate_id,
               status: "failed",
-              message: bulkError,
+              message: defaultWriteFailureMessage(message(error)),
             });
           }
-        } else {
-          for (const item of activeItems) {
-            try {
-              await applyDefaultsToCandidate(item.candidate_id);
+        }
+
+        if (readyForShortlist.length > 0) {
+          let bulkSucceeded = false;
+          let bulkError = "Could not add books to Shortlist.";
+          try {
+            const bulkResult = await engine<{ positions?: unknown }>(
+              "/api/recommendations/bulk-feedback",
+              {
+                method: "POST",
+                body: JSON.stringify({
+                  ids: readyForShortlist.map((item) => item.candidate_id),
+                  action: "save",
+                }),
+              },
+            );
+            shortlistPositions = parseShortlistPositions(bulkResult?.positions);
+            bulkSucceeded = true;
+          } catch (error) {
+            bulkError = message(error);
+          }
+
+          if (!bulkSucceeded) {
+            for (const item of readyForShortlist) {
+              results.push({
+                isbn: item.isbn,
+                candidate_id: item.candidate_id,
+                status: "failed",
+              message: defaultWriteFailureMessage(bulkError),
+              });
+            }
+          } else {
+            for (const item of readyForShortlist) {
               addedShortlistIds.push(item.candidate_id);
               results.push({
                 isbn: item.isbn,
@@ -5010,13 +5046,6 @@ export const actions: Actions = {
                 status: "added",
                 message: "Added to Shortlist.",
                 library_status: "saved",
-              });
-            } catch (error) {
-              results.push({
-                isbn: item.isbn,
-                candidate_id: item.candidate_id,
-                status: "failed",
-                message: message(error),
               });
             }
           }
@@ -5043,7 +5072,7 @@ export const actions: Actions = {
               isbn: item.isbn,
               candidate_id: item.candidate_id,
               status: "failed",
-              message: message(error),
+              message: defaultWriteFailureMessage(message(error)),
             });
           }
         }
@@ -5068,8 +5097,15 @@ export const actions: Actions = {
       parts.push(`${failedCount} failed`);
     }
 
+    const partialDefaultWarning =
+      failedCount > 0 && hasDefaultWrites
+        ? " Metadata or tags may have been partially saved for failed books."
+        : "";
+
     return {
-      message: parts.length > 0 ? `${parts.join(", ")}.` : "No changes applied.",
+      message:
+        (parts.length > 0 ? `${parts.join(", ")}.` : "No changes applied.") +
+        partialDefaultWarning,
       reloadWorkspace: addedCount > 0,
       ...(addedShortlistIds.length > 0
         ? {

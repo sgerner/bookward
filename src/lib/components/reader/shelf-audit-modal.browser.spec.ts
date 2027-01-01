@@ -429,4 +429,397 @@ describe("ShelfAuditModal continuous scan-to-verify workflow in Chromium", () =>
     expect(result.reconcileCallCount).toBe(0);
     expect(result.focusRestoredToTrigger).toBe(true);
   });
+
+  it("retries a failed catalog load inside the modal without closing and resumes scanning", async () => {
+    const result = await session.evaluate<{
+      catalogRequestCount: number;
+      errorMessageShown: boolean;
+      reviewDisabledOnError: boolean;
+      viewfinderPausedOnError: boolean;
+      getUserMediaBeforeRetry: number;
+      focusInsideDialogAfterRetryClick: boolean;
+      focusInsideDialogAfterRecovery: boolean;
+      reviewEnabledAfterRetry: boolean;
+      errorClearedAfterRetry: boolean;
+      getUserMediaAfterRetry: number;
+      verifiedCountAfterRetry: string | undefined;
+      modalStillOpen: boolean;
+    }>(`(async () => {
+      const host = window.__shelfAuditHost;
+      host.resetHost();
+
+      let catalogRequestCount = 0;
+      let getUserMediaCallCount = 0;
+      const detectQueue = [
+        [{ rawValue: "9780441172719", format: "ean_13" }],
+      ];
+
+      window.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input.url;
+        if (url.startsWith("/api/shelf-audit/catalog")) {
+          catalogRequestCount += 1;
+          if (catalogRequestCount === 1) {
+            return new Response(
+              JSON.stringify({ detail: "Shelf catalog temporarily unavailable" }),
+              { status: 503, headers: { "content-type": "application/json" } },
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              shelf_path: "Living Room > Bookcase A > Shelf 1",
+              expected_copies: [
+                {
+                  target_type: "read",
+                  target_id: 10,
+                  copy_id: 101,
+                  is_primary: true,
+                  title: "Dune",
+                  author: "Frank Herbert",
+                  isbn13: "9780441172719",
+                  isbns: ["9780441172719"],
+                  shelf_location: "Living Room > Bookcase A > Shelf 1",
+                  inventory_status: null,
+                  last_verified_at: null,
+                  book_format: "paperback",
+                  copy_condition: "good",
+                },
+              ],
+              other_copies: [],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response("{}", { status: 404 });
+      };
+
+      Object.defineProperty(window, "isSecureContext", {
+        configurable: true,
+        value: true,
+      });
+      Object.defineProperty(HTMLMediaElement.prototype, "readyState", {
+        configurable: true,
+        get: () => 4,
+      });
+      HTMLMediaElement.prototype.play = async () => {};
+      HTMLMediaElement.prototype.pause = () => {};
+
+      const fakeStream = new MediaStream();
+      fakeStream.getTracks = () => [{ stop: () => {} }];
+      Object.defineProperty(navigator, "mediaDevices", {
+        configurable: true,
+        value: {
+          getUserMedia: async () => {
+            getUserMediaCallCount += 1;
+            return fakeStream;
+          },
+        },
+      });
+
+      Object.defineProperty(window, "BarcodeDetector", {
+        configurable: true,
+        writable: true,
+        value: class MockBarcodeDetector {
+          static async getSupportedFormats() { return ["ean_13"]; }
+          async detect() {
+            return detectQueue.shift() ?? [];
+          }
+        },
+      });
+
+      const waitFor = async (fn, timeoutMs = 4000) => {
+        const start = Date.now();
+        while (Date.now() - start < timeoutMs) {
+          const value = fn();
+          if (value) return value;
+          await new Promise((r) => setTimeout(r, 30));
+        }
+        throw new Error("Timed out waiting for condition");
+      };
+
+      const scanBtn = document.querySelector('[data-shelf-browser-scan-trigger="shortlist"]');
+      scanBtn.click();
+
+      const retryBtn = await waitFor(() => document.querySelector("[data-shelf-audit-retry]"));
+      const dialog = document.getElementById("shelf-audit-dialog");
+      const errorText = document.querySelector("[data-shelf-audit-error]")?.textContent ?? "";
+      const reviewBtn = document.querySelector("[data-shelf-audit-review-trigger]");
+      const reviewDisabledOnError = Boolean(reviewBtn?.disabled);
+      const viewfinderPausedOnError = !document.querySelector("[data-scanner-viewfinder]");
+      const getUserMediaBeforeRetry = getUserMediaCallCount;
+
+      retryBtn.focus();
+      retryBtn.click();
+      const focusInsideDialogAfterRetryClick = Boolean(
+        dialog && document.activeElement && dialog.contains(document.activeElement),
+      );
+
+      await waitFor(() =>
+        document.querySelector("[data-shelf-audit-count-verified]")?.textContent?.trim() === "1"
+      );
+
+      const focusInsideDialogAfterRecovery = Boolean(
+        dialog && document.activeElement && dialog.contains(document.activeElement),
+      );
+      const reviewEnabledAfterRetry = Boolean(
+        document.querySelector("[data-shelf-audit-review-trigger]") &&
+          !document.querySelector("[data-shelf-audit-review-trigger]").disabled,
+      );
+      const errorClearedAfterRetry = !document.querySelector("[data-shelf-audit-error]");
+      const verifiedCountAfterRetry = document
+        .querySelector("[data-shelf-audit-count-verified]")
+        ?.textContent?.trim();
+      const modalStillOpen = host.isAuditOpen();
+
+      // Close modal cleanly so stream stops before next test
+      document.querySelector("[data-shelf-audit-cancel]").click();
+      await waitFor(() => !host.isAuditOpen());
+
+      return {
+        catalogRequestCount,
+        errorMessageShown: errorText.includes("Shelf catalog temporarily unavailable"),
+        reviewDisabledOnError,
+        viewfinderPausedOnError,
+        getUserMediaBeforeRetry,
+        focusInsideDialogAfterRetryClick,
+        focusInsideDialogAfterRecovery,
+        reviewEnabledAfterRetry,
+        errorClearedAfterRetry,
+        getUserMediaAfterRetry: getUserMediaCallCount,
+        verifiedCountAfterRetry,
+        modalStillOpen,
+      };
+    })()`);
+
+    expect(result.catalogRequestCount).toBe(2);
+    expect(result.errorMessageShown).toBe(true);
+    expect(result.reviewDisabledOnError).toBe(true);
+    expect(result.viewfinderPausedOnError).toBe(true);
+    expect(result.getUserMediaBeforeRetry).toBe(0);
+    expect(result.focusInsideDialogAfterRetryClick).toBe(true);
+    expect(result.focusInsideDialogAfterRecovery).toBe(true);
+    expect(result.reviewEnabledAfterRetry).toBe(true);
+    expect(result.errorClearedAfterRetry).toBe(true);
+    expect(result.getUserMediaAfterRetry).toBeGreaterThanOrEqual(1);
+    expect(result.verifiedCountAfterRetry).toBe("1");
+    expect(result.modalStillOpen).toBe(true);
+  });
+
+  it("guards Check a book in Sources when unsaved changes exist and navigates immediately when clean", async () => {
+    const result = await session.evaluate<{
+      scanGuardVisible: boolean;
+      scanGuardHasAlertRole: boolean;
+      newTabHref: string | null | undefined;
+      newTabTarget: string | null | undefined;
+      newTabRel: string | null | undefined;
+      stayedOpenOnGuard: boolean;
+      noNavOnGuard: boolean;
+      focusInsideDialogOnGuard: boolean;
+      guardDismissedOnKeep: boolean;
+      verifiedPreservedOnKeep: string | undefined;
+      uncatalogedPreservedOnKeep: string | undefined;
+      focusInsideDialogOnKeep: boolean;
+      reviewGuardVisible: boolean;
+      discardNavigatedIsbn: string;
+      discardClosedModal: boolean;
+      uncatalogedOnlyGuardVisible: boolean;
+      warningPreservedWhenMissingCleared: boolean;
+      uncatalogedDiscardNavigatedIsbn: string;
+      uncatalogedDiscardClosedModal: boolean;
+    }>(`(async () => {
+      const host = window.__shelfAuditHost;
+      host.resetHost();
+
+      window.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input.url;
+        if (url.startsWith("/api/shelf-audit/catalog")) {
+          return new Response(
+            JSON.stringify({
+              shelf_path: "Living Room > Bookcase A > Shelf 1",
+              expected_copies: [
+                {
+                  target_type: "read",
+                  target_id: 10,
+                  copy_id: 101,
+                  is_primary: true,
+                  title: "Dune",
+                  author: "Frank Herbert",
+                  isbn13: "9780441172719",
+                  isbns: ["9780441172719"],
+                  shelf_location: "Living Room > Bookcase A > Shelf 1",
+                  inventory_status: null,
+                  last_verified_at: null,
+                  book_format: "paperback",
+                  copy_condition: "good",
+                },
+              ],
+              other_copies: [],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response("{}", { status: 404 });
+      };
+
+      delete window.BarcodeDetector;
+
+      const waitFor = async (fn, timeoutMs = 4000) => {
+        const start = Date.now();
+        while (Date.now() - start < timeoutMs) {
+          const value = fn();
+          if (value) return value;
+          await new Promise((r) => setTimeout(r, 30));
+        }
+        throw new Error("Timed out waiting for condition");
+      };
+
+      const addManualIsbn = (isbn) => {
+        const input = document.querySelector("[data-shelf-audit-manual-input]");
+        input.value = isbn;
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+        document.querySelector("[data-shelf-audit-manual-submit]").click();
+      };
+
+      // Open modal and scan one expected book + one uncataloged book
+      document.querySelector('[data-shelf-browser-scan-trigger="shortlist"]').click();
+      await waitFor(() => document.querySelector("[data-shelf-audit-manual-input]"));
+
+      addManualIsbn("9780441172719");
+      await waitFor(() =>
+        document.querySelector("[data-shelf-audit-count-verified]")?.textContent?.trim() === "1"
+      );
+      addManualIsbn("9780140449136");
+      await waitFor(() =>
+        document.querySelector('[data-shelf-audit-check-book-link="9780140449136"]')
+      );
+
+      // Click Check a book in Sources on scan step with unsaved scan
+      const dialog = document.getElementById("shelf-audit-dialog");
+      const scanLink = document.querySelector('[data-shelf-audit-check-book-link="9780140449136"]');
+      scanLink.focus();
+      scanLink.click();
+
+      const guard = await waitFor(() => document.querySelector("[data-shelf-audit-check-book-guard]"));
+      const scanGuardVisible = Boolean(guard);
+      const scanGuardHasAlertRole = Boolean(guard.querySelector('[role="alert"]'));
+      const newTabLink = guard.querySelector("[data-shelf-audit-check-book-new-tab]");
+      const newTabHref = newTabLink?.getAttribute("href");
+      const newTabTarget = newTabLink?.getAttribute("target");
+      const newTabRel = newTabLink?.getAttribute("rel");
+      const stayedOpenOnGuard = host.isAuditOpen();
+      const noNavOnGuard = host.getLastCheckBookIsbn() === "";
+      await new Promise((r) => setTimeout(r, 20));
+      const focusInsideDialogOnGuard = Boolean(
+        dialog && document.activeElement && dialog.contains(document.activeElement),
+      );
+
+      // Click Keep auditing -> dismisses warning and preserves scans
+      guard.querySelector("[data-shelf-audit-check-book-keep]").click();
+      await waitFor(() => !document.querySelector("[data-shelf-audit-check-book-guard]"));
+      const guardDismissedOnKeep = !document.querySelector("[data-shelf-audit-check-book-guard]");
+      const verifiedPreservedOnKeep = document
+        .querySelector("[data-shelf-audit-count-verified]")
+        ?.textContent?.trim();
+      const uncatalogedPreservedOnKeep = document
+        .querySelector("[data-shelf-audit-count-uncataloged]")
+        ?.textContent?.trim();
+      const focusInsideDialogOnKeep = Boolean(
+        dialog && document.activeElement && dialog.contains(document.activeElement),
+      );
+
+      // Switch to Review step and click Check a book in Sources -> shows warning -> Discard & open Sources
+      document.querySelector("[data-shelf-audit-review-trigger]").click();
+      await waitFor(() => document.querySelector("[data-shelf-audit-review]"));
+      document.querySelector('[data-shelf-audit-review-check-book-link="9780140449136"]').click();
+      const reviewGuard = await waitFor(() =>
+        document.querySelector("[data-shelf-audit-check-book-guard]")
+      );
+      const reviewGuardVisible = Boolean(reviewGuard);
+      reviewGuard.querySelector("[data-shelf-audit-check-book-discard]").click();
+      await waitFor(() => !host.isAuditOpen());
+      const discardNavigatedIsbn = host.getLastCheckBookIsbn();
+      const discardClosedModal = !host.isAuditOpen();
+
+      // Reopen with only an uncataloged scan, then verify that clearing a missing-copy selection
+      // does not discard the still-pending scan or let Check a book navigate without confirmation.
+      host.resetHost();
+      document.querySelector('[data-shelf-browser-scan-trigger="shortlist"]').click();
+      await waitFor(() => document.querySelector("[data-shelf-audit-manual-input]"));
+      addManualIsbn("9780140449136");
+      await waitFor(() =>
+        document.querySelector('[data-shelf-audit-check-book-link="9780140449136"]')
+      );
+      document.querySelector('[data-shelf-audit-check-book-link="9780140449136"]').click();
+      const uncatalogedOnlyGuard = await waitFor(() =>
+        document.querySelector("[data-shelf-audit-check-book-guard]"),
+      );
+      const uncatalogedOnlyGuardVisible = Boolean(uncatalogedOnlyGuard);
+      uncatalogedOnlyGuard.querySelector("[data-shelf-audit-check-book-keep]").click();
+      await waitFor(() => !document.querySelector("[data-shelf-audit-check-book-guard]"));
+      document.querySelector("[data-shelf-audit-review-trigger]").click();
+      await waitFor(() => document.querySelector('[data-shelf-audit-missing-checkbox="read:10:101"]'));
+
+      document.querySelector('[data-shelf-audit-missing-checkbox="read:10:101"]').click();
+      await waitFor(() => document.querySelector("[data-shelf-audit-clear-missing]"));
+
+      document.querySelector('[data-shelf-audit-review-check-book-link="9780140449136"]').click();
+      await waitFor(() => document.querySelector("[data-shelf-audit-check-book-guard]"));
+
+      document.querySelector("[data-shelf-audit-clear-missing]").click();
+      await new Promise((r) => setTimeout(r, 30));
+      const warningPreservedWhenMissingCleared = Boolean(document.querySelector(
+        "[data-shelf-audit-check-book-guard]",
+      ));
+
+      document.querySelector('[data-shelf-audit-review-check-book-link="9780140449136"]').click();
+      const uncatalogedDiscardGuard = await waitFor(() =>
+        document.querySelector("[data-shelf-audit-check-book-guard]"),
+      );
+      uncatalogedDiscardGuard.querySelector("[data-shelf-audit-check-book-discard]").click();
+      await waitFor(() => !host.isAuditOpen());
+      const uncatalogedDiscardNavigatedIsbn = host.getLastCheckBookIsbn();
+      const uncatalogedDiscardClosedModal = !host.isAuditOpen();
+
+      return {
+        scanGuardVisible,
+        scanGuardHasAlertRole,
+        newTabHref,
+        newTabTarget,
+        newTabRel,
+        stayedOpenOnGuard,
+        noNavOnGuard,
+        focusInsideDialogOnGuard,
+        guardDismissedOnKeep,
+        verifiedPreservedOnKeep,
+        uncatalogedPreservedOnKeep,
+        focusInsideDialogOnKeep,
+        reviewGuardVisible,
+        discardNavigatedIsbn,
+        discardClosedModal,
+        uncatalogedOnlyGuardVisible,
+        warningPreservedWhenMissingCleared,
+        uncatalogedDiscardNavigatedIsbn,
+        uncatalogedDiscardClosedModal,
+      };
+    })()`);
+
+    expect(result.scanGuardVisible).toBe(true);
+    expect(result.scanGuardHasAlertRole).toBe(true);
+    expect(result.newTabHref).toBe("/?view=sources&check_isbn=9780140449136");
+    expect(result.newTabTarget).toBe("_blank");
+    expect(result.newTabRel).toBe("noopener noreferrer");
+    expect(result.stayedOpenOnGuard).toBe(true);
+    expect(result.noNavOnGuard).toBe(true);
+    expect(result.focusInsideDialogOnGuard).toBe(true);
+    expect(result.guardDismissedOnKeep).toBe(true);
+    expect(result.verifiedPreservedOnKeep).toBe("1");
+    expect(result.uncatalogedPreservedOnKeep).toBe("1");
+    expect(result.focusInsideDialogOnKeep).toBe(true);
+    expect(result.reviewGuardVisible).toBe(true);
+    expect(result.discardNavigatedIsbn).toBe("9780140449136");
+    expect(result.discardClosedModal).toBe(true);
+    expect(result.uncatalogedOnlyGuardVisible).toBe(true);
+    expect(result.warningPreservedWhenMissingCleared).toBe(true);
+    expect(result.uncatalogedDiscardNavigatedIsbn).toBe("9780140449136");
+    expect(result.uncatalogedDiscardClosedModal).toBe(true);
+  });
 });

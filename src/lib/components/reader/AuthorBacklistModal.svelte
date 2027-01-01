@@ -29,6 +29,7 @@
     buildFollowedAuthorKeySet,
     buildMutedAuthorKeySet,
     findMatchedFollowedAuthor,
+    getMuteRuleMode,
     isAuthorFollowed,
     isAuthorMuted,
     type FollowedAuthor,
@@ -277,10 +278,15 @@
           findMatchedFollowedAuthor(resolvedName, followedAuthors))
       : undefined,
   );
-  const matchedMuted = $derived(
+  const hideMutedAuthors = $derived(
     mutedAuthors
-      ? (mutedAuthors.find((entry) => resolvedKey && entry.key === resolvedKey) ??
-          findMatchedFollowedAuthor(resolvedName, mutedAuthors))
+      ? mutedAuthors.filter((entry) => getMuteRuleMode(entry) === "hide")
+      : undefined,
+  );
+  const matchedMuted = $derived(
+    hideMutedAuthors
+      ? (hideMutedAuthors.find((entry) => resolvedKey && entry.key === resolvedKey) ??
+          findMatchedFollowedAuthor(resolvedName, hideMutedAuthors))
       : undefined,
   );
 
