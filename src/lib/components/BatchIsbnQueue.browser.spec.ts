@@ -153,7 +153,8 @@ describe("Continuous ISBN scanner and Batch ISBN staging queue in Chromium", () 
                       isbn: item.isbn,
                       candidate_id: item.candidate_id,
                       status: "failed" as const,
-                      message: "Temporary engine error.",
+                      message:
+                        "Temporary engine error. Metadata or tags may have been partially saved.",
                     };
                   }
                   return {
@@ -174,7 +175,7 @@ describe("Continuous ISBN scanner and Batch ISBN staging queue in Chromium", () 
               const skippedCount = results.filter((r) => r.status === "skipped").length;
               const failedCount = results.filter((r) => r.status === "failed").length;
               return {
-                message: \`\${addedCount} added, \${skippedCount} skipped, \${failedCount} failed.\`,
+                message: \`\${addedCount} added, \${skippedCount} skipped, \${failedCount} failed.\${failedCount > 0 ? " Metadata or tags may have been partially saved for failed books." : ""}\`,
                 commit: {
                   destination: payload.destination,
                   addedCount,
@@ -431,6 +432,7 @@ describe("Continuous ISBN scanner and Batch ISBN staging queue in Chromium", () 
 
     const afterCommit = await session.evaluate<{
       summary: string;
+      failedItemMessage: string;
       lastPayload: {
         destination: string;
         defaults: { owned: boolean; book_format: string; shelf_location: string; acquisition_source: string; tags: string[] };
@@ -438,6 +440,7 @@ describe("Continuous ISBN scanner and Batch ISBN staging queue in Chromium", () 
       statuses: Record<string, string>;
     }>(`({
       summary: document.querySelector('[data-batch-commit-summary]')?.textContent?.trim() ?? "",
+      failedItemMessage: document.querySelector('[data-batch-queue-row="9791032305690"] [role="alert"]')?.textContent?.trim() ?? "",
       lastPayload: window.__batchHarness.getState().lastCommitPayload,
       statuses: Object.fromEntries(
         [...document.querySelectorAll('[data-batch-queue-row]')].map((el) => [
@@ -455,6 +458,12 @@ describe("Continuous ISBN scanner and Batch ISBN staging queue in Chromium", () 
       acquisition_source: "Local bookstore",
       tags: ["sci-fi", "stack-import"],
     });
+    expect(afterCommit.summary).toContain(
+      "Metadata or tags may have been partially saved for failed books.",
+    );
+    expect(afterCommit.failedItemMessage).toContain(
+      "Metadata or tags may have been partially saved.",
+    );
     expect(afterCommit.statuses).toEqual({
       "9780441172719": "added",
       "9791032305690": "failed",

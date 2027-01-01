@@ -850,9 +850,18 @@
   {#if commitSummary}
     <div
       data-batch-commit-summary
-      class="flex items-center gap-2 rounded-container border border-success-500/40 bg-success-500/10 px-3 py-2 text-xs font-medium text-success-900-100"
+      role={failedCount > 0 ? "alert" : "status"}
+      class={`flex items-center gap-2 rounded-container border px-3 py-2 text-xs font-medium ${
+        failedCount > 0
+          ? "border-warning-500/40 bg-warning-500/10 text-warning-900-100"
+          : "border-success-500/40 bg-success-500/10 text-success-900-100"
+      }`}
     >
-      <Check size={15} aria-hidden="true" />
+      {#if failedCount > 0}
+        <TriangleAlert size={15} aria-hidden="true" />
+      {:else}
+        <Check size={15} aria-hidden="true" />
+      {/if}
       <span>{commitSummary}</span>
     </div>
   {/if}

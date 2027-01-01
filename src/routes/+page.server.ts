@@ -4951,6 +4951,11 @@ export const actions: Actions = {
     }
     const hasMetadataUpdates = Object.keys(metadataPayload).length > 0;
     const tagsToApply = parsedTags.value;
+    const hasDefaultWrites = hasMetadataUpdates || tagsToApply.length > 0;
+    const defaultWriteFailureMessage = (detail: string) =>
+      hasDefaultWrites
+        ? `${detail} Metadata or tags may have been partially saved.`
+        : detail;
 
     const activeItems: CommitInputItem[] = [];
     for (const item of items) {
@@ -4998,7 +5003,7 @@ export const actions: Actions = {
               isbn: item.isbn,
               candidate_id: item.candidate_id,
               status: "failed",
-              message: message(error),
+              message: defaultWriteFailureMessage(message(error)),
             });
           }
         }
@@ -5029,7 +5034,7 @@ export const actions: Actions = {
                 isbn: item.isbn,
                 candidate_id: item.candidate_id,
                 status: "failed",
-                message: bulkError,
+              message: defaultWriteFailureMessage(bulkError),
               });
             }
           } else {
@@ -5067,7 +5072,7 @@ export const actions: Actions = {
               isbn: item.isbn,
               candidate_id: item.candidate_id,
               status: "failed",
-              message: message(error),
+              message: defaultWriteFailureMessage(message(error)),
             });
           }
         }
@@ -5092,8 +5097,15 @@ export const actions: Actions = {
       parts.push(`${failedCount} failed`);
     }
 
+    const partialDefaultWarning =
+      failedCount > 0 && hasDefaultWrites
+        ? " Metadata or tags may have been partially saved for failed books."
+        : "";
+
     return {
-      message: parts.length > 0 ? `${parts.join(", ")}.` : "No changes applied.",
+      message:
+        (parts.length > 0 ? `${parts.join(", ")}.` : "No changes applied.") +
+        partialDefaultWarning,
       reloadWorkspace: addedCount > 0,
       ...(addedShortlistIds.length > 0
         ? {

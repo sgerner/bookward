@@ -330,7 +330,9 @@ describe("batch ISBN server actions", () => {
         isbn: "9791032305690",
         candidate_id: 102,
         status: "failed",
-        message: "Use 20 personal tags or fewer per book.",
+        message: expect.stringContaining(
+          "Use 20 personal tags or fewer per book. Metadata or tags may have been partially saved.",
+        ),
       }),
       expect.objectContaining({
         isbn: "9780441172719",
@@ -338,6 +340,56 @@ describe("batch ISBN server actions", () => {
         status: "added",
       }),
     ]);
+  });
+
+  it("surfaces possible partial default writes when a Shortlist bulk save fails", async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/api/recommendations/bulk-feedback")) {
+        return new Response(
+          JSON.stringify({ detail: "Shortlist save timed out." }),
+          { status: 503, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const result = (await actions.commitBatchIsbn({
+      request: formRequest("commitBatchIsbn", {
+        payload: JSON.stringify({
+          destination: "shortlist",
+          defaults: {
+            owned: true,
+            book_format: "print",
+            shelf_location: "Study",
+            acquisition_source: "Gift",
+            tags: ["batch-import"],
+          },
+          items: [{ isbn: "9780441172719", candidate_id: 101, skip: false }],
+        }),
+      }),
+    } as never)) as {
+      message: string;
+      batchIsbnCommit: {
+        failedCount: number;
+        results: Array<{ status: string; message: string }>;
+      };
+    };
+
+    expect(result.batchIsbnCommit.failedCount).toBe(1);
+    expect(result.batchIsbnCommit.results[0]).toEqual({
+      isbn: "9780441172719",
+      candidate_id: 101,
+      status: "failed",
+      message: "Shortlist save timed out. Metadata or tags may have been partially saved.",
+    });
+    expect(result.message).toContain(
+      "Metadata or tags may have been partially saved for failed books.",
+    );
   });
 
   it("commitBatchIsbn emits a skipped result for duplicate-edition ISBNs sharing a candidate_id", async () => {
@@ -459,7 +511,8 @@ describe("batch ISBN server actions", () => {
       expect.objectContaining({
         isbn: "9791032305690",
         status: "failed",
-        message: "Candidate 202 could not be marked read.",
+        message:
+          "Candidate 202 could not be marked read. Metadata or tags may have been partially saved.",
       }),
     ]);
   });
