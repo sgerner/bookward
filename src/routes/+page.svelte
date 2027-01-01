@@ -401,7 +401,14 @@
     type TagDeleteResult,
     type TagRenameResult,
   } from "#lib/personal-tags.js";
-  import type { MetadataTaxonomyRenameResult } from "#lib/metadata-taxonomy.js";
+  import {
+    rewriteBookCopiesAcquisitionSource,
+    rewriteBookCopyOverrides,
+    rewriteNullableStringOverrides,
+    rewriteShelfAcquisitionOverrides,
+    rewriteTaxonomyFilterValue,
+    type MetadataTaxonomyRenameResult,
+  } from "#lib/metadata-taxonomy.js";
   import { tokenForView } from "#lib/api-token-ui.js";
   import {
     clientFetchErrorMessage,
@@ -12295,8 +12302,7 @@
         result.field === "publisher" ||
         result.field === "imprint" ||
         result.field === "narrator" ||
-        result.field === "translator" ||
-        result.field === "acquisition_source"
+        result.field === "translator"
       ) {
         const current = book[result.field];
         if (
@@ -12305,6 +12311,29 @@
           current !== toValue
         ) {
           return { ...book, [result.field]: toValue };
+        }
+        return book;
+      }
+      if (result.field === "acquisition_source") {
+        const current = book.acquisition_source;
+        const sourceChanged =
+          typeof current === "string" &&
+          current.trim().toLowerCase() === fromKey &&
+          current !== toValue;
+        const nextCopies = Array.isArray(book.copies)
+          ? rewriteBookCopiesAcquisitionSource(
+              book.copies,
+              result.from_value,
+              toValue,
+            )
+          : book.copies;
+        const copiesChanged = nextCopies !== book.copies;
+        if (sourceChanged || copiesChanged) {
+          return {
+            ...book,
+            ...(sourceChanged ? { acquisition_source: toValue } : {}),
+            ...(copiesChanged ? { copies: nextCopies } : {}),
+          };
         }
         return book;
       }
@@ -12332,6 +12361,7 @@
 
     workspaceShortlistBooks = workspaceShortlistBooks.map(mapBookMetadata);
     workspaceDiscoverBooks = workspaceDiscoverBooks.map(mapBookMetadata);
+    filteredDiscoverBooks = filteredDiscoverBooks.map(mapBookMetadata);
     workspaceDecisions = workspaceDecisions.map(mapBookMetadata);
     additionalDiscoverBooks = additionalDiscoverBooks.map(mapBookMetadata);
     additionalDecisionBooks = additionalDecisionBooks.map(mapBookMetadata);
@@ -12342,6 +12372,43 @@
         nextDetached.set(id, mapBookMetadata(book));
       }
       detachedBooks = nextDetached;
+    }
+
+    if (result.field === "publisher") {
+      bookPublisherOverrides = rewriteNullableStringOverrides(
+        bookPublisherOverrides,
+        result.from_value,
+        toValue,
+      );
+    } else if (result.field === "imprint") {
+      bookImprintOverrides = rewriteNullableStringOverrides(
+        bookImprintOverrides,
+        result.from_value,
+        toValue,
+      );
+    } else if (result.field === "narrator") {
+      bookNarratorOverrides = rewriteNullableStringOverrides(
+        bookNarratorOverrides,
+        result.from_value,
+        toValue,
+      );
+    } else if (result.field === "translator") {
+      bookTranslatorOverrides = rewriteNullableStringOverrides(
+        bookTranslatorOverrides,
+        result.from_value,
+        toValue,
+      );
+    } else if (result.field === "acquisition_source") {
+      bookShelfAcquisitionOverrides = rewriteShelfAcquisitionOverrides(
+        bookShelfAcquisitionOverrides,
+        result.from_value,
+        toValue,
+      );
+      bookCopyOverrides = rewriteBookCopyOverrides(
+        bookCopyOverrides,
+        result.from_value,
+        toValue,
+      );
     }
 
     // Clear cached reading history pages and mark library slices for fresh hydration.
@@ -12370,11 +12437,34 @@
       };
     }
 
-    if (
-      result.field === "acquisition_source" &&
-      savedAcquisitionSourceFilter.trim().toLowerCase() === fromKey
-    ) {
-      savedAcquisitionSourceFilter = toValue;
+    if (result.field === "publisher") {
+      discoverPublisher = rewriteTaxonomyFilterValue(
+        discoverPublisher,
+        result.from_value,
+        toValue,
+      );
+      savedPublisher = rewriteTaxonomyFilterValue(
+        savedPublisher,
+        result.from_value,
+        toValue,
+      );
+    } else if (result.field === "imprint") {
+      discoverImprint = rewriteTaxonomyFilterValue(
+        discoverImprint,
+        result.from_value,
+        toValue,
+      );
+      savedImprint = rewriteTaxonomyFilterValue(
+        savedImprint,
+        result.from_value,
+        toValue,
+      );
+    } else if (result.field === "acquisition_source") {
+      savedAcquisitionSourceFilter = rewriteTaxonomyFilterValue(
+        savedAcquisitionSourceFilter,
+        result.from_value,
+        toValue,
+      );
     }
 
     if (customListsLoaded || customListsLoading || shortlistPanel === "lists") {
