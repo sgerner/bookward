@@ -952,13 +952,14 @@ def test_check_book_library_status_avoids_per_row_read_identity_rebuilds(
 
     monkeypatch.setattr(ReadIdentityIndex, "from_reads", spy_from_reads)
 
-    # 1. Batch annotation across reads, shelves, candidates, unknown-author fallback, and unmatched.
+    # 1. Batch annotation across reads, shelves, candidates, unknown-author strict vs authorless, and unmatched.
     matches = [
         {"title": "Dune", "author": "Frank Herbert", "isbn13": "9780441172719"},
         {"title": "Piranesi", "author": "Susanna Clarke"},
         {"title": "The Lathe of Heaven", "author": "Ursula K. Le Guin"},
         {"title": "Circe", "author": "Madeline Miller"},
         {"title": "Unknown Author Read", "author": "Some Catalog Author"},
+        {"title": "Unknown Author Read", "author": ""},
         {"title": "Unmatched Book", "author": "Unmatched Author"},
     ]
     annotated = scoring.annotate_catalog_matches_with_library_status(matches)
@@ -967,6 +968,7 @@ def test_check_book_library_status_avoids_per_row_read_identity_rebuilds(
         "currently-reading",
         "maybe_later",
         "to-read",
+        None,
         "read",
         None,
     ]
@@ -974,8 +976,9 @@ def test_check_book_library_status_avoids_per_row_read_identity_rebuilds(
     assert annotated[0]["library_rating"] == 5.0
     assert annotated[1]["candidate_id"] == piranesi_candidate_id
     assert annotated[2]["candidate_id"] == lathe_candidate_id
-    assert annotated[4]["library_rating"] == 3.0
-    assert annotated[5]["candidate_id"] is None
+    assert annotated[4]["library_rating"] is None
+    assert annotated[5]["library_rating"] == 3.0
+    assert annotated[6]["candidate_id"] is None
 
     # At most one from_reads build per non-empty table (reads, shelves, candidates) and zero single-row rebuilds.
     assert len(recorded_sizes) == 3
