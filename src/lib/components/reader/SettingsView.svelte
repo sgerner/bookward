@@ -7698,7 +7698,7 @@
           type="button"
           data-taxonomy-category={category.field}
           aria-pressed={taxonomyCategory === category.field}
-          class={`btn btn-sm focus-ring min-h-10 ${
+          class={`btn btn-sm btn-reflow focus-ring min-h-10 ${
             taxonomyCategory === category.field
               ? "preset-filled-primary-500"
               : "preset-tonal-surface"
@@ -7741,7 +7741,7 @@
         <InlineAlert message={taxonomyError} />
         <button
           type="button"
-          class="btn btn-sm min-h-9 preset-tonal-surface"
+          class="btn btn-sm btn-reflow min-h-9 preset-tonal-surface"
           onclick={() =>
             void loadMetadataTaxonomy(taxonomyCategory, { force: true })}
         >
@@ -7862,7 +7862,7 @@
                         type="submit"
                         data-pending-trigger
                         data-submit-rename-taxonomy={entry.value}
-                        class="btn btn-sm focus-ring min-h-9 preset-filled-primary-500"
+                        class="btn btn-sm btn-reflow focus-ring min-h-9 preset-filled-primary-500"
                         disabled={restoreFenced}
                         aria-disabled={taxonomyMutating}
                         aria-busy={taxonomyMutating}
@@ -7875,7 +7875,7 @@
                       <button
                         type="button"
                         data-cancel-rename-taxonomy={entry.value}
-                        class="btn btn-sm focus-ring min-h-9 preset-tonal-surface"
+                        class="btn btn-sm btn-reflow focus-ring min-h-9 preset-tonal-surface"
                         onclick={() => cancelTaxonomyEditor(entry.value)}
                       >
                         Cancel
@@ -7928,7 +7928,7 @@
                     type="button"
                     data-pending-trigger
                     data-rename-taxonomy-value={entry.value}
-                    class="btn btn-sm focus-ring min-h-9 preset-tonal-surface"
+                    class="btn btn-sm btn-reflow focus-ring min-h-9 preset-tonal-surface"
                     aria-label={`Rename ${activeTaxonomyCategory.singularLabel.toLowerCase()} ${entry.value}`}
                     disabled={restoreFenced}
                     aria-disabled={taxonomyMutating}
