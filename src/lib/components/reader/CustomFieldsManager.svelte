@@ -7,7 +7,7 @@
     SlidersHorizontal,
     Trash,
   } from "@lucide/svelte";
-  import { onMount } from "svelte";
+  import { onMount, tick } from "svelte";
   import StatusRegion from "#lib/components/StatusRegion.svelte";
   import {
     clientFetchErrorMessage,
@@ -157,20 +157,117 @@
     }
   }
 
+  async function focusCustomFieldsControl(
+    selector?: string | null,
+    options?: { selectText?: boolean },
+  ) {
+    await tick();
+    if (typeof document === "undefined") return;
+    const section = document.getElementById("custom-fields-settings");
+    if (!section) return;
+
+    const canFocus = (el: Element | null): el is HTMLElement => {
+      if (!(el instanceof HTMLElement)) return false;
+      if (
+        (el instanceof HTMLInputElement ||
+          el instanceof HTMLButtonElement ||
+          el instanceof HTMLSelectElement ||
+          el instanceof HTMLTextAreaElement) &&
+        el.disabled
+      ) {
+        return false;
+      }
+      return true;
+    };
+
+    if (selector) {
+      const target = section.querySelector(selector);
+      if (canFocus(target)) {
+        target.focus();
+        if (options?.selectText && target instanceof HTMLInputElement) {
+          target.select();
+        }
+        return;
+      }
+    }
+
+    const newLabelInput = section.querySelector("#new-custom-field-label");
+    if (canFocus(newLabelInput)) {
+      newLabelInput.focus();
+      return;
+    }
+
+    section.focus();
+  }
+
   function startEdit(field: CustomFieldDefinition) {
+    if (pending) return;
     confirmingDeleteId = null;
     editingId = field.id;
     editLabel = field.label;
     editOptionsText = field.options.join("\n");
     error = "";
     notice = "";
+    void focusCustomFieldsControl(`#edit-custom-field-label-${field.id}`, {
+      selectText: true,
+    });
   }
 
-  function cancelEdit() {
+  function cancelEdit(fieldId: number | null = editingId) {
+    if (pending) return;
     editingId = null;
     editLabel = "";
     editOptionsText = "";
     error = "";
+    void focusCustomFieldsControl(
+      fieldId !== null ? `[data-custom-field-edit="${fieldId}"]` : null,
+    );
+  }
+
+  function handleEditKeydown(event: KeyboardEvent, fieldId: number) {
+    if (
+      event.key !== "Escape" ||
+      event.isComposing ||
+      event.defaultPrevented ||
+      pending
+    ) {
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    cancelEdit(fieldId);
+  }
+
+  function startDeleteConfirm(fieldId: number) {
+    if (pending) return;
+    editingId = null;
+    confirmingDeleteId = fieldId;
+    void focusCustomFieldsControl(
+      `[data-custom-field-cancel-delete="${fieldId}"]`,
+    );
+  }
+
+  function cancelDeleteConfirm(fieldId: number | null = confirmingDeleteId) {
+    if (pending) return;
+    confirmingDeleteId = null;
+    void focusCustomFieldsControl(
+      fieldId !== null ? `[data-custom-field-delete="${fieldId}"]` : null,
+    );
+  }
+
+  function handleDeleteConfirmKeydown(event: KeyboardEvent, fieldId: number) {
+    if (
+      event.key !== "Escape" ||
+      event.isComposing ||
+      event.defaultPrevented ||
+      pending ||
+      confirmingDeleteId !== fieldId
+    ) {
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    cancelDeleteConfirm(fieldId);
   }
 
   async function saveEdit(field: CustomFieldDefinition) {
@@ -189,6 +286,7 @@
       return;
     }
 
+    let saved = false;
     pending = true;
     error = "";
     notice = "";
@@ -219,6 +317,7 @@
       }
       editingId = null;
       notice = `Updated custom field "${trimmedLabel}".`;
+      saved = true;
     } catch (err) {
       error = clientFetchErrorMessage(
         err,
@@ -226,6 +325,9 @@
       );
     } finally {
       pending = false;
+    }
+    if (saved) {
+      await focusCustomFieldsControl(`[data-custom-field-edit="${field.id}"]`);
     }
   }
 
@@ -270,6 +372,9 @@
 
   async function confirmDelete(field: CustomFieldDefinition) {
     if (pending) return;
+    const deletedIndex = definitions.findIndex((item) => item.id === field.id);
+    let deleted = false;
+    let nextFocusSelector: string | null = null;
     pending = true;
     error = "";
     notice = "";
@@ -290,8 +395,17 @@
       if (editingId === field.id) {
         editingId = null;
       }
-      notifyParent(definitions.filter((item) => item.id !== field.id));
+      const remaining = definitions.filter((item) => item.id !== field.id);
+      notifyParent(remaining);
       notice = `Deleted custom field "${field.label}" and its book values.`;
+      if (remaining.length > 0) {
+        const targetIndex =
+          deletedIndex >= 0
+            ? Math.min(deletedIndex, remaining.length - 1)
+            : 0;
+        nextFocusSelector = `[data-custom-field-delete="${remaining[targetIndex].id}"]`;
+      }
+      deleted = true;
     } catch (err) {
       error = clientFetchErrorMessage(
         err,
@@ -299,6 +413,9 @@
       );
     } finally {
       pending = false;
+    }
+    if (deleted) {
+      await focusCustomFieldsControl(nextFocusSelector);
     }
   }
 </script>
@@ -445,7 +562,11 @@
           class="rounded-xl border border-surface-300-700/60 bg-surface-100-900/40 p-3.5"
         >
           {#if editingId === field.id}
-            <div class="grid gap-3">
+            <!-- svelte-ignore a11y_no_static_element_interactions -->
+            <div
+              class="grid gap-3"
+              onkeydown={(event) => handleEditKeydown(event, field.id)}
+            >
               <div>
                 <label
                   for={`edit-custom-field-label-${field.id}`}
@@ -494,7 +615,7 @@
                 <button
                   type="button"
                   disabled={pending}
-                  onclick={cancelEdit}
+                  onclick={() => cancelEdit(field.id)}
                   class="btn btn-sm btn-reflow min-h-9 preset-tonal-surface"
                 >
                   Cancel
@@ -553,34 +674,39 @@
                   Edit
                 </button>
                 {#if confirmingDeleteId === field.id}
-                  <button
-                    type="button"
-                    aria-label={`Confirm delete custom field ${field.label}`}
-                    data-custom-field-confirm-delete={field.id}
-                    disabled={pending}
-                    onclick={() => void confirmDelete(field)}
-                    class="btn btn-xs btn-reflow min-h-9 preset-filled-error-500"
+                  <!-- svelte-ignore a11y_no_static_element_interactions -->
+                  <div
+                    class="contents"
+                    onkeydown={(event) =>
+                      handleDeleteConfirmKeydown(event, field.id)}
                   >
-                    Confirm delete
-                  </button>
-                  <button
-                    type="button"
-                    disabled={pending}
-                    onclick={() => (confirmingDeleteId = null)}
-                    class="btn btn-xs btn-reflow min-h-9 preset-tonal-surface"
-                  >
-                    Cancel
-                  </button>
+                    <button
+                      type="button"
+                      aria-label={`Confirm delete custom field ${field.label}`}
+                      data-custom-field-confirm-delete={field.id}
+                      disabled={pending}
+                      onclick={() => void confirmDelete(field)}
+                      class="btn btn-xs btn-reflow min-h-9 preset-filled-error-500"
+                    >
+                      Confirm delete
+                    </button>
+                    <button
+                      type="button"
+                      data-custom-field-cancel-delete={field.id}
+                      disabled={pending}
+                      onclick={() => cancelDeleteConfirm(field.id)}
+                      class="btn btn-xs btn-reflow min-h-9 preset-tonal-surface"
+                    >
+                      Cancel
+                    </button>
+                  </div>
                 {:else}
                   <button
                     type="button"
                     aria-label={`Delete custom field ${field.label}`}
                     data-custom-field-delete={field.id}
                     disabled={pending}
-                    onclick={() => {
-                      editingId = null;
-                      confirmingDeleteId = field.id;
-                    }}
+                    onclick={() => startDeleteConfirm(field.id)}
                     class="btn btn-xs btn-reflow min-h-9 preset-tonal-error"
                   >
                     <Trash size={13} aria-hidden="true" />
