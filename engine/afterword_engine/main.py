@@ -20113,19 +20113,24 @@ def _eligible_recommendation_rows(
         if not is_decision_archive and suppressed_shelf_index is None:
             suppressed_shelf_index = suppressed_shelf_identity_index(connection)
     visible_shortlist_ids = getattr(shortlisted_index, "visible_shortlist_ids", None)
+    skip_mute_rules = (
+        is_decision_archive
+        or is_waiting_view
+        or (is_shortlist_only and not include_content_warnings)
+    )
     all_muted_authors = (
         ()
-        if is_decision_archive or is_waiting_view
+        if skip_mute_rules
         else muted_authors_list(connection=connection, private=private)
     )
     all_muted_series = (
         ()
-        if is_decision_archive or is_waiting_view
+        if skip_mute_rules
         else muted_series_list(connection=connection, private=private)
     )
     all_muted_genres = (
         ()
-        if is_decision_archive or is_waiting_view
+        if skip_mute_rules
         else muted_genres_list(connection=connection, private=private)
     )
     muted_keys = (
