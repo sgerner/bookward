@@ -257,6 +257,8 @@ describe("Custom fields per-profile loading, Settings retry/reload, and Reading 
           let failNextDelete = false;
           let deferredProfiles = new Set<string>();
           const deferredResolvers: Array<{ profile: string; url: string; resolve: () => void; aborted: boolean }> = [];
+          let deferredMutationMethod: string | null = null;
+          const deferredMutations: Array<{ profile: string; method: string; resolve: () => void }> = [];
           const requestLog: Array<{ url: string; method: string; profile: string; aborted: boolean }> = [];
 
           const readProfileHeader = (headers: HeadersInit | undefined): string => {
@@ -322,6 +324,56 @@ describe("Custom fields per-profile loading, Settings retry/reload, and Reading 
                   status: 200,
                   headers: { "content-type": "application/json" },
                 });
+              }
+
+              if (url.startsWith("/api/custom-fields") && method !== "GET") {
+                if (deferredMutationMethod === method) {
+                  deferredMutationMethod = null;
+                  await new Promise<void>((resolve) => {
+                    deferredMutations.push({ profile, method, resolve });
+                  });
+                }
+                const requestBody =
+                  typeof init?.body === "string"
+                    ? JSON.parse(init.body) as Record<string, unknown>
+                    : {};
+                if (url === "/api/custom-fields" && method === "POST") {
+                  const definitions = defsByProfile[profile] ?? [];
+                  const maxId = Object.values(defsByProfile)
+                    .flat()
+                    .reduce((max, definition) => Math.max(max, definition.id), 0);
+                  const label = String(requestBody.label ?? "");
+                  const created = {
+                    id: maxId + 1,
+                    slug: label.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, ""),
+                    label,
+                    field_type: String(requestBody.field_type ?? "text") as CustomFieldDef["field_type"],
+                    options: Array.isArray(requestBody.options) ? requestBody.options.map(String) : [],
+                    position: definitions.length,
+                  };
+                  defsByProfile[profile] = [...definitions, created];
+                  return new Response(JSON.stringify(created), {
+                    status: 200,
+                    headers: { "content-type": "application/json" },
+                  });
+                }
+
+                const updateMatch = url.match(/^\\/api\\/custom-fields\\/(\\d+)$/);
+                if (updateMatch && method === "PUT") {
+                  const id = Number(updateMatch[1]);
+                  const definitions = defsByProfile[profile] ?? [];
+                  const updated = definitions.find((definition) => definition.id === id);
+                  if (updated && typeof requestBody.label === "string") {
+                    updated.label = requestBody.label;
+                    if (Array.isArray(requestBody.options)) {
+                      updated.options = requestBody.options.map(String);
+                    }
+                  }
+                  return new Response(JSON.stringify(updated ?? {}), {
+                    status: 200,
+                    headers: { "content-type": "application/json" },
+                  });
+                }
               }
 
               const deleteMatch = url.match(/^\\/api\\/custom-fields\\/(\\d+)$/);
@@ -394,6 +446,8 @@ describe("Custom fields per-profile loading, Settings retry/reload, and Reading 
             valuesByProfile = defaultProfileValues();
             failNextCustomFieldsLoad = Boolean(options?.failLoad);
             failNextDelete = false;
+            deferredMutationMethod = null;
+            deferredMutations.length = 0;
             deferredProfiles = new Set();
             deferredResolvers.length = 0;
             requestLog.length = 0;
@@ -445,6 +499,29 @@ describe("Custom fields per-profile loading, Settings retry/reload, and Reading 
               setFailNextDelete: (value: boolean) => {
                 failNextDelete = value;
               },
+              deferNextMutation: (method: string) => {
+                deferredMutationMethod = method.toUpperCase();
+              },
+              flushDeferredMutation: (profile: string, method: string) => {
+                const normalizedMethod = method.toUpperCase();
+                const matching = deferredMutations.filter(
+                  (item) => item.profile === profile && item.method === normalizedMethod,
+                );
+                for (let index = deferredMutations.length - 1; index >= 0; index -= 1) {
+                  if (
+                    deferredMutations[index].profile === profile &&
+                    deferredMutations[index].method === normalizedMethod
+                  ) {
+                    deferredMutations.splice(index, 1);
+                  }
+                }
+                for (const item of matching) item.resolve();
+                return matching.length;
+              },
+              getDeferredMutationCount: (profile: string, method: string) =>
+                deferredMutations.filter(
+                  (item) => item.profile === profile && item.method === method.toUpperCase(),
+                ).length,
               getRequestLog: () => requestLog.map((item) => ({ ...item })),
             },
           });
@@ -648,6 +725,107 @@ describe("Custom fields per-profile loading, Settings retry/reload, and Reading 
     expect(result.afterSwitchItems).toEqual(["book_club"]);
     expect(result.editFormClearedOnSwitch).toBe(true);
     expect(result.errorClearedOnSwitch).toBe(true);
+  });
+
+  it("ignores deferred create, update, and delete responses after switching profiles", async () => {
+    const result = await session.evaluate<{
+      pendingResetAfterCreateSwitch: boolean;
+      newerCreateStillPending: boolean;
+      staleCreateIgnored: boolean;
+      staleUpdateIgnored: boolean;
+      pendingResetAfterDeleteSwitch: boolean;
+      staleDeleteIgnored: boolean;
+    }>(`(async () => {
+      const waitFor = async (fn, timeoutMs = 4000) => {
+        const startedAt = Date.now();
+        while (Date.now() - startedAt < timeoutMs) {
+          if (fn()) return;
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+        throw new Error("Timed out waiting for condition");
+      };
+      const setInput = (input, value) => {
+        input.value = value;
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      };
+
+      await window.__cfHarness.mountReader("settings", "alice", {
+        query: "tab=library",
+      });
+      await waitFor(() => document.querySelector('[data-custom-field-item="signed_copy"]'));
+
+      window.__cfHarness.deferNextMutation("POST");
+      setInput(document.querySelector("#new-custom-field-label"), "Late Alice create");
+      document.querySelector('[data-custom-field-create-submit]').click();
+      await waitFor(() => window.__cfHarness.getDeferredMutationCount("alice", "POST") === 1);
+
+      window.__cfHarness.switchProfile("bob");
+      await waitFor(() => document.querySelector('[data-custom-field-item="book_club"]'));
+      const pendingResetAfterCreateSwitch =
+        document.querySelector('[data-custom-field-create-submit]')?.getAttribute("aria-busy") === "false";
+
+      window.__cfHarness.deferNextMutation("POST");
+      setInput(document.querySelector("#new-custom-field-label"), "Bob field");
+      document.querySelector('[data-custom-field-create-submit]').click();
+      await waitFor(() => window.__cfHarness.getDeferredMutationCount("bob", "POST") === 1);
+
+      window.__cfHarness.flushDeferredMutation("alice", "POST");
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      const newerCreateStillPending =
+        document.querySelector('[data-custom-field-create-submit]')?.getAttribute("aria-busy") === "true";
+      window.__cfHarness.flushDeferredMutation("bob", "POST");
+      await waitFor(() => document.querySelector('[data-custom-field-item="bob_field"]'));
+      const staleCreateIgnored =
+        !document.body.textContent?.includes("Late Alice create") &&
+        document.querySelector('[data-custom-field-item="book_club"]')?.textContent?.includes("Book club");
+
+      window.__cfHarness.switchProfile("alice");
+      await waitFor(() => document.querySelector('[data-custom-field-item="signed_copy"]'));
+      document.querySelector('[data-custom-field-edit="1"]').click();
+      await waitFor(() => document.querySelector("#edit-custom-field-label-1"));
+      window.__cfHarness.deferNextMutation("PUT");
+      setInput(document.querySelector("#edit-custom-field-label-1"), "Late Alice update");
+      document.querySelector('[data-custom-field-save-edit="1"]').click();
+      await waitFor(() => window.__cfHarness.getDeferredMutationCount("alice", "PUT") === 1);
+      window.__cfHarness.switchProfile("bob");
+      await waitFor(() => document.querySelector('[data-custom-field-item="book_club"]'));
+      window.__cfHarness.flushDeferredMutation("alice", "PUT");
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      const staleUpdateIgnored =
+        document.querySelector('[data-custom-field-item="book_club"]')?.textContent?.includes("Book club") &&
+        !document.body.textContent?.includes("Updated custom field ");
+
+      document.querySelector('[data-custom-field-delete="2"]').click();
+      await waitFor(() => document.querySelector('[data-custom-field-confirm-delete="2"]'));
+      window.__cfHarness.deferNextMutation("DELETE");
+      document.querySelector('[data-custom-field-confirm-delete="2"]').click();
+      await waitFor(() => window.__cfHarness.getDeferredMutationCount("bob", "DELETE") === 1);
+      window.__cfHarness.switchProfile("charlie");
+      await waitFor(() => document.querySelector('[data-custom-field-item="gift_giver"]'));
+      const pendingResetAfterDeleteSwitch =
+        document.querySelector('[data-custom-field-create-submit]')?.getAttribute("aria-busy") === "false";
+      window.__cfHarness.flushDeferredMutation("bob", "DELETE");
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      const staleDeleteIgnored =
+        document.querySelector('[data-custom-field-item="gift_giver"]')?.textContent?.includes("Gift giver") &&
+        !document.body.textContent?.includes("Deleted custom field ");
+
+      return {
+        pendingResetAfterCreateSwitch,
+        newerCreateStillPending,
+        staleCreateIgnored,
+        staleUpdateIgnored,
+        pendingResetAfterDeleteSwitch,
+        staleDeleteIgnored,
+      };
+    })()`);
+
+    expect(result.pendingResetAfterCreateSwitch).toBe(true);
+    expect(result.newerCreateStillPending).toBe(true);
+    expect(result.staleCreateIgnored).toBe(true);
+    expect(result.staleUpdateIgnored).toBe(true);
+    expect(result.pendingResetAfterDeleteSwitch).toBe(true);
+    expect(result.staleDeleteIgnored).toBe(true);
   });
 
   it("omits deleted custom field slugs from saved Reading History view payloads", async () => {

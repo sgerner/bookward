@@ -51,6 +51,7 @@
   let notice = $state("");
   let activeLoadController: AbortController | null = null;
   let activeLoadSeq = 0;
+  let activeProfileGeneration = 0;
 
   // Create form state
   let newLabel = $state("");
@@ -66,6 +67,22 @@
   let confirmingDeleteId = $state<number | null>(null);
 
   const atLimit = $derived(definitions.length >= maxDefinitions);
+
+  function captureMutationContext() {
+    const profile = profileHeaders["x-bookward-profile"] ?? "";
+    return {
+      generation: activeProfileGeneration,
+      profile,
+      headers: { ...profileHeaders },
+    };
+  }
+
+  function isCurrentMutation(generation: number, profile: string) {
+    return (
+      generation === activeProfileGeneration &&
+      profile === (profileHeaders["x-bookward-profile"] ?? "")
+    );
+  }
 
   function notifyParent(next: CustomFieldDefinition[]) {
     definitions = next;
@@ -131,7 +148,9 @@
   $effect(() => {
     const activeProfile = profileHeaders["x-bookward-profile"] ?? "";
     void activeProfile;
+    const generation = ++activeProfileGeneration;
     definitions = [];
+    pending = false;
     editingId = null;
     editLabel = "";
     editOptionsText = "";
@@ -146,6 +165,9 @@
       activeLoadController?.abort();
       activeLoadController = null;
       activeLoadSeq += 1;
+      if (activeProfileGeneration === generation) {
+        activeProfileGeneration += 1;
+      }
     };
   });
 
@@ -168,13 +190,14 @@
       return;
     }
 
+    const mutation = captureMutationContext();
     pending = true;
     error = "";
     notice = "";
     try {
       const response = await fetch("/api/custom-fields", {
         method: "POST",
-        headers: { "content-type": "application/json", ...profileHeaders },
+        headers: { "content-type": "application/json", ...mutation.headers },
         body: JSON.stringify({
           label: trimmedLabel,
           field_type: newType,
@@ -182,6 +205,7 @@
         }),
       });
       const payload = await response.json().catch(() => null);
+      if (!isCurrentMutation(mutation.generation, mutation.profile)) return;
       if (!response.ok) {
         error = payloadErrorMessage(
           payload,
@@ -194,18 +218,23 @@
         notifyParent([...definitions, created]);
       } else {
         await loadDefinitions();
+        if (!isCurrentMutation(mutation.generation, mutation.profile)) return;
       }
+      if (!isCurrentMutation(mutation.generation, mutation.profile)) return;
       newLabel = "";
       newType = "text";
       newOptionsText = "";
       notice = `Added custom field "${trimmedLabel}".`;
     } catch (err) {
+      if (!isCurrentMutation(mutation.generation, mutation.profile)) return;
       error = clientFetchErrorMessage(
         err,
         "Custom field could not be created.",
       );
     } finally {
-      pending = false;
+      if (isCurrentMutation(mutation.generation, mutation.profile)) {
+        pending = false;
+      }
     }
   }
 
@@ -339,19 +368,21 @@
     }
 
     let saved = false;
+    const mutation = captureMutationContext();
     pending = true;
     error = "";
     notice = "";
     try {
       const response = await fetch(`/api/custom-fields/${field.id}`, {
         method: "PUT",
-        headers: { "content-type": "application/json", ...profileHeaders },
+        headers: { "content-type": "application/json", ...mutation.headers },
         body: JSON.stringify({
           label: trimmedLabel,
           ...(field.field_type === "select" ? { options } : {}),
         }),
       });
       const payload = await response.json().catch(() => null);
+      if (!isCurrentMutation(mutation.generation, mutation.profile)) return;
       if (!response.ok) {
         error = payloadErrorMessage(
           payload,
@@ -366,19 +397,23 @@
         );
       } else {
         await loadDefinitions();
+        if (!isCurrentMutation(mutation.generation, mutation.profile)) return;
       }
       editingId = null;
       notice = `Updated custom field "${trimmedLabel}".`;
       saved = true;
     } catch (err) {
+      if (!isCurrentMutation(mutation.generation, mutation.profile)) return;
       error = clientFetchErrorMessage(
         err,
         "Custom field could not be updated.",
       );
     } finally {
-      pending = false;
+      if (isCurrentMutation(mutation.generation, mutation.profile)) {
+        pending = false;
+      }
     }
-    if (saved) {
+    if (saved && isCurrentMutation(mutation.generation, mutation.profile)) {
       await focusCustomFieldsControl(`[data-custom-field-edit="${field.id}"]`);
     }
   }
@@ -391,18 +426,20 @@
     const [moved] = nextOrder.splice(index, 1);
     nextOrder.splice(target, 0, moved);
 
+    const mutation = captureMutationContext();
     pending = true;
     error = "";
     notice = "";
     try {
       const response = await fetch("/api/custom-fields/reorder", {
         method: "PUT",
-        headers: { "content-type": "application/json", ...profileHeaders },
+        headers: { "content-type": "application/json", ...mutation.headers },
         body: JSON.stringify({
           ordered_ids: nextOrder.map((item) => item.id),
         }),
       });
       const payload = await response.json().catch(() => null);
+      if (!isCurrentMutation(mutation.generation, mutation.profile)) return;
       if (!response.ok) {
         error = payloadErrorMessage(
           payload,
@@ -413,12 +450,15 @@
       notifyParent(normalizeCustomFieldDefinitions(payload?.definitions));
       notice = `Moved "${moved.label}".`;
     } catch (err) {
+      if (!isCurrentMutation(mutation.generation, mutation.profile)) return;
       error = clientFetchErrorMessage(
         err,
         "Custom fields could not be reordered.",
       );
     } finally {
-      pending = false;
+      if (isCurrentMutation(mutation.generation, mutation.profile)) {
+        pending = false;
+      }
     }
   }
 
@@ -427,15 +467,17 @@
     const deletedIndex = definitions.findIndex((item) => item.id === field.id);
     let deleted = false;
     let nextFocusSelector: string | null = null;
+    const mutation = captureMutationContext();
     pending = true;
     error = "";
     notice = "";
     try {
       const response = await fetch(`/api/custom-fields/${field.id}`, {
         method: "DELETE",
-        headers: { ...profileHeaders },
+        headers: mutation.headers,
       });
       const payload = await response.json().catch(() => null);
+      if (!isCurrentMutation(mutation.generation, mutation.profile)) return;
       if (!response.ok) {
         error = payloadErrorMessage(
           payload,
@@ -459,14 +501,17 @@
       }
       deleted = true;
     } catch (err) {
+      if (!isCurrentMutation(mutation.generation, mutation.profile)) return;
       error = clientFetchErrorMessage(
         err,
         "Custom field could not be deleted.",
       );
     } finally {
-      pending = false;
+      if (isCurrentMutation(mutation.generation, mutation.profile)) {
+        pending = false;
+      }
     }
-    if (deleted) {
+    if (deleted && isCurrentMutation(mutation.generation, mutation.profile)) {
       await focusCustomFieldsControl(nextFocusSelector);
     }
   }
