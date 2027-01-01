@@ -622,9 +622,9 @@ describe("ShelfAuditModal continuous scan-to-verify workflow in Chromium", () =>
       discardNavigatedIsbn: string;
       discardClosedModal: boolean;
       uncatalogedOnlyGuardVisible: boolean;
-      warningClearedWhenMissingCleared: boolean;
-      cleanClickNavigatedIsbn: string;
-      cleanClickClosedModal: boolean;
+      warningPreservedWhenMissingCleared: boolean;
+      uncatalogedDiscardNavigatedIsbn: string;
+      uncatalogedDiscardClosedModal: boolean;
     }>(`(async () => {
       const host = window.__shelfAuditHost;
       host.resetHost();
@@ -739,7 +739,8 @@ describe("ShelfAuditModal continuous scan-to-verify workflow in Chromium", () =>
       const discardNavigatedIsbn = host.getLastCheckBookIsbn();
       const discardClosedModal = !host.isAuditOpen();
 
-      // Reopen with 0 matched/misplaced scans, toggle missing copy to trigger guard, clear selection to auto-clear warning, then click to navigate immediately
+      // Reopen with only an uncataloged scan, then verify that clearing a missing-copy selection
+      // does not discard the still-pending scan or let Check a book navigate without confirmation.
       host.resetHost();
       document.querySelector('[data-shelf-browser-scan-trigger="shortlist"]').click();
       await waitFor(() => document.querySelector("[data-shelf-audit-manual-input]"));
@@ -764,16 +765,19 @@ describe("ShelfAuditModal continuous scan-to-verify workflow in Chromium", () =>
       await waitFor(() => document.querySelector("[data-shelf-audit-check-book-guard]"));
 
       document.querySelector("[data-shelf-audit-clear-missing]").click();
-      await waitFor(() => !document.querySelector("[data-shelf-audit-check-book-guard]"));
-      const warningClearedWhenMissingCleared = !document.querySelector(
+      await new Promise((r) => setTimeout(r, 30));
+      const warningPreservedWhenMissingCleared = Boolean(document.querySelector(
         "[data-shelf-audit-check-book-guard]",
-      );
+      ));
 
-      // Now pendingChangeCount === 0, so clicking navigates immediately
       document.querySelector('[data-shelf-audit-review-check-book-link="9780140449136"]').click();
+      const uncatalogedDiscardGuard = await waitFor(() =>
+        document.querySelector("[data-shelf-audit-check-book-guard]"),
+      );
+      uncatalogedDiscardGuard.querySelector("[data-shelf-audit-check-book-discard]").click();
       await waitFor(() => !host.isAuditOpen());
-      const cleanClickNavigatedIsbn = host.getLastCheckBookIsbn();
-      const cleanClickClosedModal = !host.isAuditOpen();
+      const uncatalogedDiscardNavigatedIsbn = host.getLastCheckBookIsbn();
+      const uncatalogedDiscardClosedModal = !host.isAuditOpen();
 
       return {
         scanGuardVisible,
@@ -792,9 +796,9 @@ describe("ShelfAuditModal continuous scan-to-verify workflow in Chromium", () =>
         discardNavigatedIsbn,
         discardClosedModal,
         uncatalogedOnlyGuardVisible,
-        warningClearedWhenMissingCleared,
-        cleanClickNavigatedIsbn,
-        cleanClickClosedModal,
+        warningPreservedWhenMissingCleared,
+        uncatalogedDiscardNavigatedIsbn,
+        uncatalogedDiscardClosedModal,
       };
     })()`);
 
@@ -814,8 +818,8 @@ describe("ShelfAuditModal continuous scan-to-verify workflow in Chromium", () =>
     expect(result.discardNavigatedIsbn).toBe("9780140449136");
     expect(result.discardClosedModal).toBe(true);
     expect(result.uncatalogedOnlyGuardVisible).toBe(true);
-    expect(result.warningClearedWhenMissingCleared).toBe(true);
-    expect(result.cleanClickNavigatedIsbn).toBe("9780140449136");
-    expect(result.cleanClickClosedModal).toBe(true);
+    expect(result.warningPreservedWhenMissingCleared).toBe(true);
+    expect(result.uncatalogedDiscardNavigatedIsbn).toBe("9780140449136");
+    expect(result.uncatalogedDiscardClosedModal).toBe(true);
   });
 });
