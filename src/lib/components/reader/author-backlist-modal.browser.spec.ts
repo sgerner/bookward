@@ -1307,4 +1307,80 @@ describe("AuthorBacklistModal in Chromium", () => {
     expect(result.persistedAfterReopen).toBe("Voice-driven space necromancy.");
     expect(result.clearedShowsEmpty).toBe(true);
   });
+
+  it("treats label-mode author rules as unmuted and hide-mode rules as muted", async () => {
+    const result = await session.evaluate<{
+      labelText: string;
+      labelPressed: string | null;
+      labelAria: string | null;
+      labelAction: string | null;
+      hideText: string;
+      hidePressed: string | null;
+      hideAria: string | null;
+      hideAction: string | null;
+    }>(`(async () => {
+      window.__setAuthorPrefs(
+        [{ key: "tamsyn muir", name: "Tamsyn Muir" }],
+        [
+          {
+            key: "tamsyn muir",
+            name: "Tamsyn Muir",
+            mode: "label",
+            label_text: "Wait for paperback",
+          },
+        ],
+      );
+      document.getElementById("opener-muir").click();
+      for (let i = 0; i < 40; i += 1) {
+        if (document.querySelector('[data-author-modal-mute-toggle]')) break;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      await new Promise((r) => setTimeout(r, 30));
+
+      const btnForLabel = document.querySelector('[data-author-modal-mute-toggle]');
+      const formForLabel = btnForLabel?.closest("form");
+      const labelText = btnForLabel?.textContent?.trim() ?? "";
+      const labelPressed = btnForLabel?.getAttribute("aria-pressed") ?? null;
+      const labelAria = btnForLabel?.getAttribute("aria-label") ?? null;
+      const labelAction = formForLabel?.getAttribute("action") ?? null;
+
+      window.__setAuthorPrefs(
+        [],
+        [{ key: "tamsyn muir", name: "Tamsyn Muir", mode: "hide" }],
+      );
+      await new Promise((r) => setTimeout(r, 40));
+
+      const btnForHide = document.querySelector('[data-author-modal-mute-toggle]');
+      const formForHide = btnForHide?.closest("form");
+      const hideText = btnForHide?.textContent?.trim() ?? "";
+      const hidePressed = btnForHide?.getAttribute("aria-pressed") ?? null;
+      const hideAria = btnForHide?.getAttribute("aria-label") ?? null;
+      const hideAction = formForHide?.getAttribute("action") ?? null;
+
+      document.querySelector('[data-author-modal-close]').click();
+      await new Promise((r) => setTimeout(r, 30));
+      window.__setAuthorPrefs([], []);
+
+      return {
+        labelText,
+        labelPressed,
+        labelAria,
+        labelAction,
+        hideText,
+        hidePressed,
+        hideAria,
+        hideAction,
+      };
+    })()`);
+
+    expect(result.labelText).toBe("Mute author");
+    expect(result.labelPressed).toBe("false");
+    expect(result.labelAria).toBe("Mute Tamsyn Muir");
+    expect(result.labelAction).toBe("?/muteAuthor");
+
+    expect(result.hideText).toBe("Unmute author");
+    expect(result.hidePressed).toBe("true");
+    expect(result.hideAria).toBe("Unmute Tamsyn Muir");
+    expect(result.hideAction).toBe("?/unmuteAuthor");
+  });
 });

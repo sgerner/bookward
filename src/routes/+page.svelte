@@ -15480,7 +15480,8 @@
         (entry) => entry.key === primary.key,
       );
       const nextMuted = previousMuted.filter(
-        (entry) => entry.key !== primary.key,
+        (entry) =>
+          !(entry.key === primary.key && getMuteRuleMode(entry) === "hide"),
       );
       if (!wasAlreadyFollowed || nextMuted.length !== previousMuted.length) {
         workspaceProfile = {
