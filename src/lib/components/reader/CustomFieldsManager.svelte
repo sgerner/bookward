@@ -357,6 +357,7 @@
 
   <form
     onsubmit={handleCreate}
+    aria-label="Create custom field"
     data-custom-field-create-form
     class="mb-6 grid gap-3 rounded-xl border border-surface-300-700/60 bg-surface-100-900/50 p-4 sm:grid-cols-12 sm:items-end"
   >

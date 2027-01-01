@@ -1727,6 +1727,12 @@
 
   $effect(() => {
     void sessionKey;
+    if (
+      activeView !== "saved" &&
+      !(activeView === "decisions" && decisionFilter === "read")
+    ) {
+      return;
+    }
     if (typeof fetch !== "function") return;
     const controller = new AbortController();
     void fetch("/api/custom-fields?include_values=1", {
