@@ -90,6 +90,19 @@
     showsBookRelationships,
   } from "#lib/book-relationships.js";
   import FilterSlot from "#lib/components/reader/FilterSlot.svelte";
+  import BookCustomFieldsSection from "#lib/components/reader/BookCustomFieldsSection.svelte";
+  import CustomFieldFilterControl from "#lib/components/reader/CustomFieldFilterControl.svelte";
+  import {
+    defaultCustomFieldFilterOperator,
+    matchesCustomFieldFilter,
+    normalizeCustomFieldBookValuesIndex,
+    normalizeCustomFieldDefinitions,
+    normalizeSavedCustomFieldFilter,
+    type CustomFieldBookValuesIndex,
+    type CustomFieldDefinition,
+    type CustomFieldFilterOperator,
+    type CustomFieldValuesMap,
+  } from "#lib/custom-fields.js";
   import {
     MAX_NEGATIVE_SIMILAR_SEEDS,
     MAX_POSITIVE_SIMILAR_SEEDS,
@@ -388,6 +401,7 @@
     type TagDeleteResult,
     type TagRenameResult,
   } from "#lib/personal-tags.js";
+  import type { MetadataTaxonomyRenameResult } from "#lib/metadata-taxonomy.js";
   import { tokenForView } from "#lib/api-token-ui.js";
   import {
     clientFetchErrorMessage,
@@ -556,12 +570,17 @@
   } from "#lib/reading-history-delete.js";
   import type { MergeReadResponse } from "#lib/reading-history-duplicates.js";
   import {
+    applyShelfAuditToCachedReadingHistory,
     getSharedRatingSession,
     markCachedReadingHistoryMetadata,
     removeCachedReadingHistoryItem,
     renameCachedReadingHistoryShelfLocation,
     transformCachedReadingHistoryTags,
   } from "#lib/components/reader/shared-rating-session.js";
+  import {
+    buildCheckBookHref,
+    type ShelfAuditReconcileResult,
+  } from "#lib/shelf-audit.js";
   import type {
     ActionDeltaPayload,
     ActionResponseData,
@@ -579,6 +598,7 @@
   import type AuthorBacklistModalType from "#lib/components/reader/AuthorBacklistModal.svelte";
   import type { ProfileRole } from "./api/authors/summary/+server.js";
   import type LibrarrModalType from "#lib/components/reader/LibrarrModal.svelte";
+  import type ShelfAuditModalType from "#lib/components/reader/ShelfAuditModal.svelte";
   import type LendingLedgerModalType from "#lib/components/reader/LendingLedgerModal.svelte";
   import type { LendingLedgerMutationEvent } from "#lib/components/reader/LendingLedgerModal.svelte";
   import type LibrarySearchModalType from "#lib/components/reader/LibrarySearchModal.svelte";
@@ -839,6 +859,11 @@
   let MarkReadModalComponent = $state<typeof MarkReadModalType | null>(null);
   let AuthorBacklistModalComponent = $state<typeof AuthorBacklistModalType | null>(null);
   let LibrarrModalComponent = $state<typeof LibrarrModalType | null>(null);
+  let ShelfAuditModalComponent = $state<typeof ShelfAuditModalType | null>(null);
+  let shelfAuditOpen = $state(false);
+  let shelfAuditPath = $state("");
+  let shelfAuditOpener = $state<Element | null>(null);
+  let shelfAuditModalPromise: Promise<typeof ShelfAuditModalType> | null = null;
   let LendingLedgerModalComponent = $state<typeof LendingLedgerModalType | null>(null);
   let LibrarySearchModalComponent = $state<typeof LibrarySearchModalType | null>(null);
   let RemoveReadModalComponent = $state<typeof RemoveReadModalType | null>(null);
@@ -1258,6 +1283,125 @@
         throw error;
       });
     return librarrModalPromise;
+  }
+
+  function loadShelfAuditModal() {
+    if (ShelfAuditModalComponent) {
+      return Promise.resolve(ShelfAuditModalComponent);
+    }
+    shelfAuditModalPromise ??= import(
+      "#lib/components/reader/ShelfAuditModal.svelte"
+    )
+      .then((mod) => {
+        ShelfAuditModalComponent = mod.default;
+        return mod.default;
+      })
+      .catch((error) => {
+        shelfAuditModalPromise = null;
+        throw error;
+      });
+    return shelfAuditModalPromise;
+  }
+
+  async function openShelfAudit(branchPath: string, opener: HTMLElement | null) {
+    const trimmed = branchPath.trim();
+    if (!trimmed) return;
+    shelfAuditPath = trimmed;
+    shelfAuditOpener = opener;
+    try {
+      await loadShelfAuditModal();
+      shelfAuditOpen = true;
+    } catch {
+      announceActionError("Could not load the shelf audit scanner. Please try again.");
+    }
+  }
+
+  function closeShelfAudit() {
+    shelfAuditOpen = false;
+  }
+
+  function handleShelfAuditReconciled(result: ShelfAuditReconcileResult) {
+    if (result.updated_candidates.length > 0) {
+      const nextShelfOverrides = { ...bookShelfAcquisitionOverrides };
+      const nextCopyOverrides = { ...bookCopyOverrides };
+      for (const updated of result.updated_candidates) {
+        const existingBook = savedBooks.find((book) => book.id === updated.id);
+        const existingMeta = nextShelfOverrides[updated.id] ?? {
+          shelf_location: existingBook?.shelf_location ?? null,
+          acquisition_source: existingBook?.acquisition_source ?? null,
+          acquired_at: existingBook?.acquired_at ?? null,
+          purchase_price: existingBook?.purchase_price ?? null,
+          replacement_value: existingBook?.replacement_value ?? null,
+          copy_condition: existingBook?.copy_condition ?? null,
+          inventory_status: existingBook?.inventory_status ?? null,
+          last_verified_at: existingBook?.last_verified_at ?? null,
+          disposition_status: existingBook?.disposition_status ?? null,
+          deaccessioned_at: existingBook?.deaccessioned_at ?? null,
+          disposal_proceeds: existingBook?.disposal_proceeds ?? null,
+        };
+        nextShelfOverrides[updated.id] = {
+          ...existingMeta,
+          shelf_location: updated.shelf_location,
+          inventory_status: updated.inventory_status,
+          last_verified_at: updated.last_verified_at,
+        };
+        nextCopyOverrides[updated.id] = updated.copies;
+      }
+      bookShelfAcquisitionOverrides = nextShelfOverrides;
+      bookCopyOverrides = nextCopyOverrides;
+    }
+
+    if (result.updated_reads.length > 0) {
+      const byReadId = new Map(
+        result.updated_reads.map((entry) => [entry.id, entry]),
+      );
+      let nextWorkspaceHistory: PageHistoryItem[] | null = null;
+      for (let i = 0; i < workspaceHistory.length; i += 1) {
+        const entry = workspaceHistory[i];
+        const patch = byReadId.get(entry.id);
+        if (!patch) continue;
+        if (entry.shelf_location === patch.shelf_location) continue;
+        if (!nextWorkspaceHistory) {
+          nextWorkspaceHistory = workspaceHistory.slice();
+        }
+        nextWorkspaceHistory[i] = {
+          ...entry,
+          shelf_location: patch.shelf_location,
+        };
+      }
+      if (nextWorkspaceHistory) {
+        workspaceHistory = nextWorkspaceHistory;
+      }
+      applyShelfAuditToCachedReadingHistory(
+        readingHistoryCacheKey,
+        result.updated_reads,
+      );
+    }
+
+    const parts: string[] = [];
+    if (result.verified_count > 0) {
+      parts.push(`${result.verified_count} verified`);
+    }
+    if (result.moved_count > 0) {
+      parts.push(`${result.moved_count} moved`);
+    }
+    if (result.missing_count > 0) {
+      parts.push(`${result.missing_count} marked missing`);
+    }
+    announceActionSuccess(
+      parts.length > 0
+        ? `Saved shelf audit for “${result.shelf_path}”: ${parts.join(", ")}.`
+        : `Finished shelf audit for “${result.shelf_path}”.`,
+    );
+  }
+
+  async function handleShelfAuditOpenCheckBook(isbn: string) {
+    shelfAuditOpen = false;
+    await goto(buildCheckBookHref(isbn), { invalidateAll: true });
+    if (activeView !== "sources") {
+      activeView = "sources";
+      void requestSourcesView({ clearError: true });
+    }
   }
 
   const ResolvedSourcesView = $derived(
@@ -1713,6 +1857,95 @@
   let savedAgeBucket = $state<ShortlistAgeBucketFilter>("");
   let savedTimeBudget = $state<ShortlistTimeBudgetFilter>("");
   let savedMissingMetadata = $state<MissingMetadataFilter>("");
+  let customFieldDefinitions = $state<CustomFieldDefinition[]>([]);
+  let customFieldBookValues = $state<CustomFieldBookValuesIndex>({
+    candidates: {},
+    reads: {},
+  });
+  let savedCustomFieldSlug = $state("");
+  let savedCustomFieldOperator = $state<CustomFieldFilterOperator>("eq");
+  let savedCustomFieldValue = $state("");
+  const activeSavedCustomFieldDef = $derived(
+    customFieldDefinitions.find((def) => def.slug === savedCustomFieldSlug),
+  );
+  const hasActiveSavedCustomFieldFilter = $derived(
+    Boolean(activeSavedCustomFieldDef && savedCustomFieldValue.trim()),
+  );
+
+  $effect(() => {
+    void sessionKey;
+    if (
+      activeView !== "saved" &&
+      !(activeView === "decisions" && decisionFilter === "read")
+    ) {
+      return;
+    }
+    if (typeof fetch !== "function") return;
+    const controller = new AbortController();
+    void fetch("/api/custom-fields?include_values=1", {
+      headers: { ...profileHeaders },
+      signal: controller.signal,
+    })
+      .then(async (response) => {
+        if (!response.ok) return;
+        const payload = await response.json().catch(() => null);
+        if (controller.signal.aborted || !payload) return;
+        customFieldDefinitions = normalizeCustomFieldDefinitions(
+          payload.definitions,
+        );
+        customFieldBookValues = normalizeCustomFieldBookValuesIndex(
+          payload.values,
+        );
+      })
+      .catch(() => {
+        // Non-fatal: custom fields load lazily when available.
+      });
+    return () => controller.abort();
+  });
+
+  function handleCustomFieldDefinitionsChange(next: CustomFieldDefinition[]) {
+    customFieldDefinitions = next;
+    if (
+      savedCustomFieldSlug &&
+      !next.some((def) => def.slug === savedCustomFieldSlug)
+    ) {
+      savedCustomFieldSlug = "";
+      savedCustomFieldOperator = "eq";
+      savedCustomFieldValue = "";
+    }
+  }
+
+  function handleCandidateCustomFieldValuesSaved(
+    candidateId: number,
+    values: CustomFieldValuesMap,
+  ) {
+    const nextCandidates = { ...customFieldBookValues.candidates };
+    if (Object.keys(values).length > 0) {
+      nextCandidates[String(candidateId)] = values;
+    } else {
+      delete nextCandidates[String(candidateId)];
+    }
+    customFieldBookValues = {
+      ...customFieldBookValues,
+      candidates: nextCandidates,
+    };
+  }
+
+  function handleReadCustomFieldValuesSaved(
+    readId: number,
+    values: CustomFieldValuesMap,
+  ) {
+    const nextReads = { ...customFieldBookValues.reads };
+    if (Object.keys(values).length > 0) {
+      nextReads[String(readId)] = values;
+    } else {
+      delete nextReads[String(readId)];
+    }
+    customFieldBookValues = {
+      ...customFieldBookValues,
+      reads: nextReads,
+    };
+  }
   let detailsBookId = $state<number | null>(null);
   let detailsBookIndex = 0;
   // Lists, saved views and export share one spot below the header, so only
@@ -6654,7 +6887,13 @@
           matchesMetadataFilter(book.publisher, savedPublisher) &&
           matchesMetadataFilter(book.imprint, savedImprint) &&
           matchesSettingPlaceFilter(book.setting_places, savedSettingPlace) &&
-          matchesSettingPeriodFilter(book.setting_periods, savedSettingPeriod),
+          matchesSettingPeriodFilter(book.setting_periods, savedSettingPeriod) &&
+          matchesCustomFieldFilter(
+            customFieldBookValues.candidates[String(book.id)],
+            activeSavedCustomFieldDef,
+            savedCustomFieldValue,
+            savedCustomFieldOperator,
+          ),
         );
       if (savedSemanticMeta?.effective_mode === "semantic") {
         return applyShortlistMoodPaceRanking(reconciled);
@@ -6719,7 +6958,13 @@
             matchesMetadataFilter(book.publisher, savedPublisher) &&
             matchesMetadataFilter(book.imprint, savedImprint) &&
             matchesSettingPlaceFilter(book.setting_places, savedSettingPlace) &&
-            matchesSettingPeriodFilter(book.setting_periods, savedSettingPeriod),
+            matchesSettingPeriodFilter(book.setting_periods, savedSettingPeriod) &&
+            matchesCustomFieldFilter(
+              customFieldBookValues.candidates[String(book.id)],
+              activeSavedCustomFieldDef,
+              savedCustomFieldValue,
+              savedCustomFieldOperator,
+            ),
         ),
         shortlistSort,
       ),
@@ -6838,7 +7083,8 @@
         savedCountryFamiliarity !== "all" ||
         savedSettingPlace.trim() !== "" ||
         savedSettingPeriod.trim() !== "" ||
-        savedChallengeFilter !== "",
+        savedChallengeFilter !== "" ||
+        hasActiveSavedCustomFieldFilter,
     }),
   );
   // Semantic search is paged; a checklist of one page would silently omit books.
@@ -9435,6 +9681,15 @@
         ...(savedChallengeFilter
           ? { challenge_filter: savedChallengeFilter }
           : {}),
+        ...(savedCustomFieldSlug.trim() && savedCustomFieldValue.trim()
+          ? {
+              custom_field: {
+                field: savedCustomFieldSlug.trim(),
+                operator: savedCustomFieldOperator,
+                value: savedCustomFieldValue.trim(),
+              },
+            }
+          : {}),
         award: savedAward.trim(),
         honor_level: savedHonorLevel,
         search_mode: savedSearchMode,
@@ -9505,6 +9760,16 @@
       savedChallengeFilter = normalizeShortlistChallengeFilter(
         f.challenge_filter,
       );
+      const presetCustomField = normalizeSavedCustomFieldFilter(f.custom_field);
+      if (presetCustomField) {
+        savedCustomFieldSlug = presetCustomField.field;
+        savedCustomFieldOperator = presetCustomField.operator;
+        savedCustomFieldValue = presetCustomField.value;
+      } else {
+        savedCustomFieldSlug = "";
+        savedCustomFieldOperator = "eq";
+        savedCustomFieldValue = "";
+      }
       shortlistSort = normalizeShortlistSort(f.sort);
       syncViewFilterUrl("saved", {
         searchQuery: f.q,
@@ -9845,6 +10110,9 @@
       savedMissingMetadata = "";
       savedSettingPlace = "";
       savedSettingPeriod = "";
+      savedCustomFieldSlug = "";
+      savedCustomFieldOperator = "eq";
+      savedCustomFieldValue = "";
       usedShortlistFilters = [];
       if (hadSavedUrlFilters) {
         syncViewFilterUrl("saved", {
@@ -12010,6 +12278,103 @@
           excludeTags: savedExcludedTags,
         });
       }
+    }
+
+    if (customListsLoaded || customListsLoading || shortlistPanel === "lists") {
+      customListsLoaded = false;
+      void loadCustomLists(true);
+    }
+  }
+
+  function handleMetadataTaxonomyMutated(result: MetadataTaxonomyRenameResult) {
+    const fromKey = result.from_value.trim().toLowerCase();
+    const toValue = result.to_value;
+
+    const mapBookMetadata = (book: PageBook): PageBook => {
+      if (
+        result.field === "publisher" ||
+        result.field === "imprint" ||
+        result.field === "narrator" ||
+        result.field === "translator" ||
+        result.field === "acquisition_source"
+      ) {
+        const current = book[result.field];
+        if (
+          typeof current === "string" &&
+          current.trim().toLowerCase() === fromKey &&
+          current !== toValue
+        ) {
+          return { ...book, [result.field]: toValue };
+        }
+        return book;
+      }
+      if (result.field === "series") {
+        const currentName =
+          typeof book.series_name === "string" ? book.series_name : "";
+        if (
+          currentName &&
+          currentName.trim().toLowerCase() === fromKey &&
+          currentName !== toValue
+        ) {
+          const nextLabel =
+            typeof book.series_volume === "string" && book.series_volume.trim()
+              ? `${toValue} #${book.series_volume.trim()}`
+              : toValue;
+          return {
+            ...book,
+            series_name: toValue,
+            series_label: nextLabel,
+          };
+        }
+      }
+      return book;
+    };
+
+    workspaceShortlistBooks = workspaceShortlistBooks.map(mapBookMetadata);
+    workspaceDiscoverBooks = workspaceDiscoverBooks.map(mapBookMetadata);
+    workspaceDecisions = workspaceDecisions.map(mapBookMetadata);
+    additionalDiscoverBooks = additionalDiscoverBooks.map(mapBookMetadata);
+    additionalDecisionBooks = additionalDecisionBooks.map(mapBookMetadata);
+    queriedDecisionBooks = queriedDecisionBooks.map(mapBookMetadata);
+    if (detachedBooks.size > 0) {
+      const nextDetached = new Map<number, PageBook>();
+      for (const [id, book] of detachedBooks.entries()) {
+        nextDetached.set(id, mapBookMetadata(book));
+      }
+      detachedBooks = nextDetached;
+    }
+
+    // Clear cached reading history pages and mark library slices for fresh hydration.
+    resetReadingHistory();
+    hydratedSlices = {
+      ...hydratedSlices,
+      saved: false,
+      discover: false,
+      decisions: false,
+    };
+
+    if (Array.isArray(result.saved_filter_presets)) {
+      const nextPresets = normalizeSavedFilterPresets(
+        result.saved_filter_presets,
+      );
+      workspaceProfile = {
+        ...workspaceProfile,
+        saved_filter_presets: nextPresets,
+      };
+    }
+
+    if (Array.isArray(result.muted_series)) {
+      workspaceProfile = {
+        ...workspaceProfile,
+        muted_series: result.muted_series,
+      };
+    }
+
+    if (
+      result.field === "acquisition_source" &&
+      savedAcquisitionSourceFilter.trim().toLowerCase() === fromKey
+    ) {
+      savedAcquisitionSourceFilter = toValue;
     }
 
     if (customListsLoaded || customListsLoading || shortlistPanel === "lists") {
@@ -18692,7 +19057,8 @@
             savedCountryFamiliarity !== "all" ||
             savedMissingMetadata !== "" ||
             savedSettingPlace.trim() !== "" ||
-            savedSettingPeriod.trim() !== "")) ||
+            savedSettingPeriod.trim() !== "" ||
+            hasActiveSavedCustomFieldFilter)) ||
         (view === "decisions" &&
           decisionFilter === "dnf" &&
           dnfRevisitLaterOnly) ||
@@ -19059,6 +19425,7 @@
               (authorModalTarget && AuthorBacklistModalComponent) ||
               (detailsBookId !== null && BookDetailsModalComponent) ||
               (librarrSearchOpen && LibrarrModalComponent) ||
+              (shelfAuditOpen && ShelfAuditModalComponent) ||
               (removeReadItem && RemoveReadModalComponent),
           )}
           class="pointer-events-none fixed right-4 z-50 w-[min(22rem,calc(100vw-2rem))]"
@@ -20430,6 +20797,31 @@
               </div>
             </FilterSlot>
             <div class="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-end empty:hidden">
+              {#if customFieldDefinitions.length > 0}
+                <CustomFieldFilterControl
+                  definitions={customFieldDefinitions}
+                  fieldSlug={savedCustomFieldSlug}
+                  filterValue={savedCustomFieldValue}
+                  scope="shortlist"
+                  onFieldChange={(nextSlug) => {
+                    savedCustomFieldSlug = nextSlug;
+                    savedCustomFieldOperator = defaultCustomFieldFilterOperator(
+                      customFieldDefinitions.find(
+                        (def) => def.slug === nextSlug,
+                      )?.field_type,
+                    );
+                    savedCustomFieldValue = "";
+                  }}
+                  onValueChange={(nextValue) => {
+                    savedCustomFieldValue = nextValue;
+                  }}
+                  onClear={() => {
+                    savedCustomFieldSlug = "";
+                    savedCustomFieldOperator = "eq";
+                    savedCustomFieldValue = "";
+                  }}
+                />
+              {/if}
               <FilterSlot show={shortlistFilterShown("exclude_genre")}>
                 {@render excludeGenreFilter()}
               </FilterSlot>
@@ -20734,6 +21126,7 @@
                       {profileHeaders}
                       onSelectPath={handleShortlistShelfSelect}
                       onRenamed={handleShortlistShelfRenamed}
+                      onScanShelf={openShelfAudit}
                     />
                   </div>
                 {/if}
@@ -24600,6 +24993,16 @@
                       </div>
                     </details>
                 {/if}
+                    <BookCustomFieldsSection
+                      bookType="candidate"
+                      bookId={book.id}
+                      bookTitle={book.title}
+                      definitions={customFieldDefinitions}
+                      initialValues={customFieldBookValues.candidates[String(book.id)]}
+                      {profileHeaders}
+                      onSaved={(nextValues) =>
+                        handleCandidateCustomFieldValuesSaved(book.id, nextValues)}
+                    />
                   </BookDetailsModal>
                 {/if}
               </div>
@@ -24901,6 +25304,7 @@
             onHistoryItemLoanChanged={handleHistoryItemLoanChanged}
             onDuplicatesMerged={handleDuplicatesMerged}
             onShelfRenamed={handleReadingHistoryShelfRenamed}
+            onScanShelf={openShelfAudit}
             onRequestRemoveRead={openRemoveRead}
             onFindSimilar={(book) =>
               selectDiscoverSimilar({
@@ -24929,6 +25333,9 @@
             {externalLinkTemplates}
             onManageExternalLinks={goToExternalLinksSettings}
             onManageTags={goToPersonalTagsSettings}
+            {customFieldDefinitions}
+            customFieldReadValues={customFieldBookValues.reads}
+            onReadCustomFieldValuesSaved={handleReadCustomFieldValuesSaved}
             {followedAuthors}
             profileId={data.user?.profile_id}
             {activeView}
@@ -25176,12 +25583,14 @@
                 onOptimisticAddContentWarning={optimisticAddContentWarning}
                 onOptimisticRemoveContentWarning={optimisticRemoveContentWarning}
                 onOptimisticSetContentWarningMode={optimisticSetContentWarningMode}
+                onCustomFieldDefinitionsChange={handleCustomFieldDefinitionsChange}
                 {go}
                 {announceActionSuccess}
                 {announceActionError}
                 onHistoryItemRated={handleHistoryItemRated}
                 onRequestRemoveRead={openRemoveRead}
                 onPersonalTagsMutated={handlePersonalTagsMutated}
+                onMetadataTaxonomyMutated={handleMetadataTaxonomyMutated}
                 onOpenFindDuplicates={openFindDuplicatesInReadingHistory}
                 beginScoreMutation={beginReaderScoreMutation}
                 onScoreJobQueued={handleReaderScoreJobQueued}
@@ -25355,6 +25764,18 @@
       {motionDuration}
       {motionDelay}
       onClose={closeLibrarrSearch}
+    />
+  {/if}
+  {#if shelfAuditOpen && ShelfAuditModalComponent}
+    {const ShelfAuditModal = $derived(ShelfAuditModalComponent)}
+    <ShelfAuditModal
+      open={shelfAuditOpen}
+      shelfPath={shelfAuditPath}
+      opener={shelfAuditOpener}
+      {profileHeaders}
+      onClose={closeShelfAudit}
+      onReconciled={handleShelfAuditReconciled}
+      onOpenCheckBook={handleShelfAuditOpenCheckBook}
     />
   {/if}
   {#if removeReadItem && RemoveReadModalComponent}

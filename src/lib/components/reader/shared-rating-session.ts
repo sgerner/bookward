@@ -737,6 +737,44 @@ export function renameCachedReadingHistoryShelfLocation(
   return true;
 }
 
+export function applyShelfAuditToCachedReadingHistory(
+  cacheKey: object,
+  updatedReads: ReadonlyArray<{
+    id: number;
+    shelf_location: string | null;
+    inventory_status: ReadingHistoryItem["inventory_status"];
+    last_verified_at: string | null;
+    copies: ReadingHistoryItem["copies"];
+    copy_count?: number;
+  }>,
+): boolean {
+  if (updatedReads.length === 0) return false;
+  const entry = readingHistoryCache.get(cacheKey);
+  if (!entry || entry.items.length === 0) return false;
+  const byId = new Map(updatedReads.map((item) => [item.id, item]));
+  let nextItems: ReadingHistoryItem[] | null = null;
+  for (let i = 0; i < entry.items.length; i += 1) {
+    const item = entry.items[i];
+    const patch = byId.get(item.id);
+    if (!patch) continue;
+    if (!nextItems) {
+      nextItems = entry.items.slice();
+    }
+    nextItems[i] = {
+      ...item,
+      shelf_location: patch.shelf_location,
+      inventory_status: patch.inventory_status,
+      last_verified_at: patch.last_verified_at,
+      copies: patch.copies,
+      copy_count: patch.copy_count ?? patch.copies?.length ?? item.copy_count,
+    };
+  }
+  if (!nextItems) return false;
+  entry.items = nextItems;
+  notifyCachedReadingHistoryItems(cacheKey);
+  return true;
+}
+
 export function markCachedReadingHistoryScoreRefreshNeeded(cacheKey: object) {
   const entry = readingHistoryCache.get(cacheKey);
   if (!entry || entry.state !== "ready" || entry.isPanelMounted) return;

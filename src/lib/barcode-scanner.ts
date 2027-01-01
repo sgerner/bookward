@@ -26,7 +26,7 @@ export interface BarcodeScannerEnvironment {
 	};
 }
 
-export type IsbnScannerCloseReason = 'cancel' | 'denied' | 'error' | 'detected';
+export type IsbnScannerCloseReason = 'cancel' | 'denied' | 'error' | 'detected' | 'done';
 
 export type CameraScannerErrorReason =
 	| 'denied'

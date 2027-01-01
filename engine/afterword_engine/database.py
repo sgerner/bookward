@@ -2,6 +2,7 @@ import calendar
 import functools
 import json
 import logging
+import math
 import os
 import re
 import sqlite3
@@ -241,6 +242,7 @@ DNF_STOPPED_AT_MIGRATION_VERSION = 106
 OPENLIBRARY_AUTHOR_BACKLIST_CACHE_MIGRATION_VERSION = 107
 READING_CHALLENGES_CHECKLIST_MIGRATION_VERSION = 108
 PUBLISHER_IMPRINT_MIGRATION_VERSION = 109
+CUSTOM_FIELDS_MIGRATION_VERSION = 110
 CALIBRE_DB_EPUB_SHELF_SOURCES_MIGRATION_MARKER = (
     "-- DYNAMIC_CALIBRE_DB_EPUB_SHELF_SOURCES_V94"
 )
@@ -3923,6 +3925,52 @@ MIGRATIONS = [
         ALTER TABLE candidates ADD COLUMN imprint TEXT;
         """,
     ),
+    (
+        CUSTOM_FIELDS_MIGRATION_VERSION,
+        """
+        CREATE TABLE IF NOT EXISTS custom_field_definitions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            slug TEXT NOT NULL UNIQUE,
+            label TEXT NOT NULL,
+            field_type TEXT NOT NULL CHECK(field_type IN ('text', 'boolean', 'number', 'date', 'select')),
+            options_json TEXT NOT NULL DEFAULT '[]',
+            sort_order INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_custom_field_definitions_sort
+            ON custom_field_definitions(sort_order, id);
+
+        CREATE TABLE IF NOT EXISTS book_custom_field_values (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            field_id INTEGER NOT NULL REFERENCES custom_field_definitions(id) ON DELETE CASCADE,
+            candidate_id INTEGER REFERENCES candidates(id) ON DELETE CASCADE,
+            read_id INTEGER REFERENCES reads(id) ON DELETE CASCADE,
+            value_text TEXT,
+            value_bool INTEGER CHECK(value_bool IS NULL OR value_bool IN (0, 1)),
+            value_number REAL,
+            value_date TEXT,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            CHECK(
+                (candidate_id IS NOT NULL AND read_id IS NULL)
+                OR (candidate_id IS NULL AND read_id IS NOT NULL)
+            )
+        );
+
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_book_custom_field_values_candidate_field
+            ON book_custom_field_values(candidate_id, field_id)
+            WHERE candidate_id IS NOT NULL;
+
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_book_custom_field_values_read_field
+            ON book_custom_field_values(read_id, field_id)
+            WHERE read_id IS NOT NULL;
+
+        CREATE INDEX IF NOT EXISTS idx_book_custom_field_values_field_id
+            ON book_custom_field_values(field_id);
+        """,
+    ),
 ]
 
 # Digest settings are stored in the same encrypted key/value store as the
@@ -7262,6 +7310,7 @@ CANDIDATE_USER_LINK_RETENTION_REFS: tuple[tuple[str, str], ...] = (
     ("book_companion_links", "candidate_id"),
     ("book_copies", "candidate_id"),
     ("book_components", "candidate_id"),
+    ("book_custom_field_values", "candidate_id"),
     ("book_relationships", "source_candidate_id"),
     ("book_relationships", "target_candidate_id"),
     ("reading_challenge_prompts", "candidate_id"),
@@ -9418,6 +9467,9 @@ MAX_FILTER_PRESET_TEXT_LENGTH = 120
 MAX_FILTER_PRESET_AUTHOR_LENGTH = 200
 MAX_FILTER_PRESET_SERIES_KEY_LENGTH = 200
 MAX_FILTER_PRESET_SOURCE_LENGTH = 64
+MAX_FILTER_PRESET_CUSTOM_FIELD_SLUG_LENGTH = 64
+MAX_FILTER_PRESET_CUSTOM_FIELD_VALUE_LENGTH = 500
+VALID_FILTER_PRESET_CUSTOM_FIELD_OPERATORS = ("eq", "contains")
 MIN_FILTER_PRESET_PUBLICATION_YEAR = 1000
 MAX_FILTER_PRESET_PUBLICATION_YEAR = 2100
 VALID_FILTER_PRESET_VIEWS = ("discover", "saved", "history")
@@ -9852,6 +9904,62 @@ def validate_saved_filter_preset(
     }
     normalized_filters["tags"] = tags
     normalized_filters["exclude_tags"] = exclude_tags
+
+    if view in ("saved", "history"):
+        custom_field_raw = filters_map.get("custom_field")
+        if custom_field_raw is not None:
+            if not isinstance(custom_field_raw, Mapping):
+                raise ValueError(
+                    "Custom field filter must be an object with field, operator, and value."
+                )
+            cf_field_raw = custom_field_raw.get("field")
+            if cf_field_raw is None:
+                cf_field = ""
+            elif isinstance(cf_field_raw, str):
+                cf_field = cf_field_raw.strip().lower()[
+                    :MAX_FILTER_PRESET_CUSTOM_FIELD_SLUG_LENGTH
+                ]
+            else:
+                raise ValueError("Custom field filter field must be a string.")
+
+            cf_operator_raw = custom_field_raw.get("operator")
+            if cf_operator_raw is None or (
+                isinstance(cf_operator_raw, str) and not cf_operator_raw.strip()
+            ):
+                cf_operator = "eq"
+            elif isinstance(cf_operator_raw, str):
+                cf_operator = cf_operator_raw.strip().lower()
+                if cf_operator not in VALID_FILTER_PRESET_CUSTOM_FIELD_OPERATORS:
+                    raise ValueError(
+                        "Custom field filter operator must be eq or contains."
+                    )
+            else:
+                raise ValueError(
+                    "Custom field filter operator must be eq or contains."
+                )
+
+            cf_value_raw = custom_field_raw.get("value")
+            if cf_value_raw is None:
+                cf_value = ""
+            elif isinstance(cf_value_raw, bool):
+                cf_value = "true" if cf_value_raw else "false"
+            elif isinstance(cf_value_raw, (int, float)):
+                if not math.isfinite(cf_value_raw):
+                    raise ValueError("Custom field filter value must be finite.")
+                cf_value = str(cf_value_raw)[:MAX_FILTER_PRESET_CUSTOM_FIELD_VALUE_LENGTH]
+            elif isinstance(cf_value_raw, str):
+                cf_value = cf_value_raw.strip()[
+                    :MAX_FILTER_PRESET_CUSTOM_FIELD_VALUE_LENGTH
+                ]
+            else:
+                raise ValueError("Custom field filter value must be a string.")
+
+            if cf_field and cf_value:
+                normalized_filters["custom_field"] = {
+                    "field": cf_field,
+                    "operator": cf_operator,
+                    "value": cf_value,
+                }
 
     if view == "saved":
         challenge_raw = filters_map.get("challenge_filter")
@@ -11026,6 +11134,8 @@ _LEGACY_PERSONAL_TABLES = (
     "book_companion_links",
     "book_copies",
     "book_components",
+    "book_custom_field_values",
+    "custom_field_definitions",
     "predicted_ratings",
     "predicted_ratings_archive",
     "llm_pairwise_cache",

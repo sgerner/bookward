@@ -38,6 +38,11 @@ from .call_numbers import (
     normalize_lcc,
     resolve_effective_classification,
 )
+from .custom_fields import (
+    fetch_custom_field_values_map,
+    format_custom_field_export_value,
+    list_custom_field_definitions,
+)
 from .custom_lists import (
     get_custom_list_detail_in_connection,
     parse_stored_smart_list_rules,
@@ -482,6 +487,10 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
         read_components_map = (
             fetch_components_by_read_ids(con, read_ids) if read_ids else {}
         )
+        custom_field_definitions = list_custom_field_definitions(con)
+        read_custom_fields_map = (
+            fetch_custom_field_values_map(con, read_ids=read_ids) if read_ids else {}
+        )
         read_copies_map = (
             fetch_copies_by_read_ids(con, read_ids) if read_ids else {}
         )
@@ -616,6 +625,7 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
                     "components": _format_export_components(
                         read_components_map.get(read_id)
                     ),
+                    "custom_fields": dict(read_custom_fields_map.get(read_id, {})),
                 }
             )
 
@@ -653,6 +663,11 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
         )
         shortlist_components_map = (
             fetch_components_by_candidate_ids(con, shortlist_ids)
+            if shortlist_ids
+            else {}
+        )
+        shortlist_custom_fields_map = (
+            fetch_custom_field_values_map(con, candidate_ids=shortlist_ids)
             if shortlist_ids
             else {}
         )
@@ -760,6 +775,7 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
                     "components": _format_export_components(
                         shortlist_components_map.get(cid)
                     ),
+                    "custom_fields": dict(shortlist_custom_fields_map.get(cid, {})),
                 }
             )
 
@@ -812,6 +828,11 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
         )
         decision_components_map = (
             fetch_components_by_candidate_ids(con, decision_ids) if decision_ids else {}
+        )
+        decision_custom_fields_map = (
+            fetch_custom_field_values_map(con, candidate_ids=decision_ids)
+            if decision_ids
+            else {}
         )
         decision_copies_map = (
             fetch_copies_by_candidate_ids(con, decision_ids) if decision_ids else {}
@@ -908,6 +929,9 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
                     ),
                     "components": _format_export_components(
                         decision_components_map.get(int(item["id"]))
+                    ),
+                    "custom_fields": dict(
+                        decision_custom_fields_map.get(int(item["id"]), {})
                     ),
                 }
             )
@@ -1082,6 +1106,7 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
         "lists": lists_payload,
         "book_relationships": book_relationships_payload,
         "book_components": book_components_payload,
+        "custom_field_definitions": custom_field_definitions,
     }
 
 
@@ -1107,12 +1132,38 @@ def _format_list_memberships(memberships: Any) -> tuple[str, str]:
     )
 
 
+def _csv_custom_field_cells(
+    custom_field_definitions: Any,
+    custom_fields: Any,
+) -> tuple[str, ...]:
+    if not isinstance(custom_field_definitions, (list, tuple)) or not custom_field_definitions:
+        return ()
+    values = custom_fields if isinstance(custom_fields, Mapping) else {}
+    cells: list[str] = []
+    for definition in custom_field_definitions:
+        if not isinstance(definition, Mapping):
+            continue
+        slug = str(definition.get("slug") or "")
+        formatted = format_custom_field_export_value(definition, values.get(slug))
+        cells.append(neutralize_csv_cell(formatted))
+    return tuple(cells)
+
+
 def export_library_csv(payload: Mapping[str, Any] | None = None) -> str:
     """Render the active profile library as a formula-safe UTF-8 CSV string."""
     data = payload if payload is not None else build_library_export_payload()
+    custom_field_definitions = [
+        definition
+        for definition in (data.get("custom_field_definitions") or ())
+        if isinstance(definition, Mapping) and str(definition.get("slug") or "").strip()
+    ]
     buffer = io.StringIO()
     writer = csv.writer(buffer, lineterminator="\r\n")
-    writer.writerow(LIBRARY_CSV_HEADERS)
+    custom_headers = tuple(
+        neutralize_csv_cell(f"Custom: {str(definition.get('label') or definition.get('slug') or '')}")
+        for definition in custom_field_definitions
+    )
+    writer.writerow((*LIBRARY_CSV_HEADERS, *custom_headers))
 
     for item in data.get("reads", ()):
         completions = item.get("completions") or ()
@@ -1173,6 +1224,9 @@ def export_library_csv(payload: Mapping[str, Any] | None = None) -> str:
                 neutralize_csv_cell(str(item.get("disposition_status") or "")),
                 neutralize_csv_cell(str(item.get("deaccessioned_at") or "")),
                 neutralize_csv_cell(str(item.get("disposal_proceeds") or "")),
+                *_csv_custom_field_cells(
+                    custom_field_definitions, item.get("custom_fields")
+                ),
             )
         )
 
@@ -1232,6 +1286,9 @@ def export_library_csv(payload: Mapping[str, Any] | None = None) -> str:
                 neutralize_csv_cell(str(item.get("disposition_status") or "")),
                 neutralize_csv_cell(str(item.get("deaccessioned_at") or "")),
                 neutralize_csv_cell(str(item.get("disposal_proceeds") or "")),
+                *_csv_custom_field_cells(
+                    custom_field_definitions, item.get("custom_fields")
+                ),
             )
         )
 
@@ -1296,6 +1353,9 @@ def export_library_csv(payload: Mapping[str, Any] | None = None) -> str:
                 neutralize_csv_cell(str(item.get("disposition_status") or "")),
                 neutralize_csv_cell(str(item.get("deaccessioned_at") or "")),
                 neutralize_csv_cell(str(item.get("disposal_proceeds") or "")),
+                *_csv_custom_field_cells(
+                    custom_field_definitions, item.get("custom_fields")
+                ),
             )
         )
 
@@ -1661,6 +1721,13 @@ def _render_logseq_book_markdown(item: Mapping[str, Any], *, section: str) -> st
             if hold_value is not None:
                 _append_logseq_property(properties, export_key, hold_value)
 
+    raw_custom_fields = item.get("custom_fields")
+    if isinstance(raw_custom_fields, Mapping):
+        for cf_slug, cf_value in raw_custom_fields.items():
+            clean_slug = str(cf_slug or "").strip()
+            if clean_slug and cf_value is not None:
+                _append_logseq_property(properties, f"custom_{clean_slug}", cf_value)
+
     heading_title = _WHITESPACE_RE.sub(" ", title).strip() or "Untitled"
     outline_lines: list[str] = [f"- # {heading_title}"]
     if author:
@@ -1960,6 +2027,18 @@ def _render_book_markdown(
                 hold_value = active_loan.get(hold_key)
                 if hold_value is not None:
                     _append_yaml_scalar(frontmatter, export_key, hold_value)
+
+    raw_custom_fields = item.get("custom_fields")
+    if isinstance(raw_custom_fields, Mapping):
+        non_empty_custom_fields = [
+            (str(cf_slug).strip(), cf_value)
+            for cf_slug, cf_value in raw_custom_fields.items()
+            if str(cf_slug or "").strip() and cf_value is not None
+        ]
+        if non_empty_custom_fields:
+            frontmatter.append("custom_fields:")
+            for cf_slug, cf_value in non_empty_custom_fields:
+                _append_yaml_scalar(frontmatter, f"  {cf_slug}", cf_value)
 
     frontmatter.append("---")
 

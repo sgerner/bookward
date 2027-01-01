@@ -29,6 +29,7 @@
   } from "#lib/barcode-scanner.js";
   import InlineAlert from "#lib/components/InlineAlert.svelte";
   import IsbnScannerModal from "#lib/components/IsbnScannerModal.svelte";
+  import BatchIsbnQueue from "./BatchIsbnQueue.svelte";
   import ProfileField from "#lib/components/ProfileField.svelte";
   import SegmentedTabs from "#lib/components/SegmentedTabs.svelte";
   import StatusRegion from "#lib/components/StatusRegion.svelte";
@@ -189,7 +190,17 @@
   let bookSearchInputEl = $state<HTMLInputElement | null>(null);
   let canScanIsbn = $state(false);
   let scannerOpen = $state(false);
+  let scannerContinuous = $state(false);
   let scannerOpener = $state<HTMLElement | null>(null);
+  let checkMode = $state<"single" | "batch">("single");
+  let batchQueueCount = $state(0);
+  let batchQueueRef = $state<{
+    enqueueScannedIsbn: (isbn: string) => {
+      status: "queued" | "duplicate";
+      count: number;
+      message: string;
+    };
+  } | null>(null);
   let bookSearchValidationError = $state(
     untrack(() =>
       formStateProp?.bookSearch ? "" : (initialBookCheck?.error ?? ""),
@@ -392,12 +403,21 @@
   });
 
   $effect(() => {
-    if (scannerOpen && (activeView !== "sources" || activePanel !== "import" || importMode !== "check")) {
+    if (
+      scannerOpen &&
+      (activeView !== "sources" ||
+        activePanel !== "import" ||
+        importMode !== "check" ||
+        (scannerContinuous && checkMode !== "batch"))
+    ) {
       scannerOpen = false;
     }
   });
 
   async function handleIsbnScanned(isbn: string) {
+    if (scannerContinuous) {
+      return batchQueueRef?.enqueueScannedIsbn(isbn);
+    }
     scannerOpen = false;
     bookSearchValidationError = "";
     bookSearchQuery = isbn;
@@ -414,8 +434,10 @@
   }
 
   async function handleIsbnScannerClose(reason?: IsbnScannerCloseReason) {
+    const wasContinuous = scannerContinuous;
     scannerOpen = false;
-    if (reason === "denied") {
+    scannerContinuous = false;
+    if (reason === "denied" && !wasContinuous) {
       await tick();
       bookSearchInputEl?.focus();
     }
@@ -2388,7 +2410,65 @@
                   </section>
                 {:else if importMode === "check"}
                   <section aria-labelledby="sources-check-book-heading" class="space-y-5">
-                    <h2 id="sources-check-book-heading" class="sr-only">Check a book</h2>
+                    <div class="flex flex-wrap items-center justify-between gap-2">
+                      <h2 id="sources-check-book-heading" class="sr-only">Check a book</h2>
+                      <div
+                        class="inline-flex flex-wrap items-center gap-1 rounded-container border border-surface-300-700/70 bg-surface-500/10 p-1"
+                        role="group"
+                        aria-label="Check a book mode"
+                      >
+                        <button
+                          type="button"
+                          data-check-mode="single"
+                          aria-pressed={checkMode === "single"}
+                          class={`btn btn-sm btn-reflow min-h-9 ${checkMode === "single" ? "preset-filled-primary-500" : "preset-tonal-surface"}`}
+                          onclick={() => {
+                            checkMode = "single";
+                          }}
+                        >
+                          <Search size={14} />
+                          Single book
+                        </button>
+                        <button
+                          type="button"
+                          data-check-mode="batch"
+                          aria-pressed={checkMode === "batch"}
+                          class={`btn btn-sm btn-reflow min-h-9 ${checkMode === "batch" ? "preset-filled-primary-500" : "preset-tonal-surface"}`}
+                          onclick={() => {
+                            checkMode = "batch";
+                          }}
+                        >
+                          <ScanBarcode size={14} />
+                          Batch ISBN queue{#if batchQueueCount > 0} ({batchQueueCount}){/if}
+                        </button>
+                      </div>
+                    </div>
+
+                    <div
+                      data-check-batch-panel
+                      hidden={checkMode !== "batch"}
+                      inert={checkMode !== "batch"}
+                      aria-hidden={checkMode !== "batch"}
+                    >
+                      <BatchIsbnQueue
+                        bind:this={batchQueueRef}
+                        profileId={data.user?.profile_id}
+                        {activeView}
+                        {canScanIsbn}
+                        onOpenScanner={(opener) => {
+                          scannerOpener = opener;
+                          scannerContinuous = true;
+                          scannerOpen = true;
+                        }}
+                        onQueueCountChange={(count) => {
+                          batchQueueCount = count;
+                        }}
+                        onCommitSuccess={(responseData) => {
+                          onSourceEditSuccess(responseData);
+                        }}
+                      />
+                    </div>
+                    {#if checkMode === "single"}
                     <form
                       bind:this={bookSearchFormEl}
                       class="space-y-3"
@@ -2428,6 +2508,7 @@
                             onclick={(event) => {
                               if (isPending("search-book")) return;
                               scannerOpener = event.currentTarget;
+                              scannerContinuous = false;
                               scannerOpen = true;
                             }}
                           >
@@ -2785,6 +2866,7 @@
                       <p class="rounded-container bg-surface-500/10 p-4 text-sm text-surface-700-300">
                         No catalog matches found. Try a different title, author name, or 10/13-digit ISBN.
                       </p>
+                    {/if}
                     {/if}
                   </section>
                 {:else if importMode === "url"}
@@ -3238,6 +3320,10 @@
   open={scannerOpen}
   opener={scannerOpener}
   fallback={bookSearchInputEl}
-  onDetected={(isbn) => void handleIsbnScanned(isbn)}
+  restoreFocus={scannerContinuous ? checkMode === "batch" : undefined}
+  mode={scannerContinuous ? "continuous" : "single"}
+  scannedCount={scannerContinuous ? batchQueueCount : undefined}
+  continuousCountLabel="queued"
+  onDetected={(isbn) => handleIsbnScanned(isbn)}
   onClose={(reason) => void handleIsbnScannerClose(reason)}
 />

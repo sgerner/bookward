@@ -1,0 +1,602 @@
+<script lang="ts">
+  import {
+    ArrowDown,
+    ArrowUp,
+    Pencil,
+    Plus,
+    SlidersHorizontal,
+    Trash,
+  } from "@lucide/svelte";
+  import { onMount } from "svelte";
+  import StatusRegion from "#lib/components/StatusRegion.svelte";
+  import {
+    clientFetchErrorMessage,
+    payloadErrorMessage,
+  } from "#lib/client-errors.js";
+  import {
+    CUSTOM_FIELD_TYPES,
+    CUSTOM_FIELD_TYPE_LABELS,
+    MAX_CUSTOM_FIELD_DEFINITIONS,
+    MAX_CUSTOM_FIELD_LABEL_LENGTH,
+    MAX_CUSTOM_FIELD_OPTIONS,
+    normalizeCustomFieldDefinition,
+    normalizeCustomFieldDefinitions,
+    parseSelectOptionsInput,
+    type CustomFieldDefinition,
+    type CustomFieldType,
+  } from "#lib/custom-fields.js";
+
+  type Props = {
+    hidden?: boolean;
+    paused?: boolean;
+    profileHeaders?: Record<string, string>;
+    onDefinitionsChange?: (definitions: CustomFieldDefinition[]) => void;
+  };
+
+  let {
+    hidden = false,
+    paused = false,
+    profileHeaders = {},
+    onDefinitionsChange,
+  }: Props = $props();
+
+  let definitions = $state<CustomFieldDefinition[]>([]);
+  let maxDefinitions = $state(MAX_CUSTOM_FIELD_DEFINITIONS);
+  let loading = $state(false);
+  let pending = $state(false);
+  let error = $state("");
+  let notice = $state("");
+
+  // Create form state
+  let newLabel = $state("");
+  let newType = $state<CustomFieldType>("text");
+  let newOptionsText = $state("");
+
+  // Edit state
+  let editingId = $state<number | null>(null);
+  let editLabel = $state("");
+  let editOptionsText = $state("");
+
+  // Delete confirmation state
+  let confirmingDeleteId = $state<number | null>(null);
+
+  const atLimit = $derived(definitions.length >= maxDefinitions);
+
+  function notifyParent(next: CustomFieldDefinition[]) {
+    definitions = next;
+    onDefinitionsChange?.(next);
+  }
+
+  async function loadDefinitions() {
+    loading = true;
+    error = "";
+    try {
+      const response = await fetch("/api/custom-fields", {
+        headers: { ...profileHeaders },
+      });
+      const payload = await response.json().catch(() => null);
+      if (!response.ok) {
+        error = payloadErrorMessage(
+          payload,
+          "Custom fields could not be loaded.",
+        );
+        return;
+      }
+      if (typeof payload?.max_definitions === "number") {
+        maxDefinitions = payload.max_definitions;
+      }
+      notifyParent(normalizeCustomFieldDefinitions(payload?.definitions));
+    } catch (err) {
+      error = clientFetchErrorMessage(err, "Custom fields could not be loaded.");
+    } finally {
+      loading = false;
+    }
+  }
+
+  onMount(() => {
+    void loadDefinitions();
+  });
+
+  async function handleCreate(event: SubmitEvent) {
+    event.preventDefault();
+    if (pending || atLimit) return;
+    const trimmedLabel = newLabel.trim();
+    if (!trimmedLabel) {
+      error = "Enter a label for the custom field.";
+      return;
+    }
+    const options =
+      newType === "select" ? parseSelectOptionsInput(newOptionsText) : [];
+    if (newType === "select" && options.length === 0) {
+      error = "Add at least one option for a select field.";
+      return;
+    }
+    if (options.length > MAX_CUSTOM_FIELD_OPTIONS) {
+      error = `Select fields support at most ${MAX_CUSTOM_FIELD_OPTIONS} options.`;
+      return;
+    }
+
+    pending = true;
+    error = "";
+    notice = "";
+    try {
+      const response = await fetch("/api/custom-fields", {
+        method: "POST",
+        headers: { "content-type": "application/json", ...profileHeaders },
+        body: JSON.stringify({
+          label: trimmedLabel,
+          field_type: newType,
+          options: newType === "select" ? options : undefined,
+        }),
+      });
+      const payload = await response.json().catch(() => null);
+      if (!response.ok) {
+        error = payloadErrorMessage(
+          payload,
+          "Custom field could not be created.",
+        );
+        return;
+      }
+      const created = normalizeCustomFieldDefinition(payload);
+      if (created) {
+        notifyParent([...definitions, created]);
+      } else {
+        await loadDefinitions();
+      }
+      newLabel = "";
+      newType = "text";
+      newOptionsText = "";
+      notice = `Added custom field "${trimmedLabel}".`;
+    } catch (err) {
+      error = clientFetchErrorMessage(
+        err,
+        "Custom field could not be created.",
+      );
+    } finally {
+      pending = false;
+    }
+  }
+
+  function startEdit(field: CustomFieldDefinition) {
+    confirmingDeleteId = null;
+    editingId = field.id;
+    editLabel = field.label;
+    editOptionsText = field.options.join("\n");
+    error = "";
+    notice = "";
+  }
+
+  function cancelEdit() {
+    editingId = null;
+    editLabel = "";
+    editOptionsText = "";
+    error = "";
+  }
+
+  async function saveEdit(field: CustomFieldDefinition) {
+    if (pending) return;
+    const trimmedLabel = editLabel.trim();
+    if (!trimmedLabel) {
+      error = "Custom field label cannot be empty.";
+      return;
+    }
+    const options =
+      field.field_type === "select"
+        ? parseSelectOptionsInput(editOptionsText)
+        : undefined;
+    if (field.field_type === "select" && (!options || options.length === 0)) {
+      error = "Select fields require at least one option.";
+      return;
+    }
+
+    pending = true;
+    error = "";
+    notice = "";
+    try {
+      const response = await fetch(`/api/custom-fields/${field.id}`, {
+        method: "PUT",
+        headers: { "content-type": "application/json", ...profileHeaders },
+        body: JSON.stringify({
+          label: trimmedLabel,
+          ...(field.field_type === "select" ? { options } : {}),
+        }),
+      });
+      const payload = await response.json().catch(() => null);
+      if (!response.ok) {
+        error = payloadErrorMessage(
+          payload,
+          "Custom field could not be updated.",
+        );
+        return;
+      }
+      const updated = normalizeCustomFieldDefinition(payload);
+      if (updated) {
+        notifyParent(
+          definitions.map((item) => (item.id === updated.id ? updated : item)),
+        );
+      } else {
+        await loadDefinitions();
+      }
+      editingId = null;
+      notice = `Updated custom field "${trimmedLabel}".`;
+    } catch (err) {
+      error = clientFetchErrorMessage(
+        err,
+        "Custom field could not be updated.",
+      );
+    } finally {
+      pending = false;
+    }
+  }
+
+  async function moveField(index: number, direction: -1 | 1) {
+    if (pending) return;
+    const target = index + direction;
+    if (target < 0 || target >= definitions.length) return;
+    const nextOrder = [...definitions];
+    const [moved] = nextOrder.splice(index, 1);
+    nextOrder.splice(target, 0, moved);
+
+    pending = true;
+    error = "";
+    notice = "";
+    try {
+      const response = await fetch("/api/custom-fields/reorder", {
+        method: "PUT",
+        headers: { "content-type": "application/json", ...profileHeaders },
+        body: JSON.stringify({
+          ordered_ids: nextOrder.map((item) => item.id),
+        }),
+      });
+      const payload = await response.json().catch(() => null);
+      if (!response.ok) {
+        error = payloadErrorMessage(
+          payload,
+          "Custom fields could not be reordered.",
+        );
+        return;
+      }
+      notifyParent(normalizeCustomFieldDefinitions(payload?.definitions));
+      notice = `Moved "${moved.label}".`;
+    } catch (err) {
+      error = clientFetchErrorMessage(
+        err,
+        "Custom fields could not be reordered.",
+      );
+    } finally {
+      pending = false;
+    }
+  }
+
+  async function confirmDelete(field: CustomFieldDefinition) {
+    if (pending) return;
+    pending = true;
+    error = "";
+    notice = "";
+    try {
+      const response = await fetch(`/api/custom-fields/${field.id}`, {
+        method: "DELETE",
+        headers: { ...profileHeaders },
+      });
+      const payload = await response.json().catch(() => null);
+      if (!response.ok) {
+        error = payloadErrorMessage(
+          payload,
+          "Custom field could not be deleted.",
+        );
+        return;
+      }
+      confirmingDeleteId = null;
+      if (editingId === field.id) {
+        editingId = null;
+      }
+      notifyParent(definitions.filter((item) => item.id !== field.id));
+      notice = `Deleted custom field "${field.label}" and its book values.`;
+    } catch (err) {
+      error = clientFetchErrorMessage(
+        err,
+        "Custom field could not be deleted.",
+      );
+    } finally {
+      pending = false;
+    }
+  }
+</script>
+
+<section
+  id="custom-fields-settings"
+  {hidden}
+  aria-labelledby="settings-custom-fields-heading"
+  tabindex="-1"
+  data-custom-fields-manager
+  class="card bg-surface-50-950/60 p-5 sm:p-6 lg:col-span-2"
+>
+  <StatusRegion message={notice} immediate {paused} />
+  <StatusRegion role="alert" message={error} immediate {paused} />
+
+  <div class="mb-5 flex items-start gap-3">
+    <span class="grid size-10 shrink-0 place-items-center preset-tonal-primary">
+      <SlidersHorizontal size={19} aria-hidden="true" />
+    </span>
+    <div class="min-w-0 flex-1">
+      <div class="flex flex-wrap items-center gap-3">
+        <h2
+          id="settings-custom-fields-heading"
+          class="text-reflow text-lg font-semibold text-surface-950-50"
+        >
+          Custom fields
+        </h2>
+        <span class="badge preset-tonal-surface text-xs">
+          {definitions.length} / {maxDefinitions}
+        </span>
+      </div>
+      <p class="mt-1 text-sm leading-6 text-surface-700-300">
+        Define personal typed attributes—such as signed copies, book club months, or gift provenance—to edit on any book, search, filter, and export.
+      </p>
+    </div>
+  </div>
+
+  {#if error}
+    <p
+      role="alert"
+      data-custom-fields-error
+      class="mb-4 rounded-lg border border-error-500/40 bg-error-500/10 px-3 py-2 text-xs font-medium text-error-700-300"
+    >
+      {error}
+    </p>
+  {/if}
+
+  {#if notice}
+    <p
+      data-custom-fields-notice
+      class="mb-4 rounded-lg border border-success-500/40 bg-success-500/10 px-3 py-2 text-xs font-medium text-success-700-300"
+    >
+      {notice}
+    </p>
+  {/if}
+
+  <form
+    onsubmit={handleCreate}
+    aria-label="Create custom field"
+    data-custom-field-create-form
+    class="mb-6 grid gap-3 rounded-xl border border-surface-300-700/60 bg-surface-100-900/50 p-4 sm:grid-cols-12 sm:items-end"
+  >
+    <div class="sm:col-span-5">
+      <label
+        for="new-custom-field-label"
+        class="mb-1 block text-xs font-semibold text-surface-900-100"
+      >
+        Field label
+      </label>
+      <input
+        id="new-custom-field-label"
+        type="text"
+        maxlength={MAX_CUSTOM_FIELD_LABEL_LENGTH}
+        placeholder="e.g. Signed copy, Book club, Gift giver"
+        bind:value={newLabel}
+        disabled={pending || atLimit}
+        class="input min-h-11 w-full rounded-lg px-3 text-sm preset-tonal-surface"
+      />
+    </div>
+
+    <div class="sm:col-span-4">
+      <label
+        for="new-custom-field-type"
+        class="mb-1 block text-xs font-semibold text-surface-900-100"
+      >
+        Field type
+      </label>
+      <select
+        id="new-custom-field-type"
+        bind:value={newType}
+        disabled={pending || atLimit}
+        class="select min-h-11 w-full rounded-lg px-3 text-sm preset-tonal-surface"
+      >
+        {#each CUSTOM_FIELD_TYPES as typeKey (typeKey)}
+          <option value={typeKey}>{CUSTOM_FIELD_TYPE_LABELS[typeKey]}</option>
+        {/each}
+      </select>
+    </div>
+
+    <div class="sm:col-span-3">
+      <button
+        type="submit"
+        data-custom-field-create-submit
+        disabled={pending || atLimit}
+        aria-busy={pending}
+        class="btn btn-reflow min-h-11 w-full preset-filled-primary-500"
+      >
+        <Plus size={15} aria-hidden="true" />
+        Add field
+      </button>
+    </div>
+
+    {#if newType === "select"}
+      <div class="sm:col-span-12">
+        <label
+          for="new-custom-field-options"
+          class="mb-1 block text-xs font-semibold text-surface-900-100"
+        >
+          Options (one per line or comma-separated, up to {MAX_CUSTOM_FIELD_OPTIONS})
+        </label>
+        <textarea
+          id="new-custom-field-options"
+          rows="3"
+          placeholder="January 2026&#10;February 2026&#10;March 2026"
+          bind:value={newOptionsText}
+          disabled={pending || atLimit}
+          class="textarea w-full rounded-lg px-3 py-2 text-sm preset-tonal-surface"
+        ></textarea>
+      </div>
+    {/if}
+  </form>
+
+  {#if loading && definitions.length === 0}
+    <p class="text-sm text-surface-700-300">Loading custom fields…</p>
+  {:else if definitions.length === 0}
+    <p class="text-sm text-surface-700-300">
+      No custom fields defined yet. Add one above to start tracking personal book attributes.
+    </p>
+  {:else}
+    <ul class="grid gap-2.5" data-custom-fields-list>
+      {#each definitions as field, index (field.id)}
+        <li
+          data-custom-field-item={field.slug}
+          class="rounded-xl border border-surface-300-700/60 bg-surface-100-900/40 p-3.5"
+        >
+          {#if editingId === field.id}
+            <div class="grid gap-3">
+              <div>
+                <label
+                  for={`edit-custom-field-label-${field.id}`}
+                  class="mb-1 block text-xs font-semibold text-surface-900-100"
+                >
+                  Rename field
+                </label>
+                <input
+                  id={`edit-custom-field-label-${field.id}`}
+                  type="text"
+                  maxlength={MAX_CUSTOM_FIELD_LABEL_LENGTH}
+                  bind:value={editLabel}
+                  disabled={pending}
+                  class="input min-h-10 w-full rounded-lg px-3 text-sm preset-tonal-surface"
+                />
+              </div>
+
+              {#if field.field_type === "select"}
+                <div>
+                  <label
+                    for={`edit-custom-field-options-${field.id}`}
+                    class="mb-1 block text-xs font-semibold text-surface-900-100"
+                  >
+                    Select options (one per line or comma-separated)
+                  </label>
+                  <textarea
+                    id={`edit-custom-field-options-${field.id}`}
+                    rows="3"
+                    bind:value={editOptionsText}
+                    disabled={pending}
+                    class="textarea w-full rounded-lg px-3 py-2 text-sm preset-tonal-surface"
+                  ></textarea>
+                </div>
+              {/if}
+
+              <div class="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  data-custom-field-save-edit={field.id}
+                  disabled={pending}
+                  onclick={() => void saveEdit(field)}
+                  class="btn btn-sm btn-reflow min-h-9 preset-filled-primary-500"
+                >
+                  Save changes
+                </button>
+                <button
+                  type="button"
+                  disabled={pending}
+                  onclick={cancelEdit}
+                  class="btn btn-sm btn-reflow min-h-9 preset-tonal-surface"
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>
+          {:else}
+            <div class="flex flex-wrap items-center justify-between gap-3">
+              <div class="min-w-0 flex-1">
+                <div class="flex flex-wrap items-center gap-2">
+                  <span class="text-sm font-semibold text-surface-950-50">
+                    {field.label}
+                  </span>
+                  <span class="badge preset-tonal-secondary text-xs">
+                    {CUSTOM_FIELD_TYPE_LABELS[field.field_type]}
+                  </span>
+                  <span class="font-mono text-xs text-surface-600-400">
+                    {field.slug}
+                  </span>
+                </div>
+                {#if field.field_type === "select" && field.options.length > 0}
+                  <p class="mt-1 text-xs text-surface-700-300">
+                    Options: {field.options.join(", ")}
+                  </p>
+                {/if}
+              </div>
+
+              <div class="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  aria-label={`Move ${field.label} up`}
+                  disabled={pending || index === 0}
+                  onclick={() => void moveField(index, -1)}
+                  class="btn btn-xs min-h-9 preset-tonal-surface"
+                >
+                  <ArrowUp size={14} aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  aria-label={`Move ${field.label} down`}
+                  disabled={pending || index === definitions.length - 1}
+                  onclick={() => void moveField(index, 1)}
+                  class="btn btn-xs min-h-9 preset-tonal-surface"
+                >
+                  <ArrowDown size={14} aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  aria-label={`Edit custom field ${field.label}`}
+                  data-custom-field-edit={field.id}
+                  disabled={pending}
+                  onclick={() => startEdit(field)}
+                  class="btn btn-xs btn-reflow min-h-9 preset-tonal-surface"
+                >
+                  <Pencil size={13} aria-hidden="true" />
+                  Edit
+                </button>
+                {#if confirmingDeleteId === field.id}
+                  <button
+                    type="button"
+                    aria-label={`Confirm delete custom field ${field.label}`}
+                    data-custom-field-confirm-delete={field.id}
+                    disabled={pending}
+                    onclick={() => void confirmDelete(field)}
+                    class="btn btn-xs btn-reflow min-h-9 preset-filled-error-500"
+                  >
+                    Confirm delete
+                  </button>
+                  <button
+                    type="button"
+                    disabled={pending}
+                    onclick={() => (confirmingDeleteId = null)}
+                    class="btn btn-xs btn-reflow min-h-9 preset-tonal-surface"
+                  >
+                    Cancel
+                  </button>
+                {:else}
+                  <button
+                    type="button"
+                    aria-label={`Delete custom field ${field.label}`}
+                    data-custom-field-delete={field.id}
+                    disabled={pending}
+                    onclick={() => {
+                      editingId = null;
+                      confirmingDeleteId = field.id;
+                    }}
+                    class="btn btn-xs btn-reflow min-h-9 preset-tonal-error"
+                  >
+                    <Trash size={13} aria-hidden="true" />
+                    Delete
+                  </button>
+                {/if}
+              </div>
+            </div>
+            {#if confirmingDeleteId === field.id}
+              <p class="mt-2 text-xs text-error-700-300">
+                Deleting "{field.label}" permanently removes its saved values across all books.
+              </p>
+            {/if}
+          {/if}
+        </li>
+      {/each}
+    </ul>
+  {/if}
+</section>

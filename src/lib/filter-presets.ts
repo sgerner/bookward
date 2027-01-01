@@ -62,6 +62,10 @@ import {
   normalizeShortlistChallengeFilter,
   type ShortlistChallengeFilter,
 } from "./reading-challenges.js";
+import {
+  normalizeSavedCustomFieldFilter,
+  type SavedCustomFieldFilter,
+} from "./custom-fields.js";
 
 export type FilterPresetView = "discover" | "saved" | "history";
 export type ReadingHistoryExclusionFilter = "all" | "included" | "excluded";
@@ -86,6 +90,7 @@ export type SavedFilterPresetFilters = {
   owned_only: boolean;
   book_format: BookFormatFilter;
   challenge_filter?: ShortlistChallengeFilter;
+  custom_field?: SavedCustomFieldFilter;
   award?: string;
   honor_level?: HonorLevelFilter;
   search_mode: SearchMode;
@@ -338,6 +343,10 @@ export function normalizeFilterPresetFilters(
     view === "saved"
       ? normalizeShortlistChallengeFilter(input.challenge_filter)
       : "";
+  const custom_field: SavedCustomFieldFilter | undefined =
+    view === "saved" || view === "history"
+      ? normalizeSavedCustomFieldFilter(input.custom_field)
+      : undefined;
   const award = cleanString(input.award).slice(0, MAX_AWARD_NAME_LENGTH);
   const honor_level: HonorLevelFilter = normalizeHonorLevelFilter(
     input.honor_level,
@@ -363,6 +372,7 @@ export function normalizeFilterPresetFilters(
     owned_only,
     book_format,
     ...(challenge_filter ? { challenge_filter } : {}),
+    ...(custom_field ? { custom_field } : {}),
     award,
     honor_level,
     search_mode,
@@ -648,6 +658,19 @@ export function doesPresetMatchCurrentFilters(
     return false;
   }
 
+
+  const aCustomField = a.custom_field;
+  const bCustomField = b.custom_field;
+  if (Boolean(aCustomField) !== Boolean(bCustomField)) return false;
+  if (aCustomField && bCustomField) {
+    if (
+      aCustomField.field !== bCustomField.field ||
+      aCustomField.operator !== bCustomField.operator ||
+      aCustomField.value.toLowerCase() !== bCustomField.value.toLowerCase()
+    ) {
+      return false;
+    }
+  }
 
   if (preset.view === "history") {
     if (Boolean(a.owned_only) !== b.owned_only) return false;

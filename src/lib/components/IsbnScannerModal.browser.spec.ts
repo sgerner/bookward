@@ -652,4 +652,80 @@ describe('Check a book native ISBN barcode scanner in Chromium', () => {
 		expect(result.hasManualEntry).toBe(true);
 		expect(result.retryStartedCamera).toBe(true);
 	});
+
+	it('keeps the batch queue mounted across mode switches and stops its camera when hidden', async () => {
+		const result = await session.evaluate<{
+			batchPanelHidden: boolean;
+			batchPanelVisibleAgain: boolean;
+			inputValue: string;
+			scannerClosed: boolean;
+			cameraRequests: number;
+			stoppedTracks: number;
+		}>(`(async () => {
+			let cameraRequests = 0;
+			let stoppedTracks = 0;
+			const stream = new MediaStream();
+			stream.getTracks = () => [{ stop() { stoppedTracks += 1; } }];
+			Object.defineProperty(window, 'isSecureContext', { configurable: true, value: true });
+			Object.defineProperty(window, 'BarcodeDetector', {
+				configurable: true,
+				writable: true,
+				value: class {
+					static async getSupportedFormats() { return ['ean_13']; }
+					async detect() { return []; }
+				},
+			});
+			Object.defineProperty(navigator, 'mediaDevices', {
+				configurable: true,
+				value: {
+					getUserMedia: async () => {
+						cameraRequests += 1;
+						return stream;
+					},
+				},
+			});
+			Object.defineProperty(HTMLMediaElement.prototype, 'readyState', {
+				configurable: true,
+				get() { return 4; },
+			});
+			HTMLMediaElement.prototype.play = async function () {};
+			HTMLMediaElement.prototype.pause = function () {};
+
+			window.__remountHarness();
+			await new Promise((r) => setTimeout(r, 100));
+			document.querySelector('[data-check-mode="batch"]')?.click();
+			await new Promise((r) => setTimeout(r, 100));
+			const batchInput = document.querySelector('[data-batch-isbn-input]');
+			if (!(batchInput instanceof HTMLTextAreaElement)) {
+				throw new Error('Batch ISBN input was not mounted');
+			}
+			batchInput.value = '9780441172719';
+			batchInput.dispatchEvent(new Event('input', { bubbles: true }));
+			document.querySelector('[data-batch-scan-stack]')?.click();
+			await new Promise((r) => setTimeout(r, 180));
+			document.querySelector('[data-check-mode="single"]')?.click();
+			await new Promise((r) => setTimeout(r, 260));
+			const batchPanel = document.querySelector('[data-check-batch-panel]');
+			const batchPanelHidden = batchPanel instanceof HTMLElement && batchPanel.hidden;
+			const scannerClosed = !document.getElementById('isbn-scanner-dialog');
+			document.querySelector('[data-check-mode="batch"]')?.click();
+			await new Promise((r) => setTimeout(r, 100));
+			const visiblePanel = document.querySelector('[data-check-batch-panel]');
+			return {
+				batchPanelHidden,
+				batchPanelVisibleAgain: visiblePanel instanceof HTMLElement && !visiblePanel.hidden,
+				inputValue: document.querySelector('[data-batch-isbn-input]')?.value ?? '',
+				scannerClosed,
+				cameraRequests,
+				stoppedTracks,
+			};
+		})()`);
+
+		expect(result.batchPanelHidden).toBe(true);
+		expect(result.batchPanelVisibleAgain).toBe(true);
+		expect(result.inputValue).toBe('9780441172719');
+		expect(result.scannerClosed).toBe(true);
+		expect(result.cameraRequests).toBe(1);
+		expect(result.stoppedTracks).toBeGreaterThanOrEqual(1);
+	});
 });

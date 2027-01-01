@@ -20,6 +20,37 @@ describe("ReadingHistoryPanel SavedViewsBar live counts, apply, and inline editi
               normalizeFilterPresetFilters,
               type SavedFilterPreset,
             } from "#lib/filter-presets.js";
+            import type {
+              CustomFieldDefinition,
+              CustomFieldValuesMap,
+            } from "#lib/custom-fields.js";
+
+            const customFieldDefinitions: CustomFieldDefinition[] = [
+              {
+                id: 1,
+                slug: "signed_copy",
+                label: "Signed copy",
+                field_type: "boolean",
+                options: [],
+                sort_order: 0,
+                created_at: "2026-01-01T00:00:00Z",
+                updated_at: "2026-01-01T00:00:00Z",
+              },
+              {
+                id: 2,
+                slug: "gift_giver",
+                label: "Gift giver",
+                field_type: "text",
+                options: [],
+                sort_order: 1,
+                created_at: "2026-01-01T00:00:00Z",
+                updated_at: "2026-01-01T00:00:00Z",
+              },
+            ];
+            const customFieldReadValues: Record<string, CustomFieldValuesMap> = {
+              "1": { signed_copy: true, gift_giver: "Alice Smith" },
+              "2": { signed_copy: false },
+            };
 
             const cacheKey = {};
             const sessionKey = {};
@@ -40,6 +71,18 @@ describe("ReadingHistoryPanel SavedViewsBar live counts, apply, and inline editi
                 view: "history",
                 filters: normalizeFilterPresetFilters("history", {
                   rating: "5",
+                }),
+              },
+              {
+                id: "signed-reads",
+                name: "Signed reads",
+                view: "history",
+                filters: normalizeFilterPresetFilters("history", {
+                  custom_field: {
+                    field: "signed_copy",
+                    operator: "eq",
+                    value: "true",
+                  },
                 }),
               },
             ]);
@@ -113,6 +156,8 @@ describe("ReadingHistoryPanel SavedViewsBar live counts, apply, and inline editi
               browserTimeZone="UTC"
               profileHeaders={{}}
               savedFilterPresets={presets}
+              {customFieldDefinitions}
+              {customFieldReadValues}
               onSetSearch={(query) => {
                 decisionsSearch = query;
               }}
@@ -365,5 +410,173 @@ describe("ReadingHistoryPanel SavedViewsBar live counts, apply, and inline editi
     ) as Record<string, unknown>;
     expect(updatedFilters.owned_only).toBe(true);
     expect(updatedFilters.missing_metadata).toBe("cover_url");
+  });
+
+  it("persists, counts, applies, and clears custom-field history presets and shows filter reset on custom-only zero matches", async () => {
+    await waitForExpr(
+      `document.querySelector('[data-saved-view-count="signed-reads"]')?.textContent?.trim() === "1"`,
+    );
+
+    // Apply preset with custom_field -> filters to Piranesi only and marks chip active
+    await session.evaluate(`(() => {
+      document.querySelector('[data-saved-view-chip="signed-reads"]').click();
+    })()`);
+    await waitForExpr(
+      `document.querySelector('[data-saved-view-chip="signed-reads"]')?.getAttribute('aria-pressed') === 'true'`,
+    );
+
+    const afterSignedApply = await session.evaluate<{
+      hasPiranesi: boolean;
+      hasLeftHand: boolean;
+      hasProjectHailMary: boolean;
+    }>(`(() => {
+      const text = document.body.textContent || "";
+      return {
+        hasPiranesi: text.includes("Piranesi"),
+        hasLeftHand: text.includes("The Left Hand of Darkness"),
+        hasProjectHailMary: text.includes("Project Hail Mary"),
+      };
+    })()`);
+    expect(afterSignedApply).toEqual({
+      hasPiranesi: true,
+      hasLeftHand: false,
+      hasProjectHailMary: false,
+    });
+
+    // Apply a preset WITHOUT a custom field -> clears the active custom-field filter
+    await session.evaluate(`(() => {
+      document.querySelector('[data-saved-view-chip="owned-missing-cover"]').click();
+    })()`);
+    await waitForExpr(
+      `document.querySelector('[data-saved-view-chip="owned-missing-cover"]')?.getAttribute('aria-pressed') === 'true'`,
+    );
+
+    // Open More filters, verify custom field was cleared, then set a text custom-field filter and save a preset
+    await session.evaluate(`(() => {
+      const toggle = Array.from(document.querySelectorAll("button")).find((btn) =>
+        (btn.textContent || "").includes("More filters"),
+      );
+      if (toggle && toggle.getAttribute("aria-expanded") !== "true") {
+        toggle.click();
+      }
+    })()`);
+    await waitForExpr(
+      `document.querySelector('[data-custom-field-filter-select="history"]') !== null`,
+    );
+
+    const clearedSelectValue = await session.evaluate<string>(
+      `document.querySelector('[data-custom-field-filter-select="history"]')?.value ?? ""`,
+    );
+    expect(clearedSelectValue).toBe("");
+
+    // Reset all filters first so we test a custom-only filter
+    await session.evaluate(`(() => {
+      const select = document.querySelector('[data-custom-field-filter-select="history"]');
+      select.value = "gift_giver";
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    })()`);
+    await waitForExpr(
+      `document.querySelector('[data-custom-field-filter-value="history"]') !== null`,
+    );
+    await session.evaluate(`(() => {
+      const input = document.querySelector('[data-custom-field-filter-value="history"]');
+      input.value = "alice";
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
+
+    // Save current filters (including custom_field) as a new history preset
+    await session.evaluate(`(() => {
+      document.querySelector('[data-edit-view-cancel]')?.click();
+    })()`);
+    await waitForExpr(
+      `document.querySelector('[data-open-save-view-btn]') !== null`,
+    );
+    await session.evaluate(`(() => {
+      document.querySelector('[data-open-save-view-btn]').click();
+    })()`);
+    await waitForExpr(
+      `document.querySelector('[data-save-view-name-input]') !== null`,
+    );
+    await session.evaluate(`(() => {
+      const nameInput = document.querySelector('[data-save-view-name-input]');
+      nameInput.value = "Alice gifts";
+      nameInput.dispatchEvent(new Event("input", { bubbles: true }));
+      document.querySelector('[data-save-view-submit]').click();
+    })()`);
+
+    await waitForExpr(
+      `document.querySelector('[data-saved-view-count="alice-gifts"]')?.textContent?.trim() === "1"`,
+    );
+
+    const savedCustomAction = await session.evaluate<{
+      customField: unknown;
+      chipPressed: string | null;
+    }>(`(() => {
+      const actions = window.__historySavedViewsHost.getSubmittedActions();
+      const saveAction = actions.find((a) => a.action.includes("saveFilterPreset"));
+      const parsed = saveAction ? JSON.parse(saveAction.fields.filters || "{}") : {};
+      return {
+        customField: parsed.custom_field,
+        chipPressed: document.querySelector('[data-saved-view-chip="alice-gifts"]')?.getAttribute('aria-pressed') ?? null,
+      };
+    })()`);
+    expect(savedCustomAction.customField).toEqual({
+      field: "gift_giver",
+      operator: "contains",
+      value: "alice",
+    });
+    expect(savedCustomAction.chipPressed).toBe("true");
+
+    // Clear all filters, then apply ONLY a custom-field filter that matches zero books
+    await session.evaluate(`(() => {
+      // Clear owned_only + missing_metadata by applying signed-reads then changing to non-matching value
+      document.querySelector('[data-saved-view-chip="signed-reads"]').click();
+    })()`);
+    await waitForExpr(
+      `document.querySelector('[data-saved-view-chip="signed-reads"]')?.getAttribute('aria-pressed') === 'true'`,
+    );
+    await session.evaluate(`(() => {
+      const select = document.querySelector('[data-custom-field-filter-select="history"]');
+      select.value = "gift_giver";
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    })()`);
+    await waitForExpr(
+      `document.querySelector('[data-custom-field-filter-value="history"]') !== null`,
+    );
+    await session.evaluate(`(() => {
+      const input = document.querySelector('[data-custom-field-filter-value="history"]');
+      input.value = "NobodyMatchesThisValue";
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
+
+    await waitForExpr(
+      `document.querySelector('[data-clear-filters]') !== null`,
+    );
+
+    const zeroMatchState = await session.evaluate<{
+      text: string;
+      hasFilterEmptyHeading: boolean;
+      hasImportPrompt: boolean;
+      hasClearButton: boolean;
+    }>(`(() => {
+      const text = document.body.textContent || "";
+      return {
+        text,
+        hasFilterEmptyHeading: text.includes("No read books match these filters"),
+        hasImportPrompt: text.includes("No read books yet"),
+        hasClearButton: document.querySelector('[data-clear-filters]') !== null,
+      };
+    })()`);
+    expect(zeroMatchState.hasFilterEmptyHeading).toBe(true);
+    expect(zeroMatchState.hasImportPrompt).toBe(false);
+    expect(zeroMatchState.hasClearButton).toBe(true);
+
+    // Clicking Clear filters resets the custom-only filter and restores all 3 books
+    await session.evaluate(`(() => {
+      document.querySelector('[data-clear-filters]').click();
+    })()`);
+    await waitForExpr(
+      `(document.body.textContent || "").includes("Project Hail Mary")`,
+    );
   });
 });

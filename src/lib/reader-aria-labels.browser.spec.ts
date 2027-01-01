@@ -284,13 +284,18 @@ describe('SettingsView and SourcesView ARIA landmarks, groups, articles, and uni
 					return '[data-ax-audit-id="' + key + '"]';
 				};
 
+				const isHiddenFromAxTree = (el) =>
+					Boolean(el.closest('[hidden], [inert], [aria-hidden="true"]'));
+
 				const unlabeledConfigSections = [];
 				for (const section of Array.from(root.querySelectorAll('section'))) {
+					if (isHiddenFromAxTree(section)) continue;
 					const hasLabel = section.hasAttribute('aria-label') || section.hasAttribute('aria-labelledby');
 					if (!hasLabel) {
 						const directControls = Array.from(
 							section.querySelectorAll('input:not([type="hidden"]), select, textarea, [role="switch"]'),
 						).filter((ctrl) => {
+							if (isHiddenFromAxTree(ctrl)) return false;
 							const nearestNamed = ctrl.closest(
 								'section[aria-label], section[aria-labelledby], form[aria-label], form[aria-labelledby], [role="group"][aria-label], [role="group"][aria-labelledby], article[aria-label], article[aria-labelledby]',
 							);
@@ -308,6 +313,7 @@ describe('SettingsView and SourcesView ARIA landmarks, groups, articles, and uni
 						'section[aria-label], section[aria-labelledby], form, [role="group"], article',
 					),
 				)) {
+					if (isHiddenFromAxTree(el)) continue;
 					const tag = el.tagName.toLowerCase();
 					const expectedRoles =
 						tag === 'section'
@@ -358,7 +364,9 @@ describe('SettingsView and SourcesView ARIA landmarks, groups, articles, and uni
 
 				const controls = Array.from(
 					root.querySelectorAll('input:not([type="hidden"]), select, textarea, [role="switch"]'),
-				).map((ctrl) => {
+				)
+					.filter((ctrl) => !isHiddenFromAxTree(ctrl))
+					.map((ctrl) => {
 					const scopedAncestor = ctrl.closest(
 						'article[aria-label], article[aria-labelledby], [role="group"][aria-label], [role="group"][aria-labelledby], form[aria-label], form[aria-labelledby], section[aria-label], section[aria-labelledby]',
 					);
@@ -833,6 +841,7 @@ describe('SettingsView and SourcesView ARIA landmarks, groups, articles, and uni
 		`);
 
 		const importControlsByMode = new Map<string, string[]>();
+		let checkBatchControls: string[] = [];
 		for (const mode of ['paste', 'check', 'url', 'opml'] as const) {
 			await session.evaluate(`
 				(() => {
@@ -849,6 +858,27 @@ describe('SettingsView and SourcesView ARIA landmarks, groups, articles, and uni
 				mode,
 				modeAudit.controlSummaries.map((c) => c.name)
 			);
+			if (mode === 'check') {
+				await session.evaluate(`
+					(() => {
+						document.querySelector('[data-check-mode="batch"]')?.click();
+						window.__flush();
+					})()
+				`);
+				const batchAudit = await collectDomAndVerifyAxTree();
+				checkBatchControls = batchAudit.controlSummaries.map((c) => c.name);
+				expect(checkBatchControls).toEqual(
+					expect.arrayContaining([
+						'Destination',
+						'Format',
+						'Shelf location',
+						'Acquisition source',
+						'Personal tags',
+						'Owned copy',
+						'ISBNs to stage'
+					])
+				);
+			}
 		}
 
 		expect(importControlsByMode.get('url')).toEqual([
@@ -874,6 +904,7 @@ describe('SettingsView and SourcesView ARIA landmarks, groups, articles, and uni
 			...pastedAudit.controlSummaries.map((c) => c.name),
 			...(importControlsByMode.get('paste') ?? []),
 			...(importControlsByMode.get('check') ?? []),
+			...checkBatchControls,
 			...(importControlsByMode.get('url') ?? []),
 			...(importControlsByMode.get('opml') ?? [])
 		].filter((name) => name !== 'Refresh cadence' && name !== 'Search sources'); // These shared controls recur in snapshots across panels.

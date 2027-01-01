@@ -59,7 +59,21 @@ import {
   type ChallengeShortlistOption,
   type ReadingChallenge,
 } from "#lib/reading-challenges.js";
-import { normalizePersonalTags } from "#lib/personal-tags.js";
+import {
+  normalizePersonalTags,
+  parsePersonalTagsPayload,
+} from "#lib/personal-tags.js";
+import { parseBookFormatPayload } from "#lib/book-format.js";
+import {
+  parseAcquisitionSourcePayload,
+  parseShelfLocationPayload,
+} from "#lib/shelf-acquisition.js";
+import {
+  MAX_BATCH_ISBN_QUEUE_SIZE,
+  normalizeBookBatchIsbn,
+  type BatchIsbnCommitItemResult,
+  type BatchIsbnDestination,
+} from "#lib/batch-isbn-queue.js";
 import {
   normalizeReviewDimensions,
   parseReviewDimensionsFormValue,
@@ -4685,6 +4699,394 @@ export const actions: Actions = {
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
     }
+  },
+  resolveBatchIsbn: async ({ request }) => {
+    const data = await request.formData();
+    const rawIsbn = String(data.get("isbn") ?? "").trim().slice(0, 48);
+    const canonical = normalizeBookBatchIsbn(rawIsbn);
+    if (!canonical) {
+      return fail(400, {
+        message: "Enter a valid 10-digit or 13-digit ISBN with a valid checksum.",
+      });
+    }
+    try {
+      let searchMatches: Array<{
+        title: string;
+        author: string;
+        description: string;
+        cover_url: string;
+        genres: string[];
+        release_date: string | null;
+        date_kind?: string;
+        isbn13: string;
+        isbn10: string;
+        provider: string;
+        provider_id: string;
+        openlibrary_work_id?: string;
+        library_status?:
+          | "read"
+          | "currently-reading"
+          | "did-not-finish"
+          | "to-read"
+          | "saved"
+          | "imported"
+          | "maybe_later"
+          | "rejected"
+          | null;
+        library_rating?: number | null;
+        candidate_id?: number | null;
+      }> = [];
+      try {
+        const searchResult = await engine<{ results?: typeof searchMatches }>(
+          `/api/check-book/search?q=${encodeURIComponent(canonical)}&limit=5`,
+        );
+        if (Array.isArray(searchResult.results)) {
+          searchMatches = searchResult.results;
+        }
+      } catch {
+        // Fall through to POST /api/check-book which can still match library/enrichment directly.
+      }
+
+      const bestMatch =
+        searchMatches.find(
+          (item) =>
+            canonicalIsbn(item.isbn13) === canonical ||
+            canonicalIsbn(item.isbn10) === canonical,
+        ) ?? searchMatches[0];
+
+      const checkPayload: Record<string, unknown> = bestMatch
+        ? {
+            title: bestMatch.title,
+            author: bestMatch.author,
+            isbn: canonical,
+            ...(bestMatch.isbn13 ? { isbn13: bestMatch.isbn13 } : { isbn13: canonical }),
+            ...(bestMatch.isbn10 ? { isbn10: bestMatch.isbn10 } : {}),
+            ...(bestMatch.description ? { description: bestMatch.description } : {}),
+            ...(bestMatch.cover_url ? { cover_url: bestMatch.cover_url } : {}),
+            ...(bestMatch.release_date ? { release_date: bestMatch.release_date } : {}),
+            ...(bestMatch.date_kind ? { date_kind: bestMatch.date_kind } : {}),
+            ...(Array.isArray(bestMatch.genres) && bestMatch.genres.length > 0
+              ? { genres: bestMatch.genres.slice(0, 20) }
+              : {}),
+            ...(bestMatch.provider ? { provider: bestMatch.provider } : {}),
+            ...(bestMatch.provider_id ? { provider_id: bestMatch.provider_id } : {}),
+            ...(bestMatch.openlibrary_work_id
+              ? { openlibrary_work_id: bestMatch.openlibrary_work_id }
+              : {}),
+          }
+        : {
+            title: "",
+            author: "",
+            isbn: canonical,
+            isbn13: canonical,
+          };
+
+      const checked = await engine<{
+        candidate_id: number;
+        title: string;
+        author: string;
+        cover_url?: string;
+        release_date?: string | null;
+        date_kind?: string;
+        isbn13?: string;
+        isbn10?: string;
+        score: number | null;
+        verdict?: string;
+        library_status?:
+          | "read"
+          | "currently-reading"
+          | "did-not-finish"
+          | "to-read"
+          | "saved"
+          | "imported"
+          | "maybe_later"
+          | "rejected"
+          | null;
+        library_rating?: number | null;
+      }>("/api/check-book", {
+        method: "POST",
+        body: JSON.stringify(checkPayload),
+      });
+
+      return {
+        batchIsbnResolved: {
+          isbn: canonical,
+          candidate_id: checked.candidate_id,
+          title: checked.title || bestMatch?.title || `ISBN ${canonical}`,
+          author: checked.author || bestMatch?.author || "Unknown author",
+          cover_url: checked.cover_url || bestMatch?.cover_url || "",
+          isbn13: checked.isbn13 || bestMatch?.isbn13 || canonical,
+          isbn10: checked.isbn10 || bestMatch?.isbn10 || "",
+          release_date: checked.release_date ?? bestMatch?.release_date ?? null,
+          date_kind: checked.date_kind ?? bestMatch?.date_kind ?? "unknown",
+          library_status: checked.library_status ?? bestMatch?.library_status ?? null,
+          library_rating: checked.library_rating ?? bestMatch?.library_rating ?? null,
+          score: typeof checked.score === "number" ? checked.score : null,
+          verdict: checked.verdict ?? "",
+        },
+      };
+    } catch (error) {
+      return fail(engineStatus(error), { message: message(error) });
+    }
+  },
+  commitBatchIsbn: async ({ request }) => {
+    const data = await request.formData();
+    const rawPayload = String(data.get("payload") ?? "").trim();
+    if (!rawPayload) {
+      return fail(400, { message: "Stage at least one resolved ISBN before committing." });
+    }
+    let parsed: {
+      destination?: unknown;
+      defaults?: {
+        owned?: unknown;
+        book_format?: unknown;
+        shelf_location?: unknown;
+        acquisition_source?: unknown;
+        tags?: unknown;
+      };
+      items?: unknown;
+    };
+    try {
+      parsed = JSON.parse(rawPayload) as typeof parsed;
+    } catch {
+      return fail(400, { message: "Invalid batch ISBN commit payload." });
+    }
+
+    const destination: BatchIsbnDestination | null =
+      parsed.destination === "shortlist" || parsed.destination === "read"
+        ? parsed.destination
+        : null;
+    if (!destination) {
+      return fail(400, { message: "Choose Shortlist or Mark Read as the destination." });
+    }
+
+    const rawDefaults = parsed.defaults ?? {};
+    const owned = Boolean(rawDefaults.owned);
+    const parsedBookFormat =
+      rawDefaults.book_format === undefined || rawDefaults.book_format === ""
+        ? ({ ok: true, value: null } as const)
+        : parseBookFormatPayload(rawDefaults.book_format);
+    if (!parsedBookFormat.ok) {
+      return fail(400, { message: parsedBookFormat.message });
+    }
+    const parsedShelf =
+      rawDefaults.shelf_location === undefined || rawDefaults.shelf_location === ""
+        ? ({ ok: true, value: null } as const)
+        : parseShelfLocationPayload(rawDefaults.shelf_location);
+    if (!parsedShelf.ok) {
+      return fail(400, { message: parsedShelf.message });
+    }
+    const parsedAcquisition =
+      rawDefaults.acquisition_source === undefined || rawDefaults.acquisition_source === ""
+        ? ({ ok: true, value: null } as const)
+        : parseAcquisitionSourcePayload(rawDefaults.acquisition_source);
+    if (!parsedAcquisition.ok) {
+      return fail(400, { message: parsedAcquisition.message });
+    }
+    const parsedTags =
+      rawDefaults.tags === undefined
+        ? ({ ok: true, value: [] as string[] } as const)
+        : parsePersonalTagsPayload(rawDefaults.tags);
+    if (!parsedTags.ok) {
+      return fail(400, { message: parsedTags.message });
+    }
+
+    if (!Array.isArray(parsed.items) || parsed.items.length === 0) {
+      return fail(400, { message: "Stage at least one resolved ISBN before committing." });
+    }
+    if (parsed.items.length > MAX_BATCH_ISBN_QUEUE_SIZE) {
+      return fail(400, {
+        message: `Commit ${MAX_BATCH_ISBN_QUEUE_SIZE} books or fewer per batch.`,
+      });
+    }
+
+    type CommitInputItem = {
+      isbn: string;
+      candidate_id: number;
+      skip: boolean;
+    };
+    const items: CommitInputItem[] = [];
+    const seenCandidateIds = new Set<number>();
+    for (const rawItem of parsed.items) {
+      if (!rawItem || typeof rawItem !== "object") continue;
+      const record = rawItem as Record<string, unknown>;
+      const parsedId = idSchema.safeParse(record.candidate_id);
+      const isbn = normalizeBookBatchIsbn(String(record.isbn ?? ""));
+      if (!parsedId.success || !isbn || seenCandidateIds.has(parsedId.data)) continue;
+      seenCandidateIds.add(parsedId.data);
+      items.push({
+        isbn,
+        candidate_id: parsedId.data,
+        skip: Boolean(record.skip),
+      });
+    }
+    if (items.length === 0) {
+      return fail(400, { message: "No valid resolved books were provided to commit." });
+    }
+
+    const metadataPayload: Record<string, unknown> = { owned };
+    if (parsedBookFormat.value !== null) {
+      metadataPayload.book_format = parsedBookFormat.value;
+    }
+    if (parsedShelf.value !== null) {
+      metadataPayload.shelf_location = parsedShelf.value;
+    }
+    if (parsedAcquisition.value !== null) {
+      metadataPayload.acquisition_source = parsedAcquisition.value;
+    }
+    const tagsToApply = parsedTags.value;
+
+    const results: BatchIsbnCommitItemResult[] = [];
+    const activeItems: CommitInputItem[] = [];
+    for (const item of items) {
+      if (item.skip) {
+        results.push({
+          isbn: item.isbn,
+          candidate_id: item.candidate_id,
+          status: "skipped",
+          message: "Skipped (already in library).",
+        });
+      } else {
+        activeItems.push(item);
+      }
+    }
+
+    const applyDefaultsToCandidate = async (candidateId: number) => {
+      await engine(`/api/recommendations/${candidateId}/metadata`, {
+        method: "PUT",
+        body: JSON.stringify(metadataPayload),
+      });
+      if (tagsToApply.length > 0) {
+        await engine(`/api/recommendations/${candidateId}/tags`, {
+          method: "PUT",
+          body: JSON.stringify({ tags: tagsToApply }),
+        });
+      }
+    };
+
+    const addedShortlistIds: number[] = [];
+    let shortlistPositions:
+      | Array<{ id: number; shortlist_position: number | null }>
+      | undefined;
+
+    if (activeItems.length > 0) {
+      if (destination === "shortlist") {
+        let bulkSucceeded = false;
+        let bulkError = "Could not add books to Shortlist.";
+        try {
+          const bulkResult = await engine<{ positions?: unknown }>(
+            "/api/recommendations/bulk-feedback",
+            {
+              method: "POST",
+              body: JSON.stringify({
+                ids: activeItems.map((item) => item.candidate_id),
+                action: "save",
+              }),
+            },
+          );
+          shortlistPositions = parseShortlistPositions(bulkResult?.positions);
+          bulkSucceeded = true;
+        } catch (error) {
+          bulkError = message(error);
+        }
+
+        if (!bulkSucceeded) {
+          for (const item of activeItems) {
+            results.push({
+              isbn: item.isbn,
+              candidate_id: item.candidate_id,
+              status: "failed",
+              message: bulkError,
+            });
+          }
+        } else {
+          for (const item of activeItems) {
+            try {
+              await applyDefaultsToCandidate(item.candidate_id);
+              addedShortlistIds.push(item.candidate_id);
+              results.push({
+                isbn: item.isbn,
+                candidate_id: item.candidate_id,
+                status: "added",
+                message: "Added to Shortlist.",
+                library_status: "saved",
+              });
+            } catch (error) {
+              results.push({
+                isbn: item.isbn,
+                candidate_id: item.candidate_id,
+                status: "failed",
+                message: message(error),
+              });
+            }
+          }
+        }
+      } else {
+        for (const item of activeItems) {
+          try {
+            await applyDefaultsToCandidate(item.candidate_id);
+            await engine(`/api/recommendations/${item.candidate_id}/read`, {
+              method: "POST",
+              body: JSON.stringify(
+                parsedBookFormat.value ? { book_format: parsedBookFormat.value } : {},
+              ),
+            });
+            results.push({
+              isbn: item.isbn,
+              candidate_id: item.candidate_id,
+              status: "added",
+              message: "Marked as Read.",
+              library_status: "read",
+            });
+          } catch (error) {
+            results.push({
+              isbn: item.isbn,
+              candidate_id: item.candidate_id,
+              status: "failed",
+              message: message(error),
+            });
+          }
+        }
+      }
+    }
+
+    const addedCount = results.filter((entry) => entry.status === "added").length;
+    const skippedCount = results.filter((entry) => entry.status === "skipped").length;
+    const failedCount = results.filter((entry) => entry.status === "failed").length;
+    const destinationLabel = destination === "shortlist" ? "Shortlist" : "Read";
+
+    const parts: string[] = [];
+    if (addedCount > 0) {
+      parts.push(
+        `${addedCount} book${addedCount === 1 ? "" : "s"} ${destination === "shortlist" ? `added to ${destinationLabel}` : "marked as Read"}`,
+      );
+    }
+    if (skippedCount > 0) {
+      parts.push(`${skippedCount} skipped`);
+    }
+    if (failedCount > 0) {
+      parts.push(`${failedCount} failed`);
+    }
+
+    return {
+      message: parts.length > 0 ? `${parts.join(", ")}.` : "No changes applied.",
+      reloadWorkspace: addedCount > 0,
+      ...(addedShortlistIds.length > 0
+        ? {
+            delta: {
+              books: addedShortlistIds.map((id) => ({ id, status: "saved" })),
+              ...(shortlistPositions !== undefined ? { shortlistPositions } : {}),
+            },
+          }
+        : {}),
+      batchIsbnCommit: {
+        destination,
+        addedCount,
+        skippedCount,
+        failedCount,
+        results,
+      },
+    };
   },
   previewPasteSource: async ({ request }) => {
     const data = await request.formData();
