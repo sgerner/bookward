@@ -145,9 +145,11 @@
     }
   }
 
+  // Derived so a workspace reload for the same profile keeps open edits.
+  const activeProfileId = $derived(profileHeaders["x-bookward-profile"] ?? "");
+
   $effect(() => {
-    const activeProfile = profileHeaders["x-bookward-profile"] ?? "";
-    void activeProfile;
+    void activeProfileId;
     const generation = ++activeProfileGeneration;
     definitions = [];
     pending = false;

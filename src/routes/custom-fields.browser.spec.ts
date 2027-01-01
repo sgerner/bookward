@@ -828,6 +828,62 @@ describe("Custom fields per-profile loading, Settings retry/reload, and Reading 
     expect(result.staleDeleteIgnored).toBe(true);
   });
 
+  it("keeps open edits and the Shortlist filter when the same profile's data reloads", async () => {
+    const result = await session.evaluate<{
+      editedLabel: string;
+      filterField: string;
+      filterValue: string;
+      filterFieldAfterSwitch: string;
+    }>(`(async () => {
+      const waitFor = async (fn, timeoutMs = 4000) => {
+        const startedAt = Date.now();
+        while (Date.now() - startedAt < timeoutMs) {
+          const found = fn();
+          if (found) return found;
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+        throw new Error("Timed out waiting for condition");
+      };
+      const pick = (select, value) => {
+        select.value = value;
+        select.dispatchEvent(new Event("change", { bubbles: true }));
+      };
+      const fieldSelector = '[data-custom-field-filter-select="shortlist"]';
+      const valueSelector = '[data-custom-field-filter-value="shortlist"]';
+
+      await window.__cfHarness.mountReader("settings", "alice", { query: "tab=library" });
+      (await waitFor(() => document.querySelector('[data-custom-field-edit="1"]'))).click();
+      const label = await waitFor(() => document.querySelector("#edit-custom-field-label-1"));
+      label.value = "Unsaved label";
+      label.dispatchEvent(new Event("input", { bubbles: true }));
+      window.__cfHarness.switchProfile("alice");
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      const editedLabel = document.querySelector("#edit-custom-field-label-1")?.value ?? "";
+
+      await window.__cfHarness.mountReader("saved", "alice");
+      pick(await waitFor(() => document.querySelector(fieldSelector)), "signed_copy");
+      pick(await waitFor(() => document.querySelector(valueSelector)), "true");
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      window.__cfHarness.switchProfile("alice");
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      const filterField = document.querySelector(fieldSelector)?.value ?? "";
+      const filterValue = document.querySelector(valueSelector)?.value ?? "";
+
+      window.__cfHarness.switchProfile("bob");
+      await waitFor(() => document.querySelector(fieldSelector + ' option[value="book_club"]'));
+      const filterFieldAfterSwitch = document.querySelector(fieldSelector).value;
+
+      return { editedLabel, filterField, filterValue, filterFieldAfterSwitch };
+    })()`);
+
+    expect(result).toEqual({
+      editedLabel: "Unsaved label",
+      filterField: "signed_copy",
+      filterValue: "true",
+      filterFieldAfterSwitch: "",
+    });
+  });
+
   it("omits deleted custom field slugs from saved Reading History view payloads", async () => {
     const result = await session.evaluate<{
       beforeDeleteCustomField: unknown;

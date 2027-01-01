@@ -3452,6 +3452,12 @@
     bookRelationships = [];
     bookRelationshipsFetchSeq += 1;
     pendingShortlistFocus = null;
+  });
+
+  // Derived so a workspace reload for the same profile keeps the Shortlist filter.
+  const customFieldsProfileId = $derived(data.user?.profile_id ?? "");
+  $effect(() => {
+    void customFieldsProfileId;
     customFieldDefinitions = [];
     customFieldBookValues = {
       candidates: {},
