@@ -100,11 +100,13 @@ def _candidate_in_library(
     has_copies: bool,
     shelf_location: str | None,
 ) -> bool:
+    status = str(row.get("status") or "").strip().lower()
+    if status == "read":
+        return False
     if has_copies or shelf_location is not None:
         return True
     if bool(row.get("owned")):
         return True
-    status = str(row.get("status") or "").strip().lower()
     return status in _LIBRARY_CANDIDATE_STATUSES
 
 
@@ -147,7 +149,8 @@ def build_shelf_audit_catalog(
 
     # 1. Reading history entries and their active copies
     read_rows = con.execute(
-        "SELECT * FROM reads ORDER BY LOWER(title) ASC, id ASC"
+        "SELECT * FROM reads WHERE COALESCE(LOWER(TRIM(source)), '') != 'demo' "
+        "ORDER BY LOWER(title) ASC, id ASC"
     ).fetchall()
     for raw_read in read_rows:
         read_dict = dict(raw_read)
@@ -207,7 +210,8 @@ def build_shelf_audit_catalog(
             )
 
     cand_rows = con.execute(
-        "SELECT * FROM candidates ORDER BY LOWER(title) ASC, id ASC"
+        "SELECT * FROM candidates WHERE COALESCE(LOWER(TRIM(status)), '') != 'read' "
+        "ORDER BY LOWER(title) ASC, id ASC"
     ).fetchall()
     for raw_cand in cand_rows:
         cand_dict = dict(raw_cand)
@@ -392,11 +396,15 @@ def reconcile_shelf_audit(
                 touched_read_ids.append(target_id)
         else:
             parent_row = con.execute(
-                "SELECT id FROM candidates WHERE id=?",
+                "SELECT id, status FROM candidates WHERE id=?",
                 (target_id,),
             ).fetchone()
             if parent_row is None:
                 raise LookupError(f"Candidate {target_id} not found.")
+            if str(parent_row["status"] or "").strip().lower() == "read":
+                raise ValueError(
+                    f"Candidate {target_id} has already been marked read and cannot be reconciled."
+                )
             if copy_id is None:
                 materialized = ensure_primary_copy_materialized(
                     con, candidate_id=target_id, force=True
