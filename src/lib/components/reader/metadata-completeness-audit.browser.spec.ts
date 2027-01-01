@@ -40,7 +40,7 @@ describe("ReadingHistoryPanel missing-metadata audit strip, goal/world gaps, and
               serverHistory={[]}
               {decisionsSearch}
               browserTimeZone="UTC"
-              todayIso="2026-06-15"
+              todayIsoDate="2026-06-15"
               {readingGoals}
               profileHeaders={{}}
               onClearSearch={() => {
