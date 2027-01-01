@@ -1,3 +1,6 @@
+import type { BookCopy } from "./book-copies.js";
+import type { ShelfAcquisitionMetadata } from "./shelf-acquisition.js";
+
 export type MetadataTaxonomyField =
   | "publisher"
   | "imprint"
@@ -439,4 +442,126 @@ export function formatTaxonomyRenameSummary(
         ? `${parts[0]} and ${parts[1]}`
         : `${parts.slice(0, -1).join(", ")}, and ${parts[parts.length - 1]}`;
   return `${action} (${detail} updated).`;
+}
+
+export function rewriteTaxonomyFilterValue(
+  currentValue: string,
+  fromValue: string,
+  toValue: string,
+): string {
+  const fromKey = fromValue.trim().toLowerCase();
+  if (!fromKey) return currentValue;
+  if (
+    currentValue.trim().toLowerCase() === fromKey &&
+    currentValue !== toValue
+  ) {
+    return toValue;
+  }
+  return currentValue;
+}
+
+export function rewriteNullableStringOverrides(
+  overrides: Record<number, string | null>,
+  fromValue: string,
+  toValue: string,
+): Record<number, string | null> {
+  const fromKey = fromValue.trim().toLowerCase();
+  if (!fromKey) return overrides;
+  const entries = Object.entries(overrides);
+  if (entries.length === 0) return overrides;
+
+  let changed = false;
+  const next: Record<number, string | null> = {};
+  for (const [key, value] of entries) {
+    const id = Number(key);
+    if (
+      typeof value === "string" &&
+      value.trim().toLowerCase() === fromKey &&
+      value !== toValue
+    ) {
+      next[id] = toValue;
+      changed = true;
+    } else {
+      next[id] = value;
+    }
+  }
+  return changed ? next : overrides;
+}
+
+export function rewriteShelfAcquisitionOverrides(
+  overrides: Record<number, Partial<ShelfAcquisitionMetadata>>,
+  fromValue: string,
+  toValue: string,
+): Record<number, Partial<ShelfAcquisitionMetadata>> {
+  const fromKey = fromValue.trim().toLowerCase();
+  if (!fromKey) return overrides;
+  const entries = Object.entries(overrides);
+  if (entries.length === 0) return overrides;
+
+  let changed = false;
+  const next: Record<number, Partial<ShelfAcquisitionMetadata>> = {};
+  for (const [key, value] of entries) {
+    const id = Number(key);
+    const current = value?.acquisition_source;
+    if (
+      typeof current === "string" &&
+      current.trim().toLowerCase() === fromKey &&
+      current !== toValue
+    ) {
+      next[id] = { ...value, acquisition_source: toValue };
+      changed = true;
+    } else {
+      next[id] = value;
+    }
+  }
+  return changed ? next : overrides;
+}
+
+export function rewriteBookCopiesAcquisitionSource<
+  T extends Pick<BookCopy, "acquisition_source">,
+>(copies: readonly T[], fromValue: string, toValue: string): T[] {
+  const fromKey = fromValue.trim().toLowerCase();
+  if (!fromKey || copies.length === 0) return copies as T[];
+
+  let changed = false;
+  const next = copies.map((copy) => {
+    const current = copy.acquisition_source;
+    if (
+      typeof current === "string" &&
+      current.trim().toLowerCase() === fromKey &&
+      current !== toValue
+    ) {
+      changed = true;
+      return { ...copy, acquisition_source: toValue };
+    }
+    return copy;
+  });
+  return changed ? next : (copies as T[]);
+}
+
+export function rewriteBookCopyOverrides(
+  overrides: Record<number, BookCopy[]>,
+  fromValue: string,
+  toValue: string,
+): Record<number, BookCopy[]> {
+  const fromKey = fromValue.trim().toLowerCase();
+  if (!fromKey) return overrides;
+  const entries = Object.entries(overrides);
+  if (entries.length === 0) return overrides;
+
+  let changed = false;
+  const next: Record<number, BookCopy[]> = {};
+  for (const [key, copies] of entries) {
+    const id = Number(key);
+    const updatedCopies = rewriteBookCopiesAcquisitionSource(
+      copies,
+      fromValue,
+      toValue,
+    );
+    if (updatedCopies !== copies) {
+      changed = true;
+    }
+    next[id] = updatedCopies;
+  }
+  return changed ? next : overrides;
 }
