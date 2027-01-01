@@ -7309,6 +7309,7 @@ CANDIDATE_USER_LINK_RETENTION_REFS: tuple[tuple[str, str], ...] = (
     ("book_companion_links", "candidate_id"),
     ("book_copies", "candidate_id"),
     ("book_components", "candidate_id"),
+    ("book_custom_field_values", "candidate_id"),
     ("book_relationships", "source_candidate_id"),
     ("book_relationships", "target_candidate_id"),
     ("reading_challenge_prompts", "candidate_id"),

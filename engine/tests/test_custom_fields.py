@@ -25,6 +25,7 @@ from afterword_engine.custom_fields import (
     set_book_custom_field_values,
 )
 from afterword_engine.database import (
+    CANDIDATE_USER_LINK_RETENTION_REFS,
     CUSTOM_FIELDS_MIGRATION_VERSION,
     MIGRATIONS,
     PUBLISHER_IMPRINT_MIGRATION_VERSION,
@@ -106,6 +107,7 @@ def test_migration_110_upgrades_from_109_idempotently(
         }
         assert "custom_field_definitions" in tables
         assert "book_custom_field_values" in tables
+        assert ("book_custom_field_values", "candidate_id") in CANDIDATE_USER_LINK_RETENTION_REFS
 
 
 def test_custom_fields_crud_reorder_caps_and_cascade_delete(database: Path):
