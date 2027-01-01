@@ -1,6 +1,6 @@
 <script lang="ts">
   import { tick } from "svelte";
-  import { Pencil, RefreshCw, X } from "@lucide/svelte";
+  import { Pencil, RefreshCw, ScanBarcode, X } from "@lucide/svelte";
   import InlineAlert from "#lib/components/InlineAlert.svelte";
   import { payloadErrorMessage } from "#lib/client-errors.js";
   import {
@@ -31,6 +31,7 @@
     profileHeaders?: Record<string, string>;
     onSelectPath: (path: string, mode: "branch" | "substring") => void;
     onRenamed?: (result: ShelfRenameResult) => void;
+    onScanShelf?: (branchPath: string, opener: HTMLElement | null) => void;
   };
 
   let {
@@ -41,6 +42,7 @@
     profileHeaders = {},
     onSelectPath,
     onRenamed = undefined,
+    onScanShelf = undefined,
   }: Props = $props();
 
   let renameOpen = $state(false);
@@ -114,6 +116,9 @@
 
   const canRenameActiveBranch = $derived(
     !isUnassignedActive && Boolean(activeBranchPath),
+  );
+  const canScanActiveBranch = $derived(
+    !isUnassignedActive && Boolean(activeBranchPath) && Boolean(onScanShelf),
   );
 
   function selectNode(node: ShelfTreeNode) {
@@ -323,6 +328,17 @@
         >
           <Pencil size={13} aria-hidden="true" />
           <span>Rename</span>
+        </button>
+      {/if}
+      {#if canScanActiveBranch && !renameOpen}
+        <button
+          type="button"
+          data-shelf-browser-scan-trigger={scope}
+          class="btn btn-xs btn-reflow min-h-8 gap-1 preset-tonal-secondary"
+          onclick={(event) => onScanShelf?.(activeBranchPath, event.currentTarget)}
+        >
+          <ScanBarcode size={13} aria-hidden="true" />
+          <span>Scan shelf</span>
         </button>
       {/if}
       {#if activePath.trim()}
