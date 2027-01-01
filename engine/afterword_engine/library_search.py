@@ -9,6 +9,7 @@ from collections.abc import Collection
 from typing import Any
 
 from .book_quotes import escape_like_pattern, format_quote_location
+from .custom_fields import custom_fields_tables_exist
 
 ALLOWED_SEARCH_GROUPS: tuple[str, ...] = ("books", "quotes", "notes", "lists")
 MIN_QUERY_LENGTH = 2
@@ -187,14 +188,24 @@ def matching_candidate_ids(con: sqlite3.Connection, term: str) -> list[int]:
     """Return every candidate a search for ``term`` could surface, visible or not."""
     con.create_function("casefold", 1, _casefold, deterministic=True)
     pattern = f"%{escape_like_pattern(term.casefold())}%"
-    rows = con.execute(
+    sql = (
         f"SELECT c.id FROM candidates c WHERE {_CANDIDATE_TEXT_SQL} "
         "UNION SELECT candidate_id FROM book_copies WHERE candidate_id IS NOT NULL "
         "AND casefold(COALESCE(note, '')) LIKE ? ESCAPE '\\' "
         "UNION SELECT candidate_id FROM custom_list_items WHERE candidate_id IS NOT NULL "
-        "AND casefold(COALESCE(note, '')) LIKE ? ESCAPE '\\'",
-        [pattern] * 11,
-    ).fetchall()
+        "AND casefold(COALESCE(note, '')) LIKE ? ESCAPE '\\'"
+    )
+    params = [pattern] * 11
+    if custom_fields_tables_exist(con):
+        sql += (
+            " UNION SELECT v.candidate_id FROM book_custom_field_values v "
+            "JOIN custom_field_definitions d ON d.id = v.field_id "
+            "WHERE v.candidate_id IS NOT NULL "
+            "AND d.field_type IN ('text', 'select') "
+            "AND casefold(COALESCE(v.value_text, '')) LIKE ? ESCAPE '\\'"
+        )
+        params.append(pattern)
+    rows = con.execute(sql, params).fetchall()
     return [int(row[0]) for row in rows]
 
 
@@ -226,6 +237,19 @@ def _search_books(
 ) -> tuple[list[dict[str, Any]], int]:
     term_lower = term.casefold()
 
+    has_custom_fields = custom_fields_tables_exist(con)
+
+    read_custom_field_clause = (
+        " OR EXISTS ("
+        "SELECT 1 FROM book_custom_field_values v "
+        "JOIN custom_field_definitions d ON d.id = v.field_id "
+        "WHERE v.read_id = reads.id "
+        "AND d.field_type IN ('text', 'select') "
+        "AND casefold(COALESCE(v.value_text, '')) LIKE ? ESCAPE '\\'"
+        ")"
+        if has_custom_fields
+        else ""
+    )
     read_where = (
         "(casefold(title) LIKE ? ESCAPE '\\' "
         "OR casefold(author) LIKE ? ESCAPE '\\' "
@@ -235,9 +259,10 @@ def _search_books(
         "OR casefold(COALESCE(isbn, '')) LIKE ? ESCAPE '\\' "
         "OR casefold(COALESCE(shelf_location, '')) LIKE ? ESCAPE '\\' "
         "OR casefold(COALESCE(acquisition_source, '')) LIKE ? ESCAPE '\\' "
-        "OR casefold(COALESCE(recommended_by, '')) LIKE ? ESCAPE '\\')"
+        "OR casefold(COALESCE(recommended_by, '')) LIKE ? ESCAPE '\\'"
+        f"{read_custom_field_clause})"
     )
-    read_params = [pattern] * 9
+    read_params = [pattern] * (10 if has_custom_fields else 9)
     read_total_row = con.execute(
         f"SELECT COUNT(*) AS total FROM reads WHERE {read_where}",
         read_params,
@@ -248,8 +273,24 @@ def _search_books(
         allowed_candidate_ids,
         allowed_ids_json,
     )
-    cand_where = f"{cand_visibility_sql} AND {_CANDIDATE_TEXT_SQL}"
-    cand_params: list[Any] = [*cand_visibility_params, *([pattern] * 9)]
+    cand_custom_field_clause = (
+        " OR EXISTS ("
+        "SELECT 1 FROM book_custom_field_values v "
+        "JOIN custom_field_definitions d ON d.id = v.field_id "
+        "WHERE v.candidate_id = c.id "
+        "AND d.field_type IN ('text', 'select') "
+        "AND casefold(COALESCE(v.value_text, '')) LIKE ? ESCAPE '\\'"
+        ")"
+        if has_custom_fields
+        else ""
+    )
+    cand_where = (
+        f"{cand_visibility_sql} AND ({_CANDIDATE_TEXT_SQL}{cand_custom_field_clause})"
+    )
+    cand_params: list[Any] = [
+        *cand_visibility_params,
+        *([pattern] * (10 if has_custom_fields else 9)),
+    ]
     if allowed_candidate_ids is not None and not allowed_candidate_ids:
         cand_total = 0
     else:
@@ -298,21 +339,58 @@ def _search_books(
             [*cand_params, pattern, pattern, cand_fetch_limit],
         ).fetchall()
 
+    read_custom_fields_by_id: dict[int, list[tuple[str, str]]] = {}
+    cand_custom_fields_by_id: dict[int, list[tuple[str, str]]] = {}
+    if has_custom_fields and read_rows:
+        read_ids_page = [int(row["id"]) for row in read_rows]
+        placeholders = ",".join("?" for _ in read_ids_page)
+        for cf_row in con.execute(
+            f"SELECT v.read_id, d.label, v.value_text "
+            f"FROM book_custom_field_values v "
+            f"JOIN custom_field_definitions d ON d.id = v.field_id "
+            f"WHERE v.read_id IN ({placeholders}) "
+            f"AND d.field_type IN ('text', 'select') "
+            f"AND v.value_text IS NOT NULL "
+            f"ORDER BY d.sort_order ASC, d.id ASC",
+            read_ids_page,
+        ).fetchall():
+            read_custom_fields_by_id.setdefault(int(cf_row["read_id"]), []).append(
+                (f"custom_field:{cf_row['label']}", str(cf_row["value_text"]))
+            )
+    if has_custom_fields and cand_rows:
+        cand_ids_page = [int(row["id"]) for row in cand_rows]
+        placeholders = ",".join("?" for _ in cand_ids_page)
+        for cf_row in con.execute(
+            f"SELECT v.candidate_id, d.label, v.value_text "
+            f"FROM book_custom_field_values v "
+            f"JOIN custom_field_definitions d ON d.id = v.field_id "
+            f"WHERE v.candidate_id IN ({placeholders}) "
+            f"AND d.field_type IN ('text', 'select') "
+            f"AND v.value_text IS NOT NULL "
+            f"ORDER BY d.sort_order ASC, d.id ASC",
+            cand_ids_page,
+        ).fetchall():
+            cand_custom_fields_by_id.setdefault(
+                int(cf_row["candidate_id"]), []
+            ).append((f"custom_field:{cf_row['label']}", str(cf_row["value_text"])))
+
     read_items: list[dict[str, Any]] = []
     for row in read_rows:
+        read_candidates: list[tuple[str, str | None]] = [
+            ("review", row["review"]),
+            ("title", row["title"]),
+            ("author", row["author"]),
+            ("additional_authors", row["additional_authors"]),
+            ("tags", row["tags"]),
+            ("shelf_location", row["shelf_location"]),
+            ("acquisition_source", row["acquisition_source"]),
+            ("recommended_by", row["recommended_by"]),
+            ("isbn", row["isbn"]),
+            *read_custom_fields_by_id.get(int(row["id"]), ()),
+        ]
         matched_field, matched_value = _first_matched_field(
             term_lower,
-            [
-                ("review", row["review"]),
-                ("title", row["title"]),
-                ("author", row["author"]),
-                ("additional_authors", row["additional_authors"]),
-                ("tags", row["tags"]),
-                ("shelf_location", row["shelf_location"]),
-                ("acquisition_source", row["acquisition_source"]),
-                ("recommended_by", row["recommended_by"]),
-                ("isbn", row["isbn"]),
-            ],
+            read_candidates,
             "title",
         )
         snippet = (
@@ -340,18 +418,20 @@ def _search_books(
     cand_items: list[dict[str, Any]] = []
     for row in cand_rows:
         status = str(row["status"] or "")
+        cand_candidates: list[tuple[str, str | None]] = [
+            ("note", row["note"]),
+            ("title", row["title"]),
+            ("author", row["author"]),
+            ("description", row["description"]),
+            ("tags", row["tags"]),
+            ("shelf_location", row["shelf_location"]),
+            ("recommended_by", row["recommended_by"]),
+            ("isbn", row["isbn13"] or row["isbn10"]),
+            *cand_custom_fields_by_id.get(int(row["id"]), ()),
+        ]
         matched_field, matched_value = _first_matched_field(
             term_lower,
-            [
-                ("note", row["note"]),
-                ("title", row["title"]),
-                ("author", row["author"]),
-                ("description", row["description"]),
-                ("tags", row["tags"]),
-                ("shelf_location", row["shelf_location"]),
-                ("recommended_by", row["recommended_by"]),
-                ("isbn", row["isbn13"] or row["isbn10"]),
-            ],
+            cand_candidates,
             "title",
         )
         snippet = (

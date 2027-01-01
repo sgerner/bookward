@@ -100,6 +100,17 @@ from .book_relationships import (
     validate_relationship_note,
     validate_relationship_type,
 )
+from .custom_fields import (
+    MAX_CUSTOM_FIELD_DEFINITIONS,
+    create_custom_field_definition,
+    delete_custom_field_definition,
+    fetch_all_book_custom_field_values,
+    get_book_custom_field_values,
+    list_custom_field_definitions,
+    reorder_custom_field_definitions,
+    set_book_custom_field_values,
+    update_custom_field_definition,
+)
 from .custom_lists import (
     CustomListNotFoundError,
     CustomListNoteMergeConflictError,
@@ -31953,6 +31964,12 @@ def update_external_links(payload: ExternalLinkTemplatesUpdateIn):
     return {"external_link_templates": saved}
 
 
+class SavedFilterPresetCustomFieldIn(BaseModel):
+    field: str = Field(default="", max_length=64)
+    operator: str = Field(default="eq", max_length=16)
+    value: str = Field(default="", max_length=500)
+
+
 class SavedFilterPresetFiltersIn(BaseModel):
     q: str = Field(default="", max_length=200)
     genre: str = Field(default="", max_length=100)
@@ -31972,6 +31989,7 @@ class SavedFilterPresetFiltersIn(BaseModel):
     owned_only: bool = False
     book_format: str = Field(default="", max_length=32)
     challenge_filter: str | int | None = None
+    custom_field: SavedFilterPresetCustomFieldIn | None = None
     award: str = Field(default="", max_length=200)
     honor_level: str = Field(default="", max_length=32)
     search_mode: str = Field(default="literal", max_length=32)
@@ -33239,3 +33257,163 @@ def api_v1_swagger_ui_asset(asset_name: str):
         media_type=media_type,
         headers={"Cache-Control": "public, max-age=86400"},
     )
+
+
+class CustomFieldDefinitionCreateIn(BaseModel):
+    label: str
+    field_type: str
+    options: list[str] | None = None
+
+
+class CustomFieldDefinitionUpdateIn(BaseModel):
+    label: str | None = None
+    options: list[str] | None = None
+
+
+class CustomFieldReorderIn(BaseModel):
+    ordered_ids: list[int]
+
+
+class BookCustomFieldValuesIn(BaseModel):
+    values: dict[str, Any] = Field(default_factory=dict)
+
+
+def _validate_custom_field_book_target(
+    con: sqlite3.Connection, book_type: str, book_id: int
+) -> tuple[int | None, int | None]:
+    normalized_type = book_type.strip().casefold()
+    if normalized_type not in ("candidate", "read"):
+        raise HTTPException(
+            422, "book_type must be either 'candidate' or 'read'."
+        )
+    if book_id <= 0:
+        raise HTTPException(404, "Book not found")
+    if normalized_type == "candidate":
+        row = con.execute(
+            "SELECT id FROM candidates WHERE id = ?", (book_id,)
+        ).fetchone()
+        if row is None:
+            raise HTTPException(404, "Book not found")
+        return book_id, None
+    row = con.execute("SELECT id FROM reads WHERE id = ?", (book_id,)).fetchone()
+    if row is None:
+        raise HTTPException(404, "Read entry not found")
+    return None, book_id
+
+
+@app.get("/api/custom-fields")
+def list_custom_fields(include_values: bool = Query(default=False)):
+    """List custom field definitions, optionally with all per-book values for filtering."""
+    with connect() as con:
+        definitions = list_custom_field_definitions(con)
+        payload: dict[str, Any] = {
+            "definitions": definitions,
+            "max_definitions": MAX_CUSTOM_FIELD_DEFINITIONS,
+        }
+        if include_values:
+            payload["values"] = fetch_all_book_custom_field_values(con)
+    return payload
+
+
+@app.post("/api/custom-fields", status_code=201)
+def create_custom_field(payload: CustomFieldDefinitionCreateIn):
+    """Create a typed custom field definition."""
+    with transaction() as con:
+        try:
+            created = create_custom_field_definition(
+                con,
+                label=payload.label,
+                field_type=payload.field_type,
+                options=payload.options,
+            )
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+    return created
+
+
+@app.put("/api/custom-fields/reorder")
+def reorder_custom_fields(payload: CustomFieldReorderIn):
+    """Reorder custom field definitions."""
+    with transaction() as con:
+        try:
+            definitions = reorder_custom_field_definitions(con, payload.ordered_ids)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+    return {
+        "definitions": definitions,
+        "max_definitions": MAX_CUSTOM_FIELD_DEFINITIONS,
+    }
+
+
+@app.put("/api/custom-fields/{field_id}")
+def update_custom_field(field_id: int, payload: CustomFieldDefinitionUpdateIn):
+    """Rename a custom field definition or update select options."""
+    if field_id <= 0:
+        raise HTTPException(404, "Custom field not found")
+    with transaction() as con:
+        try:
+            updated = update_custom_field_definition(
+                con,
+                field_id,
+                label=payload.label,
+                options=payload.options,
+            )
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        if updated is None:
+            raise HTTPException(404, "Custom field not found")
+    return updated
+
+
+@app.delete("/api/custom-fields/{field_id}")
+def delete_custom_field(field_id: int):
+    """Delete a custom field definition and cascade its stored book values."""
+    if field_id <= 0:
+        raise HTTPException(404, "Custom field not found")
+    with transaction() as con:
+        deleted = delete_custom_field_definition(con, field_id)
+        if not deleted:
+            raise HTTPException(404, "Custom field not found")
+    return {"deleted": True, "id": field_id}
+
+
+@app.get("/api/custom-fields/books/{book_type}/{book_id}")
+def get_book_custom_fields(book_type: str, book_id: int):
+    """Return custom field values for a candidate or read entry."""
+    with connect() as con:
+        candidate_id, read_id = _validate_custom_field_book_target(
+            con, book_type, book_id
+        )
+        values = get_book_custom_field_values(
+            con, candidate_id=candidate_id, read_id=read_id
+        )
+    return {
+        "book_type": book_type.strip().casefold(),
+        "book_id": book_id,
+        "values": values,
+    }
+
+
+@app.put("/api/custom-fields/books/{book_type}/{book_id}")
+def update_book_custom_fields(
+    book_type: str, book_id: int, payload: BookCustomFieldValuesIn
+):
+    """Validate and save typed custom field values for a candidate or read entry."""
+    with transaction() as con:
+        candidate_id, read_id = _validate_custom_field_book_target(
+            con, book_type, book_id
+        )
+        try:
+            values = set_book_custom_field_values(
+                con,
+                candidate_id=candidate_id,
+                read_id=read_id,
+                values=payload.values,
+            )
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+    return {
+        "book_type": book_type.strip().casefold(),
+        "book_id": book_id,
+        "values": values,
+    }

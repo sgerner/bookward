@@ -90,6 +90,19 @@
     showsBookRelationships,
   } from "#lib/book-relationships.js";
   import FilterSlot from "#lib/components/reader/FilterSlot.svelte";
+  import BookCustomFieldsSection from "#lib/components/reader/BookCustomFieldsSection.svelte";
+  import CustomFieldFilterControl from "#lib/components/reader/CustomFieldFilterControl.svelte";
+  import {
+    defaultCustomFieldFilterOperator,
+    matchesCustomFieldFilter,
+    normalizeCustomFieldBookValuesIndex,
+    normalizeCustomFieldDefinitions,
+    normalizeSavedCustomFieldFilter,
+    type CustomFieldBookValuesIndex,
+    type CustomFieldDefinition,
+    type CustomFieldFilterOperator,
+    type CustomFieldValuesMap,
+  } from "#lib/custom-fields.js";
   import {
     MAX_NEGATIVE_SIMILAR_SEEDS,
     MAX_POSITIVE_SIMILAR_SEEDS,
@@ -1844,6 +1857,95 @@
   let savedAgeBucket = $state<ShortlistAgeBucketFilter>("");
   let savedTimeBudget = $state<ShortlistTimeBudgetFilter>("");
   let savedMissingMetadata = $state<MissingMetadataFilter>("");
+  let customFieldDefinitions = $state<CustomFieldDefinition[]>([]);
+  let customFieldBookValues = $state<CustomFieldBookValuesIndex>({
+    candidates: {},
+    reads: {},
+  });
+  let savedCustomFieldSlug = $state("");
+  let savedCustomFieldOperator = $state<CustomFieldFilterOperator>("eq");
+  let savedCustomFieldValue = $state("");
+  const activeSavedCustomFieldDef = $derived(
+    customFieldDefinitions.find((def) => def.slug === savedCustomFieldSlug),
+  );
+  const hasActiveSavedCustomFieldFilter = $derived(
+    Boolean(activeSavedCustomFieldDef && savedCustomFieldValue.trim()),
+  );
+
+  $effect(() => {
+    void sessionKey;
+    if (
+      activeView !== "saved" &&
+      !(activeView === "decisions" && decisionFilter === "read")
+    ) {
+      return;
+    }
+    if (typeof fetch !== "function") return;
+    const controller = new AbortController();
+    void fetch("/api/custom-fields?include_values=1", {
+      headers: { ...profileHeaders },
+      signal: controller.signal,
+    })
+      .then(async (response) => {
+        if (!response.ok) return;
+        const payload = await response.json().catch(() => null);
+        if (controller.signal.aborted || !payload) return;
+        customFieldDefinitions = normalizeCustomFieldDefinitions(
+          payload.definitions,
+        );
+        customFieldBookValues = normalizeCustomFieldBookValuesIndex(
+          payload.values,
+        );
+      })
+      .catch(() => {
+        // Non-fatal: custom fields load lazily when available.
+      });
+    return () => controller.abort();
+  });
+
+  function handleCustomFieldDefinitionsChange(next: CustomFieldDefinition[]) {
+    customFieldDefinitions = next;
+    if (
+      savedCustomFieldSlug &&
+      !next.some((def) => def.slug === savedCustomFieldSlug)
+    ) {
+      savedCustomFieldSlug = "";
+      savedCustomFieldOperator = "eq";
+      savedCustomFieldValue = "";
+    }
+  }
+
+  function handleCandidateCustomFieldValuesSaved(
+    candidateId: number,
+    values: CustomFieldValuesMap,
+  ) {
+    const nextCandidates = { ...customFieldBookValues.candidates };
+    if (Object.keys(values).length > 0) {
+      nextCandidates[String(candidateId)] = values;
+    } else {
+      delete nextCandidates[String(candidateId)];
+    }
+    customFieldBookValues = {
+      ...customFieldBookValues,
+      candidates: nextCandidates,
+    };
+  }
+
+  function handleReadCustomFieldValuesSaved(
+    readId: number,
+    values: CustomFieldValuesMap,
+  ) {
+    const nextReads = { ...customFieldBookValues.reads };
+    if (Object.keys(values).length > 0) {
+      nextReads[String(readId)] = values;
+    } else {
+      delete nextReads[String(readId)];
+    }
+    customFieldBookValues = {
+      ...customFieldBookValues,
+      reads: nextReads,
+    };
+  }
   let detailsBookId = $state<number | null>(null);
   let detailsBookIndex = 0;
   // Lists, saved views and export share one spot below the header, so only
@@ -6785,7 +6887,13 @@
           matchesMetadataFilter(book.publisher, savedPublisher) &&
           matchesMetadataFilter(book.imprint, savedImprint) &&
           matchesSettingPlaceFilter(book.setting_places, savedSettingPlace) &&
-          matchesSettingPeriodFilter(book.setting_periods, savedSettingPeriod),
+          matchesSettingPeriodFilter(book.setting_periods, savedSettingPeriod) &&
+          matchesCustomFieldFilter(
+            customFieldBookValues.candidates[String(book.id)],
+            activeSavedCustomFieldDef,
+            savedCustomFieldValue,
+            savedCustomFieldOperator,
+          ),
         );
       if (savedSemanticMeta?.effective_mode === "semantic") {
         return applyShortlistMoodPaceRanking(reconciled);
@@ -6850,7 +6958,13 @@
             matchesMetadataFilter(book.publisher, savedPublisher) &&
             matchesMetadataFilter(book.imprint, savedImprint) &&
             matchesSettingPlaceFilter(book.setting_places, savedSettingPlace) &&
-            matchesSettingPeriodFilter(book.setting_periods, savedSettingPeriod),
+            matchesSettingPeriodFilter(book.setting_periods, savedSettingPeriod) &&
+            matchesCustomFieldFilter(
+              customFieldBookValues.candidates[String(book.id)],
+              activeSavedCustomFieldDef,
+              savedCustomFieldValue,
+              savedCustomFieldOperator,
+            ),
         ),
         shortlistSort,
       ),
@@ -6969,7 +7083,8 @@
         savedCountryFamiliarity !== "all" ||
         savedSettingPlace.trim() !== "" ||
         savedSettingPeriod.trim() !== "" ||
-        savedChallengeFilter !== "",
+        savedChallengeFilter !== "" ||
+        hasActiveSavedCustomFieldFilter,
     }),
   );
   // Semantic search is paged; a checklist of one page would silently omit books.
@@ -9566,6 +9681,15 @@
         ...(savedChallengeFilter
           ? { challenge_filter: savedChallengeFilter }
           : {}),
+        ...(savedCustomFieldSlug.trim() && savedCustomFieldValue.trim()
+          ? {
+              custom_field: {
+                field: savedCustomFieldSlug.trim(),
+                operator: savedCustomFieldOperator,
+                value: savedCustomFieldValue.trim(),
+              },
+            }
+          : {}),
         award: savedAward.trim(),
         honor_level: savedHonorLevel,
         search_mode: savedSearchMode,
@@ -9636,6 +9760,16 @@
       savedChallengeFilter = normalizeShortlistChallengeFilter(
         f.challenge_filter,
       );
+      const presetCustomField = normalizeSavedCustomFieldFilter(f.custom_field);
+      if (presetCustomField) {
+        savedCustomFieldSlug = presetCustomField.field;
+        savedCustomFieldOperator = presetCustomField.operator;
+        savedCustomFieldValue = presetCustomField.value;
+      } else {
+        savedCustomFieldSlug = "";
+        savedCustomFieldOperator = "eq";
+        savedCustomFieldValue = "";
+      }
       shortlistSort = normalizeShortlistSort(f.sort);
       syncViewFilterUrl("saved", {
         searchQuery: f.q,
@@ -9976,6 +10110,9 @@
       savedMissingMetadata = "";
       savedSettingPlace = "";
       savedSettingPeriod = "";
+      savedCustomFieldSlug = "";
+      savedCustomFieldOperator = "eq";
+      savedCustomFieldValue = "";
       usedShortlistFilters = [];
       if (hadSavedUrlFilters) {
         syncViewFilterUrl("saved", {
@@ -18920,7 +19057,8 @@
             savedCountryFamiliarity !== "all" ||
             savedMissingMetadata !== "" ||
             savedSettingPlace.trim() !== "" ||
-            savedSettingPeriod.trim() !== "")) ||
+            savedSettingPeriod.trim() !== "" ||
+            hasActiveSavedCustomFieldFilter)) ||
         (view === "decisions" &&
           decisionFilter === "dnf" &&
           dnfRevisitLaterOnly) ||
@@ -20659,6 +20797,31 @@
               </div>
             </FilterSlot>
             <div class="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-end empty:hidden">
+              {#if customFieldDefinitions.length > 0}
+                <CustomFieldFilterControl
+                  definitions={customFieldDefinitions}
+                  fieldSlug={savedCustomFieldSlug}
+                  filterValue={savedCustomFieldValue}
+                  scope="shortlist"
+                  onFieldChange={(nextSlug) => {
+                    savedCustomFieldSlug = nextSlug;
+                    savedCustomFieldOperator = defaultCustomFieldFilterOperator(
+                      customFieldDefinitions.find(
+                        (def) => def.slug === nextSlug,
+                      )?.field_type,
+                    );
+                    savedCustomFieldValue = "";
+                  }}
+                  onValueChange={(nextValue) => {
+                    savedCustomFieldValue = nextValue;
+                  }}
+                  onClear={() => {
+                    savedCustomFieldSlug = "";
+                    savedCustomFieldOperator = "eq";
+                    savedCustomFieldValue = "";
+                  }}
+                />
+              {/if}
               <FilterSlot show={shortlistFilterShown("exclude_genre")}>
                 {@render excludeGenreFilter()}
               </FilterSlot>
@@ -24830,6 +24993,16 @@
                       </div>
                     </details>
                 {/if}
+                    <BookCustomFieldsSection
+                      bookType="candidate"
+                      bookId={book.id}
+                      bookTitle={book.title}
+                      definitions={customFieldDefinitions}
+                      initialValues={customFieldBookValues.candidates[String(book.id)]}
+                      {profileHeaders}
+                      onSaved={(nextValues) =>
+                        handleCandidateCustomFieldValuesSaved(book.id, nextValues)}
+                    />
                   </BookDetailsModal>
                 {/if}
               </div>
@@ -25160,6 +25333,9 @@
             {externalLinkTemplates}
             onManageExternalLinks={goToExternalLinksSettings}
             onManageTags={goToPersonalTagsSettings}
+            {customFieldDefinitions}
+            customFieldReadValues={customFieldBookValues.reads}
+            onReadCustomFieldValuesSaved={handleReadCustomFieldValuesSaved}
             {followedAuthors}
             profileId={data.user?.profile_id}
             {activeView}
@@ -25407,6 +25583,7 @@
                 onOptimisticAddContentWarning={optimisticAddContentWarning}
                 onOptimisticRemoveContentWarning={optimisticRemoveContentWarning}
                 onOptimisticSetContentWarningMode={optimisticSetContentWarningMode}
+                onCustomFieldDefinitionsChange={handleCustomFieldDefinitionsChange}
                 {go}
                 {announceActionSuccess}
                 {announceActionError}

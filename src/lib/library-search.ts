@@ -168,6 +168,10 @@ export function splitHighlightSegments(
 export function formatMatchedFieldLabel(
   item: Pick<LibrarySearchItem, "kind" | "matched_field" | "subtitle">,
 ): string {
+  if (item.matched_field.startsWith("custom_field:")) {
+    const label = item.matched_field.slice("custom_field:".length).trim();
+    return label || "Custom field";
+  }
   switch (item.kind) {
     case "read":
       if (item.matched_field === "review") return "Book review";

@@ -8,6 +8,7 @@ describe("Saved Discover views reconcile load errors, source fallbacks, and simi
   let session: CdpBrowserSession;
   const recommendationsRequests: string[] = [];
   const savePresetRequests: string[] = [];
+  const savePresetBodies: string[] = [];
   let scenario:
     | "filtered-retry"
     | "initial-error"
@@ -285,12 +286,50 @@ describe("Saved Discover views reconcile load errors, source fallbacks, and simi
         onRequest: async (req) => {
           if (req.method === "POST" && req.url.search.includes("/saveFilterPreset")) {
             savePresetRequests.push(req.url.pathname + req.url.search);
+            savePresetBodies.push(req.postData ?? "");
             return {
               status: 200,
               body: JSON.stringify({
                 type: "success",
                 status: 200,
                 data: { message: "Saved view." },
+              }),
+            };
+          }
+
+          if (req.url.pathname === "/api/custom-fields") {
+            return {
+              status: 200,
+              body: JSON.stringify({
+                definitions: [
+                  {
+                    id: 1,
+                    slug: "signed_copy",
+                    label: "Signed copy",
+                    field_type: "boolean",
+                    options: [],
+                    sort_order: 0,
+                    created_at: "2026-01-01T00:00:00Z",
+                    updated_at: "2026-01-01T00:00:00Z",
+                  },
+                  {
+                    id: 2,
+                    slug: "gift_giver",
+                    label: "Gift giver",
+                    field_type: "text",
+                    options: [],
+                    sort_order: 1,
+                    created_at: "2026-01-01T00:00:00Z",
+                    updated_at: "2026-01-01T00:00:00Z",
+                  },
+                ],
+                values: {
+                  candidates: {
+                    "201": { signed_copy: true, gift_giver: "Alice Smith" },
+                    "202": { signed_copy: false },
+                  },
+                  reads: {},
+                },
               }),
             };
           }
@@ -1129,5 +1168,195 @@ describe("Saved Discover views reconcile load errors, source fallbacks, and simi
     expect(literalSummary).toContain(
       "Science Fiction · Search “captivity” · Matches your Discover saved view",
     );
+  });
+
+  it("saves, applies, and clears custom-field filters on Shortlist saved views", async () => {
+    savePresetBodies.length = 0;
+
+    await session.evaluate(`(() => {
+      window.__mountReader(
+        {
+          books: [
+            {
+              id: 201,
+              title: "Signed Shortlist Book",
+              author: "Author One",
+              synopsis: "Signed edition on shortlist",
+              cover_url: "",
+              source_url: "https://books.example/201",
+              source_id: 7,
+              source_name: "Speculative Review",
+              source_enabled: true,
+              quality_status: "accepted",
+              published_on: "2026-04-01",
+              published_kind: "published",
+              genres: ["Science Fiction"],
+              series_label: null,
+              score: 95,
+              metadata_confidence: 0.95,
+              explanation: ["High reader affinity"],
+              reason: "High reader affinity",
+              status: "saved",
+              recommendation_run_id: "run-ssr-1",
+            },
+            {
+              id: 202,
+              title: "Unsigned Shortlist Book",
+              author: "Author Two",
+              synopsis: "Regular edition on shortlist",
+              cover_url: "",
+              source_url: "https://books.example/202",
+              source_id: 7,
+              source_name: "Speculative Review",
+              source_enabled: true,
+              quality_status: "accepted",
+              published_on: "2026-04-02",
+              published_kind: "published",
+              genres: ["Science Fiction"],
+              series_label: null,
+              score: 92,
+              metadata_confidence: 0.95,
+              explanation: ["High reader affinity"],
+              reason: "High reader affinity",
+              status: "saved",
+              recommendation_run_id: "run-ssr-1",
+            },
+          ],
+          profile: {
+            saved_filter_presets: [
+              {
+                id: "signed-shortlist",
+                name: "Signed shortlist",
+                view: "saved",
+                filters: {
+                  custom_field: {
+                    field: "signed_copy",
+                    operator: "eq",
+                    value: "true",
+                  },
+                },
+              },
+              {
+                id: "all-shortlist",
+                name: "All shortlist",
+                view: "saved",
+                filters: {
+                  q: "",
+                },
+              },
+            ],
+          },
+        },
+        "http://bookward.test/?view=saved",
+      );
+      document.querySelector('[data-shortlist-panel-toggle="views"]')?.click();
+      window.__flush();
+    })()`);
+
+    await waitForCondition(
+      `document.querySelector('[data-custom-field-filter-select="shortlist"]') !== null`,
+      "Shortlist custom field filter loaded",
+    );
+
+    // Apply preset WITH custom_field -> narrows shortlist to Signed Shortlist Book
+    await session.evaluate(`(() => {
+      document.querySelector('[data-saved-view-chip="signed-shortlist"]')?.click();
+      window.__flush();
+    })()`);
+
+    await waitForCondition(
+      `document.querySelector('[data-saved-view-chip="signed-shortlist"]')?.getAttribute('aria-pressed') === 'true'`,
+      "Signed shortlist preset active",
+    );
+
+    const afterSignedPreset = await session.evaluate<{
+      hasSigned: boolean;
+      hasUnsigned: boolean;
+      fieldSlug: string;
+      fieldValue: string;
+    }>(`(() => {
+      const text = document.body.textContent || "";
+      return {
+        hasSigned: text.includes("Signed Shortlist Book"),
+        hasUnsigned: text.includes("Unsigned Shortlist Book"),
+        fieldSlug: document.querySelector('[data-custom-field-filter-select="shortlist"]')?.value ?? "",
+        fieldValue: document.querySelector('[data-custom-field-filter-value="shortlist"]')?.value ?? "",
+      };
+    })()`);
+    expect(afterSignedPreset).toEqual({
+      hasSigned: true,
+      hasUnsigned: false,
+      fieldSlug: "signed_copy",
+      fieldValue: "true",
+    });
+
+    // Switch to text custom field, enter a value, and save a new shortlist preset
+    await session.evaluate(`(() => {
+      const select = document.querySelector('[data-custom-field-filter-select="shortlist"]');
+      select.value = "gift_giver";
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+      window.__flush();
+    })()`);
+    await waitForCondition(
+      `document.querySelector('[data-custom-field-filter-value="shortlist"]')?.tagName === 'INPUT'`,
+      "Shortlist text custom field input rendered",
+    );
+    await session.evaluate(`(() => {
+      const input = document.querySelector('[data-custom-field-filter-value="shortlist"]');
+      input.value = "alice";
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      document.querySelector('[data-open-save-view-btn]')?.click();
+      window.__flush();
+    })()`);
+    await waitForCondition(
+      `document.querySelector('[data-save-view-name-input]') !== null`,
+      "Shortlist save view form opened",
+    );
+    await session.evaluate(`(() => {
+      const nameInput = document.querySelector('[data-save-view-name-input]');
+      nameInput.value = "Alice shortlist";
+      nameInput.dispatchEvent(new Event("input", { bubbles: true }));
+      document.querySelector('[data-save-view-submit]')?.click();
+      window.__flush();
+    })()`);
+
+    await waitForCondition(
+      `document.querySelector('[data-save-view-name-input]') === null`,
+      "Shortlist save view form submitted",
+    );
+    expect(savePresetBodies.length).toBeGreaterThan(0);
+    const submittedFiltersJson = savePresetBodies[savePresetBodies.length - 1] ?? "";
+    expect(submittedFiltersJson).toContain('"custom_field"');
+    expect(submittedFiltersJson).toContain('"field":"gift_giver"');
+    expect(submittedFiltersJson).toContain('"operator":"contains"');
+    expect(submittedFiltersJson).toContain('"value":"alice"');
+
+    // Apply preset WITHOUT custom_field -> clears custom-field filter and shows both books again
+    await session.evaluate(`(() => {
+      document.querySelector('[data-saved-view-chip="all-shortlist"]')?.click();
+      window.__flush();
+    })()`);
+    await waitForCondition(
+      `document.querySelector('[data-saved-view-chip="all-shortlist"]')?.getAttribute('aria-pressed') === 'true'`,
+      "All shortlist preset active",
+    );
+
+    const afterClearPreset = await session.evaluate<{
+      hasSigned: boolean;
+      hasUnsigned: boolean;
+      fieldSlug: string;
+    }>(`(() => {
+      const text = document.body.textContent || "";
+      return {
+        hasSigned: text.includes("Signed Shortlist Book"),
+        hasUnsigned: text.includes("Unsigned Shortlist Book"),
+        fieldSlug: document.querySelector('[data-custom-field-filter-select="shortlist"]')?.value ?? "",
+      };
+    })()`);
+    expect(afterClearPreset).toEqual({
+      hasSigned: true,
+      hasUnsigned: true,
+      fieldSlug: "",
+    });
   });
 });

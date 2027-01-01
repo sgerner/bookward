@@ -803,6 +803,13 @@ def transfer_book_links_in_connection(
         target_kind=target_kind,
         target_id=clean_target_id,
     )
+    transferred_custom_field_values = transfer_book_custom_field_values_in_connection(
+        con,
+        source_kind=source_kind,
+        source_id=clean_source_id,
+        target_kind=target_kind,
+        target_id=clean_target_id,
+    )
 
     return {
         "custom_list_items": transferred_list_items,
@@ -813,7 +820,72 @@ def transfer_book_links_in_connection(
         "book_companion_links": transferred_companion_links,
         "book_components": transferred_components,
         "book_copies": transferred_copies,
+        "book_custom_field_values": transferred_custom_field_values,
     }
+
+
+def transfer_book_custom_field_values_in_connection(
+    con: sqlite3.Connection,
+    *,
+    source_kind: BookLinkKind,
+    source_id: int,
+    target_kind: BookLinkKind,
+    target_id: int,
+) -> int:
+    """Atomically transfer book_custom_field_values rows between a candidate and a read.
+
+    When the target book already has a value for the same custom field, the target's
+    existing value is preserved and the duplicate source row is removed so no unique
+    constraint violation or stranded row occurs.
+    """
+    if source_kind not in _VALID_KINDS or target_kind not in _VALID_KINDS:
+        raise ValueError("source_kind and target_kind must be 'candidate' or 'read'.")
+    if source_kind == target_kind and int(source_id) == int(target_id):
+        return 0
+    if not _table_exists(con, "book_custom_field_values"):
+        return 0
+
+    source_col = _column_for_kind(source_kind)
+    target_col = _column_for_kind(target_kind)
+    clean_source_id = int(source_id)
+    clean_target_id = int(target_id)
+
+    source_rows = con.execute(
+        f"SELECT id, field_id FROM book_custom_field_values "
+        f"WHERE {source_col} = ? ORDER BY id ASC",
+        (clean_source_id,),
+    ).fetchall()
+    if not source_rows:
+        return 0
+
+    existing_target_field_ids = {
+        int(row["field_id"])
+        for row in con.execute(
+            f"SELECT field_id FROM book_custom_field_values WHERE {target_col} = ?",
+            (clean_target_id,),
+        ).fetchall()
+    }
+
+    transferred = 0
+    for row in source_rows:
+        row_id = int(row["id"])
+        field_id = int(row["field_id"])
+        if field_id in existing_target_field_ids:
+            con.execute(
+                "DELETE FROM book_custom_field_values WHERE id = ?",
+                (row_id,),
+            )
+            continue
+        con.execute(
+            f"UPDATE book_custom_field_values "
+            f"SET {target_col} = ?, {source_col} = NULL, updated_at = CURRENT_TIMESTAMP "
+            f"WHERE id = ?",
+            (clean_target_id, row_id),
+        )
+        existing_target_field_ids.add(field_id)
+        transferred += 1
+
+    return transferred
 
 
 _EVENT_KEY_READ_ID_PATTERNS: tuple[re.Pattern[str], ...] = (

@@ -16,6 +16,7 @@ export const SETTINGS_SECTION_TABS = {
   "external-links-settings": "connections",
   "csv-import-settings": "library",
   "personal-tags-settings": "library",
+  "custom-fields-settings": "library",
   "followed-authors-settings": "preferences",
   "muted-genres-settings": "preferences",
 } as const satisfies Record<string, SettingsTab>;
