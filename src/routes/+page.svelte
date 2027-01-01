@@ -1872,9 +1872,11 @@
 
   $effect(() => {
     void sessionKey;
+    const capturedProfileId = data.user?.profile_id ?? "";
     if (
+      activeView !== "discover" &&
       activeView !== "saved" &&
-      !(activeView === "decisions" && decisionFilter === "read")
+      activeView !== "decisions"
     ) {
       return;
     }
@@ -1887,7 +1889,13 @@
       .then(async (response) => {
         if (!response.ok) return;
         const payload = await response.json().catch(() => null);
-        if (controller.signal.aborted || !payload) return;
+        if (
+          controller.signal.aborted ||
+          capturedProfileId !== (data.user?.profile_id ?? "") ||
+          !payload
+        ) {
+          return;
+        }
         customFieldDefinitions = normalizeCustomFieldDefinitions(
           payload.definitions,
         );
@@ -3437,6 +3445,14 @@
     bookRelationships = [];
     bookRelationshipsFetchSeq += 1;
     pendingShortlistFocus = null;
+    customFieldDefinitions = [];
+    customFieldBookValues = {
+      candidates: {},
+      reads: {},
+    };
+    savedCustomFieldSlug = "";
+    savedCustomFieldOperator = "eq";
+    savedCustomFieldValue = "";
   });
 
   $effect(() => {

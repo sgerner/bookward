@@ -4,10 +4,12 @@
     ArrowUp,
     Pencil,
     Plus,
+    RefreshCw,
     SlidersHorizontal,
     Trash,
   } from "@lucide/svelte";
-  import { onMount, tick } from "svelte";
+  import { onMount, tick, untrack } from "svelte";
+  import InlineAlert from "#lib/components/InlineAlert.svelte";
   import StatusRegion from "#lib/components/StatusRegion.svelte";
   import {
     clientFetchErrorMessage,
@@ -45,7 +47,10 @@
   let loading = $state(false);
   let pending = $state(false);
   let error = $state("");
+  let loadError = $state("");
   let notice = $state("");
+  let activeLoadController: AbortController | null = null;
+  let activeLoadSeq = 0;
 
   // Create form state
   let newLabel = $state("");
@@ -64,19 +69,34 @@
 
   function notifyParent(next: CustomFieldDefinition[]) {
     definitions = next;
+    loadError = "";
     onDefinitionsChange?.(next);
   }
 
   async function loadDefinitions() {
+    activeLoadController?.abort();
+    const controller = new AbortController();
+    activeLoadController = controller;
+    const seq = ++activeLoadSeq;
+    const capturedProfile = profileHeaders["x-bookward-profile"] ?? "";
+    const headers = { ...profileHeaders };
     loading = true;
-    error = "";
+    loadError = "";
     try {
       const response = await fetch("/api/custom-fields", {
-        headers: { ...profileHeaders },
+        headers,
+        signal: controller.signal,
       });
       const payload = await response.json().catch(() => null);
+      if (
+        controller.signal.aborted ||
+        seq !== activeLoadSeq ||
+        capturedProfile !== (profileHeaders["x-bookward-profile"] ?? "")
+      ) {
+        return;
+      }
       if (!response.ok) {
-        error = payloadErrorMessage(
+        loadError = payloadErrorMessage(
           payload,
           "Custom fields could not be loaded.",
         );
@@ -87,14 +107,46 @@
       }
       notifyParent(normalizeCustomFieldDefinitions(payload?.definitions));
     } catch (err) {
-      error = clientFetchErrorMessage(err, "Custom fields could not be loaded.");
+      if (
+        controller.signal.aborted ||
+        seq !== activeLoadSeq ||
+        capturedProfile !== (profileHeaders["x-bookward-profile"] ?? "")
+      ) {
+        return;
+      }
+      loadError = clientFetchErrorMessage(
+        err,
+        "Custom fields could not be loaded.",
+      );
     } finally {
-      loading = false;
+      if (seq === activeLoadSeq) {
+        if (activeLoadController === controller) {
+          activeLoadController = null;
+        }
+        loading = false;
+      }
     }
   }
 
-  onMount(() => {
-    void loadDefinitions();
+  $effect(() => {
+    const activeProfile = profileHeaders["x-bookward-profile"] ?? "";
+    void activeProfile;
+    definitions = [];
+    editingId = null;
+    editLabel = "";
+    editOptionsText = "";
+    confirmingDeleteId = null;
+    error = "";
+    loadError = "";
+    notice = "";
+    untrack(() => {
+      void loadDefinitions();
+    });
+    return () => {
+      activeLoadController?.abort();
+      activeLoadController = null;
+      activeLoadSeq += 1;
+    };
   });
 
   async function handleCreate(event: SubmitEvent) {
@@ -429,7 +481,7 @@
   class="card bg-surface-50-950/60 p-5 sm:p-6 lg:col-span-2"
 >
   <StatusRegion message={notice} immediate {paused} />
-  <StatusRegion role="alert" message={error} immediate {paused} />
+  <StatusRegion role="alert" message={error || loadError} immediate {paused} />
 
   <div class="mb-5 flex items-start gap-3">
     <span class="grid size-10 shrink-0 place-items-center preset-tonal-primary">
@@ -453,13 +505,13 @@
     </div>
   </div>
 
-  {#if error}
+  {#if error || (loadError && definitions.length > 0)}
     <p
       role="alert"
       data-custom-fields-error
       class="mb-4 rounded-lg border border-error-500/40 bg-error-500/10 px-3 py-2 text-xs font-medium text-error-700-300"
     >
-      {error}
+      {error || loadError}
     </p>
   {/if}
 
@@ -549,9 +601,23 @@
   </form>
 
   {#if loading && definitions.length === 0}
-    <p class="text-sm text-surface-700-300">Loading custom fields…</p>
+    <p class="text-sm text-surface-700-300" data-custom-fields-loading>
+      Loading custom fields…
+    </p>
+  {:else if loadError && definitions.length === 0}
+    <div class="space-y-3" data-custom-fields-load-error>
+      <InlineAlert message={loadError} />
+      <button
+        type="button"
+        data-custom-fields-retry
+        class="btn btn-sm min-h-9 preset-tonal-surface"
+        onclick={() => void loadDefinitions()}
+      >
+        <RefreshCw size={14} aria-hidden="true" /> Try again
+      </button>
+    </div>
   {:else if definitions.length === 0}
-    <p class="text-sm text-surface-700-300">
+    <p class="text-sm text-surface-700-300" data-custom-fields-empty>
       No custom fields defined yet. Add one above to start tracking personal book attributes.
     </p>
   {:else}

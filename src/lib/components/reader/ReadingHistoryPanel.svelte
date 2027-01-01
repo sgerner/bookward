@@ -5890,8 +5890,7 @@
       missing_metadata: readingHistoryMissingFilter,
       setting_place: readingHistorySettingPlaceFilter,
       setting_period: readingHistorySettingPeriodFilter,
-      ...(readingHistoryCustomFieldSlug.trim() &&
-      readingHistoryCustomFieldValue.trim()
+      ...(hasActiveReadingHistoryCustomFieldFilter
         ? {
             custom_field: {
               field: readingHistoryCustomFieldSlug.trim(),
