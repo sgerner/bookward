@@ -37,6 +37,12 @@
     AlarmClock,
   } from "@lucide/svelte";
   import { SNOOZE_MONTHS_CHOICES, normalizeSnoozeMonths, snoozeLengthLabel } from "#lib/deferrals.js";
+  import {
+    MAX_MUTE_RULE_LABEL_TEXT_LENGTH,
+    getMuteRuleMode,
+    normalizeMuteRuleLabelText,
+    type MuteRuleMode,
+  } from "#lib/muted-authors.js";
   import InlineAlert from "#lib/components/InlineAlert.svelte";
   import ProfileField from "#lib/components/ProfileField.svelte";
   import SegmentedTabs from "#lib/components/SegmentedTabs.svelte";
@@ -224,6 +230,9 @@
     feedTokenCopyStatus = $bindable<ApiTokenCopyStatus | null>(null),
     setPending,
     isPending,
+    onOptimisticMuteAuthor,
+    onOptimisticUnmuteAuthor,
+    onOptimisticMuteSeries,
     onOptimisticUnmuteSeries,
     onOptimisticMuteGenre,
     onOptimisticUnmuteGenre,
@@ -275,8 +284,24 @@
     feedTokenCopyStatus?: ApiTokenCopyStatus | null;
     setPending: SetPendingFn;
     isPending: (key: string) => boolean;
+    onOptimisticMuteAuthor?: (
+      author: string,
+      closeMenu?: () => void,
+      options?: { mode?: MuteRuleMode; label_text?: string | null },
+    ) => OptimisticFactory;
+    onOptimisticUnmuteAuthor?: (key: string, bannerKey?: string) => OptimisticFactory;
+    onOptimisticMuteSeries?: (
+      series: string,
+      author?: string | null,
+      closeMenu?: () => void,
+      options?: { mode?: MuteRuleMode; label_text?: string | null },
+    ) => OptimisticFactory;
     onOptimisticUnmuteSeries?: (key: string, bannerKey?: string) => OptimisticFactory;
-    onOptimisticMuteGenre?: (genre: string, onApplied?: () => void) => OptimisticFactory;
+    onOptimisticMuteGenre?: (
+      genre: string,
+      onApplied?: () => void,
+      options?: { mode?: MuteRuleMode; label_text?: string | null },
+    ) => OptimisticFactory;
     onOptimisticUnmuteGenre?: (key: string, bannerKey?: string) => OptimisticFactory;
     onOptimisticAddContentWarning?: (term: string, onApplied?: () => void) => OptimisticFactory;
     onOptimisticRemoveContentWarning?: (key: string) => OptimisticFactory;
@@ -3447,6 +3472,37 @@
   const mutedSeries = $derived(profile.muted_series ?? []);
   const mutedGenres = $derived(profile.muted_genres ?? []);
   let muteGenreInput = $state("");
+  let muteGenreMode = $state<MuteRuleMode>("hide");
+  let muteGenreLabelInput = $state("");
+  let muteRuleLabelDrafts = $state<Record<string, string>>({});
+  function getMuteRuleLabelDraft(
+    kind: "author" | "series" | "genre",
+    key: string,
+    saved?: string | null,
+  ): string {
+    const draftKey = `${kind}:${key}`;
+    if (Object.prototype.hasOwnProperty.call(muteRuleLabelDrafts, draftKey)) {
+      return muteRuleLabelDrafts[draftKey];
+    }
+    return saved ?? "";
+  }
+  function setMuteRuleLabelDraft(
+    kind: "author" | "series" | "genre",
+    key: string,
+    value: string,
+  ) {
+    muteRuleLabelDrafts = {
+      ...muteRuleLabelDrafts,
+      [`${kind}:${key}`]: value,
+    };
+  }
+  function clearMuteRuleLabelDraft(kind: "author" | "series" | "genre", key: string) {
+    const draftKey = `${kind}:${key}`;
+    if (!Object.prototype.hasOwnProperty.call(muteRuleLabelDrafts, draftKey)) return;
+    const next = { ...muteRuleLabelDrafts };
+    delete next[draftKey];
+    muteRuleLabelDrafts = next;
+  }
   const snoozeMonths = $derived(normalizeSnoozeMonths(profile.snooze_months));
   const contentWarningTerms = $derived(profile.content_warning_terms ?? []);
   const contentWarningMode = $derived(
@@ -8069,45 +8125,185 @@
           </span>
         </div>
         <p class="mt-1 text-sm leading-6 text-surface-700-300">
-          Books by muted authors are hidden from Discover and weekly digests. Your shortlist and history are unaffected.
+          Choose <strong>Hide</strong> to remove matching authors from Discover and weekly digests, or <strong>Label</strong> to keep them visible with a personal badge on Discover and Shortlist cards.
         </p>
       </div>
     </div>
     {#if mutedAuthors.length > 0}
-      <ul class="flex flex-wrap gap-2" aria-label="Muted authors" data-muted-authors-list>
-        {#each mutedAuthors as author (author.key)}
-          <li class="inline-flex max-w-full items-center gap-1 rounded-full bg-surface-500/10 pl-3 pr-1 py-1 text-sm text-surface-950-50">
-            <span class="text-reflow">{author.name}</span>
-            <form
-              method="POST"
-              action="?/unmuteAuthor"
-              class="inline-flex"
-              {@attach enhance(setPending(`unmute-author-${author.key}`))}
-            >
-              <ProfileField profileId={data.user?.profile_id} view={activeView} />
-              <input type="hidden" name="key" value={author.key} />
-              <input type="hidden" name="name" value={author.name} />
-              <button
-                type="submit"
-                data-unmute-author={author.key}
-                class="btn-icon btn-icon-sm focus-ring min-h-8 min-w-8 rounded-full preset-tonal-surface hover:preset-tonal-error"
-                aria-label={`Unmute ${author.name}`}
-                aria-busy={isPending(`unmute-author-${author.key}`)}
-                disabled={restoreFenced || isPending(`unmute-author-${author.key}`)}
+      <ul class="space-y-2.5" aria-label="Muted authors" data-muted-authors-list>
+        {#each mutedAuthors as author, authorIndex (author.key)}
+          {const authorMode = $derived(getMuteRuleMode(author))}
+          {const authorLabelDraft = $derived(getMuteRuleLabelDraft("author", author.key, author.label_text))}
+          {const authorModePending = $derived(
+            isPending(`mute-author-mode-${author.key}-hide`) ||
+              isPending(`mute-author-mode-${author.key}-label`),
+          )}
+          <li
+            class="rounded-container bg-surface-500/10 p-3 text-sm text-surface-950-50"
+            data-muted-author-rule={author.key}
+            data-rule-mode={authorMode}
+          >
+            <div class="flex flex-wrap items-center gap-2">
+              <span class="min-w-0 flex-1 font-medium text-reflow">{author.name}</span>
+              <div
+                class="inline-flex items-center gap-1"
+                role="group"
+                aria-label={`Rule mode for ${author.name}`}
               >
-                {#if isPending(`unmute-author-${author.key}`)}
-                  <RefreshCw size={14} class="animate-spin" aria-hidden="true" />
-                {:else}
-                  <X size={14} aria-hidden="true" />
-                {/if}
-              </button>
-            </form>
+                <form
+                  method="POST"
+                  action="?/muteAuthor"
+                  class="inline-flex"
+                  {@attach enhance(setPending(
+                    `mute-author-mode-${author.key}-hide`,
+                    onOptimisticMuteAuthor?.(author.name, undefined, { mode: "hide" }),
+                  ))}
+                >
+                  <ProfileField profileId={data.user?.profile_id} view={activeView} />
+                  <input type="hidden" name="author" value={author.name} />
+                  <input type="hidden" name="mode" value="hide" />
+                  <input type="hidden" name="intent" value="update" />
+                  <button
+                    type="submit"
+                    data-mute-rule-mode="hide"
+                    data-mute-author-mode={`${author.key}:hide`}
+                    aria-pressed={authorMode === "hide"}
+                    aria-label={`Hide books by ${author.name}`}
+                    aria-busy={isPending(`mute-author-mode-${author.key}-hide`)}
+                    disabled={restoreFenced || authorModePending}
+                    class={`btn btn-sm min-h-8 px-2.5 text-xs ${
+                      authorMode === "hide"
+                        ? "preset-filled-warning-500"
+                        : "preset-tonal-surface"
+                    }`}
+                  >
+                    Hide
+                  </button>
+                </form>
+                <form
+                  method="POST"
+                  action="?/muteAuthor"
+                  class="inline-flex"
+                  {@attach enhance(setPending(
+                    `mute-author-mode-${author.key}-label`,
+                    onOptimisticMuteAuthor?.(author.name, undefined, { mode: "label" }),
+                  ))}
+                >
+                  <ProfileField profileId={data.user?.profile_id} view={activeView} />
+                  <input type="hidden" name="author" value={author.name} />
+                  <input type="hidden" name="mode" value="label" />
+                  <input type="hidden" name="intent" value="update" />
+                  <button
+                    type="submit"
+                    data-mute-rule-mode="label"
+                    data-mute-author-mode={`${author.key}:label`}
+                    aria-pressed={authorMode === "label"}
+                    aria-label={`Label books by ${author.name}`}
+                    aria-busy={isPending(`mute-author-mode-${author.key}-label`)}
+                    disabled={restoreFenced || authorModePending}
+                    class={`btn btn-sm min-h-8 px-2.5 text-xs ${
+                      authorMode === "label"
+                        ? "preset-filled-secondary-500"
+                        : "preset-tonal-surface"
+                    }`}
+                  >
+                    Label
+                  </button>
+                </form>
+              </div>
+              <form
+                method="POST"
+                action="?/unmuteAuthor"
+                class="inline-flex"
+                {@attach enhance(setPending(
+                  `unmute-author-${author.key}`,
+                  onOptimisticUnmuteAuthor?.(author.key),
+                ))}
+              >
+                <ProfileField profileId={data.user?.profile_id} view={activeView} />
+                <input type="hidden" name="key" value={author.key} />
+                <input type="hidden" name="name" value={author.name} />
+                <button
+                  type="submit"
+                  data-unmute-author={author.key}
+                  class="btn-icon btn-icon-sm focus-ring min-h-8 min-w-8 rounded-full preset-tonal-surface hover:preset-tonal-error"
+                  aria-label={`Unmute ${author.name}`}
+                  aria-busy={isPending(`unmute-author-${author.key}`)}
+                  disabled={restoreFenced || isPending(`unmute-author-${author.key}`)}
+                >
+                  {#if isPending(`unmute-author-${author.key}`)}
+                    <RefreshCw size={14} class="animate-spin" aria-hidden="true" />
+                  {:else}
+                    <X size={14} aria-hidden="true" />
+                  {/if}
+                </button>
+              </form>
+            </div>
+            {#if authorMode === "label"}
+              <form
+                method="POST"
+                action="?/muteAuthor"
+                class="mt-2.5 flex flex-wrap items-end gap-2 border-t border-surface-300-700/50 pt-2.5"
+                {@attach enhance(setPending(
+                  `mute-author-label-${author.key}`,
+                  onOptimisticMuteAuthor?.(
+                    author.name,
+                    () => clearMuteRuleLabelDraft("author", author.key),
+                    {
+                      mode: "label",
+                      label_text: normalizeMuteRuleLabelText(authorLabelDraft),
+                    },
+                  ),
+                ))}
+              >
+                <ProfileField profileId={data.user?.profile_id} view={activeView} />
+                <input type="hidden" name="author" value={author.name} />
+                <input type="hidden" name="mode" value="label" />
+                <input type="hidden" name="intent" value="update" />
+                <div class="min-w-0 flex-1">
+                  <label
+                    for={`settings-muted-author-label-${authorIndex}`}
+                    class="mb-1 block text-xs font-medium text-surface-700-300"
+                  >
+                    Badge text for {author.name} (optional)
+                  </label>
+                  <input
+                    id={`settings-muted-author-label-${authorIndex}`}
+                    name="label_text"
+                    type="text"
+                    maxlength={MAX_MUTE_RULE_LABEL_TEXT_LENGTH}
+                    value={authorLabelDraft}
+                    oninput={(event) =>
+                      setMuteRuleLabelDraft("author", author.key, event.currentTarget.value)}
+                    placeholder={`Defaults to "${author.name}"`}
+                    data-mute-rule-label-input={`author:${author.key}`}
+                    disabled={restoreFenced || isPending(`mute-author-label-${author.key}`)}
+                    class="input min-h-9 w-full text-xs preset-tonal-surface"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  data-mute-rule-label-save={`author:${author.key}`}
+                  class="btn btn-sm btn-reflow min-h-9 preset-tonal-secondary"
+                  aria-label={`Save badge text for ${author.name}`}
+                  aria-busy={isPending(`mute-author-label-${author.key}`)}
+                  disabled={restoreFenced || isPending(`mute-author-label-${author.key}`)}
+                >
+                  {#if isPending(`mute-author-label-${author.key}`)}
+                    <RefreshCw size={14} class="animate-spin" aria-hidden="true" />
+                  {:else}
+                    <Tag size={14} aria-hidden="true" />
+                  {/if}
+                  Save badge
+                </button>
+              </form>
+            {/if}
           </li>
         {/each}
       </ul>
     {:else}
       <p class="text-sm text-surface-700-300" data-muted-authors-empty>
-        No authors muted yet. Open <strong>More options</strong> on any Discover book card to mute an author.
+        No authors muted yet. Open <strong>More options</strong> on any Discover book card to mute or label an author.
       </p>
     {/if}
   </section>
@@ -8131,48 +8327,186 @@
           </span>
         </div>
         <p class="mt-1 text-sm leading-6 text-surface-700-300">
-          Books in muted series are hidden from Started series, Discover, and weekly digests. Your shortlist, history, and unrelated books by the same author are unaffected.
+          Choose <strong>Hide</strong> to remove matching series from Started series, Discover, and digests, or <strong>Label</strong> to keep them visible with a personal badge on Discover and Shortlist cards.
         </p>
       </div>
     </div>
     {#if mutedSeries.length > 0}
-      <ul class="flex flex-wrap gap-2" aria-label="Muted series" data-muted-series-list>
-        {#each mutedSeries as series (series.key)}
-          <li class="inline-flex max-w-full items-center gap-1 rounded-full bg-surface-500/10 pl-3 pr-1 py-1 text-sm text-surface-950-50">
-            <span class="text-reflow">{series.name}</span>
-            <form
-              method="POST"
-              action="?/unmuteSeries"
-              class="inline-flex"
-              {@attach enhance(setPending(
-                `unmute-series-${series.key}`,
-                onOptimisticUnmuteSeries?.(series.key),
-              ))}
-            >
-              <ProfileField profileId={data.user?.profile_id} view={activeView} />
-              <input type="hidden" name="key" value={series.key} />
-              <input type="hidden" name="name" value={series.name} />
-              <button
-                type="submit"
-                data-unmute-series={series.key}
-                class="btn-icon btn-icon-sm focus-ring min-h-8 min-w-8 rounded-full preset-tonal-surface hover:preset-tonal-error"
-                aria-label={`Unmute ${series.name}`}
-                aria-busy={isPending(`unmute-series-${series.key}`)}
-                disabled={restoreFenced || isPending(`unmute-series-${series.key}`)}
+      <ul class="space-y-2.5" aria-label="Muted series" data-muted-series-list>
+        {#each mutedSeries as series, seriesIndex (series.key)}
+          {const seriesMode = $derived(getMuteRuleMode(series))}
+          {const seriesLabelDraft = $derived(getMuteRuleLabelDraft("series", series.key, series.label_text))}
+          {const seriesModePending = $derived(
+            isPending(`mute-series-mode-${series.key}-hide`) ||
+              isPending(`mute-series-mode-${series.key}-label`),
+          )}
+          <li
+            class="rounded-container bg-surface-500/10 p-3 text-sm text-surface-950-50"
+            data-muted-series-rule={series.key}
+            data-rule-mode={seriesMode}
+          >
+            <div class="flex flex-wrap items-center gap-2">
+              <span class="min-w-0 flex-1 font-medium text-reflow">{series.name}</span>
+              <div
+                class="inline-flex items-center gap-1"
+                role="group"
+                aria-label={`Rule mode for ${series.name}`}
               >
-                {#if isPending(`unmute-series-${series.key}`)}
-                  <RefreshCw size={14} class="animate-spin" aria-hidden="true" />
-                {:else}
-                  <X size={14} aria-hidden="true" />
-                {/if}
-              </button>
-            </form>
+                <form
+                  method="POST"
+                  action="?/muteSeries"
+                  class="inline-flex"
+                  {@attach enhance(setPending(
+                    `mute-series-mode-${series.key}-hide`,
+                    onOptimisticMuteSeries?.(series.name, undefined, undefined, { mode: "hide" }),
+                  ))}
+                >
+                  <ProfileField profileId={data.user?.profile_id} view={activeView} />
+                  <input type="hidden" name="series" value={series.name} />
+                  <input type="hidden" name="mode" value="hide" />
+                  <input type="hidden" name="intent" value="update" />
+                  <button
+                    type="submit"
+                    data-mute-rule-mode="hide"
+                    data-mute-series-mode={`${series.key}:hide`}
+                    aria-pressed={seriesMode === "hide"}
+                    aria-label={`Hide books in ${series.name}`}
+                    aria-busy={isPending(`mute-series-mode-${series.key}-hide`)}
+                    disabled={restoreFenced || seriesModePending}
+                    class={`btn btn-sm min-h-8 px-2.5 text-xs ${
+                      seriesMode === "hide"
+                        ? "preset-filled-warning-500"
+                        : "preset-tonal-surface"
+                    }`}
+                  >
+                    Hide
+                  </button>
+                </form>
+                <form
+                  method="POST"
+                  action="?/muteSeries"
+                  class="inline-flex"
+                  {@attach enhance(setPending(
+                    `mute-series-mode-${series.key}-label`,
+                    onOptimisticMuteSeries?.(series.name, undefined, undefined, { mode: "label" }),
+                  ))}
+                >
+                  <ProfileField profileId={data.user?.profile_id} view={activeView} />
+                  <input type="hidden" name="series" value={series.name} />
+                  <input type="hidden" name="mode" value="label" />
+                  <input type="hidden" name="intent" value="update" />
+                  <button
+                    type="submit"
+                    data-mute-rule-mode="label"
+                    data-mute-series-mode={`${series.key}:label`}
+                    aria-pressed={seriesMode === "label"}
+                    aria-label={`Label books in ${series.name}`}
+                    aria-busy={isPending(`mute-series-mode-${series.key}-label`)}
+                    disabled={restoreFenced || seriesModePending}
+                    class={`btn btn-sm min-h-8 px-2.5 text-xs ${
+                      seriesMode === "label"
+                        ? "preset-filled-secondary-500"
+                        : "preset-tonal-surface"
+                    }`}
+                  >
+                    Label
+                  </button>
+                </form>
+              </div>
+              <form
+                method="POST"
+                action="?/unmuteSeries"
+                class="inline-flex"
+                {@attach enhance(setPending(
+                  `unmute-series-${series.key}`,
+                  onOptimisticUnmuteSeries?.(series.key),
+                ))}
+              >
+                <ProfileField profileId={data.user?.profile_id} view={activeView} />
+                <input type="hidden" name="key" value={series.key} />
+                <input type="hidden" name="name" value={series.name} />
+                <button
+                  type="submit"
+                  data-unmute-series={series.key}
+                  class="btn-icon btn-icon-sm focus-ring min-h-8 min-w-8 rounded-full preset-tonal-surface hover:preset-tonal-error"
+                  aria-label={`Unmute ${series.name}`}
+                  aria-busy={isPending(`unmute-series-${series.key}`)}
+                  disabled={restoreFenced || isPending(`unmute-series-${series.key}`)}
+                >
+                  {#if isPending(`unmute-series-${series.key}`)}
+                    <RefreshCw size={14} class="animate-spin" aria-hidden="true" />
+                  {:else}
+                    <X size={14} aria-hidden="true" />
+                  {/if}
+                </button>
+              </form>
+            </div>
+            {#if seriesMode === "label"}
+              <form
+                method="POST"
+                action="?/muteSeries"
+                class="mt-2.5 flex flex-wrap items-end gap-2 border-t border-surface-300-700/50 pt-2.5"
+                {@attach enhance(setPending(
+                  `mute-series-label-${series.key}`,
+                  onOptimisticMuteSeries?.(
+                    series.name,
+                    undefined,
+                    () => clearMuteRuleLabelDraft("series", series.key),
+                    {
+                      mode: "label",
+                      label_text: normalizeMuteRuleLabelText(seriesLabelDraft),
+                    },
+                  ),
+                ))}
+              >
+                <ProfileField profileId={data.user?.profile_id} view={activeView} />
+                <input type="hidden" name="series" value={series.name} />
+                <input type="hidden" name="mode" value="label" />
+                <input type="hidden" name="intent" value="update" />
+                <div class="min-w-0 flex-1">
+                  <label
+                    for={`settings-muted-series-label-${seriesIndex}`}
+                    class="mb-1 block text-xs font-medium text-surface-700-300"
+                  >
+                    Badge text for {series.name} (optional)
+                  </label>
+                  <input
+                    id={`settings-muted-series-label-${seriesIndex}`}
+                    name="label_text"
+                    type="text"
+                    maxlength={MAX_MUTE_RULE_LABEL_TEXT_LENGTH}
+                    value={seriesLabelDraft}
+                    oninput={(event) =>
+                      setMuteRuleLabelDraft("series", series.key, event.currentTarget.value)}
+                    placeholder={`Defaults to "${series.name}"`}
+                    data-mute-rule-label-input={`series:${series.key}`}
+                    disabled={restoreFenced || isPending(`mute-series-label-${series.key}`)}
+                    class="input min-h-9 w-full text-xs preset-tonal-surface"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  data-mute-rule-label-save={`series:${series.key}`}
+                  class="btn btn-sm btn-reflow min-h-9 preset-tonal-secondary"
+                  aria-label={`Save badge text for ${series.name}`}
+                  aria-busy={isPending(`mute-series-label-${series.key}`)}
+                  disabled={restoreFenced || isPending(`mute-series-label-${series.key}`)}
+                >
+                  {#if isPending(`mute-series-label-${series.key}`)}
+                    <RefreshCw size={14} class="animate-spin" aria-hidden="true" />
+                  {:else}
+                    <Tag size={14} aria-hidden="true" />
+                  {/if}
+                  Save badge
+                </button>
+              </form>
+            {/if}
           </li>
         {/each}
       </ul>
     {:else}
       <p class="text-sm text-surface-700-300" data-muted-series-empty>
-        No series muted yet. Mute an abandoned series from <strong>Started series</strong> in Reading History or <strong>More options</strong> on a Discover book card.
+        No series muted yet. Mute or label a series from <strong>Started series</strong> in Reading History or <strong>More options</strong> on a Discover book card.
       </p>
     {/if}
   </section>
@@ -8197,7 +8531,7 @@
           </span>
         </div>
         <p class="mt-1 text-sm leading-6 text-surface-700-300">
-          Books tagged with muted genres or subjects are hidden from Discover and weekly digests. Your shortlist and history are unaffected.
+          Choose <strong>Hide</strong> to remove matching genres from Discover and weekly digests, or <strong>Label</strong> to keep them visible with a personal badge on Discover and Shortlist cards.
         </p>
       </div>
     </div>
@@ -8205,87 +8539,289 @@
       method="POST"
       action="?/muteGenre"
       aria-label="Mute a genre or subject"
-      class="mb-4 flex flex-wrap items-end gap-2"
+      class="mb-4 space-y-2.5"
       {@attach enhance(setPending(
         "mute-genre-settings",
-        onOptimisticMuteGenre?.(muteGenreInput, () => {
-          muteGenreInput = "";
-        }),
+        onOptimisticMuteGenre?.(
+          muteGenreInput,
+          () => {
+            muteGenreInput = "";
+            muteGenreLabelInput = "";
+          },
+          {
+            mode: muteGenreMode,
+            label_text: muteGenreMode === "label" ? muteGenreLabelInput : undefined,
+          },
+        ),
       ))}
     >
       <ProfileField profileId={data.user?.profile_id} view={activeView} />
-      <div class="min-w-0 flex-1 sm:max-w-sm">
-        <label
-          for="settings-mute-genre-input"
-          class="mb-1 block text-xs font-medium text-surface-700-300"
+      <input type="hidden" name="mode" value={muteGenreMode} />
+      <div class="flex flex-wrap items-end gap-2">
+        <div class="min-w-0 flex-1 sm:max-w-sm">
+          <label
+            for="settings-mute-genre-input"
+            class="mb-1 block text-xs font-medium text-surface-700-300"
+          >
+            Mute or label a genre or subject
+          </label>
+          <input
+            id="settings-mute-genre-input"
+            name="genre"
+            type="text"
+            maxlength="256"
+            bind:value={muteGenreInput}
+            placeholder="e.g. Horror, Romance, True Crime"
+            disabled={restoreFenced || isPending("mute-genre-settings")}
+            class="input min-h-10 w-full preset-tonal-surface"
+          />
+        </div>
+        <div
+          class="inline-flex items-center gap-1"
+          role="group"
+          aria-label="New genre rule mode"
         >
-          Mute a genre or subject
-        </label>
-        <input
-          id="settings-mute-genre-input"
-          name="genre"
-          type="text"
-          maxlength="256"
-          bind:value={muteGenreInput}
-          placeholder="e.g. Horror, Romance, True Crime"
-          disabled={restoreFenced || isPending("mute-genre-settings")}
-          class="input min-h-10 w-full preset-tonal-surface"
-        />
+          <button
+            type="button"
+            aria-pressed={muteGenreMode === "hide"}
+            onclick={() => (muteGenreMode = "hide")}
+            class={`btn btn-sm min-h-10 px-3 text-xs ${
+              muteGenreMode === "hide"
+                ? "preset-filled-warning-500"
+                : "preset-tonal-surface"
+            }`}
+          >
+            Hide
+          </button>
+          <button
+            type="button"
+            aria-pressed={muteGenreMode === "label"}
+            onclick={() => (muteGenreMode = "label")}
+            class={`btn btn-sm min-h-10 px-3 text-xs ${
+              muteGenreMode === "label"
+                ? "preset-filled-secondary-500"
+                : "preset-tonal-surface"
+            }`}
+          >
+            Label
+          </button>
+        </div>
+        <button
+          type="submit"
+          data-mute-genre-submit
+          class={`btn btn-sm btn-reflow min-h-10 ${
+            muteGenreMode === "label" ? "preset-tonal-secondary" : "preset-tonal-error"
+          }`}
+          aria-busy={isPending("mute-genre-settings")}
+          disabled={restoreFenced || isPending("mute-genre-settings") || !muteGenreInput.trim()}
+        >
+          {#if isPending("mute-genre-settings")}
+            <RefreshCw size={14} class="animate-spin" aria-hidden="true" />
+          {:else if muteGenreMode === "label"}
+            <Tag size={14} aria-hidden="true" />
+          {:else}
+            <VolumeX size={14} aria-hidden="true" />
+          {/if}
+          {muteGenreMode === "label" ? "Label genre" : "Mute genre"}
+        </button>
       </div>
-      <button
-        type="submit"
-        data-mute-genre-submit
-        class="btn btn-sm btn-reflow min-h-10 preset-tonal-error"
-        aria-busy={isPending("mute-genre-settings")}
-        disabled={restoreFenced || isPending("mute-genre-settings") || !muteGenreInput.trim()}
-      >
-        {#if isPending("mute-genre-settings")}
-          <RefreshCw size={14} class="animate-spin" aria-hidden="true" />
-        {:else}
-          <VolumeX size={14} aria-hidden="true" />
-        {/if}
-        Mute genre
-      </button>
+      {#if muteGenreMode === "label"}
+        <div class="sm:max-w-sm">
+          <label
+            for="settings-mute-genre-label-input"
+            class="mb-1 block text-xs font-medium text-surface-700-300"
+          >
+            Badge text (optional)
+          </label>
+          <input
+            id="settings-mute-genre-label-input"
+            name="label_text"
+            type="text"
+            maxlength={MAX_MUTE_RULE_LABEL_TEXT_LENGTH}
+            bind:value={muteGenreLabelInput}
+            placeholder="e.g. Moody winter read"
+            disabled={restoreFenced || isPending("mute-genre-settings")}
+            class="input min-h-9 w-full text-xs preset-tonal-surface"
+          />
+        </div>
+      {/if}
     </form>
     {#if mutedGenres.length > 0}
-      <ul class="flex flex-wrap gap-2" aria-label="Muted genres" data-muted-genres-list>
-        {#each mutedGenres as genre (genre.key)}
-          <li class="inline-flex max-w-full items-center gap-1 rounded-full bg-surface-500/10 pl-3 pr-1 py-1 text-sm text-surface-950-50">
-            <span class="text-reflow">{genre.name}</span>
-            <form
-              method="POST"
-              action="?/unmuteGenre"
-              aria-label={`Unmute ${genre.name}`}
-              class="inline-flex"
-              {@attach enhance(setPending(
-                `unmute-genre-${genre.key}`,
-                onOptimisticUnmuteGenre?.(genre.key),
-              ))}
-            >
-              <ProfileField profileId={data.user?.profile_id} view={activeView} />
-              <input type="hidden" name="key" value={genre.key} />
-              <input type="hidden" name="name" value={genre.name} />
-              <button
-                type="submit"
-                data-unmute-genre={genre.key}
-                class="btn-icon btn-icon-sm focus-ring min-h-8 min-w-8 rounded-full preset-tonal-surface hover:preset-tonal-error"
-                aria-label={`Unmute ${genre.name}`}
-                aria-busy={isPending(`unmute-genre-${genre.key}`)}
-                disabled={restoreFenced || isPending(`unmute-genre-${genre.key}`)}
+      <ul class="space-y-2.5" aria-label="Muted genres" data-muted-genres-list>
+        {#each mutedGenres as genre, genreIndex (genre.key)}
+          {const genreMode = $derived(getMuteRuleMode(genre))}
+          {const genreLabelDraft = $derived(getMuteRuleLabelDraft("genre", genre.key, genre.label_text))}
+          {const genreModePending = $derived(
+            isPending(`mute-genre-mode-${genre.key}-hide`) ||
+              isPending(`mute-genre-mode-${genre.key}-label`),
+          )}
+          <li
+            class="rounded-container bg-surface-500/10 p-3 text-sm text-surface-950-50"
+            data-muted-genre-rule={genre.key}
+            data-rule-mode={genreMode}
+          >
+            <div class="flex flex-wrap items-center gap-2">
+              <span class="min-w-0 flex-1 font-medium text-reflow">{genre.name}</span>
+              <div
+                class="inline-flex items-center gap-1"
+                role="group"
+                aria-label={`Rule mode for ${genre.name}`}
               >
-                {#if isPending(`unmute-genre-${genre.key}`)}
-                  <RefreshCw size={14} class="animate-spin" aria-hidden="true" />
-                {:else}
-                  <X size={14} aria-hidden="true" />
-                {/if}
-              </button>
-            </form>
+                <form
+                  method="POST"
+                  action="?/muteGenre"
+                  class="inline-flex"
+                  {@attach enhance(setPending(
+                    `mute-genre-mode-${genre.key}-hide`,
+                    onOptimisticMuteGenre?.(genre.name, undefined, { mode: "hide" }),
+                  ))}
+                >
+                  <ProfileField profileId={data.user?.profile_id} view={activeView} />
+                  <input type="hidden" name="genre" value={genre.name} />
+                  <input type="hidden" name="mode" value="hide" />
+                  <input type="hidden" name="intent" value="update" />
+                  <button
+                    type="submit"
+                    data-mute-rule-mode="hide"
+                    data-mute-genre-mode={`${genre.key}:hide`}
+                    aria-pressed={genreMode === "hide"}
+                    aria-label={`Hide books tagged ${genre.name}`}
+                    aria-busy={isPending(`mute-genre-mode-${genre.key}-hide`)}
+                    disabled={restoreFenced || genreModePending}
+                    class={`btn btn-sm min-h-8 px-2.5 text-xs ${
+                      genreMode === "hide"
+                        ? "preset-filled-warning-500"
+                        : "preset-tonal-surface"
+                    }`}
+                  >
+                    Hide
+                  </button>
+                </form>
+                <form
+                  method="POST"
+                  action="?/muteGenre"
+                  class="inline-flex"
+                  {@attach enhance(setPending(
+                    `mute-genre-mode-${genre.key}-label`,
+                    onOptimisticMuteGenre?.(genre.name, undefined, { mode: "label" }),
+                  ))}
+                >
+                  <ProfileField profileId={data.user?.profile_id} view={activeView} />
+                  <input type="hidden" name="genre" value={genre.name} />
+                  <input type="hidden" name="mode" value="label" />
+                  <input type="hidden" name="intent" value="update" />
+                  <button
+                    type="submit"
+                    data-mute-rule-mode="label"
+                    data-mute-genre-mode={`${genre.key}:label`}
+                    aria-pressed={genreMode === "label"}
+                    aria-label={`Label books tagged ${genre.name}`}
+                    aria-busy={isPending(`mute-genre-mode-${genre.key}-label`)}
+                    disabled={restoreFenced || genreModePending}
+                    class={`btn btn-sm min-h-8 px-2.5 text-xs ${
+                      genreMode === "label"
+                        ? "preset-filled-secondary-500"
+                        : "preset-tonal-surface"
+                    }`}
+                  >
+                    Label
+                  </button>
+                </form>
+              </div>
+              <form
+                method="POST"
+                action="?/unmuteGenre"
+                aria-label={`Unmute ${genre.name}`}
+                class="inline-flex"
+                {@attach enhance(setPending(
+                  `unmute-genre-${genre.key}`,
+                  onOptimisticUnmuteGenre?.(genre.key),
+                ))}
+              >
+                <ProfileField profileId={data.user?.profile_id} view={activeView} />
+                <input type="hidden" name="key" value={genre.key} />
+                <input type="hidden" name="name" value={genre.name} />
+                <button
+                  type="submit"
+                  data-unmute-genre={genre.key}
+                  class="btn-icon btn-icon-sm focus-ring min-h-8 min-w-8 rounded-full preset-tonal-surface hover:preset-tonal-error"
+                  aria-label={`Unmute ${genre.name}`}
+                  aria-busy={isPending(`unmute-genre-${genre.key}`)}
+                  disabled={restoreFenced || isPending(`unmute-genre-${genre.key}`)}
+                >
+                  {#if isPending(`unmute-genre-${genre.key}`)}
+                    <RefreshCw size={14} class="animate-spin" aria-hidden="true" />
+                  {:else}
+                    <X size={14} aria-hidden="true" />
+                  {/if}
+                </button>
+              </form>
+            </div>
+            {#if genreMode === "label"}
+              <form
+                method="POST"
+                action="?/muteGenre"
+                class="mt-2.5 flex flex-wrap items-end gap-2 border-t border-surface-300-700/50 pt-2.5"
+                {@attach enhance(setPending(
+                  `mute-genre-label-${genre.key}`,
+                  onOptimisticMuteGenre?.(
+                    genre.name,
+                    () => clearMuteRuleLabelDraft("genre", genre.key),
+                    {
+                      mode: "label",
+                      label_text: normalizeMuteRuleLabelText(genreLabelDraft),
+                    },
+                  ),
+                ))}
+              >
+                <ProfileField profileId={data.user?.profile_id} view={activeView} />
+                <input type="hidden" name="genre" value={genre.name} />
+                <input type="hidden" name="mode" value="label" />
+                <input type="hidden" name="intent" value="update" />
+                <div class="min-w-0 flex-1">
+                  <label
+                    for={`settings-muted-genre-label-${genreIndex}`}
+                    class="mb-1 block text-xs font-medium text-surface-700-300"
+                  >
+                    Badge text for {genre.name} (optional)
+                  </label>
+                  <input
+                    id={`settings-muted-genre-label-${genreIndex}`}
+                    name="label_text"
+                    type="text"
+                    maxlength={MAX_MUTE_RULE_LABEL_TEXT_LENGTH}
+                    value={genreLabelDraft}
+                    oninput={(event) =>
+                      setMuteRuleLabelDraft("genre", genre.key, event.currentTarget.value)}
+                    placeholder={`Defaults to "${genre.name}"`}
+                    data-mute-rule-label-input={`genre:${genre.key}`}
+                    disabled={restoreFenced || isPending(`mute-genre-label-${genre.key}`)}
+                    class="input min-h-9 w-full text-xs preset-tonal-surface"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  data-mute-rule-label-save={`genre:${genre.key}`}
+                  class="btn btn-sm btn-reflow min-h-9 preset-tonal-secondary"
+                  aria-label={`Save badge text for ${genre.name}`}
+                  aria-busy={isPending(`mute-genre-label-${genre.key}`)}
+                  disabled={restoreFenced || isPending(`mute-genre-label-${genre.key}`)}
+                >
+                  {#if isPending(`mute-genre-label-${genre.key}`)}
+                    <RefreshCw size={14} class="animate-spin" aria-hidden="true" />
+                  {:else}
+                    <Tag size={14} aria-hidden="true" />
+                  {/if}
+                  Save badge
+                </button>
+              </form>
+            {/if}
           </li>
         {/each}
       </ul>
     {:else}
       <p class="text-sm text-surface-700-300" data-muted-genres-empty>
-        No genres muted yet. Open <strong>More options</strong> on any Discover book card to mute a genre, or add one above.
+        No genres muted yet. Open <strong>More options</strong> on any Discover book card to mute or label a genre, or add one above.
       </p>
     {/if}
   </section>

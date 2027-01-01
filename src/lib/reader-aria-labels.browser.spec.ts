@@ -570,6 +570,7 @@ describe('SettingsView and SourcesView ARIA landmarks, groups, articles, and uni
 			'Email',
 			'Webhook',
 			'Snooze length',
+			'New genre rule mode',
 			'Content warning display mode'
 		]);
 		expect(cloudRegionNames).toEqual(
@@ -637,6 +638,7 @@ describe('SettingsView and SourcesView ARIA landmarks, groups, articles, and uni
 			'Email',
 			'Webhook',
 			'Snooze length',
+			'New genre rule mode',
 			'Content warning display mode'
 		]);
 		expect(ollamaControlNames).toEqual(

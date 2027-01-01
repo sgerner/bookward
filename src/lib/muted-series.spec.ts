@@ -3,6 +3,7 @@ import {
 	buildMutedSeriesMap,
 	canonicalSeriesKey,
 	extractMutedSeriesEntry,
+	getMatchedSeriesRuleLabels,
 	isBookSeriesMuted,
 	isStartedSeriesItemMuted
 } from './muted-series.js';
@@ -131,5 +132,76 @@ describe('muted-series helpers', () => {
 			name: 'Red Rising',
 			author_keys: ['pierce brown']
 		});
+	});
+
+	it('excludes label-mode series from hide maps by default and matches personal series labels', () => {
+		const rules = [
+			{
+				key: 'red rising',
+				name: 'Red Rising',
+				author_keys: ['pierce brown'],
+				mode: 'label' as const,
+				label_text: 'Audio only'
+			},
+			{
+				key: 'foundation',
+				name: 'Foundation',
+				author_keys: ['isaac asimov'],
+				mode: 'label' as const
+			},
+			{
+				key: 'wheel of time',
+				name: 'Wheel of Time',
+				author_keys: ['robert jordan'],
+				mode: 'hide' as const
+			}
+		];
+
+		const hideMap = buildMutedSeriesMap(rules);
+		expect(hideMap.has('wheel of time')).toBe(true);
+		expect(hideMap.has('red rising')).toBe(false);
+		expect(hideMap.has('foundation')).toBe(false);
+
+		const allMap = buildMutedSeriesMap(rules, { includeLabelMode: true });
+		expect(allMap.has('red rising')).toBe(true);
+
+		expect(
+			getMatchedSeriesRuleLabels(
+				{ series_name: 'Red Rising', author: 'Pierce Brown' },
+				rules
+			)
+		).toEqual([
+			{
+				kind: 'series',
+				key: 'red rising',
+				name: 'Red Rising',
+				label: 'Audio only'
+			}
+		]);
+		expect(
+			getMatchedSeriesRuleLabels(
+				{ series_name: 'Foundation', author: 'Isaac Asimov' },
+				rules
+			)
+		).toEqual([
+			{
+				kind: 'series',
+				key: 'foundation',
+				name: 'Foundation',
+				label: 'Foundation'
+			}
+		]);
+		expect(
+			getMatchedSeriesRuleLabels(
+				{ series_name: 'Foundation', author: 'Different Author' },
+				rules
+			)
+		).toEqual([]);
+		expect(
+			getMatchedSeriesRuleLabels(
+				{ series_name: 'Wheel of Time', author: 'Robert Jordan' },
+				rules
+			)
+		).toEqual([]);
 	});
 });

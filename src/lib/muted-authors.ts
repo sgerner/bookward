@@ -1,8 +1,52 @@
 import { extractReadContributors } from './reading-history-metadata.js';
 
+export type MuteRuleMode = 'hide' | 'label';
+
+export type PersonalRuleLabelKind = 'author' | 'series' | 'genre';
+
+export type PersonalRuleLabel = {
+	kind: PersonalRuleLabelKind;
+	key: string;
+	name: string;
+	label: string;
+};
+
+export const MAX_MUTE_RULE_LABEL_TEXT_LENGTH = 80;
+
+export function normalizeMuteRuleMode(value: unknown): MuteRuleMode {
+	return String(value ?? '').trim().toLowerCase() === 'label' ? 'label' : 'hide';
+}
+
+export function normalizeMuteRuleLabelText(value: unknown): string {
+	if (value === null || value === undefined) return '';
+	const cleaned = String(value).normalize('NFKC').replace(/\s+/g, ' ').trim();
+	if (cleaned.length > MAX_MUTE_RULE_LABEL_TEXT_LENGTH) {
+		return cleaned.slice(0, MAX_MUTE_RULE_LABEL_TEXT_LENGTH).trim();
+	}
+	return cleaned;
+}
+
+export function getMuteRuleMode(
+	entry: { mode?: string | null } | null | undefined
+): MuteRuleMode {
+	return normalizeMuteRuleMode(entry?.mode);
+}
+
+export function getMuteRuleLabelDisplay(entry: {
+	key?: string | null;
+	name?: string | null;
+	label_text?: string | null;
+}): string {
+	const custom = normalizeMuteRuleLabelText(entry?.label_text);
+	if (custom) return custom;
+	return String(entry?.name ?? entry?.key ?? '').trim();
+}
+
 export type MutedAuthor = {
 	key: string;
 	name: string;
+	mode?: MuteRuleMode;
+	label_text?: string;
 };
 
 export type FollowedAuthor = MutedAuthor;
@@ -321,9 +365,18 @@ export function splitContributorCredit(credit: string): string[] {
 }
 
 export function extractPrimaryMutedAuthor(
-	author: string | null | undefined
+	author: string | null | undefined,
+	options?: { mode?: MuteRuleMode | null; label_text?: string | null }
 ): MutedAuthor | null {
-	return parseAuthorContributors(author)[0] ?? null;
+	const primary = parseAuthorContributors(author)[0] ?? null;
+	if (!primary) return null;
+	const mode = normalizeMuteRuleMode(options?.mode);
+	const labelText = normalizeMuteRuleLabelText(options?.label_text);
+	return {
+		...primary,
+		...(mode === 'label' ? { mode } : {}),
+		...(labelText ? { label_text: labelText } : {})
+	};
 }
 
 export function buildMutedAuthorKeySet(
@@ -332,6 +385,7 @@ export function buildMutedAuthorKeySet(
 	const set = new Set<string>();
 	if (!Array.isArray(mutedAuthors)) return set;
 	for (const entry of mutedAuthors) {
+		if (getMuteRuleMode(entry) === 'label') continue;
 		const key = String(entry?.key ?? '').trim().toLowerCase();
 		if (key) set.add(key);
 		for (const matchKey of extractAuthorMatchKeys(entry?.name)) {
@@ -339,6 +393,33 @@ export function buildMutedAuthorKeySet(
 		}
 	}
 	return set;
+}
+
+export function getMatchedAuthorRuleLabels(
+	author: string | null | undefined,
+	mutedAuthors: ReadonlyArray<MutedAuthor> | null | undefined
+): PersonalRuleLabel[] {
+	if (!Array.isArray(mutedAuthors) || mutedAuthors.length === 0) return [];
+	const authorKeys = new Set(extractAuthorMatchKeys(author));
+	if (authorKeys.size === 0) return [];
+	const matches: PersonalRuleLabel[] = [];
+	const seen = new Set<string>();
+	for (const entry of mutedAuthors) {
+		if (getMuteRuleMode(entry) !== 'label') continue;
+		const entryKey = String(entry?.key ?? '').trim().toLowerCase();
+		if (!entryKey || seen.has(entryKey)) continue;
+		const entryKeys = new Set<string>([entryKey, ...extractAuthorMatchKeys(entry?.name)]);
+		const matched = [...authorKeys].some((key) => entryKeys.has(key));
+		if (!matched) continue;
+		seen.add(entryKey);
+		matches.push({
+			kind: 'author',
+			key: entryKey,
+			name: String(entry?.name ?? entryKey),
+			label: getMuteRuleLabelDisplay(entry)
+		});
+	}
+	return matches;
 }
 
 export function isAuthorMuted(

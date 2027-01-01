@@ -1017,6 +1017,8 @@ def is_series_key_muted(
     series_key: str,
     candidate_author_keys: Collection[str],
     muted_series: Sequence[Mapping[str, Any]] | None,
+    *,
+    include_label_mode: bool = False,
 ) -> bool:
     """Return True if `series_key` matches a muted series entry (with single-word author guard)."""
 
@@ -1027,6 +1029,11 @@ def is_series_key_muted(
     folded_candidate_authors: set[str] | None = None
     for entry in muted_series:
         if not isinstance(entry, Mapping):
+            continue
+        if (
+            not include_label_mode
+            and str(entry.get("mode") or "").strip().casefold() == "label"
+        ):
             continue
         entry_key = canonical_series_key(entry.get("key") or entry.get("name"))
         if entry_key != clean_key:

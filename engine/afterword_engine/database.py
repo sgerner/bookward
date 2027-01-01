@@ -7462,13 +7462,71 @@ def bump_goodreads_rss_settings_generation(connection) -> int:
 
 MUTED_AUTHORS_SETTING_KEY = "muted_authors"
 FOLLOWED_AUTHORS_SETTING_KEY = "followed_authors"
+MUTE_RULE_MODES = frozenset({"hide", "label"})
+DEFAULT_MUTE_RULE_MODE = "hide"
+MAX_MUTE_RULE_LABEL_TEXT_LENGTH = 80
+
+
+def normalize_mute_rule_mode(raw: object) -> str:
+    """Return a valid mute rule mode ('hide' or 'label'), defaulting to 'hide'."""
+
+    cleaned = str(raw or "").strip().casefold()
+    if cleaned in MUTE_RULE_MODES:
+        return cleaned
+    return DEFAULT_MUTE_RULE_MODE
+
+
+def normalize_mute_rule_label_text(raw: object) -> str:
+    """Normalize and trim custom badge text, capping at MAX_MUTE_RULE_LABEL_TEXT_LENGTH."""
+
+    if raw is None:
+        return ""
+    cleaned = " ".join(unicodedata.normalize("NFKC", str(raw)).split()).strip()
+    if len(cleaned) > MAX_MUTE_RULE_LABEL_TEXT_LENGTH:
+        cleaned = cleaned[:MAX_MUTE_RULE_LABEL_TEXT_LENGTH].strip()
+    return cleaned
+
+
+def mute_rule_mode(entry: Mapping[str, Any] | None) -> str:
+    """Return the effective mode ('hide' or 'label') for a stored mute rule entry."""
+
+    if not isinstance(entry, Mapping):
+        return DEFAULT_MUTE_RULE_MODE
+    return normalize_mute_rule_mode(entry.get("mode"))
+
+
+def mute_rule_label_display(entry: Mapping[str, Any]) -> str:
+    """Return custom label_text when set, falling back to the rule target name."""
+
+    custom = normalize_mute_rule_label_text(entry.get("label_text"))
+    if custom:
+        return custom
+    return str(entry.get("name") or entry.get("key") or "").strip()
+
+
+def _attach_mute_rule_fields(
+    entry: dict[str, Any],
+    *,
+    mode: object = None,
+    label_text: object = None,
+) -> dict[str, Any]:
+    normalized_mode = normalize_mute_rule_mode(mode)
+    if normalized_mode != DEFAULT_MUTE_RULE_MODE:
+        entry["mode"] = normalized_mode
+    normalized_label = normalize_mute_rule_label_text(label_text)
+    if normalized_label:
+        entry["label_text"] = normalized_label
+    return entry
 
 
 def normalize_muted_author_entry(
     name: object,
     key: object = None,
+    *,
+    mode: object = None,
+    label_text: object = None,
 ) -> dict[str, str] | None:
-    """Normalize an author name/key into a canonical Latin-folded {key, name} entry."""
+    """Normalize an author name/key into a canonical Latin-folded entry."""
 
     raw_name = str(name or "").strip()
     raw_key = str(key or "").strip()
@@ -7490,10 +7548,18 @@ def normalize_muted_author_entry(
         if explicit_keys:
             for candidate_key, candidate_name in folded_pairs:
                 if candidate_key in explicit_keys:
-                    return {"key": candidate_key, "name": candidate_name}
+                    return _attach_mute_rule_fields(
+                        {"key": candidate_key, "name": candidate_name},
+                        mode=mode,
+                        label_text=label_text,
+                    )
         first_key, first_name = folded_pairs[0]
         if first_key:
-            return {"key": first_key, "name": first_name}
+            return _attach_mute_rule_fields(
+                {"key": first_key, "name": first_name},
+                mode=mode,
+                label_text=label_text,
+            )
 
     fallback_key = (
         next(iter(sorted(explicit_keys)))
@@ -7502,11 +7568,15 @@ def normalize_muted_author_entry(
     )
     if not fallback_key:
         return None
-    return {"key": fallback_key, "name": raw_name or raw_key or fallback_key}
+    return _attach_mute_rule_fields(
+        {"key": fallback_key, "name": raw_name or raw_key or fallback_key},
+        mode=mode,
+        label_text=label_text,
+    )
 
 
 def parse_muted_authors(raw: object) -> list[dict[str, str]]:
-    """Parse stored muted_authors JSON into a deduplicated list of {key, name} dicts."""
+    """Parse stored muted_authors JSON into a deduplicated list of entries."""
 
     if raw is None or raw == "":
         return []
@@ -7522,7 +7592,12 @@ def parse_muted_authors(raw: object) -> list[dict[str, str]]:
     seen: set[str] = set()
     for item in parsed:
         if isinstance(item, Mapping):
-            entry = normalize_muted_author_entry(item.get("name"), item.get("key"))
+            entry = normalize_muted_author_entry(
+                item.get("name"),
+                item.get("key"),
+                mode=item.get("mode"),
+                label_text=item.get("label_text"),
+            )
         elif isinstance(item, str):
             entry = normalize_muted_author_entry(item)
         else:
@@ -7569,11 +7644,12 @@ def muted_author_keys(
     connection=None,
     private: Mapping[str, str] | None = None,
 ) -> frozenset[str]:
-    """Return the set of Latin-folded muted author keys for fast read-time checks."""
+    """Return the set of Latin-folded hide-mode muted author keys for fast read-time checks."""
 
     return frozenset(
         item["key"]
         for item in muted_authors_list(connection=connection, private=private)
+        if mute_rule_mode(item) == "hide"
     )
 
 
@@ -7592,29 +7668,66 @@ def mute_author(
     name: str,
     *,
     key: str | None = None,
+    mode: str | None = None,
+    label_text: str | None = None,
     connection=None,
 ) -> tuple[dict[str, str], list[dict[str, str]], bool]:
-    """Append a normalized {key, name} entry to settings.muted_authors atomically."""
+    """Append or update a normalized entry in settings.muted_authors atomically."""
 
-    entry = normalize_muted_author_entry(name, key=key)
+    target_mode = normalize_mute_rule_mode(mode)
+    entry = normalize_muted_author_entry(
+        name,
+        key=key,
+        mode=target_mode,
+        label_text=label_text,
+    )
     if entry is None:
         raise ValueError("Author name is required.")
 
     def _apply(con) -> tuple[dict[str, str], list[dict[str, str]], bool]:
-        current_followed = followed_authors_list(connection=con)
-        remaining_followed = [
-            item for item in current_followed if item["key"] != entry["key"]
-        ]
-        if len(remaining_followed) != len(current_followed):
+        current = muted_authors_list(connection=con)
+        existing_match: tuple[int, dict[str, str]] | None = None
+        for idx, existing in enumerate(current):
+            if existing["key"] == entry["key"]:
+                existing_match = (idx, existing)
+                break
+        effective_mode = (
+            target_mode
+            if mode is not None or existing_match is None
+            else mute_rule_mode(existing_match[1])
+        )
+        if effective_mode == "hide":
+            current_followed = followed_authors_list(connection=con)
+            remaining_followed = [
+                item for item in current_followed if item["key"] != entry["key"]
+            ]
+            if len(remaining_followed) != len(current_followed):
+                upsert_setting(
+                    FOLLOWED_AUTHORS_SETTING_KEY,
+                    json.dumps(remaining_followed, separators=(",", ":")),
+                    connection=con,
+                )
+        if existing_match is not None:
+            idx, existing = existing_match
+            next_label = (
+                normalize_mute_rule_label_text(label_text)
+                if label_text is not None
+                else normalize_mute_rule_label_text(existing.get("label_text"))
+            )
+            updated_entry = _attach_mute_rule_fields(
+                {"key": existing["key"], "name": existing["name"]},
+                mode=effective_mode,
+                label_text=next_label,
+            )
+            if updated_entry == existing:
+                return existing, current, False
+            updated = [*current[:idx], updated_entry, *current[idx + 1 :]]
             upsert_setting(
-                FOLLOWED_AUTHORS_SETTING_KEY,
-                json.dumps(remaining_followed, separators=(",", ":")),
+                MUTED_AUTHORS_SETTING_KEY,
+                json.dumps(updated, separators=(",", ":")),
                 connection=con,
             )
-        current = muted_authors_list(connection=con)
-        for existing in current:
-            if existing["key"] == entry["key"]:
-                return existing, current, False
+            return updated_entry, updated, True
         updated = [*current, entry]
         upsert_setting(
             MUTED_AUTHORS_SETTING_KEY,
@@ -7871,6 +7984,8 @@ def normalize_muted_series_entry(
     *,
     author: object = None,
     author_keys: object = None,
+    mode: object = None,
+    label_text: object = None,
 ) -> dict[str, Any] | None:
     """Normalize a series name/key (and optional author keys) into a canonical entry."""
 
@@ -7889,7 +8004,7 @@ def normalize_muted_series_entry(
     entry: dict[str, Any] = {"key": series_key, "name": display_name}
     if normalized_authors:
         entry["author_keys"] = normalized_authors
-    return entry
+    return _attach_mute_rule_fields(entry, mode=mode, label_text=label_text)
 
 
 def parse_muted_series(raw: object) -> list[dict[str, Any]]:
@@ -7914,6 +8029,8 @@ def parse_muted_series(raw: object) -> list[dict[str, Any]]:
                 item.get("key"),
                 author=item.get("author"),
                 author_keys=item.get("author_keys"),
+                mode=item.get("mode"),
+                label_text=item.get("label_text"),
             )
         elif isinstance(item, str):
             entry = normalize_muted_series_entry(item)
@@ -8013,15 +8130,20 @@ def mute_series(
     key: str | None = None,
     author: str | None = None,
     author_keys: Sequence[str] | None = None,
+    mode: str | None = None,
+    label_text: str | None = None,
     connection=None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], bool]:
-    """Append a normalized series entry to settings.muted_series atomically."""
+    """Append or update a normalized series entry in settings.muted_series atomically."""
 
+    target_mode = normalize_mute_rule_mode(mode)
     entry = normalize_muted_series_entry(
         name,
         key=key,
         author=author,
         author_keys=author_keys,
+        mode=target_mode,
+        label_text=label_text,
     )
     if entry is None:
         raise ValueError("Series name is required.")
@@ -8033,11 +8155,25 @@ def mute_series(
                 existing_authors = set(existing.get("author_keys") or ())
                 new_authors = set(entry.get("author_keys") or ())
                 merged = sorted(existing_authors | new_authors)
-                if merged == sorted(existing_authors):
-                    return existing, current, False
-                updated_entry = dict(existing)
+                next_mode = target_mode if mode is not None else mute_rule_mode(existing)
+                next_label = (
+                    normalize_mute_rule_label_text(label_text)
+                    if label_text is not None
+                    else normalize_mute_rule_label_text(existing.get("label_text"))
+                )
+                updated_entry: dict[str, Any] = {
+                    "key": existing["key"],
+                    "name": existing["name"],
+                }
                 if merged:
                     updated_entry["author_keys"] = merged
+                _attach_mute_rule_fields(
+                    updated_entry,
+                    mode=next_mode,
+                    label_text=next_label,
+                )
+                if updated_entry == existing:
+                    return existing, current, False
                 updated = [*current[:idx], updated_entry, *current[idx + 1 :]]
                 upsert_setting(
                     MUTED_SERIES_SETTING_KEY,
@@ -8264,8 +8400,11 @@ def canonical_genre_key(value: object) -> str:
 def normalize_muted_genre_entry(
     name: object,
     key: object = None,
+    *,
+    mode: object = None,
+    label_text: object = None,
 ) -> dict[str, str] | None:
-    """Normalize a genre name/key into a canonical {key, name} entry."""
+    """Normalize a genre name/key into a canonical entry."""
 
     raw_name = " ".join(unicodedata.normalize("NFKC", str(name or "")).split()).strip(
         " \t\r\n,;|\u200b"
@@ -8279,11 +8418,15 @@ def normalize_muted_genre_entry(
     if not genre_key:
         return None
     display_name = raw_name or raw_key or genre_key
-    return {"key": genre_key, "name": display_name}
+    return _attach_mute_rule_fields(
+        {"key": genre_key, "name": display_name},
+        mode=mode,
+        label_text=label_text,
+    )
 
 
 def parse_muted_genres(raw: object) -> list[dict[str, str]]:
-    """Parse stored muted_genres JSON into a deduplicated list of {key, name} dicts."""
+    """Parse stored muted_genres JSON into a deduplicated list of entries."""
 
     if raw is None or raw == "":
         return []
@@ -8299,7 +8442,12 @@ def parse_muted_genres(raw: object) -> list[dict[str, str]]:
     seen: set[str] = set()
     for item in parsed:
         if isinstance(item, Mapping):
-            entry = normalize_muted_genre_entry(item.get("name"), item.get("key"))
+            entry = normalize_muted_genre_entry(
+                item.get("name"),
+                item.get("key"),
+                mode=item.get("mode"),
+                label_text=item.get("label_text"),
+            )
         elif isinstance(item, str):
             entry = normalize_muted_genre_entry(item)
         else:
@@ -8346,11 +8494,12 @@ def muted_genre_keys(
     connection=None,
     private: Mapping[str, str] | None = None,
 ) -> frozenset[str]:
-    """Return the set of canonical muted genre keys for fast read-time checks."""
+    """Return the set of canonical hide-mode muted genre keys for fast read-time checks."""
 
     return frozenset(
         item["key"]
         for item in muted_genres_list(connection=connection, private=private)
+        if mute_rule_mode(item) == "hide"
     )
 
 
@@ -8377,19 +8526,46 @@ def mute_genre(
     name: str,
     *,
     key: str | None = None,
+    mode: str | None = None,
+    label_text: str | None = None,
     connection=None,
 ) -> tuple[dict[str, str], list[dict[str, str]], bool]:
-    """Append a normalized {key, name} entry to settings.muted_genres atomically."""
+    """Append or update a normalized entry in settings.muted_genres atomically."""
 
-    entry = normalize_muted_genre_entry(name, key=key)
+    target_mode = normalize_mute_rule_mode(mode)
+    entry = normalize_muted_genre_entry(
+        name,
+        key=key,
+        mode=target_mode,
+        label_text=label_text,
+    )
     if entry is None:
         raise ValueError("Genre name is required.")
 
     def _apply(con) -> tuple[dict[str, str], list[dict[str, str]], bool]:
         current = muted_genres_list(connection=con)
-        for existing in current:
+        for idx, existing in enumerate(current):
             if existing["key"] == entry["key"]:
-                return existing, current, False
+                next_mode = target_mode if mode is not None else mute_rule_mode(existing)
+                next_label = (
+                    normalize_mute_rule_label_text(label_text)
+                    if label_text is not None
+                    else normalize_mute_rule_label_text(existing.get("label_text"))
+                )
+                updated_entry = _attach_mute_rule_fields(
+                    {"key": existing["key"], "name": existing["name"]},
+                    mode=next_mode,
+                    label_text=next_label,
+                )
+                if updated_entry == existing:
+                    return existing, current, False
+                updated = [*current[:idx], updated_entry, *current[idx + 1 :]]
+                upsert_setting(
+                    MUTED_GENRES_SETTING_KEY,
+                    json.dumps(updated, separators=(",", ":")),
+                    connection=con,
+                )
+                return updated_entry, updated, True
         updated = [*current, entry]
         upsert_setting(
             MUTED_GENRES_SETTING_KEY,
@@ -8441,6 +8617,106 @@ def unmute_genre(
         return _apply(connection)
     with transaction() as con:
         return _apply(con)
+
+
+def matched_personal_rule_labels(
+    item: Mapping[str, object],
+    *,
+    muted_authors: Sequence[Mapping[str, Any]] = (),
+    muted_series: Sequence[Mapping[str, Any]] = (),
+    muted_genres: Sequence[Mapping[str, Any]] = (),
+) -> list[dict[str, str]]:
+    """Return matched label-mode author, series, and genre rules for a book row."""
+
+    label_authors = [
+        entry for entry in muted_authors if mute_rule_mode(entry) == "label"
+    ]
+    label_series = [
+        entry for entry in muted_series if mute_rule_mode(entry) == "label"
+    ]
+    label_genres = [
+        entry for entry in muted_genres if mute_rule_mode(entry) == "label"
+    ]
+    if not label_authors and not label_series and not label_genres:
+        return []
+
+    matches: list[dict[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+
+    if label_authors:
+        item_author_keys = {
+            _folded_author_match_key(k) or k
+            for k in book_row_author_identity_keys_readonly(item)
+        }
+        if item_author_keys:
+            for entry in label_authors:
+                entry_key = str(entry.get("key") or "").strip()
+                if not entry_key or ("author", entry_key) in seen:
+                    continue
+                if entry_key in item_author_keys:
+                    seen.add(("author", entry_key))
+                    matches.append(
+                        {
+                            "kind": "author",
+                            "key": entry_key,
+                            "name": str(entry.get("name") or entry_key),
+                            "label": mute_rule_label_display(entry),
+                        }
+                    )
+
+    if label_series:
+        series_key = _book_row_series_key(item)
+        if series_key:
+            item_author_identity_keys = book_row_author_identity_keys_readonly(item)
+            for entry in label_series:
+                entry_key = str(entry.get("key") or "").strip()
+                if not entry_key or ("series", entry_key) in seen:
+                    continue
+                if is_series_key_muted(
+                    series_key,
+                    item_author_identity_keys,
+                    [entry],
+                    include_label_mode=True,
+                ):
+                    seen.add(("series", entry_key))
+                    matches.append(
+                        {
+                            "kind": "series",
+                            "key": entry_key,
+                            "name": str(entry.get("name") or entry_key),
+                            "label": mute_rule_label_display(entry),
+                        }
+                    )
+
+    if label_genres:
+        raw_subjects: object = item.get("_raw_genres")
+        if raw_subjects is None:
+            raw_subjects = item.get("genres")
+        if raw_subjects is None:
+            raw_subjects = item.get("subjects")
+        if raw_subjects is not None and raw_subjects != "":
+            item_genre_keys = {
+                canonical_genre_key(subject)
+                for subject in normalize_subjects(raw_subjects, limit=None)
+            }
+            item_genre_keys.discard("")
+            if item_genre_keys:
+                for entry in label_genres:
+                    entry_key = str(entry.get("key") or "").strip()
+                    if not entry_key or ("genre", entry_key) in seen:
+                        continue
+                    if entry_key in item_genre_keys:
+                        seen.add(("genre", entry_key))
+                        matches.append(
+                            {
+                                "kind": "genre",
+                                "key": entry_key,
+                                "name": str(entry.get("name") or entry_key),
+                                "label": mute_rule_label_display(entry),
+                            }
+                        )
+
+    return matches
 
 
 CONTENT_WARNING_TERMS_SETTING_KEY = "content_warning_terms"
