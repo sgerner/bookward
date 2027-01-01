@@ -124,6 +124,18 @@ def _book_card(book: Mapping[str, object], link: str, *, featured: bool) -> str:
         if reason
         else ""
     )
+    raw_labels = book.get("labels")
+    labels = (
+        [text for value in raw_labels if (text := str(value).strip())]
+        if isinstance(raw_labels, (list, tuple))
+        else []
+    )
+    labels_html = (
+        f'<p class="accent" style="margin:8px 0 0;{_SANS}font-size:13px;line-height:1.45;font-weight:600;color:#5a45c7;">'
+        f'Labels: {escape(", ".join(labels))}</p>'
+        if labels
+        else ""
+    )
     warnings = book.get("warnings")
     warnings_html = (
         f'<p class="warning" style="margin:8px 0 0;{_SANS}font-size:13px;line-height:1.45;color:#8a4a00;">'
@@ -145,7 +157,7 @@ def _book_card(book: Mapping[str, object], link: str, *, featured: bool) -> str:
         f"{details_html}"
         f'<p class="muted" style="margin:8px 0 0;{_SANS}font-size:13px;line-height:1.45;color:#625c78;">'
         f'Ranking score <strong class="ink" style="color:#211a3d;">{score:.0f}</strong></p>'
-        f"</td></tr></table>{synopsis_html}{reason_html}{warnings_html}</td></tr></table></td></tr>"
+        f"</td></tr></table>{synopsis_html}{reason_html}{labels_html}{warnings_html}</td></tr></table></td></tr>"
     )
 
 
