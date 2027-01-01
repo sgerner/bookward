@@ -1366,6 +1366,56 @@ def _normalized_matched_warnings(item: dict) -> list[str]:
     return [text for value in raw_warnings if (text := str(value).strip())]
 
 
+def _normalized_matched_personal_labels(item: dict) -> list[dict[str, str]]:
+    raw_labels = item.get("matched_personal_labels")
+    if not isinstance(raw_labels, (list, tuple)):
+        return []
+    normalized: list[dict[str, str]] = []
+    for entry in raw_labels:
+        if not isinstance(entry, Mapping):
+            continue
+        kind = str(entry.get("kind") or "").strip()
+        key = str(entry.get("key") or "").strip()
+        name = str(entry.get("name") or "").strip()
+        label = str(entry.get("label") or "").strip() or name or key
+        if not label:
+            continue
+        normalized.append(
+            {
+                "kind": kind,
+                "key": key,
+                "name": name,
+                "label": label,
+            }
+        )
+    return normalized
+
+
+def _normalized_personal_label_texts(item: dict) -> list[str]:
+    raw_labels = item.get("matched_personal_labels")
+    if not isinstance(raw_labels, (list, tuple)):
+        return []
+    labels: list[str] = []
+    seen: set[str] = set()
+    for entry in raw_labels:
+        if isinstance(entry, Mapping):
+            text = str(
+                entry.get("label") or entry.get("name") or entry.get("key") or ""
+            ).strip()
+        elif isinstance(entry, str):
+            text = entry.strip()
+        else:
+            continue
+        if not text:
+            continue
+        folded = text.casefold()
+        if folded in seen:
+            continue
+        seen.add(folded)
+        labels.append(text)
+    return labels
+
+
 def _resurfaced_quote_parts(
     resurfaced_quote: Mapping[str, object] | None,
 ) -> tuple[str, str, str] | None:
@@ -1529,12 +1579,16 @@ def _lines(
     for item in items:
         selected_reason = _select_digest_reason(item)
         reason = f" — {selected_reason}" if selected_reason else ""
+        personal_labels = _normalized_personal_label_texts(item)
+        personal_label_text = (
+            f" [Labels: {', '.join(personal_labels)}]" if personal_labels else ""
+        )
         warnings = _normalized_matched_warnings(item)
         warning_label = (
             f" [Content warnings: {', '.join(warnings)}]" if warnings else ""
         )
         lines.append(
-            f"• {item['title']} — {item['author']} (ranking score {float(item['score']):.0f}){reason}{warning_label}"
+            f"• {item['title']} — {item['author']} (ranking score {float(item['score']):.0f}){reason}{personal_label_text}{warning_label}"
         )
     if upcoming_deadlines:
         if items:
@@ -1622,6 +1676,7 @@ def _email_html(
             {
                 **item,
                 "reason": _select_digest_reason(item),
+                "labels": _normalized_personal_label_texts(item),
                 "warnings": _normalized_matched_warnings(item),
             }
             for item in items
@@ -1881,6 +1936,7 @@ def _webhook_payload(
                 "release_date": item.get("release_date") or "",
                 "genres": item.get("genres") or [],
                 "matched_content_warnings": _normalized_matched_warnings(item),
+                "matched_personal_labels": _normalized_matched_personal_labels(item),
             }
             for item in items
         ],
