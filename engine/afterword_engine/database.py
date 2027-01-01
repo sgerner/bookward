@@ -7912,8 +7912,9 @@ def follow_author(
 ) -> tuple[dict[str, str], list[dict[str, str]], bool]:
     """Append a normalized {key, name} entry to settings.followed_authors atomically.
 
-    Also removes any matching author from settings.muted_authors to keep both lists
-    mutually exclusive.
+    Also removes any matching hide-mode author from settings.muted_authors to keep
+    followed authors and hide-mode mutes mutually exclusive while preserving
+    label-mode rules.
     """
 
     entry = normalize_followed_author_entry(name, key=key)
@@ -7923,7 +7924,9 @@ def follow_author(
     def _apply(con) -> tuple[dict[str, str], list[dict[str, str]], bool]:
         current_muted = muted_authors_list(connection=con)
         remaining_muted = [
-            item for item in current_muted if item["key"] != entry["key"]
+            item
+            for item in current_muted
+            if not (item["key"] == entry["key"] and mute_rule_mode(item) == "hide")
         ]
         if len(remaining_muted) != len(current_muted):
             upsert_setting(
