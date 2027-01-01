@@ -136,7 +136,13 @@ export type MetadataTaxonomyRenameResult = {
   total_updated: number;
   saved_filter_presets?: unknown[];
   held_series?: { key: string; name: string; author_keys?: string[]; created_at?: string }[];
-  muted_series?: { key: string; name: string; author_keys?: string[] }[];
+  muted_series?: {
+    key: string;
+    name: string;
+    author_keys?: string[];
+    mode?: "hide" | "label";
+    label_text?: string;
+  }[];
   values: MetadataTaxonomyEntry[];
 };
 

@@ -6,6 +6,7 @@ from fastapi.testclient import TestClient
 from afterword_engine.book_quotes import MAX_ENTITY_NOTE_LENGTH
 from afterword_engine.config import settings
 from afterword_engine.database import (
+    MUTED_SERIES_SETTING_KEY,
     connect,
     fetch_entity_notes_map,
     held_series_list,
@@ -762,4 +763,269 @@ def test_taxonomy_series_rename_updates_muted_series_and_saved_views_atomically(
             assert {"brandon sanderson", "b sanderson"} <= set(
                 muted["the stormlight archive"].get("author_keys") or []
             )
+
+
+def _raw_muted_series_setting(con) -> list[dict]:
+    row = con.execute(
+        "SELECT value FROM settings WHERE key = ?",
+        (MUTED_SERIES_SETTING_KEY,),
+    ).fetchone()
+    assert row is not None
+    return json.loads(row["value"])
+
+
+def test_taxonomy_series_rename_and_merge_preserves_mute_rule_label_metadata(
+    tmp_path: Path, monkeypatch
+):
+    monkeypatch.setattr(
+        settings, "db", str(tmp_path / "taxonomy_series_label_metadata.db")
+    )
+    monkeypatch.setattr(settings, "backup_dir", "")
+
+    with TestClient(app) as client:
+        headers = authenticated_headers()
+        with connect() as con:
+            _seed_taxonomy_library(con)
+            upsert_setting(
+                MUTED_SERIES_SETTING_KEY,
+                json.dumps(
+                    [
+                        {
+                            "key": "stormlight",
+                            "name": "Stormlight",
+                            "author_keys": ["brandon sanderson"],
+                            "mode": "label",
+                            "label_text": "Epic Fantasy",
+                        },
+                        {
+                            "key": "wayfarers",
+                            "name": "Wayfarers",
+                            "author_keys": ["becky chambers"],
+                            "mode": "label",
+                            "label_text": "Cozy Sci-Fi",
+                        },
+                    ],
+                    separators=(",", ":"),
+                ),
+                connection=con,
+            )
+            con.commit()
+
+        # 1. Renaming to a new series key preserves mode, label_text, and author_keys
+        rename_res = client.post(
+            "/api/taxonomy/rename",
+            json={
+                "field": "series",
+                "from_value": "Stormlight",
+                "to_value": "The Stormlight Archive",
+            },
+            headers=headers,
+        )
+        assert rename_res.status_code == 200
+        body = rename_res.json()
+        assert body["updated_muted_series"] == 1
+        resp_muted = {entry["key"]: entry for entry in body["muted_series"]}
+        assert resp_muted["the stormlight archive"]["name"] == "The Stormlight Archive"
+        assert resp_muted["the stormlight archive"]["mode"] == "label"
+        assert resp_muted["the stormlight archive"]["label_text"] == "Epic Fantasy"
+        assert resp_muted["the stormlight archive"]["author_keys"] == [
+            "brandon sanderson"
+        ]
+
+        with connect() as con:
+            stored = {entry["key"]: entry for entry in _raw_muted_series_setting(con)}
+            assert set(stored.keys()) == {"the stormlight archive", "wayfarers"}
+            assert stored["the stormlight archive"]["mode"] == "label"
+            assert stored["the stormlight archive"]["label_text"] == "Epic Fantasy"
+            assert stored["wayfarers"]["mode"] == "label"
+            assert stored["wayfarers"]["label_text"] == "Cozy Sci-Fi"
+
+        # 2. Casing-only rename also preserves mode and label_text
+        casing_res = client.post(
+            "/api/taxonomy/rename",
+            json={
+                "field": "series",
+                "from_value": "The Stormlight Archive",
+                "to_value": "The Stormlight archive",
+            },
+            headers=headers,
+        )
+        assert casing_res.status_code == 200
+        with connect() as con:
+            stored = {entry["key"]: entry for entry in _raw_muted_series_setting(con)}
+            assert stored["the stormlight archive"]["name"] == "The Stormlight archive"
+            assert stored["the stormlight archive"]["mode"] == "label"
+            assert stored["the stormlight archive"]["label_text"] == "Epic Fantasy"
+
+        # 3. Merging two compatible label rules (same mode and identical label_text) unions author_keys
+        with connect() as con:
+            current = _raw_muted_series_setting(con)
+            current.append(
+                {
+                    "key": "archive",
+                    "name": "Archive",
+                    "author_keys": ["b sanderson"],
+                    "mode": "label",
+                    "label_text": "Epic Fantasy",
+                }
+            )
+            upsert_setting(
+                MUTED_SERIES_SETTING_KEY,
+                json.dumps(current, separators=(",", ":")),
+                connection=con,
+            )
+            con.commit()
+
+        merge_res = client.post(
+            "/api/taxonomy/rename",
+            json={
+                "field": "series",
+                "from_value": "Archive",
+                "to_value": "The Stormlight Archive",
+            },
+            headers=headers,
+        )
+        assert merge_res.status_code == 200
+        assert merge_res.json()["updated_muted_series"] == 1
+        with connect() as con:
+            stored = {entry["key"]: entry for entry in _raw_muted_series_setting(con)}
+            assert set(stored.keys()) == {"the stormlight archive", "wayfarers"}
+            merged_entry = stored["the stormlight archive"]
+            assert merged_entry["name"] == "The Stormlight Archive"
+            assert merged_entry["mode"] == "label"
+            assert merged_entry["label_text"] == "Epic Fantasy"
+            assert set(merged_entry["author_keys"]) == {
+                "brandon sanderson",
+                "b sanderson",
+            }
+
+
+def test_taxonomy_series_merge_rejects_incompatible_mute_rule_collisions_and_rolls_back(
+    tmp_path: Path, monkeypatch
+):
+    monkeypatch.setattr(
+        settings, "db", str(tmp_path / "taxonomy_series_mute_collision.db")
+    )
+    monkeypatch.setattr(settings, "backup_dir", "")
+
+    collision_cases = [
+        (
+            "mode_mismatch",
+            [
+                {
+                    "key": "stormlight",
+                    "name": "Stormlight",
+                    "author_keys": ["brandon sanderson"],
+                    "mode": "label",
+                    "label_text": "Epic Fantasy",
+                },
+                {
+                    "key": "the stormlight archive",
+                    "name": "The Stormlight Archive",
+                    "author_keys": ["brandon sanderson"],
+                },
+            ],
+            "incompatible mute rule modes",
+        ),
+        (
+            "different_custom_labels",
+            [
+                {
+                    "key": "stormlight",
+                    "name": "Stormlight",
+                    "mode": "label",
+                    "label_text": "Epic Fantasy",
+                },
+                {
+                    "key": "the stormlight archive",
+                    "name": "The Stormlight Archive",
+                    "mode": "label",
+                    "label_text": "Wait for omnibus",
+                },
+            ],
+            "different custom label text",
+        ),
+        (
+            "custom_vs_default_label",
+            [
+                {
+                    "key": "stormlight",
+                    "name": "Stormlight",
+                    "mode": "label",
+                    "label_text": "Epic Fantasy",
+                },
+                {
+                    "key": "the stormlight archive",
+                    "name": "The Stormlight Archive",
+                    "mode": "label",
+                },
+            ],
+            "different custom label text",
+        ),
+    ]
+
+    with TestClient(app) as client:
+        headers = authenticated_headers()
+        for _case_name, muted_rules, expected_error_snippet in collision_cases:
+            with connect() as con:
+                _seed_taxonomy_library(con)
+                upsert_setting(
+                    MUTED_SERIES_SETTING_KEY,
+                    json.dumps(muted_rules, separators=(",", ":")),
+                    connection=con,
+                )
+                save_saved_filter_presets(
+                    [
+                        {
+                            "id": "stormlight-view",
+                            "name": "Stormlight Reads",
+                            "view": "history",
+                            "filters": {
+                                "series_key": "stormlight",
+                                "author": "Brandon Sanderson",
+                            },
+                        }
+                    ],
+                    connection=con,
+                )
+                con.commit()
+
+            res = client.post(
+                "/api/taxonomy/rename",
+                json={
+                    "field": "series",
+                    "from_value": "Stormlight",
+                    "to_value": "The Stormlight Archive",
+                },
+                headers=headers,
+            )
+            assert res.status_code == 400
+            assert expected_error_snippet in res.json()["detail"]
+
+            # Verify full transactional rollback across candidates, held_series,
+            # muted_series, saved_filter_presets, and entity_notes
+            with connect() as con:
+                c1_genres = json.loads(
+                    con.execute(
+                        "SELECT genres FROM candidates WHERE title = 'Oathbringer'"
+                    ).fetchone()["genres"]
+                )
+                assert "series:Stormlight #3" in c1_genres
+                assert "series:The Stormlight Archive #3" not in c1_genres
+
+                held_keys = {entry["key"] for entry in held_series_list(connection=con)}
+                assert held_keys == {"stormlight", "the stormlight archive"}
+
+                stored_muted = _raw_muted_series_setting(con)
+                assert stored_muted == muted_rules
+
+                presets = saved_filter_presets_list(connection=con)
+                assert presets[0]["filters"]["series_key"] == "stormlight"
+
+                series_notes = fetch_entity_notes_map(con, "series")
+                assert set(series_notes.keys()) == {
+                    "stormlight",
+                    "the stormlight archive",
+                }
+
 

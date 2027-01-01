@@ -8,6 +8,7 @@ import json
 import re
 import sqlite3
 from typing import Any
+import unicodedata
 
 from .book_quotes import MAX_ENTITY_NOTE_LENGTH
 from .database import (
@@ -20,6 +21,7 @@ from .database import (
     muted_series_list,
     normalize_contributor_credit,
     normalize_muted_author_entry,
+    normalize_muted_series_entry,
     save_saved_filter_presets,
     saved_filter_presets_list,
     transaction,
@@ -668,12 +670,166 @@ def _rename_held_series_in_connection(
     return updated
 
 
+_DEFAULT_MUTE_RULE_MODE = "hide"
+_MAX_MUTE_RULE_LABEL_TEXT_LENGTH = 80
+_KNOWN_MUTE_SERIES_KEYS = frozenset(
+    {"key", "name", "author", "author_keys", "mode", "label_text"}
+)
+
+
+def _mute_rule_mode(entry: Mapping[str, Any]) -> str:
+    cleaned = str(entry.get("mode") or "").strip().casefold()
+    return cleaned or _DEFAULT_MUTE_RULE_MODE
+
+
+def _normalize_mute_rule_label_text(raw: object) -> str:
+    if raw is None:
+        return ""
+    cleaned = " ".join(unicodedata.normalize("NFKC", str(raw)).split()).strip()
+    if len(cleaned) > _MAX_MUTE_RULE_LABEL_TEXT_LENGTH:
+        cleaned = cleaned[:_MAX_MUTE_RULE_LABEL_TEXT_LENGTH].strip()
+    return cleaned
+
+
+def _load_muted_series_entries(con: sqlite3.Connection) -> list[dict[str, Any]]:
+    """Load muted_series entries from settings while preserving mute rule metadata."""
+    try:
+        found = con.execute(
+            "SELECT value FROM settings WHERE key = ?",
+            (MUTED_SERIES_SETTING_KEY,),
+        ).fetchone()
+    except sqlite3.OperationalError:
+        return []
+    if not found:
+        return []
+    raw = found["value"] if isinstance(found, Mapping) else found[0]
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(raw) if isinstance(raw, str) else raw
+    except (TypeError, json.JSONDecodeError):
+        return []
+    if not isinstance(parsed, list):
+        return []
+
+    result: list[dict[str, Any]] = []
+    by_key: dict[str, dict[str, Any]] = {}
+    for item in parsed:
+        if isinstance(item, Mapping):
+            entry = normalize_muted_series_entry(
+                item.get("name"),
+                item.get("key"),
+                author=item.get("author"),
+                author_keys=item.get("author_keys"),
+            )
+            if not entry:
+                continue
+            mode = _mute_rule_mode(item)
+            if mode != _DEFAULT_MUTE_RULE_MODE:
+                entry["mode"] = mode
+            label_text = _normalize_mute_rule_label_text(item.get("label_text"))
+            if label_text:
+                entry["label_text"] = label_text
+            for extra_key, extra_val in item.items():
+                if (
+                    isinstance(extra_key, str)
+                    and extra_key not in _KNOWN_MUTE_SERIES_KEYS
+                    and extra_val is not None
+                ):
+                    entry[extra_key] = extra_val
+        elif isinstance(item, str):
+            entry = normalize_muted_series_entry(item)
+            if not entry:
+                continue
+        else:
+            continue
+
+        existing = by_key.get(entry["key"])
+        if existing is not None:
+            merged_authors = sorted(
+                set(existing.get("author_keys") or ())
+                | set(entry.get("author_keys") or ())
+            )
+            if merged_authors:
+                existing["author_keys"] = merged_authors
+            continue
+        by_key[entry["key"]] = entry
+        result.append(entry)
+    return result
+
+
+def _merge_muted_series_entry(
+    target_entry: dict[str, Any],
+    source_entry: Mapping[str, Any],
+    to_value: str,
+) -> None:
+    """Merge a compatible source muted_series entry into target_entry or raise ValueError."""
+    source_name = str(source_entry.get("name") or source_entry.get("key") or "")
+    target_name = str(target_entry.get("name") or target_entry.get("key") or to_value)
+
+    source_mode = _mute_rule_mode(source_entry)
+    target_mode = _mute_rule_mode(target_entry)
+    if source_mode != target_mode:
+        raise ValueError(
+            f"Cannot merge series rules for '{source_name}' ({source_mode}) and "
+            f"'{target_name}' ({target_mode}) because they have incompatible mute rule modes. "
+            "Update or remove one of the series rules in Settings before merging."
+        )
+
+    source_label = _normalize_mute_rule_label_text(source_entry.get("label_text"))
+    target_label = _normalize_mute_rule_label_text(target_entry.get("label_text"))
+    if source_label != target_label:
+        raise ValueError(
+            f"Cannot merge series rules for '{source_name}' and '{target_name}' "
+            "because they have different custom label text. "
+            "Align or clear one of the series rule labels in Settings before merging."
+        )
+
+    extra_keys = (
+        set(source_entry.keys()) | set(target_entry.keys())
+    ) - _KNOWN_MUTE_SERIES_KEYS
+    for extra_key in sorted(extra_keys):
+        src_val = source_entry.get(extra_key)
+        dst_val = target_entry.get(extra_key)
+        if src_val is not None and dst_val is not None and src_val != dst_val:
+            raise ValueError(
+                f"Cannot merge series rules for '{source_name}' and '{target_name}' "
+                f"because they have conflicting '{extra_key}' metadata. "
+                "Update or remove one of the series rules in Settings before merging."
+            )
+        if dst_val is None and src_val is not None:
+            target_entry[extra_key] = src_val
+
+    src_authors = _normalize_muted_series_author_keys(
+        author_keys=source_entry.get("author_keys")
+    )
+    dst_authors = _normalize_muted_series_author_keys(
+        author_keys=target_entry.get("author_keys")
+    )
+    merged_authors = sorted(set(dst_authors) | set(src_authors))
+    target_entry["name"] = to_value or str(
+        target_entry.get("name") or target_entry.get("key") or ""
+    )
+    if merged_authors:
+        target_entry["author_keys"] = merged_authors
+    else:
+        target_entry.pop("author_keys", None)
+    if target_mode != _DEFAULT_MUTE_RULE_MODE:
+        target_entry["mode"] = target_mode
+    else:
+        target_entry.pop("mode", None)
+    if target_label:
+        target_entry["label_text"] = target_label
+    else:
+        target_entry.pop("label_text", None)
+
+
 def _rename_muted_series_in_connection(
     con: sqlite3.Connection,
     from_value: str,
     to_value: str,
 ) -> tuple[int, list[dict[str, Any]]]:
-    current = muted_series_list(connection=con)
+    current = _load_muted_series_entries(con)
     if not current:
         return 0, current
     from_fold = from_value.casefold()
@@ -707,7 +863,7 @@ def _rename_muted_series_in_connection(
                 json.dumps(next_muted, separators=(",", ":")),
                 connection=con,
             )
-            return updated, muted_series_list(connection=con)
+            return updated, next_muted
         return 0, current
 
     existing_target: dict[str, Any] | None = None
@@ -732,24 +888,16 @@ def _rename_muted_series_in_connection(
             author_keys=entry.get("author_keys")
         )
         if target_entry is not None:
-            merged_authors = sorted(
-                set(
-                    _normalize_muted_series_author_keys(
-                        author_keys=target_entry.get("author_keys")
-                    )
-                )
-                | set(src_authors)
-            )
-            target_entry["name"] = to_value or str(target_entry.get("name") or to_key)
-            if merged_authors:
-                target_entry["author_keys"] = merged_authors
-            else:
-                target_entry.pop("author_keys", None)
+            _merge_muted_series_entry(target_entry, entry, to_value)
             updated += 1
         else:
-            renamed: dict[str, Any] = {"key": to_key, "name": to_value}
+            renamed = dict(entry)
+            renamed["key"] = to_key
+            renamed["name"] = to_value
             if src_authors:
                 renamed["author_keys"] = src_authors
+            else:
+                renamed.pop("author_keys", None)
             target_entry = renamed
             next_muted.append(renamed)
             updated += 1
@@ -760,7 +908,7 @@ def _rename_muted_series_in_connection(
             json.dumps(next_muted, separators=(",", ":")),
             connection=con,
         )
-        return updated, muted_series_list(connection=con)
+        return updated, next_muted
     return 0, current
 
 
