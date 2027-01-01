@@ -14776,7 +14776,10 @@
       responseData,
       sourceId ?? null,
     );
-    applyActionDelta(responseData?.delta);
+    const unknownBookIds = applyActionDelta(responseData?.delta);
+    if (responseData?.reloadWorkspace === true || unknownBookIds.length > 0) {
+      void runCoordinatedWorkspaceRefresh();
+    }
     if (
       !trackedUuidJob &&
       typeof responseData?.message === "string" &&

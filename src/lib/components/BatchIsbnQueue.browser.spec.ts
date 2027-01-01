@@ -19,12 +19,17 @@ describe("Continuous ISBN scanner and Batch ISBN staging queue in Chromium", () 
             import type { BatchIsbnResolvedPayload } from "#lib/batch-isbn-queue.js";
 
             let scannerOpen = $state(false);
+            let profileId = $state<string | null>("profile-a");
             let queueCount = $state(0);
             let detectedLog = $state<string[]>([]);
             let closeReasons = $state<string[]>([]);
             let peakResolveConcurrency = $state(0);
             let currentResolveConcurrency = 0;
             let failCommitOnceFor = new Set<string>(["9791032305690"]);
+            let omitCommitResultFor = new Set<string>();
+            let holdResolveFor = new Set<string>();
+            const pendingResolvers = new Map<string, () => void>();
+            let resolveCalls = $state<string[]>([]);
             let lastCommitPayload = $state<unknown>(null);
 
             let queueRef = $state<{
@@ -99,11 +104,18 @@ describe("Continuous ISBN scanner and Batch ISBN staging queue in Chromium", () 
             };
 
             async function mockResolveIsbn(isbn: string): Promise<BatchIsbnResolvedPayload> {
+              resolveCalls = [...resolveCalls, isbn];
               currentResolveConcurrency += 1;
               if (currentResolveConcurrency > peakResolveConcurrency) {
                 peakResolveConcurrency = currentResolveConcurrency;
               }
-              await new Promise((resolve) => setTimeout(resolve, 40));
+              if (holdResolveFor.has(isbn)) {
+                await new Promise<void>((resolve) => {
+                  pendingResolvers.set(isbn, resolve);
+                });
+              } else {
+                await new Promise((resolve) => setTimeout(resolve, 40));
+              }
               currentResolveConcurrency -= 1;
               const match = catalog[isbn];
               if (!match) {
@@ -124,38 +136,40 @@ describe("Continuous ISBN scanner and Batch ISBN staging queue in Chromium", () 
               items: Array<{ isbn: string; candidate_id: number; skip: boolean }>;
             }) {
               lastCommitPayload = payload;
-              const results = payload.items.map((item) => {
-                if (item.skip) {
+              const results = payload.items
+                .filter((item) => !omitCommitResultFor.has(item.isbn))
+                .map((item) => {
+                  if (item.skip) {
+                    return {
+                      isbn: item.isbn,
+                      candidate_id: item.candidate_id,
+                      status: "skipped" as const,
+                      message: "Skipped (already in library).",
+                    };
+                  }
+                  if (failCommitOnceFor.has(item.isbn)) {
+                    failCommitOnceFor.delete(item.isbn);
+                    return {
+                      isbn: item.isbn,
+                      candidate_id: item.candidate_id,
+                      status: "failed" as const,
+                      message: "Temporary engine error.",
+                    };
+                  }
                   return {
                     isbn: item.isbn,
                     candidate_id: item.candidate_id,
-                    status: "skipped" as const,
-                    message: "Skipped (already in library).",
+                    status: "added" as const,
+                    message:
+                      payload.destination === "shortlist"
+                        ? "Added to Shortlist."
+                        : "Marked as Read.",
+                    library_status:
+                      payload.destination === "shortlist"
+                        ? ("saved" as const)
+                        : ("read" as const),
                   };
-                }
-                if (failCommitOnceFor.has(item.isbn)) {
-                  failCommitOnceFor.delete(item.isbn);
-                  return {
-                    isbn: item.isbn,
-                    candidate_id: item.candidate_id,
-                    status: "failed" as const,
-                    message: "Temporary engine error.",
-                  };
-                }
-                return {
-                  isbn: item.isbn,
-                  candidate_id: item.candidate_id,
-                  status: "added" as const,
-                  message:
-                    payload.destination === "shortlist"
-                      ? "Added to Shortlist."
-                      : "Marked as Read.",
-                  library_status:
-                    payload.destination === "shortlist"
-                      ? ("saved" as const)
-                      : ("read" as const),
-                };
-              });
+                });
               const addedCount = results.filter((r) => r.status === "added").length;
               const skippedCount = results.filter((r) => r.status === "skipped").length;
               const failedCount = results.filter((r) => r.status === "failed").length;
@@ -172,12 +186,31 @@ describe("Continuous ISBN scanner and Batch ISBN staging queue in Chromium", () 
             }
 
             (window as any).__batchHarness = {
+              setProfileId: (next: string | null) => {
+                profileId = next;
+              },
+              setOmitCommitResultFor: (isbns: string[]) => {
+                omitCommitResultFor = new Set(isbns);
+              },
+              setHoldResolveFor: (isbns: string[]) => {
+                holdResolveFor = new Set(isbns);
+              },
+              releaseHeldResolve: (isbn: string) => {
+                const fn = pendingResolvers.get(isbn);
+                pendingResolvers.delete(isbn);
+                fn?.();
+              },
+              resetResolveCalls: () => {
+                resolveCalls = [];
+              },
               getState: () => ({
+                profileId,
                 scannerOpen,
                 queueCount,
                 detectedLog: [...detectedLog],
                 closeReasons: [...closeReasons],
                 peakResolveConcurrency,
+                resolveCalls: [...resolveCalls],
                 lastCommitPayload: lastCommitPayload ? JSON.parse(JSON.stringify(lastCommitPayload)) : null,
               }),
             };
@@ -186,6 +219,7 @@ describe("Continuous ISBN scanner and Batch ISBN staging queue in Chromium", () 
           <main class="mx-auto max-w-4xl p-6">
             <BatchIsbnQueue
               bind:this={queueRef}
+              {profileId}
               canScanIsbn={true}
               onOpenScanner={() => {
                 scannerOpen = true;
@@ -441,5 +475,103 @@ describe("Continuous ISBN scanner and Batch ISBN staging queue in Chromium", () 
       `({ scrollWidth: document.documentElement.scrollWidth, clientWidth: document.documentElement.clientWidth })`,
     );
     expect(overflow.scrollWidth).toBeLessThanOrEqual(overflow.clientWidth);
+  });
+
+  it("guards against missing commit results so no row remains stuck in Saving…", async () => {
+    await session.setViewport(1280, 900);
+    await session.evaluate(`(() => {
+      window.__batchHarness.setProfileId("profile-missing-result");
+      window.__batchHarness.setOmitCommitResultFor(["9780141439518"]);
+    })()`);
+    await waitFor(`document.querySelectorAll('[data-batch-queue-row]').length === 0`, 3000);
+
+    await session.evaluate(`(() => {
+      const textarea = document.querySelector('[data-batch-isbn-input]');
+      textarea.value = "9780441172719\\n9780141439518";
+      textarea.dispatchEvent(new Event("input", { bubbles: true }));
+      document.querySelector('[data-batch-add-isbns]').click();
+    })()`);
+
+    await waitFor(
+      `document.querySelectorAll('[data-row-status="resolved"]').length === 2`,
+      5000,
+    );
+
+    await session.evaluate(`document.querySelector('[data-batch-commit-btn]').click()`);
+    await waitFor(
+      `document.querySelectorAll('[data-row-status="committing"]').length === 0 && document.querySelector('[data-batch-commit-summary]') !== null`,
+      3000,
+    );
+
+    const statuses = await session.evaluate<Record<string, string>>(
+      `Object.fromEntries([...document.querySelectorAll('[data-batch-queue-row]')].map((el) => [el.getAttribute('data-batch-queue-row'), el.getAttribute('data-row-status')]))`,
+    );
+    expect(statuses).toEqual({
+      "9780441172719": "added",
+      "9780141439518": "failed",
+    });
+    await session.evaluate(`window.__batchHarness.setOmitCommitResultFor([])`);
+  });
+
+  it("resets queue, cancels pending lookups, clears notices, and ignores stale in-flight resolutions when profileId changes", async () => {
+    await session.evaluate(`(() => {
+      window.__batchHarness.setProfileId("profile-switch-a");
+      window.__batchHarness.resetResolveCalls();
+      window.__batchHarness.setHoldResolveFor(["9780441172719", "9791032305690", "9780316769488"]);
+    })()`);
+    await waitFor(`document.querySelectorAll('[data-batch-queue-row]').length === 0`, 3000);
+
+    // Stage 4 valid ISBNs (3 active in-flight + 1 pending in resolvePool) plus 1 invalid ISBN for notice
+    await session.evaluate(`(() => {
+      const textarea = document.querySelector('[data-batch-isbn-input]');
+      textarea.value = "9780441172719\\n9791032305690\\n9780316769488\\n9780141439518\\n9780441172710";
+      textarea.dispatchEvent(new Event("input", { bubbles: true }));
+      document.querySelector('[data-batch-add-isbns]').click();
+    })()`);
+
+    await waitFor(
+      `document.querySelectorAll('[data-batch-queue-row]').length === 4 && document.querySelector('[data-batch-invalid-alert]') !== null`,
+      3000,
+    );
+
+    // Switch profile while first 3 lookups are in-flight and 4th is pending
+    await session.evaluate(`window.__batchHarness.setProfileId("profile-switch-b")`);
+    await waitFor(
+      `document.querySelectorAll('[data-batch-queue-row]').length === 0 && window.__batchHarness.getState().queueCount === 0`,
+      3000,
+    );
+
+    const afterSwitch = await session.evaluate<{
+      rowCount: number;
+      invalidAlert: string;
+      duplicateNotice: string;
+    }>(`({
+      rowCount: document.querySelectorAll('[data-batch-queue-row]').length,
+      invalidAlert: document.querySelector('[data-batch-invalid-alert]')?.textContent?.trim() ?? "",
+      duplicateNotice: document.querySelector('[data-batch-duplicate-notice]')?.textContent?.trim() ?? "",
+    })`);
+    expect(afterSwitch.rowCount).toBe(0);
+    expect(afterSwitch.invalidAlert).toBe("");
+    expect(afterSwitch.duplicateNotice).toBe("");
+
+    // Release stale in-flight resolutions from profile-switch-a and confirm they are ignored
+    await session.evaluate(`(() => {
+      window.__batchHarness.setHoldResolveFor([]);
+      window.__batchHarness.releaseHeldResolve("9780441172719");
+      window.__batchHarness.releaseHeldResolve("9791032305690");
+      window.__batchHarness.releaseHeldResolve("9780316769488");
+    })()`);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+
+    const postRelease = await session.evaluate<{
+      rowCount: number;
+      resolveCalls: string[];
+    }>(`({
+      rowCount: document.querySelectorAll('[data-batch-queue-row]').length,
+      resolveCalls: window.__batchHarness.getState().resolveCalls,
+    })`);
+    expect(postRelease.rowCount).toBe(0);
+    // 4th ISBN (9780141439518) was pending in resolvePool and must have been cancelled
+    expect(postRelease.resolveCalls).not.toContain("9780141439518");
   });
 });

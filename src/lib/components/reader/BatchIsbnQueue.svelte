@@ -101,6 +101,30 @@
   let statusSeq = $state(0);
 
   const resolvePool = createBoundedConcurrencyQueue(BATCH_ISBN_RESOLVE_CONCURRENCY);
+  let resolveGeneration = 0;
+  let initializedProfile = false;
+  let lastProfileId: string | null = null;
+
+  $effect(() => {
+    const nextProfileId = profileId ?? null;
+    if (!initializedProfile) {
+      initializedProfile = true;
+      lastProfileId = nextProfileId;
+      return;
+    }
+    if (nextProfileId !== lastProfileId) {
+      lastProfileId = nextProfileId;
+      resolveGeneration += 1;
+      resolvePool.clearPending();
+      queue = [];
+      invalidEntries = [];
+      duplicateNotice = "";
+      commitError = "";
+      commitSummary = "";
+      statusMessage = "";
+      committing = false;
+    }
+  });
 
   const normalizedTags = $derived(parseBatchTagsInput(defaults.tagsInput));
   const resolvingCount = $derived(
@@ -299,6 +323,7 @@
   }
 
   function startResolveItem(isbn: string) {
+    const generation = resolveGeneration;
     updateQueueItem(isbn, (item) => ({
       ...item,
       status: "queued",
@@ -308,12 +333,12 @@
 
     void resolvePool
       .enqueue(async () => {
-        if (!queue.some((entry) => entry.isbn === isbn)) return;
+        if (generation !== resolveGeneration || !queue.some((entry) => entry.isbn === isbn)) return;
         updateQueueItem(isbn, (item) =>
           item.status === "queued" ? { ...item, status: "resolving", error: null } : item,
         );
         const resolved = await resolveIsbn(isbn);
-        if (!queue.some((entry) => entry.isbn === isbn)) return;
+        if (generation !== resolveGeneration || !queue.some((entry) => entry.isbn === isbn)) return;
         const alreadyInLibrary = isLibraryStatusExisting(resolved.library_status);
         updateQueueItem(isbn, (item) => ({
           ...item,
@@ -335,7 +360,7 @@
         }));
       })
       .catch((error: unknown) => {
-        if (!queue.some((entry) => entry.isbn === isbn)) return;
+        if (generation !== resolveGeneration || !queue.some((entry) => entry.isbn === isbn)) return;
         const errMessage =
           error instanceof Error && error.message.trim()
             ? error.message.trim()
@@ -468,6 +493,7 @@
   }
 
   function clearAll() {
+    resolveGeneration += 1;
     resolvePool.clearPending();
     queue = [];
     invalidEntries = [];
@@ -483,6 +509,7 @@
     );
     if (validTargets.length === 0 || committing) return;
 
+    const generation = resolveGeneration;
     committing = true;
     commitError = "";
     commitSummary = "";
@@ -511,13 +538,24 @@
         })),
       });
 
+      if (generation !== resolveGeneration) return;
+
       const byIsbn = new Map(
         response.commit.results.map((entry) => [entry.isbn, entry]),
       );
 
       queue = queue.map((item) => {
         const result = byIsbn.get(item.isbn);
-        if (!result) return item;
+        if (!result) {
+          if (!targetIsbns.has(item.isbn)) return item;
+          const fallbackMessage = "No commit result was returned for this ISBN.";
+          return {
+            ...item,
+            status: "failed",
+            error: fallbackMessage,
+            commitMessage: fallbackMessage,
+          };
+        }
         return {
           ...item,
           status: result.status,
@@ -536,6 +574,7 @@
         onCommitSuccess?.(response.responseData);
       }
     } catch (error) {
+      if (generation !== resolveGeneration) return;
       const errMessage =
         error instanceof Error && error.message.trim()
           ? error.message.trim()
@@ -548,7 +587,9 @@
       );
       announce(errMessage);
     } finally {
-      committing = false;
+      if (generation === resolveGeneration) {
+        committing = false;
+      }
     }
   }
 

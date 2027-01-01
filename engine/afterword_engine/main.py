@@ -5450,6 +5450,7 @@ class ContentWarningsNoteIn(BaseModel):
 
 class CandidateTagsIn(BaseModel):
     tags: list[str] | None = None
+    merge: bool = False
 
     @field_validator("tags", mode="before")
     @classmethod
@@ -23078,18 +23079,23 @@ def update_candidate_content_warnings(
 
 @app.put("/api/recommendations/{candidate_id}/tags")
 def update_candidate_tags(candidate_id: int, payload: CandidateTagsIn):
-    """Save or clear personal tags on an existing candidate without rescoring."""
+    """Save, merge, or clear personal tags on an existing candidate without rescoring."""
     if candidate_id <= 0:
         raise HTTPException(404, "Candidate not found")
     normalized_tags = list(payload.tags or [])
-    tags_json = json.dumps(normalized_tags, ensure_ascii=False)
     with transaction() as con:
         existing = con.execute(
-            "SELECT id, status FROM candidates WHERE id=?",
+            "SELECT id, status, tags FROM candidates WHERE id=?",
             (candidate_id,),
         ).fetchone()
         if not existing:
             raise HTTPException(404, "Candidate not found")
+        if payload.merge:
+            existing_tags = parse_stored_personal_tags(existing["tags"])
+            next_tags = _validate_personal_tags([*existing_tags, *normalized_tags])
+        else:
+            next_tags = normalized_tags
+        tags_json = json.dumps(next_tags, ensure_ascii=False)
         con.execute(
             "UPDATE candidates SET tags=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
             (tags_json, candidate_id),
@@ -23097,7 +23103,7 @@ def update_candidate_tags(candidate_id: int, payload: CandidateTagsIn):
         status = str(existing["status"] or "")
     return {
         "id": candidate_id,
-        "tags": normalized_tags,
+        "tags": next_tags,
         "status": status,
         "job_id": None,
     }

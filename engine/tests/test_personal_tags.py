@@ -688,3 +688,69 @@ def test_mark_recommendation_read_merges_sibling_shortlist_tags_without_touching
         assert unrelated_read is not None
         assert json.loads(unrelated_read["tags"]) == ["untouched"]
         assert sibling_status is not None and sibling_status["status"] == "read"
+
+
+def test_put_candidate_tags_merge_mode_preserves_existing_and_enforces_limit(
+    tmp_path: Path, monkeypatch
+):
+    import json
+
+    monkeypatch.setattr(settings, "db", str(tmp_path / "candidate_tags_merge.db"))
+    monkeypatch.setattr(settings, "backup_dir", "")
+
+    with TestClient(app) as client:
+        headers = authenticated_headers()
+        with connect() as con:
+            source_id = int(con.execute("SELECT id FROM sources LIMIT 1").fetchone()["id"])
+            candidate_id = int(
+                con.execute(
+                    "INSERT INTO candidates(title,author,description,source_url,source_id,status,normalized_key,tags) "
+                    "VALUES('Dune','Frank Herbert','Arrakis','https://example.test/dune',?,'saved','dune::frank herbert',?)",
+                    (source_id, json.dumps(["Book Club", "owned"])),
+                ).lastrowid
+            )
+            con.commit()
+
+        # Merge mode preserves existing tags, dedupes case-insensitively, and appends new tags
+        merge_resp = client.put(
+            f"/api/recommendations/{candidate_id}/tags",
+            json={"tags": ["book club", "sci-fi", "  signed  "], "merge": True},
+            headers=headers,
+        )
+        assert merge_resp.status_code == 200, merge_resp.text
+        assert merge_resp.json()["tags"] == ["Book Club", "owned", "sci-fi", "signed"]
+
+        # Merge mode with empty tags preserves existing tags
+        noop_resp = client.put(
+            f"/api/recommendations/{candidate_id}/tags",
+            json={"tags": [], "merge": True},
+            headers=headers,
+        )
+        assert noop_resp.status_code == 200, noop_resp.text
+        assert noop_resp.json()["tags"] == ["Book Club", "owned", "sci-fi", "signed"]
+
+        # Merge mode rejects updates that would exceed MAX_PERSONAL_TAGS without mutating stored tags
+        overflow_tags = [f"extra-{i}" for i in range(MAX_PERSONAL_TAGS)]
+        overflow_resp = client.put(
+            f"/api/recommendations/{candidate_id}/tags",
+            json={"tags": overflow_tags, "merge": True},
+            headers=headers,
+        )
+        assert overflow_resp.status_code == 400
+        with connect() as con:
+            stored = json.loads(
+                con.execute(
+                    "SELECT tags FROM candidates WHERE id=?", (candidate_id,)
+                ).fetchone()["tags"]
+            )
+        assert stored == ["Book Club", "owned", "sci-fi", "signed"]
+
+        # Default mode (merge omitted) still replaces existing tags
+        replace_resp = client.put(
+            f"/api/recommendations/{candidate_id}/tags",
+            json={"tags": ["replaced-only"]},
+            headers=headers,
+        )
+        assert replace_resp.status_code == 200, replace_resp.text
+        assert replace_resp.json()["tags"] == ["replaced-only"]
+
