@@ -327,13 +327,13 @@ from .database import (
     normalize_snooze_months,
     content_warning_terms_list,
     matched_content_warnings,
+    matched_personal_rule_labels,
     mute_author,
     mute_genre,
+    mute_rule_mode,
     mute_series,
-    muted_author_keys,
     muted_authors_list,
     normalize_muted_author_entry,
-    muted_genre_keys,
     muted_genres_list,
     merge_content_warnings_notes,
     remove_content_warning_term,
@@ -13018,7 +13018,11 @@ def author_summary(
             None,
         )
         matched_muted = next(
-            (item for item in muted_entries if item["key"] in match_keys),
+            (
+                item
+                for item in muted_entries
+                if item["key"] in match_keys and mute_rule_mode(item) == "hide"
+            ),
             None,
         )
 
@@ -20109,21 +20113,54 @@ def _eligible_recommendation_rows(
         if not is_decision_archive and suppressed_shelf_index is None:
             suppressed_shelf_index = suppressed_shelf_identity_index(connection)
     visible_shortlist_ids = getattr(shortlisted_index, "visible_shortlist_ids", None)
+    all_muted_authors = (
+        ()
+        if is_decision_archive or is_waiting_view
+        else muted_authors_list(connection=connection, private=private)
+    )
+    all_muted_series = (
+        ()
+        if is_decision_archive or is_waiting_view
+        else muted_series_list(connection=connection, private=private)
+    )
+    all_muted_genres = (
+        ()
+        if is_decision_archive or is_waiting_view
+        else muted_genres_list(connection=connection, private=private)
+    )
     muted_keys = (
         frozenset()
         if is_decision_archive or is_shortlist_only or is_waiting_view
-        else muted_author_keys(connection=connection, private=private)
+        else frozenset(
+            item["key"]
+            for item in all_muted_authors
+            if mute_rule_mode(item) == "hide"
+        )
     )
     muted_series = (
         ()
         if is_decision_archive or is_shortlist_only or is_waiting_view
-        else muted_series_list(connection=connection, private=private)
+        else [item for item in all_muted_series if mute_rule_mode(item) == "hide"]
     )
     muted_genres = (
         frozenset()
         if is_decision_archive or is_shortlist_only or is_waiting_view
-        else muted_genre_keys(connection=connection, private=private)
+        else frozenset(
+            item["key"]
+            for item in all_muted_genres
+            if mute_rule_mode(item) == "hide"
+        )
     )
+    label_authors = [
+        item for item in all_muted_authors if mute_rule_mode(item) == "label"
+    ]
+    label_series = [
+        item for item in all_muted_series if mute_rule_mode(item) == "label"
+    ]
+    label_genres = [
+        item for item in all_muted_genres if mute_rule_mode(item) == "label"
+    ]
+    has_personal_label_rules = bool(label_authors or label_series or label_genres)
     cw_terms = (
         ()
         if is_decision_archive or is_waiting_view or not include_content_warnings
@@ -20148,19 +20185,36 @@ def _eligible_recommendation_rows(
         eligibility_context["started_series"] = started_series
         eligibility_context["is_decision_archive"] = is_decision_archive
         eligibility_context["is_shortlist_only"] = is_shortlist_only
-    if held_series and (is_shortlist_only or is_waiting_view) and result:
+    if (
+        ((held_series and (is_shortlist_only or is_waiting_view))
+         or (label_series and is_shortlist_only))
+        and result
+    ):
         _hydrate_recommendation_series_labels(
             result,
             connection=connection,
             started_series=started_series,
         )
-    if muted_series and not is_decision_archive and not is_shortlist_only and not is_waiting_view:
+    if (
+        (muted_series or label_series)
+        and not is_decision_archive
+        and not is_shortlist_only
+        and not is_waiting_view
+    ):
         mute_candidates = [
             item
             for item in result
-            if item.get("status") in {"recommended", "new"}
-            and item.get("id") is not None
-            and int(item["id"]) in eligible_sources
+            if (
+                (
+                    item.get("status") in {"recommended", "new"}
+                    and item.get("id") is not None
+                    and int(item["id"]) in eligible_sources
+                )
+                or (
+                    bool(label_series)
+                    and item.get("status") in {"saved", "imported"}
+                )
+            )
         ]
         if mute_candidates:
             _hydrate_recommendation_series_labels(
@@ -20222,6 +20276,16 @@ def _eligible_recommendation_rows(
                 item["matched_content_warnings"] = (
                     matched_content_warnings(item, cw_terms) if cw_terms else []
                 )
+                item["matched_personal_labels"] = (
+                    matched_personal_rule_labels(
+                        item,
+                        muted_authors=label_authors,
+                        muted_series=label_series,
+                        muted_genres=label_genres,
+                    )
+                    if has_personal_label_rules
+                    else []
+                )
                 visible.append(item)
             continue
         if item["status"] == "imported":
@@ -20237,6 +20301,16 @@ def _eligible_recommendation_rows(
                     item["matched_content_warnings"] = (
                         matched_content_warnings(item, cw_terms) if cw_terms else []
                     )
+                    item["matched_personal_labels"] = (
+                        matched_personal_rule_labels(
+                            item,
+                            muted_authors=label_authors,
+                            muted_series=label_series,
+                            muted_genres=label_genres,
+                        )
+                        if has_personal_label_rules
+                        else []
+                    )
                     visible.append(item)
             continue
         if not is_decision_archive:
@@ -20251,6 +20325,16 @@ def _eligible_recommendation_rows(
             ):
                 continue
             item["matched_content_warnings"] = cw_matches
+            item["matched_personal_labels"] = (
+                matched_personal_rule_labels(
+                    item,
+                    muted_authors=label_authors,
+                    muted_series=label_series,
+                    muted_genres=label_genres,
+                )
+                if has_personal_label_rules
+                else []
+            )
             eligible_source = eligible_sources.get(int(item["id"]))
             if eligible_source is None:
                 continue
@@ -31454,6 +31538,8 @@ def opds_search_feed(
 
 class MutedAuthorIn(BaseModel):
     author: str = Field(min_length=1, max_length=256)
+    mode: Literal["hide", "label"] | None = None
+    label_text: str | None = Field(default=None, max_length=160)
 
 
 class MutedAuthorUnmuteIn(BaseModel):
@@ -31463,7 +31549,11 @@ class MutedAuthorUnmuteIn(BaseModel):
 @app.post("/api/settings/muted-authors")
 def add_muted_author(payload: MutedAuthorIn):
     try:
-        entry, updated, added = mute_author(payload.author)
+        entry, updated, added = mute_author(
+            payload.author,
+            mode=payload.mode,
+            label_text=payload.label_text,
+        )
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     return {
@@ -31522,6 +31612,8 @@ class MutedSeriesIn(BaseModel):
     series: str = Field(min_length=1, max_length=256)
     author: str | None = Field(default=None, max_length=256)
     author_keys: list[str] | None = None
+    mode: Literal["hide", "label"] | None = None
+    label_text: str | None = Field(default=None, max_length=160)
 
 
 class MutedSeriesUnmuteIn(BaseModel):
@@ -31535,6 +31627,8 @@ def add_muted_series(payload: MutedSeriesIn):
             payload.series,
             author=payload.author,
             author_keys=payload.author_keys,
+            mode=payload.mode,
+            label_text=payload.label_text,
         )
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
@@ -31584,6 +31678,8 @@ def release_held_series(payload: HeldSeriesReleaseIn):
 
 class MutedGenreIn(BaseModel):
     genre: str = Field(min_length=1, max_length=256)
+    mode: Literal["hide", "label"] | None = None
+    label_text: str | None = Field(default=None, max_length=160)
 
 
 class MutedGenreUnmuteIn(BaseModel):
@@ -31593,7 +31689,11 @@ class MutedGenreUnmuteIn(BaseModel):
 @app.post("/api/settings/muted-genres")
 def add_muted_genre(payload: MutedGenreIn):
     try:
-        entry, updated, added = mute_genre(payload.genre)
+        entry, updated, added = mute_genre(
+            payload.genre,
+            mode=payload.mode,
+            label_text=payload.label_text,
+        )
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     return {"muted": entry, "added": added, "muted_genres": updated}

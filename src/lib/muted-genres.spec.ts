@@ -3,6 +3,7 @@ import {
 	buildMutedGenreKeySet,
 	canonicalGenreKey,
 	extractMutedGenreEntry,
+	getMatchedGenreRuleLabels,
 	isBookGenreMuted,
 	isGenreMuted
 } from './muted-genres.js';
@@ -116,5 +117,33 @@ describe('muted-genres helpers', () => {
 
 		channels.clearUndoKey('undo-mute-genre-horror');
 		expect(channels.getState().undoBanners).toHaveLength(0);
+	});
+
+	it('excludes label-mode genres from hide sets and returns matched genre labels with fallback', () => {
+		const rules = [
+			{ key: 'horror', name: 'Horror', mode: 'label' as const, label_text: 'Daytime read' },
+			{ key: 'mystery', name: 'Mystery', mode: 'label' as const },
+			{ key: 'true crime', name: 'True Crime', mode: 'hide' as const }
+		];
+
+		const hideKeys = buildMutedGenreKeySet(rules);
+		expect(hideKeys.has('true crime')).toBe(true);
+		expect(hideKeys.has('horror')).toBe(false);
+		expect(hideKeys.has('mystery')).toBe(false);
+
+		expect(getMatchedGenreRuleLabels({ genres: ['Horror', 'Mystery', 'True Crime'] }, rules)).toEqual([
+			{
+				kind: 'genre',
+				key: 'horror',
+				name: 'Horror',
+				label: 'Daytime read'
+			},
+			{
+				kind: 'genre',
+				key: 'mystery',
+				name: 'Mystery',
+				label: 'Mystery'
+			}
+		]);
 	});
 });

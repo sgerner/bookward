@@ -48,6 +48,7 @@ function makePageBook(overrides: Partial<PageBook> = {}): PageBook {
     note: "Private gift idea note",
     content_warnings: null,
     matched_content_warnings: [],
+    matched_personal_labels: [],
     tags: ["bookstore"],
     owned: false,
     book_format: "print",

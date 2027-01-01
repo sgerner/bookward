@@ -52,8 +52,10 @@ from .database import (
     is_book_series_muted,
     mark_quote_surfaced,
     matched_content_warnings,
-    muted_author_keys,
-    muted_genre_keys,
+    matched_personal_rule_labels,
+    mute_rule_mode,
+    muted_authors_list,
+    muted_genres_list,
     muted_series_list,
     row,
     rows,
@@ -896,7 +898,13 @@ def _candidate_rows(
         read_rows, read_metadata
     )
     read_index = with_read_candidate_isbns(ReadIdentityIndex.from_reads(projected_reads))
-    muted_series = muted_series_list()
+    all_muted_series = muted_series_list()
+    muted_series = [
+        item for item in all_muted_series if mute_rule_mode(item) == "hide"
+    ]
+    label_series = [
+        item for item in all_muted_series if mute_rule_mode(item) == "label"
+    ]
     preset_series_mode = (
         _normalize_series_mode(str(preset_filters.get("series_mode") or ""))
         if preset_filters is not None
@@ -918,7 +926,7 @@ def _candidate_rows(
             projected_reads, muted_series=muted_series
         )
     series_labels_hydrated = False
-    if result and (muted_series or preset_series_mode is not None or preset_search):
+    if result and (all_muted_series or preset_series_mode is not None or preset_search):
         hydrate_recommendation_series_labels(
             result,
             started_series=started_series,
@@ -983,8 +991,21 @@ def _candidate_rows(
             shortlist_index.add_keys(*s_keys)
     decision_index = active_decision_identity_index()
     suppressed_shelf_index = suppressed_shelf_identity_index()
-    muted_keys = muted_author_keys()
-    muted_genres = muted_genre_keys()
+    all_muted_authors = muted_authors_list()
+    all_muted_genres = muted_genres_list()
+    muted_keys = frozenset(
+        item["key"] for item in all_muted_authors if mute_rule_mode(item) == "hide"
+    )
+    muted_genres = frozenset(
+        item["key"] for item in all_muted_genres if mute_rule_mode(item) == "hide"
+    )
+    label_authors = [
+        item for item in all_muted_authors if mute_rule_mode(item) == "label"
+    ]
+    label_genres = [
+        item for item in all_muted_genres if mute_rule_mode(item) == "label"
+    ]
+    has_personal_label_rules = bool(label_authors or label_series or label_genres)
     cw_terms = content_warning_terms_list()
     cw_mode = content_warning_mode()
     followed_keys = followed_author_keys()
@@ -1000,6 +1021,16 @@ def _candidate_rows(
         ):
             continue
         item["matched_content_warnings"] = cw_matches
+        item["matched_personal_labels"] = (
+            matched_personal_rule_labels(
+                item,
+                muted_authors=label_authors,
+                muted_series=label_series,
+                muted_genres=label_genres,
+            )
+            if has_personal_label_rules
+            else []
+        )
         projected_item = _projected_verified_identity_row(item)
         exact_keys, prefix_keys = book_row_exact_and_prefix_match_keys(projected_item)
         if (
