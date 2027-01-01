@@ -274,6 +274,11 @@ from .shelf_acquisition import (
     validate_replacement_value_input,
     validate_shelf_location_input,
 )
+from .shelf_audit import (
+    MAX_SHELF_AUDIT_ITEMS,
+    build_shelf_audit_catalog,
+    reconcile_shelf_audit,
+)
 from .database import (
     DEFAULT_DIGEST_APP_URLS,
     DEFAULT_SOURCE_URLS,
@@ -7447,6 +7452,48 @@ class ShelfLocationRenameIn(BaseModel):
         if isinstance(value, bool):
             return value
         raise HTTPException(400, "include_descendants must be a boolean.")
+
+
+class ShelfAuditReconcileItemIn(BaseModel):
+    target_type: Literal["read", "candidate"]
+    target_id: int = Field(gt=0)
+    copy_id: int | None = Field(default=None, gt=0)
+    inventory_status: Literal["present", "missing"]
+    move_to_shelf: bool = False
+
+    @field_validator("move_to_shelf", mode="before")
+    @classmethod
+    def validate_move_to_shelf(cls, value: Any) -> bool:
+        if isinstance(value, bool):
+            return value
+        raise HTTPException(400, "move_to_shelf must be a boolean.")
+
+
+class ShelfAuditReconcileIn(BaseModel):
+    shelf_path: str
+    verified_at: str | None = None
+    items: list[ShelfAuditReconcileItemIn] = Field(
+        default_factory=list,
+        max_length=MAX_SHELF_AUDIT_ITEMS,
+    )
+
+    @field_validator("shelf_path", mode="before")
+    @classmethod
+    def validate_shelf_path(cls, value: Any) -> str:
+        validated = _validate_shelf_location_http(value)
+        if not validated or not parse_shelf_location_path(validated):
+            raise HTTPException(400, "shelf_path must be a non-empty shelf path.")
+        return SHELF_PATH_JOINER.join(parse_shelf_location_path(validated))
+
+    @field_validator("verified_at", mode="before")
+    @classmethod
+    def validate_verified_at(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        try:
+            return validate_last_verified_at_input(value)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
 
 
 class DuplicateDismissIn(BaseModel):
@@ -25597,6 +25644,33 @@ def rename_shelf_locations(payload: ShelfLocationRenameIn):
         "updated_candidates": len(candidate_updates),
         "total_updated": len(copy_updates) + len(read_updates) + len(candidate_updates),
     }
+
+
+@app.get("/api/shelf-audit/catalog")
+def get_shelf_audit_catalog(shelf_path: str = Query(...)):
+    """Return active copies expected on shelf_path plus other library copies with ISBNs."""
+    try:
+        with connect() as con:
+            return build_shelf_audit_catalog(con, shelf_path)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@app.post("/api/shelf-audit/reconcile")
+def post_shelf_audit_reconcile(payload: ShelfAuditReconcileIn):
+    """Atomically apply shelf audit verifications, approved shelf moves, and missing flags."""
+    try:
+        with transaction() as con:
+            return reconcile_shelf_audit(
+                con,
+                shelf_path=payload.shelf_path,
+                verified_at=payload.verified_at,
+                items=[item.model_dump() for item in payload.items],
+            )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
 
 
 def _apply_bulk_feedback(

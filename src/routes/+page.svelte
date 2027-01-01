@@ -557,12 +557,17 @@
   } from "#lib/reading-history-delete.js";
   import type { MergeReadResponse } from "#lib/reading-history-duplicates.js";
   import {
+    applyShelfAuditToCachedReadingHistory,
     getSharedRatingSession,
     markCachedReadingHistoryMetadata,
     removeCachedReadingHistoryItem,
     renameCachedReadingHistoryShelfLocation,
     transformCachedReadingHistoryTags,
   } from "#lib/components/reader/shared-rating-session.js";
+  import {
+    buildCheckBookHref,
+    type ShelfAuditReconcileResult,
+  } from "#lib/shelf-audit.js";
   import type {
     ActionDeltaPayload,
     ActionResponseData,
@@ -580,6 +585,7 @@
   import type AuthorBacklistModalType from "#lib/components/reader/AuthorBacklistModal.svelte";
   import type { ProfileRole } from "./api/authors/summary/+server.js";
   import type LibrarrModalType from "#lib/components/reader/LibrarrModal.svelte";
+  import type ShelfAuditModalType from "#lib/components/reader/ShelfAuditModal.svelte";
   import type LendingLedgerModalType from "#lib/components/reader/LendingLedgerModal.svelte";
   import type { LendingLedgerMutationEvent } from "#lib/components/reader/LendingLedgerModal.svelte";
   import type LibrarySearchModalType from "#lib/components/reader/LibrarySearchModal.svelte";
@@ -840,6 +846,11 @@
   let MarkReadModalComponent = $state<typeof MarkReadModalType | null>(null);
   let AuthorBacklistModalComponent = $state<typeof AuthorBacklistModalType | null>(null);
   let LibrarrModalComponent = $state<typeof LibrarrModalType | null>(null);
+  let ShelfAuditModalComponent = $state<typeof ShelfAuditModalType | null>(null);
+  let shelfAuditOpen = $state(false);
+  let shelfAuditPath = $state("");
+  let shelfAuditOpener = $state<Element | null>(null);
+  let shelfAuditModalPromise: Promise<typeof ShelfAuditModalType> | null = null;
   let LendingLedgerModalComponent = $state<typeof LendingLedgerModalType | null>(null);
   let LibrarySearchModalComponent = $state<typeof LibrarySearchModalType | null>(null);
   let RemoveReadModalComponent = $state<typeof RemoveReadModalType | null>(null);
@@ -1259,6 +1270,125 @@
         throw error;
       });
     return librarrModalPromise;
+  }
+
+  function loadShelfAuditModal() {
+    if (ShelfAuditModalComponent) {
+      return Promise.resolve(ShelfAuditModalComponent);
+    }
+    shelfAuditModalPromise ??= import(
+      "#lib/components/reader/ShelfAuditModal.svelte"
+    )
+      .then((mod) => {
+        ShelfAuditModalComponent = mod.default;
+        return mod.default;
+      })
+      .catch((error) => {
+        shelfAuditModalPromise = null;
+        throw error;
+      });
+    return shelfAuditModalPromise;
+  }
+
+  async function openShelfAudit(branchPath: string, opener: HTMLElement | null) {
+    const trimmed = branchPath.trim();
+    if (!trimmed) return;
+    shelfAuditPath = trimmed;
+    shelfAuditOpener = opener;
+    try {
+      await loadShelfAuditModal();
+      shelfAuditOpen = true;
+    } catch {
+      announceActionError("Could not load the shelf audit scanner. Please try again.");
+    }
+  }
+
+  function closeShelfAudit() {
+    shelfAuditOpen = false;
+  }
+
+  function handleShelfAuditReconciled(result: ShelfAuditReconcileResult) {
+    if (result.updated_candidates.length > 0) {
+      const nextShelfOverrides = { ...bookShelfAcquisitionOverrides };
+      const nextCopyOverrides = { ...bookCopyOverrides };
+      for (const updated of result.updated_candidates) {
+        const existingBook = savedBooks.find((book) => book.id === updated.id);
+        const existingMeta = nextShelfOverrides[updated.id] ?? {
+          shelf_location: existingBook?.shelf_location ?? null,
+          acquisition_source: existingBook?.acquisition_source ?? null,
+          acquired_at: existingBook?.acquired_at ?? null,
+          purchase_price: existingBook?.purchase_price ?? null,
+          replacement_value: existingBook?.replacement_value ?? null,
+          copy_condition: existingBook?.copy_condition ?? null,
+          inventory_status: existingBook?.inventory_status ?? null,
+          last_verified_at: existingBook?.last_verified_at ?? null,
+          disposition_status: existingBook?.disposition_status ?? null,
+          deaccessioned_at: existingBook?.deaccessioned_at ?? null,
+          disposal_proceeds: existingBook?.disposal_proceeds ?? null,
+        };
+        nextShelfOverrides[updated.id] = {
+          ...existingMeta,
+          shelf_location: updated.shelf_location,
+          inventory_status: updated.inventory_status,
+          last_verified_at: updated.last_verified_at,
+        };
+        nextCopyOverrides[updated.id] = updated.copies;
+      }
+      bookShelfAcquisitionOverrides = nextShelfOverrides;
+      bookCopyOverrides = nextCopyOverrides;
+    }
+
+    if (result.updated_reads.length > 0) {
+      const byReadId = new Map(
+        result.updated_reads.map((entry) => [entry.id, entry]),
+      );
+      let nextWorkspaceHistory: PageHistoryItem[] | null = null;
+      for (let i = 0; i < workspaceHistory.length; i += 1) {
+        const entry = workspaceHistory[i];
+        const patch = byReadId.get(entry.id);
+        if (!patch) continue;
+        if (entry.shelf_location === patch.shelf_location) continue;
+        if (!nextWorkspaceHistory) {
+          nextWorkspaceHistory = workspaceHistory.slice();
+        }
+        nextWorkspaceHistory[i] = {
+          ...entry,
+          shelf_location: patch.shelf_location,
+        };
+      }
+      if (nextWorkspaceHistory) {
+        workspaceHistory = nextWorkspaceHistory;
+      }
+      applyShelfAuditToCachedReadingHistory(
+        readingHistoryCacheKey,
+        result.updated_reads,
+      );
+    }
+
+    const parts: string[] = [];
+    if (result.verified_count > 0) {
+      parts.push(`${result.verified_count} verified`);
+    }
+    if (result.moved_count > 0) {
+      parts.push(`${result.moved_count} moved`);
+    }
+    if (result.missing_count > 0) {
+      parts.push(`${result.missing_count} marked missing`);
+    }
+    announceActionSuccess(
+      parts.length > 0
+        ? `Saved shelf audit for “${result.shelf_path}”: ${parts.join(", ")}.`
+        : `Finished shelf audit for “${result.shelf_path}”.`,
+    );
+  }
+
+  async function handleShelfAuditOpenCheckBook(isbn: string) {
+    shelfAuditOpen = false;
+    await goto(buildCheckBookHref(isbn), { invalidateAll: true });
+    if (activeView !== "sources") {
+      activeView = "sources";
+      void requestSourcesView({ clearError: true });
+    }
   }
 
   const ResolvedSourcesView = $derived(
@@ -19157,6 +19287,7 @@
               (authorModalTarget && AuthorBacklistModalComponent) ||
               (detailsBookId !== null && BookDetailsModalComponent) ||
               (librarrSearchOpen && LibrarrModalComponent) ||
+              (shelfAuditOpen && ShelfAuditModalComponent) ||
               (removeReadItem && RemoveReadModalComponent),
           )}
           class="pointer-events-none fixed right-4 z-50 w-[min(22rem,calc(100vw-2rem))]"
@@ -20832,6 +20963,7 @@
                       {profileHeaders}
                       onSelectPath={handleShortlistShelfSelect}
                       onRenamed={handleShortlistShelfRenamed}
+                      onScanShelf={openShelfAudit}
                     />
                   </div>
                 {/if}
@@ -24999,6 +25131,7 @@
             onHistoryItemLoanChanged={handleHistoryItemLoanChanged}
             onDuplicatesMerged={handleDuplicatesMerged}
             onShelfRenamed={handleReadingHistoryShelfRenamed}
+            onScanShelf={openShelfAudit}
             onRequestRemoveRead={openRemoveRead}
             onFindSimilar={(book) =>
               selectDiscoverSimilar({
@@ -25454,6 +25587,18 @@
       {motionDuration}
       {motionDelay}
       onClose={closeLibrarrSearch}
+    />
+  {/if}
+  {#if shelfAuditOpen && ShelfAuditModalComponent}
+    {const ShelfAuditModal = $derived(ShelfAuditModalComponent)}
+    <ShelfAuditModal
+      open={shelfAuditOpen}
+      shelfPath={shelfAuditPath}
+      opener={shelfAuditOpener}
+      {profileHeaders}
+      onClose={closeShelfAudit}
+      onReconciled={handleShelfAuditReconciled}
+      onOpenCheckBook={handleShelfAuditOpenCheckBook}
     />
   {/if}
   {#if removeReadItem && RemoveReadModalComponent}

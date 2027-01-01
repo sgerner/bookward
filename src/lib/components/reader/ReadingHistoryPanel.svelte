@@ -480,6 +480,7 @@
     onHistoryItemLoanChanged = undefined,
     onDuplicatesMerged = undefined,
     onShelfRenamed = undefined,
+    onScanShelf = undefined,
     onRequestRemoveRead,
     onFindSimilar,
     onFindSimilarList = undefined,
@@ -553,6 +554,7 @@
     ) => void;
     onDuplicatesMerged?: (result: MergeReadResponse) => void;
     onShelfRenamed?: (result: ShelfRenameResult) => void;
+    onScanShelf?: (branchPath: string, opener: HTMLElement | null) => void;
     onRequestRemoveRead?: (request: {
       item: RemoveReadBookItem;
       surface: "history";
@@ -9417,6 +9419,7 @@
               {profileHeaders}
               onSelectPath={handleHistoryShelfSelect}
               onRenamed={handleHistoryShelfRenamed}
+              {onScanShelf}
             />
           </div>
         {/if}
