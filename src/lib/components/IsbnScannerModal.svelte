@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { onDestroy, untrack, type Snippet } from 'svelte';
-	import { CameraOff, RefreshCw, ScanBarcode, X } from '@lucide/svelte';
+	import { CameraOff, Check, RefreshCw, ScanBarcode, X } from '@lucide/svelte';
 	import type { FocusTarget } from '#lib/actions/modal-focus.js';
 	import {
 		describeCameraScannerError,
@@ -23,17 +23,27 @@
 	const NON_ISBN_ANNOUNCEMENT_COOLDOWN_MS = 2500;
 	const CONTINUOUS_FLASH_MS = 650;
 
+	type DetectedIsbnOutcome =
+		| void
+		| {
+				status?: 'queued' | 'duplicate';
+				message?: string;
+				count?: number;
+		  };
+
 	let {
 		open = false,
 		mode = 'single',
 		cooldownMs = DEFAULT_CONTINUOUS_SCAN_COOLDOWN_MS,
+		scannedCount = undefined,
+		continuousCountLabel = 'scanned',
 		pauseCamera = false,
 		opener = undefined,
 		fallback = undefined,
 		restoreFocus = undefined,
 		dialogId = 'isbn-scanner-dialog',
-		title = 'Scan ISBN barcode',
-		description = 'Point your camera at the 13-digit ISBN barcode on the back cover.',
+		title = undefined,
+		description = undefined,
 		closeAriaLabel = 'Close ISBN barcode scanner',
 		dialogClass = 'relative isolate max-h-[min(44rem,calc(100dvh-2rem))] w-[min(32rem,calc(100vw-2rem))] rounded-[2rem] border border-surface-300-700/60 preset-filled-surface-50-950 shadow-2xl shadow-surface-950/60 [@media(min-height:28rem)]:flex [@media(min-height:28rem)]:flex-col [@media(min-height:28rem)]:overflow-y-hidden',
 		statusFeedback = '',
@@ -46,6 +56,8 @@
 		open?: boolean;
 		mode?: 'single' | 'continuous';
 		cooldownMs?: number;
+		scannedCount?: number;
+		continuousCountLabel?: string;
 		pauseCamera?: boolean;
 		opener?: Element | null;
 		fallback?: FocusTarget | readonly FocusTarget[];
@@ -57,7 +69,7 @@
 		dialogClass?: string;
 		statusFeedback?: string;
 		statusFeedbackSeq?: number;
-		onDetected: (isbn: string) => void;
+		onDetected: (isbn: string) => DetectedIsbnOutcome | Promise<DetectedIsbnOutcome>;
 		onClose: (reason?: IsbnScannerCloseReason) => void;
 		children?: Snippet;
 		footer?: Snippet;
@@ -71,24 +83,20 @@
 	let statusMessage = $state('');
 	let statusSeq = $state(0);
 	let scanFlashActive = $state(false);
+	let sessionScannedCount = $state(0);
+	let lastScannedIsbn = $state('');
 
 	let activeStream: MediaStream | null = null;
 	let scanTimerId: ReturnType<typeof setTimeout> | null = null;
 	let flashTimerId: ReturnType<typeof setTimeout> | null = null;
 	let activeSessionId = 0;
 	let lastNonIsbnNoticeAt = 0;
+	let lastStatusFeedbackKey = '';
 	let lastDetectedAtByIsbn = new Map<string, number>();
+	const effectiveScannedCount = $derived(
+		typeof scannedCount === 'number' ? scannedCount : sessionScannedCount,
+	);
 
-	const effectiveStatusMessage = $derived(
-		statusFeedbackSeq > 0 && statusFeedback ? statusFeedback : statusMessage,
-	);
-	const effectiveStatusKey = $derived(
-		statusFeedbackSeq > 0 && statusFeedback
-			? `${dialogId}-feedback-${statusFeedbackSeq}`
-			: statusSeq > 0
-				? `${dialogId}-${statusSeq}`
-				: undefined,
-	);
 	const effectiveRestoreFocus = $derived(
 		restoreFocus !== undefined ? restoreFocus : errorReason !== 'denied',
 	);
@@ -145,6 +153,9 @@
 			statusMessage = '';
 			lastNonIsbnNoticeAt = 0;
 			lastDetectedAtByIsbn.clear();
+			sessionScannedCount = 0;
+			lastScannedIsbn = '';
+			lastStatusFeedbackKey = '';
 		}
 	}
 
@@ -230,7 +241,27 @@
 						)
 					) {
 						triggerScanFlash();
-						onDetected(isbn);
+						lastScannedIsbn = isbn;
+						const outcome = await onDetected(isbn);
+						if (sessionId !== activeSessionId) return;
+						if (outcome?.status === 'duplicate') {
+							announceStatus(
+								outcome.message ?? `ISBN ${isbn} was already processed. Scan the next book.`,
+							);
+						} else {
+							sessionScannedCount += 1;
+							const nextCount =
+								typeof outcome?.count === 'number'
+									? outcome.count
+									: typeof scannedCount === 'number'
+										? scannedCount
+										: sessionScannedCount;
+							const action = continuousCountLabel === 'queued' ? 'Queued' : 'Scanned';
+							announceStatus(
+								outcome?.message ??
+									`${action} ISBN ${isbn}. ${nextCount} ${nextCount === 1 ? 'book' : 'books'} ${continuousCountLabel}. Ready for next barcode.`,
+							);
+						}
 					}
 					if (sessionId === activeSessionId) {
 						scheduleScanTick(sessionId, detector);
@@ -238,7 +269,7 @@
 					return;
 				}
 				stopScanner({ resetState: true });
-				onDetected(isbn);
+				await onDetected(isbn);
 				return;
 			}
 
@@ -355,9 +386,21 @@
 		}
 
 		scannerState = 'scanning';
-		announceStatus('Camera ready. Point the rear camera at the book ISBN barcode.');
+		announceStatus(
+			mode === 'continuous'
+				? 'Camera ready for continuous scanning. Scan each book ISBN barcode.'
+				: 'Camera ready. Point the rear camera at the book ISBN barcode.',
+		);
 		scheduleScanTick(sessionId, detector);
 	}
+
+	$effect(() => {
+		if (!statusFeedbackSeq || !statusFeedback) return;
+		const feedbackKey = `${statusFeedbackSeq}:${statusFeedback}`;
+		if (feedbackKey === lastStatusFeedbackKey) return;
+		lastStatusFeedbackKey = feedbackKey;
+		announceStatus(statusFeedback);
+	});
 
 	$effect(() => {
 		if (!open) {
@@ -426,13 +469,17 @@
 					id={`${dialogId}-title`}
 					class="text-reflow text-lg font-semibold leading-snug tracking-tight text-surface-950-50 sm:text-xl"
 				>
-					{title}
+					{title ??
+						(mode === 'continuous' ? 'Scan stack of ISBN barcodes' : 'Scan ISBN barcode')}
 				</h2>
 				<p
 					id={`${dialogId}-description`}
 					class="text-reflow mt-0.5 text-sm text-surface-700-300"
 				>
-					{description}
+					{description ??
+						(mode === 'continuous'
+							? 'Keep scanning 13-digit ISBN barcodes on back covers. Select Done when your stack is ready.'
+							: 'Point your camera at the 13-digit ISBN barcode on the back cover.')}
 				</p>
 			</div>
 		</div>
@@ -451,8 +498,8 @@
 		class="min-w-0 space-y-4 p-4 sm:p-5 [@media(min-height:28rem)]:min-h-0 [@media(min-height:28rem)]:flex-1 [@media(min-height:28rem)]:overflow-y-auto"
 	>
 		<StatusRegion
-			message={effectiveStatusMessage}
-			contextKey={effectiveStatusKey}
+			message={statusMessage}
+			contextKey={statusSeq > 0 ? `${dialogId}-${statusSeq}` : undefined}
 			immediate={true}
 			announceOnMount={true}
 		/>
@@ -535,6 +582,25 @@
 		{#if children}
 			{@render children()}
 		{/if}
+
+		{#if mode === 'continuous'}
+			<div
+				class="flex flex-wrap items-center justify-between gap-2 rounded-container border border-surface-300-700/60 bg-surface-500/10 px-3 py-2 text-xs"
+				data-scanner-continuous-summary
+			>
+				<span class="font-semibold text-surface-950-50" data-scanner-queued-count>
+					{effectiveScannedCount}
+					{effectiveScannedCount === 1 ? 'book' : 'books'} {continuousCountLabel}
+				</span>
+				{#if lastScannedIsbn}
+					<span class="text-surface-700-300" data-scanner-last-isbn>
+						Last scanned: {lastScannedIsbn}
+					</span>
+				{:else}
+					<span class="text-surface-700-300">Camera stays active between scans</span>
+				{/if}
+			</div>
+		{/if}
 	</div>
 
 	<div
@@ -553,13 +619,25 @@
 					Try again
 				</button>
 			{/if}
-			<button
-				type="button"
-				class="btn btn-reflow min-h-11 preset-tonal-surface"
-				onclick={() => handleDismiss()}
-			>
-				{scannerState === 'error' ? 'Type ISBN manually' : 'Cancel'}
-			</button>
+			{#if mode === 'continuous'}
+				<button
+					type="button"
+					data-scanner-done
+					class="btn btn-reflow min-h-11 preset-filled-primary-500"
+					onclick={() => handleDismiss('done')}
+				>
+					<Check size={16} />
+					Done{#if effectiveScannedCount > 0} ({effectiveScannedCount}){/if}
+				</button>
+			{:else}
+				<button
+					type="button"
+					class="btn btn-reflow min-h-11 preset-tonal-surface"
+					onclick={() => handleDismiss()}
+				>
+					{scannerState === 'error' ? 'Type ISBN manually' : 'Cancel'}
+				</button>
+			{/if}
 		{/if}
 	</div>
 </ModalDialog>
