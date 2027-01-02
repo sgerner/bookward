@@ -10,7 +10,9 @@ const RAW_FALLBACK_COLLATOR = new Intl.Collator(undefined, {
 
 const LEADING_PUNCTUATION_RE = /^[\p{P}\u0060\s]+/u;
 const LEADING_ENGLISH_ARTICLE_RE = /^(?:the|an|a)\s+(.+)$/i;
-const MULTI_AUTHOR_SEPARATOR_RE = /\s*[&;|]\s*/;
+const MULTI_AUTHOR_SEPARATOR_RE = /\s*[&;|]\s*|\s+and\s+/i;
+const ROLE_NOTE_RE = /\([^)]*\)|\[[^\]]*\]/g;
+const ET_AL_RE = /,?\s*\bet\s+al\b\.?/i;
 
 // Matches _STORYGRAPH_AUTHOR_SUFFIXES in engine/afterword_engine/ingestion.py
 const AUTHOR_SUFFIXES = new Set<string>([
@@ -23,6 +25,8 @@ const AUTHOR_SUFFIXES = new Set<string>([
   "vi",
   "vii",
   "viii",
+  "phd",
+  "md",
 ]);
 
 // Matches _SURNAME_PARTICLES in engine/afterword_engine/ingestion.py
@@ -113,7 +117,9 @@ export function computeTitleFilingKey(title: string | null | undefined): string 
 }
 
 export function computeAuthorFilingKey(author: string | null | undefined): string {
-  const trimmed = cleanSingleLine(author);
+  const trimmed = cleanSingleLine(
+    cleanSingleLine(author).replace(ROLE_NOTE_RE, " ").replace(ET_AL_RE, ""),
+  );
   if (!trimmed) return "";
 
   const primary =
@@ -135,6 +141,15 @@ export function computeAuthorFilingKey(author: string | null | undefined): strin
       if (isAuthorSuffix(parts[1])) {
         return formatUninvertedAuthorName(parts[0], parts[1]);
       }
+      // "Neil Gaiman, Terry Pratchett" is two authors, not an inverted name.
+      const surname = parts[0].split(" ");
+      if (
+        surname.length > 1 &&
+        parts[1].includes(" ") &&
+        !isSurnameParticle(surname[0])
+      ) {
+        return formatUninvertedAuthorName(parts[0]);
+      }
       return `${parts[0]}, ${parts[1]}`;
     }
     if (parts.length === 3) {
@@ -151,38 +166,46 @@ export function computeAuthorFilingKey(author: string | null | undefined): strin
   return formatUninvertedAuthorName(primary);
 }
 
-function compareWithFilingKey(
-  leftRaw: string | null | undefined,
-  rightRaw: string | null | undefined,
-  computeKey: (value: string | null | undefined) => string,
-): number {
-  const leftKey = computeKey(leftRaw);
-  const rightKey = computeKey(rightRaw);
+// Sorting asks for each key many times, and deriving one takes several regexes.
+function memoize(
+  computeKey: (value: string) => string,
+): (value: string | null | undefined) => string {
+  const keys = new Map<string, string>();
+  return (value) => {
+    const raw = value ?? "";
+    let key = keys.get(raw);
+    if (key === undefined) keys.set(raw, (key = computeKey(raw)));
+    return key;
+  };
+}
 
-  if (!leftKey && !rightKey) {
-    return RAW_FALLBACK_COLLATOR.compare(leftRaw ?? "", rightRaw ?? "");
-  }
-  if (!leftKey) return 1;
-  if (!rightKey) return -1;
+const titleKey = memoize(computeTitleFilingKey);
+const authorKey = memoize(computeAuthorFilingKey);
 
-  const keyCmp = FILING_COLLATOR.compare(leftKey, rightKey);
-  if (keyCmp !== 0) return keyCmp;
-
-  return RAW_FALLBACK_COLLATOR.compare(leftRaw ?? "", rightRaw ?? "");
+/** Order by filing key only, with empty values last. */
+function compareFilingKeys(leftKey: string, rightKey: string): number {
+  if (!leftKey || !rightKey) return Number(!leftKey) - Number(!rightKey);
+  return FILING_COLLATOR.compare(leftKey, rightKey);
 }
 
 export function compareTitlesForFiling(
   left: string | null | undefined,
   right: string | null | undefined,
 ): number {
-  return compareWithFilingKey(left, right, computeTitleFilingKey);
+  return (
+    compareFilingKeys(titleKey(left), titleKey(right)) ||
+    RAW_FALLBACK_COLLATOR.compare(left ?? "", right ?? "")
+  );
 }
 
 export function compareAuthorsForFiling(
   left: string | null | undefined,
   right: string | null | undefined,
 ): number {
-  return compareWithFilingKey(left, right, computeAuthorFilingKey);
+  return (
+    compareFilingKeys(authorKey(left), authorKey(right)) ||
+    RAW_FALLBACK_COLLATOR.compare(left ?? "", right ?? "")
+  );
 }
 
 export function compareByFilingTitle(
@@ -196,8 +219,10 @@ export function compareByFilingAuthor(
   left: FilingAuthorSource,
   right: FilingAuthorSource,
 ): number {
+  // Title before spelling, so "Ann Lee" and "Lee, Ann" file as one author.
   return (
-    compareAuthorsForFiling(left.author, right.author) ||
-    compareTitlesForFiling(left.title, right.title)
+    compareFilingKeys(authorKey(left.author), authorKey(right.author)) ||
+    compareTitlesForFiling(left.title, right.title) ||
+    RAW_FALLBACK_COLLATOR.compare(left.author ?? "", right.author ?? "")
   );
 }
