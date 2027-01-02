@@ -405,6 +405,8 @@ from .database import (
 )
 from .book_quotes import (
     ALLOWED_ENTITY_NOTE_TYPES,
+    MAX_BOOK_QUOTE_TAG_LENGTH,
+    QUOTE_TAG_LENGTH_MESSAGE,
     escape_like_pattern,
     normalize_quote_tag,
     validate_entity_note,
@@ -416,6 +418,12 @@ from .book_quotes import (
     validate_quote_review_state_filter,
     validate_quote_tags,
     validate_quote_text,
+)
+from .quote_export import (
+    quote_export_filename,
+    render_quotes_csv,
+    render_quotes_markdown,
+    validate_quote_export_format,
 )
 from .library_search import (
     DEFAULT_LIMIT as LIBRARY_SEARCH_DEFAULT_LIMIT,
@@ -15534,19 +15542,33 @@ def delete_reading_history_quote(read_id: int, quote_id: int):
     }
 
 
-@app.get("/api/quotes")
-def search_book_quotes(
+_POSITIVE_INT_RE = re.compile(r"^[1-9]\d*$")
+_MAX_SQLITE_INT = (1 << 63) - 1
+
+
+def _parse_and_build_book_quotes_filters(
+    *,
     q: str = "",
-    read_id: int | None = None,
+    read_id: int | str | None = None,
     tag: str = "",
     review_state: str = "",
-    limit: int = 50,
-):
-    """Search saved book quotes across the active profile's reading history."""
-    if read_id is not None and read_id <= 0:
+) -> tuple[str, list[Any], int | None, str, str, str]:
+    """Validate quote filter query params and build the shared SQL WHERE predicate."""
+    parsed_read_id: int | None = None
+    if isinstance(read_id, bool):
         raise HTTPException(400, "read_id must be a positive integer.")
-    if limit < 1 or limit > 200:
-        raise HTTPException(400, "limit must be between 1 and 200.")
+    elif isinstance(read_id, int):
+        if read_id <= 0 or read_id > _MAX_SQLITE_INT:
+            raise HTTPException(400, "read_id must be a positive integer.")
+        parsed_read_id = read_id
+    elif isinstance(read_id, str):
+        cleaned_read_id = read_id.strip()
+        if cleaned_read_id:
+            if not _POSITIVE_INT_RE.fullmatch(cleaned_read_id):
+                raise HTTPException(400, "read_id must be a positive integer.")
+            parsed_read_id = int(cleaned_read_id)
+            if parsed_read_id <= 0 or parsed_read_id > _MAX_SQLITE_INT:
+                raise HTTPException(400, "read_id must be a positive integer.")
 
     try:
         normalized_review_state = validate_quote_review_state_filter(review_state)
@@ -15555,12 +15577,15 @@ def search_book_quotes(
 
     term = q.strip()
     normalized_tag = normalize_quote_tag(tag)
+    if len(normalized_tag) > MAX_BOOK_QUOTE_TAG_LENGTH:
+        raise HTTPException(400, QUOTE_TAG_LENGTH_MESSAGE)
+
     where_clauses: list[str] = []
     params: list[Any] = []
 
-    if read_id is not None:
+    if parsed_read_id is not None:
         where_clauses.append("q.read_id = ?")
-        params.append(read_id)
+        params.append(parsed_read_id)
 
     if normalized_tag:
         where_clauses.append(
@@ -15585,6 +15610,34 @@ def search_book_quotes(
         params.extend([pattern, pattern, pattern, pattern])
 
     where_sql = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
+    return (
+        where_sql,
+        params,
+        parsed_read_id,
+        term,
+        normalized_tag,
+        normalized_review_state,
+    )
+
+
+@app.get("/api/quotes")
+def search_book_quotes(
+    q: str = "",
+    read_id: int | None = None,
+    tag: str = "",
+    review_state: str = "",
+    limit: int = 50,
+):
+    """Search saved book quotes across the active profile's reading history."""
+    if limit < 1 or limit > 200:
+        raise HTTPException(400, "limit must be between 1 and 200.")
+
+    where_sql, params, _, _, _, _ = _parse_and_build_book_quotes_filters(
+        q=q,
+        read_id=read_id,
+        tag=tag,
+        review_state=review_state,
+    )
 
     with connect() as con:
         total_row = con.execute(
@@ -27200,6 +27253,91 @@ def export_library(
             400,
             "Unsupported export format. Use 'csv', 'json', 'html', or 'markdown_zip'.",
         )
+    return Response(
+        content=payload,
+        media_type=media_type,
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Cache-Control": "private, no-store",
+        },
+    )
+
+
+@app.get("/api/export/quotes")
+def export_quotes(
+    format: Annotated[str, Query()] = "markdown",
+    q: str = "",
+    read_id: str | None = None,
+    tag: str = "",
+    review_state: str = "",
+) -> Response:
+    """Export all saved quotes matching the active filters as Markdown or CSV."""
+    try:
+        normalized_format = validate_quote_export_format(format)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+    (
+        where_sql,
+        params,
+        parsed_read_id,
+        term,
+        normalized_tag,
+        normalized_review_state,
+    ) = _parse_and_build_book_quotes_filters(
+        q=q,
+        read_id=read_id,
+        tag=tag,
+        review_state=review_state,
+    )
+
+    book_title: str | None = None
+    book_author: str | None = None
+    with connect() as con:
+        matched_rows = con.execute(
+            f"SELECT {BOOK_QUOTE_Q_SELECT_COLUMNS}, "
+            "r.title AS book_title, r.author AS book_author "
+            "FROM book_quotes q "
+            "JOIN reads r ON r.id = q.read_id "
+            f"{where_sql} "
+            "ORDER BY q.created_at DESC, q.id DESC",
+            params,
+        ).fetchall()
+        if parsed_read_id is not None:
+            if matched_rows:
+                book_title = str(matched_rows[0]["book_title"] or "").strip() or None
+                book_author = str(matched_rows[0]["book_author"] or "").strip() or None
+            else:
+                read_row = con.execute(
+                    "SELECT title, author FROM reads WHERE id = ?",
+                    (parsed_read_id,),
+                ).fetchone()
+                if read_row is not None:
+                    book_title = str(read_row["title"] or "").strip() or None
+                    book_author = str(read_row["author"] or "").strip() or None
+
+    quotes = [serialize_book_quote(dict(row_item)) for row_item in matched_rows]
+    if normalized_format == "csv":
+        payload = render_quotes_csv(quotes)
+        media_type = "text/csv; charset=utf-8"
+    else:
+        payload = render_quotes_markdown(
+            quotes,
+            q=term,
+            tag=normalized_tag,
+            review_state=normalized_review_state,
+            book_title=book_title,
+            book_author=book_author,
+        )
+        media_type = "text/markdown; charset=utf-8"
+
+    filename = quote_export_filename(
+        normalized_format,
+        book_title=book_title,
+        tag=normalized_tag,
+        review_state=normalized_review_state,
+        q=term,
+    )
     return Response(
         content=payload,
         media_type=media_type,
