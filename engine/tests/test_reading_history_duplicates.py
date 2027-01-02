@@ -2384,3 +2384,16 @@ def test_duplicate_scan_detects_authorless_and_named_author_same_title(database)
     assert group_member_ids == {authorless_id, named_id}
 
 
+
+
+@pytest.mark.parametrize("favorite", ["keeper", "absorbed"])
+def test_merge_keeps_favorite_from_either_entry(database, favorite):
+    with transaction() as con:
+        keeper = _insert_read(con, title="One Book", author="A Writer")
+        absorbed = _insert_read(con, title="One Book: Edition", author="A Writer")
+        con.execute(
+            "UPDATE reads SET is_favorite=1 WHERE id=?",
+            (keeper if favorite == "keeper" else absorbed,),
+        )
+        result = merge_reading_history_entries(con, keeper_id=keeper, absorbed_ids=[absorbed])
+    assert result["keeper_row"]["is_favorite"] == 1

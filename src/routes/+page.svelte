@@ -9775,6 +9775,7 @@
     const f = preset.filters;
     const nextSearchMode = readSearchMode(f.search_mode);
     if (preset.view === "saved") {
+      savedExcludedAuthor = "";
       savedSearch = f.q;
       savedSearchMode = nextSearchMode;
       if (nextSearchMode === "literal") {
@@ -9861,6 +9862,7 @@
     notSimilarToCandidates = [];
     discoverSimilarAnchor = null;
     similarAddPickerOpen = false;
+    discoverExcludedAuthor = "";
     discoverSearch = f.q;
     discoverSearchMode = nextSearchMode;
     if (nextSearchMode === "literal") {
@@ -18482,6 +18484,10 @@
   });
 
   $effect(() => {
+    workspaceFavoriteReadCount = data.favoriteReadCount ?? 0;
+  });
+
+  $effect(() => {
     const nextReadCountries = data.read_countries;
     if (previousDataReadCountries === nextReadCountries) return;
     previousDataReadCountries = nextReadCountries;
@@ -21696,7 +21702,9 @@
               fallbackSourceId={view === "discover" ? (discoverSourceNotice?.source_id ?? null) : null}
               saveBlockedReason={view === "discover" && hasActiveDiscoverSimilar
                 ? "Clear the similarity filter before saving this view — saved views do not store similar-book filters yet."
-                : ""}
+                : (view === "saved" ? savedExcludedAuthor : discoverExcludedAuthor)
+                  ? "Remove the excluded author before saving this view — saved views do not store it."
+                  : ""}
               {isPending}
               {setPending}
               onApply={applySavedFilterPreset}

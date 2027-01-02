@@ -14,6 +14,7 @@ describe("ReadingHistoryPanel favorites, wrap-up, and bulk actions in Chromium",
         "src/lib/components/reader/__virtual_FavoritesHost.svelte": `
           <script lang="ts">
             import ReadingHistoryPanel from "./ReadingHistoryPanel.svelte";
+            import { removeCachedReadingHistoryItem } from "./shared-rating-session.js";
 
             const cacheKey = {};
             const sessionKey = {};
@@ -23,6 +24,7 @@ describe("ReadingHistoryPanel favorites, wrap-up, and bulk actions in Chromium",
 
             (window as unknown as Record<string, unknown>).__favoritesTest = {
               getFavoriteCounts: () => [...favoriteCounts],
+              removeRead: (id: number) => removeCachedReadingHistoryItem(cacheKey, id),
               getSimilarFavoritesClicks: () => similarFavoritesClicks,
               getQueuedJobs: () => [...queuedJobs],
             };
@@ -403,5 +405,13 @@ describe("ReadingHistoryPanel favorites, wrap-up, and bulk actions in Chromium",
     expect(filterAndBulk.bulkCalls[1]).toMatchObject({
       restore_items: [expect.objectContaining({ id: 3, is_favorite: false })],
     });
+
+    // Removing a favorite read also lowers the reported count.
+    const afterRemoval = await session.evaluate<number>(`(async () => {
+      window.__favoritesTest.removeRead(1);
+      await new Promise((r) => setTimeout(r, 50));
+      return window.__favoritesTest.getFavoriteCounts().at(-1);
+    })()`);
+    expect(afterRemoval).toBe(1);
   }, 30_000);
 });

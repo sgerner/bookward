@@ -241,3 +241,35 @@ describe("filing comparators", () => {
     expect(shortlistByAuthor).toEqual(historyByAuthor);
   });
 });
+
+describe("author filing for multi-author and annotated strings", () => {
+  it("files under the first author, not a later one or an annotation", () => {
+    for (const author of [
+      "Neil Gaiman, Terry Pratchett",
+      "Neil Gaiman and Terry Pratchett",
+      "Neil Gaiman et al.",
+      "Neil Gaiman (Editor)",
+    ]) {
+      expect(computeAuthorFilingKey(author), author).toBe("Gaiman, Neil");
+    }
+    expect(computeAuthorFilingKey("Jane Doe, PhD")).toBe("Doe, Jane, PhD");
+  });
+
+  it("keeps inverted names with compound surnames", () => {
+    expect(computeAuthorFilingKey("Le Guin, Ursula K.")).toBe("Le Guin, Ursula K.");
+    expect(computeAuthorFilingKey("García Márquez, Gabriel")).toBe(
+      "García Márquez, Gabriel",
+    );
+  });
+
+  it("orders one author's books by title across both name spellings", () => {
+    const books = [
+      { title: "Beta", author: "Ann Lee" },
+      { title: "Alpha", author: "Lee, Ann" },
+    ];
+    expect([...books].sort(compareByFilingAuthor).map((b) => b.title)).toEqual([
+      "Alpha",
+      "Beta",
+    ]);
+  });
+});

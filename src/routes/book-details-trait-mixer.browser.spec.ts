@@ -604,6 +604,13 @@ describe("BookDetailsModal collapsible trait mixer", () => {
     expect(postApply.statusText).toContain("Applied 5 filters to Discover.");
     expect(postApply.mutedCount).toBe(0);
 
+    // Saved views cannot store the exclusion, so saving explains why instead.
+    await session.evaluate(`document.querySelector('[data-open-save-view-btn]').click()`);
+    await waitForCondition(
+      `document.body.textContent.includes("Remove the excluded author before saving this view")`,
+      "Saving is blocked while an author is excluded",
+    );
+
     // Clicking the removable excluded-author chip restores Elena Rostova's matching book (101)
     await session.evaluate(`document.querySelector('[data-excluded-author-chip]').click()`);
     await waitForCondition(
