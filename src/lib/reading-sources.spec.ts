@@ -39,6 +39,9 @@ describe("formatReadingSourceLabel", () => {
     expect(formatReadingSourceLabel("libby_timeline")).toBe(
       "Libby Timeline export",
     );
+    expect(formatReadingSourceLabel("bookward_json")).toBe(
+      "Bookward JSON export",
+    );
     expect(formatReadingSourceLabel("bibtex")).toBe("BibTeX bibliography");
     expect(formatReadingSourceLabel("ris")).toBe("RIS bibliography");
     expect(formatReadingSourceLabel("goodreads_rss")).toBe(
@@ -78,6 +81,7 @@ describe("formatReadingSourceLabel", () => {
     expect(formatReadingSourceProvider("custom_csv")).toBe("Custom CSV");
     expect(formatReadingSourceProvider("epub_metadata")).toBe("EPUB / OPF");
     expect(formatReadingSourceProvider("libby_timeline")).toBe("Libby");
+    expect(formatReadingSourceProvider("bookward_json")).toBe("Bookward JSON");
     expect(formatReadingSourceProvider("bibtex")).toBe("BibTeX");
     expect(formatReadingSourceProvider("ris")).toBe("RIS");
     expect(formatReadingSourceProvider(undefined)).toBe("Goodreads");

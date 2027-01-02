@@ -1628,12 +1628,48 @@
         preview.totalRows === 0
       );
     }
+    const hasStructuredCollections = hasAnyCollectionCounts(preview.collections);
     return (
       preview.readyToImport === 0 &&
       preview.shelfItems === 0 &&
       (preview.activeLoans ?? 0) === 0 &&
-      (preview.activeHolds ?? 0) === 0
+      (preview.activeHolds ?? 0) === 0 &&
+      !hasStructuredCollections
     );
+  }
+
+  function hasAnyCollectionCounts(
+    collections?: CsvPreviewPayload["collections"],
+  ): boolean {
+    if (!collections) return false;
+    return Object.values(collections).some(
+      (value) => typeof value === "number" && value > 0,
+    );
+  }
+
+  function formatCollectionCountParts(
+    collections?: CsvPreviewPayload["collections"],
+  ): string[] {
+    if (!collections) return [];
+    const entries: Array<[number | undefined, string, string]> = [
+      [collections.shortlist, "shortlist book", "shortlist books"],
+      [collections.decisions, "decision", "decisions"],
+      [collections.lists, "list", "lists"],
+      [collections.challenges, "challenge", "challenges"],
+      [collections.book_relationships, "relationship", "relationships"],
+      [collections.book_components, "component", "components"],
+      [collections.custom_field_definitions, "custom field", "custom fields"],
+      [collections.quotes, "quote", "quotes"],
+      [collections.completions, "completion", "completions"],
+      [collections.awards, "award", "awards"],
+      [collections.companion_links, "companion link", "companion links"],
+    ];
+    return entries
+      .filter((entry): entry is [number, string, string] => (entry[0] ?? 0) > 0)
+      .map(
+        ([value, singular, plural]) =>
+          `${value} ${value === 1 ? singular : plural}`,
+      );
   }
 
   function isCsvImportWarning(imp: CsvImportPayload): boolean {
@@ -1690,6 +1726,7 @@
         `${preview.activeHolds} active hold${preview.activeHolds === 1 ? "" : "s"}`,
       );
     }
+    parts.push(...formatCollectionCountParts(preview.collections));
     if ((preview.uniqueTags ?? 0) > 0 && (preview.taggedBooks ?? 0) > 0) {
       parts.push(
         `${preview.uniqueTags} custom tag${preview.uniqueTags === 1 ? "" : "s"} across ${preview.taggedBooks} book${preview.taggedBooks === 1 ? "" : "s"}`,
@@ -1732,6 +1769,7 @@
         `${imp.activeHolds} active hold${imp.activeHolds === 1 ? "" : "s"}`,
       );
     }
+    parts.push(...formatCollectionCountParts(imp.collections));
     if ((imp.uniqueTags ?? 0) > 0 && (imp.taggedBooks ?? 0) > 0) {
       parts.push(
         `${imp.uniqueTags} custom tag${imp.uniqueTags === 1 ? "" : "s"} across ${imp.taggedBooks} book${imp.taggedBooks === 1 ? "" : "s"}`,
@@ -4239,7 +4277,7 @@
       </div>
     </div>
     <p class="mt-1 text-sm leading-6 text-surface-700-300">
-      Import completed books, ratings, and read dates from 9 built-in trackers, a Calibre <code>metadata.db</code> catalog, BibTeX (<code>.bib</code>) or RIS (<code>.ris</code>) reference exports, local <code>.epub</code> or <code>.opf</code> files, or any custom CSV/TSV with <code>Title</code> and <code>Author</code> columns. Bookward detects built-in formats automatically (including plain-text <code>.txt</code> TSV exports, Libby <code>.json</code> timeline exports, and BibTeX/RIS bibliographies), syncs <code>to-read</code> and <code>currently-reading</code> shelf priors, and extracts <code>.epub</code>/<code>.opf</code> metadata locally in your browser without uploading full ebook binaries. A Libby Timeline CSV or JSON export syncs active loans and holds and closes returned loans; it does not add finished reads.
+      Import completed books, ratings, and read dates from Bookward JSON exports, 9 built-in trackers, a Calibre <code>metadata.db</code> catalog, BibTeX (<code>.bib</code>) or RIS (<code>.ris</code>) reference exports, local <code>.epub</code> or <code>.opf</code> files, or any custom CSV/TSV with <code>Title</code> and <code>Author</code> columns. Bookward detects built-in formats automatically (including Bookward JSON library backups, plain-text <code>.txt</code> TSV exports, Libby <code>.json</code> timeline exports, and BibTeX/RIS bibliographies), restores structured collections from Bookward JSON (shortlist, decisions, lists, challenges, relationships, components, quotes, and custom fields), syncs <code>to-read</code> and <code>currently-reading</code> shelf priors, and extracts <code>.epub</code>/<code>.opf</code> metadata locally in your browser without uploading full ebook binaries. A Libby Timeline CSV or JSON export syncs active loans and holds and closes returned loans; it does not add finished reads.
     </p>
     <div
       class="mt-3.5 flex flex-wrap items-center gap-1.5 rounded-container bg-surface-500/10 px-3 py-2"

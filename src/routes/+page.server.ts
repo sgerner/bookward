@@ -2012,6 +2012,20 @@ type CsvEngineDiagnosticRow = {
   raw_value?: unknown;
 };
 
+type BookwardJsonCollectionCounts = {
+  shortlist: number;
+  decisions: number;
+  challenges: number;
+  lists: number;
+  book_relationships: number;
+  book_components: number;
+  custom_field_definitions: number;
+  quotes: number;
+  completions: number;
+  awards: number;
+  companion_links: number;
+};
+
 type CsvEngineResponse = {
   imported: number;
   source?: string;
@@ -2019,6 +2033,7 @@ type CsvEngineResponse = {
   shelf_items?: number;
   active_loans?: number;
   active_holds?: number;
+  collections?: Partial<Record<keyof BookwardJsonCollectionCounts, unknown>>;
   job_id?: string | number | null;
   total_rows?: number;
   duplicates_merged?: number;
@@ -2054,6 +2069,7 @@ type CsvPreviewEngineResponse = {
   shelf_items?: number;
   active_loans?: number;
   active_holds?: number;
+  collections?: Partial<Record<keyof BookwardJsonCollectionCounts, unknown>>;
   duplicates_merged?: number;
   skipped?: number;
   invalid_ratings?: number;
@@ -2076,6 +2092,53 @@ type CsvPreviewEngineResponse = {
   duplicate_rows?: CsvEngineDiagnosticRow[];
   truncated_duplicates?: boolean;
 };
+
+function normalizeBookwardCollectionCounts(
+  raw?: Partial<Record<keyof BookwardJsonCollectionCounts, unknown>> | null,
+): BookwardJsonCollectionCounts | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const count = (key: keyof BookwardJsonCollectionCounts): number =>
+    Math.max(0, Math.trunc(Number(raw[key] ?? 0) || 0));
+  return {
+    shortlist: count("shortlist"),
+    decisions: count("decisions"),
+    challenges: count("challenges"),
+    lists: count("lists"),
+    book_relationships: count("book_relationships"),
+    book_components: count("book_components"),
+    custom_field_definitions: count("custom_field_definitions"),
+    quotes: count("quotes"),
+    completions: count("completions"),
+    awards: count("awards"),
+    companion_links: count("companion_links"),
+  };
+}
+
+function formatBookwardCollectionSummaryParts(
+  collections?: BookwardJsonCollectionCounts,
+): string[] {
+  if (!collections) return [];
+  const entries: Array<[number, string, string]> = [
+    [collections.shortlist, "shortlist book", "shortlist books"],
+    [collections.decisions, "decision", "decisions"],
+    [collections.lists, "list", "lists"],
+    [collections.challenges, "challenge", "challenges"],
+    [collections.book_relationships, "relationship", "relationships"],
+    [collections.book_components, "component", "components"],
+    [
+      collections.custom_field_definitions,
+      "custom field",
+      "custom fields",
+    ],
+    [collections.quotes, "quote", "quotes"],
+    [collections.completions, "completion", "completions"],
+    [collections.awards, "award", "awards"],
+    [collections.companion_links, "companion link", "companion links"],
+  ];
+  return entries
+    .filter(([value]) => value > 0)
+    .map(([value, singular, plural]) => `${value} ${value === 1 ? singular : plural}`);
+}
 
 function normalizeCsvDiagnosticRows(
   rows?: CsvEngineDiagnosticRow[] | null,
@@ -2216,6 +2279,7 @@ async function handleCsvPreview(request: Request) {
       0,
       Math.trunc(Number(result.active_holds ?? 0) || 0),
     );
+    const collections = normalizeBookwardCollectionCounts(result.collections);
     const duplicatesMerged = Math.max(
       0,
       Math.trunc(Number(result.duplicates_merged ?? 0) || 0),
@@ -2293,6 +2357,7 @@ async function handleCsvPreview(request: Request) {
         `${activeHolds} active hold${activeHolds === 1 ? "" : "s"}`,
       );
     }
+    summaryParts.push(...formatBookwardCollectionSummaryParts(collections));
     if (uniqueTags > 0 && taggedBooks > 0) {
       summaryParts.push(
         `${uniqueTags} custom tag${uniqueTags === 1 ? "" : "s"} across ${taggedBooks} book${taggedBooks === 1 ? "" : "s"}`,
@@ -2324,6 +2389,7 @@ async function handleCsvPreview(request: Request) {
         shelfItems,
         ...(activeLoans > 0 ? { activeLoans } : {}),
         ...(activeHolds > 0 ? { activeHolds } : {}),
+        ...(collections ? { collections } : {}),
         duplicatesMerged,
         skipped,
         invalidRatings,
@@ -2421,6 +2487,8 @@ async function handleCsvImport(request: Request) {
       0,
       Math.trunc(Number(result.active_holds ?? 0) || 0),
     );
+    const collections = normalizeBookwardCollectionCounts(result.collections);
+    const collectionParts = formatBookwardCollectionSummaryParts(collections);
     const libbySummaryParts: string[] = [];
     if (activeLoans > 0) {
       libbySummaryParts.push(
@@ -2432,7 +2500,7 @@ async function handleCsvImport(request: Request) {
         `${activeHolds} active hold${activeHolds === 1 ? "" : "s"}`,
       );
     }
-    const importSummary =
+    const baseImportSummary =
       source === "libby_timeline" && result.imported === 0
         ? libbySummaryParts.length > 0
           ? `Synced ${libbySummaryParts.join(" and ")} from ${provider}`
@@ -2444,10 +2512,15 @@ async function handleCsvImport(request: Request) {
             ? `Synced ${shelfSummary} from ${provider}`
             : `Imported ${result.imported} ${noun} and synced ${shelfSummary} from ${provider}`
           : `Imported ${result.imported} ${noun} from ${provider}`;
+    const importSummary =
+      collectionParts.length > 0
+        ? `${baseImportSummary} (${collectionParts.join(", ")})`
+        : baseImportSummary;
     const hasDiagnostics =
       typeof result.total_rows === "number" ||
       typeof result.active_loans === "number" ||
       typeof result.active_holds === "number" ||
+      Boolean(collections) ||
       typeof result.duplicates_merged === "number" ||
       typeof result.skipped === "number" ||
       typeof result.invalid_ratings === "number" ||
@@ -2502,6 +2575,7 @@ async function handleCsvImport(request: Request) {
             shelfItems,
             ...(activeLoans > 0 ? { activeLoans } : {}),
             ...(activeHolds > 0 ? { activeHolds } : {}),
+            ...(collections ? { collections } : {}),
             duplicatesMerged,
             skipped,
             invalidRatings,
