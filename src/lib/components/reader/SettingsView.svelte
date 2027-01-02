@@ -110,6 +110,7 @@
     type MetadataTaxonomySort,
   } from "#lib/metadata-taxonomy.js";
   import { downloadCsvTemplate } from "#lib/csv-template.js";
+  import { formatCollectionCountParts } from "#lib/reading-sources.js";
   import {
     canRunDigestNow,
     canTestDigestChannel,
@@ -1645,31 +1646,6 @@
     return Object.values(collections).some(
       (value) => typeof value === "number" && value > 0,
     );
-  }
-
-  function formatCollectionCountParts(
-    collections?: CsvPreviewPayload["collections"],
-  ): string[] {
-    if (!collections) return [];
-    const entries: Array<[number | undefined, string, string]> = [
-      [collections.shortlist, "shortlist book", "shortlist books"],
-      [collections.decisions, "decision", "decisions"],
-      [collections.lists, "list", "lists"],
-      [collections.challenges, "challenge", "challenges"],
-      [collections.book_relationships, "relationship", "relationships"],
-      [collections.book_components, "component", "components"],
-      [collections.custom_field_definitions, "custom field", "custom fields"],
-      [collections.quotes, "quote", "quotes"],
-      [collections.completions, "completion", "completions"],
-      [collections.awards, "award", "awards"],
-      [collections.companion_links, "companion link", "companion links"],
-    ];
-    return entries
-      .filter((entry): entry is [number, string, string] => (entry[0] ?? 0) > 0)
-      .map(
-        ([value, singular, plural]) =>
-          `${value} ${value === 1 ? singular : plural}`,
-      );
   }
 
   function isCsvImportWarning(imp: CsvImportPayload): boolean {

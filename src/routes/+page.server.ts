@@ -111,7 +111,11 @@ import {
   sanitizeJobError,
   throwEngineUnavailable,
 } from "#lib/server/engine.js";
-import { formatReadingSourceProvider } from "#lib/reading-sources.js";
+import {
+  formatCollectionCountParts,
+  formatReadingSourceProvider,
+  type BookwardJsonCollectionCounts,
+} from "#lib/reading-sources.js";
 import {
   canonicalIsbn,
   looksLikeIsbnQuery,
@@ -2021,20 +2025,6 @@ type CsvEngineDiagnosticRow = {
   raw_value?: unknown;
 };
 
-type BookwardJsonCollectionCounts = {
-  shortlist: number;
-  decisions: number;
-  challenges: number;
-  lists: number;
-  book_relationships: number;
-  book_components: number;
-  custom_field_definitions: number;
-  quotes: number;
-  completions: number;
-  awards: number;
-  companion_links: number;
-};
-
 type CsvEngineResponse = {
   imported: number;
   source?: string;
@@ -2121,32 +2111,6 @@ function normalizeBookwardCollectionCounts(
     awards: count("awards"),
     companion_links: count("companion_links"),
   };
-}
-
-function formatBookwardCollectionSummaryParts(
-  collections?: BookwardJsonCollectionCounts,
-): string[] {
-  if (!collections) return [];
-  const entries: Array<[number, string, string]> = [
-    [collections.shortlist, "shortlist book", "shortlist books"],
-    [collections.decisions, "decision", "decisions"],
-    [collections.lists, "list", "lists"],
-    [collections.challenges, "challenge", "challenges"],
-    [collections.book_relationships, "relationship", "relationships"],
-    [collections.book_components, "component", "components"],
-    [
-      collections.custom_field_definitions,
-      "custom field",
-      "custom fields",
-    ],
-    [collections.quotes, "quote", "quotes"],
-    [collections.completions, "completion", "completions"],
-    [collections.awards, "award", "awards"],
-    [collections.companion_links, "companion link", "companion links"],
-  ];
-  return entries
-    .filter(([value]) => value > 0)
-    .map(([value, singular, plural]) => `${value} ${value === 1 ? singular : plural}`);
 }
 
 function normalizeCsvDiagnosticRows(
@@ -2366,7 +2330,7 @@ async function handleCsvPreview(request: Request) {
         `${activeHolds} active hold${activeHolds === 1 ? "" : "s"}`,
       );
     }
-    summaryParts.push(...formatBookwardCollectionSummaryParts(collections));
+    summaryParts.push(...formatCollectionCountParts(collections));
     if (uniqueTags > 0 && taggedBooks > 0) {
       summaryParts.push(
         `${uniqueTags} custom tag${uniqueTags === 1 ? "" : "s"} across ${taggedBooks} book${taggedBooks === 1 ? "" : "s"}`,
@@ -2497,7 +2461,7 @@ async function handleCsvImport(request: Request) {
       Math.trunc(Number(result.active_holds ?? 0) || 0),
     );
     const collections = normalizeBookwardCollectionCounts(result.collections);
-    const collectionParts = formatBookwardCollectionSummaryParts(collections);
+    const collectionParts = formatCollectionCountParts(collections);
     const libbySummaryParts: string[] = [];
     if (activeLoans > 0) {
       libbySummaryParts.push(
