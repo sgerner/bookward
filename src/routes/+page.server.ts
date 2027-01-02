@@ -214,6 +214,7 @@ type SourceFilters = {
 type Overview = {
   counts?: {
     reads?: number;
+    favorite_reads?: number;
     candidates?: number;
     sources?: number;
     accepted_candidates?: number;
@@ -755,6 +756,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
         notSimilarToReads: [],
         notSimilarToCandidates: [],
         similarToList: null,
+        similarToFavorites: false,
       };
   const requestedSimilarToReads = requestedSimilarSeeds.similarToReads;
   const requestedSimilarToCandidates = requestedSimilarSeeds.similarToCandidates;
@@ -764,6 +766,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
   const requestedSimilarToRead = requestedSimilarToReads[0] ?? null;
   const requestedSimilarToCandidate = requestedSimilarToCandidates[0] ?? null;
   const requestedSimilarToList = requestedSimilarSeeds.similarToList;
+  const requestedSimilarToFavorites = requestedSimilarSeeds.similarToFavorites;
   const hasRequestedSimilarFilter = hasAnySimilarSeeds(requestedSimilarSeeds);
   const requestedDiscoverExcludeGenres = isDiscoverFilterEligible
     ? readExcludeGenres(url.searchParams)
@@ -904,7 +907,9 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
         if (requestedDiscoverSourceId !== null && hasRequestedSimilarFilter) {
           params.set("source_id", String(requestedDiscoverSourceId));
         }
-        if (requestedSimilarToList !== null) {
+        if (requestedSimilarToFavorites) {
+          params.set("similar_to_favorites", "1");
+        } else if (requestedSimilarToList !== null) {
           params.set("similar_to_list", String(requestedSimilarToList));
         } else {
           for (const readId of requestedSimilarToReads) {
@@ -1110,6 +1115,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
         history: [],
         read_countries: [] as string[],
         readCount: 0,
+        favoriteReadCount: 0,
         shortlistCount: 0,
         overviewJobs: IDLE_OVERVIEW_JOBS,
         hydrated: {
@@ -1388,6 +1394,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
     similar_to_read: number | null;
     similar_to_candidate: number | null;
     similar_to_list: number | null;
+    similar_to_favorites?: boolean;
     similar_to_reads?: number[];
     similar_to_candidates?: number[];
     not_similar_to_reads?: number[];
@@ -1431,6 +1438,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
       similar_to_read: requestedSimilarToRead,
       similar_to_candidate: requestedSimilarToCandidate,
       similar_to_list: requestedSimilarToList,
+      ...(requestedSimilarToFavorites ? { similar_to_favorites: true } : {}),
       ...(requestedSimilarToReads.length > 0
         ? { similar_to_reads: requestedSimilarToReads }
         : {}),
@@ -1660,6 +1668,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
     history: mappedOverview.history,
     read_countries: mappedOverview.read_countries,
     readCount: mappedOverview.readCount,
+    favoriteReadCount: mappedOverview.favoriteReadCount,
     shortlistCount: mappedOverview.shortlistCount,
     candidateCount: mappedOverview.candidateCount,
     acceptedCandidateCount: mappedOverview.acceptedCandidateCount,

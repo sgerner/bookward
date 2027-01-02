@@ -769,6 +769,7 @@ def test_reading_history_attributes_rank_score_only_to_bounded_impressions_with_
         "created_at",
         "review",
         "exclude_from_recommendations",
+        "is_favorite",
         "tags",
         "owned",
         "book_format",

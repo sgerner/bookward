@@ -135,7 +135,7 @@ export type SimilarAnchorSeed = {
 };
 
 export type SimilarAnchor = {
-  entity_type: "read" | "candidate" | "list" | "blend";
+  entity_type: "read" | "candidate" | "list" | "blend" | "favorites";
   entity_id: number;
   title: string;
   author: string;
@@ -146,10 +146,15 @@ export type SimilarAnchor = {
   negative_anchors?: SimilarAnchorSeed[];
 };
 
-export type DiscoverSimilarSelection = {
-  entityType: "read" | "candidate" | "list";
-  entityId: number;
-};
+export type DiscoverSimilarSelection =
+  | {
+      entityType: "read" | "candidate" | "list";
+      entityId: number;
+    }
+  | {
+      entityType: "favorites";
+      entityId?: number;
+    };
 
 export type DiscoverSimilarSeedPatch = {
   similarToReads?: readonly number[];
@@ -157,6 +162,7 @@ export type DiscoverSimilarSeedPatch = {
   notSimilarToReads?: readonly number[];
   notSimilarToCandidates?: readonly number[];
   similarToList?: number | null;
+  similarToFavorites?: boolean;
 };
 
 export type BookLengthBucket = "" | "short" | "medium" | "long";
@@ -204,6 +210,7 @@ export type UrlViewState = {
   similarToRead?: number | null;
   similarToCandidate?: number | null;
   similarToList?: number | null;
+  similarToFavorites?: boolean;
   similarToReads?: number[];
   similarToCandidates?: number[];
   notSimilarToReads?: number[];
@@ -982,6 +989,7 @@ export function buildDiscoverFilterKey(params: {
   similarToRead?: number | null;
   similarToCandidate?: number | null;
   similarToList?: number | null;
+  similarToFavorites?: boolean;
   similarToReads?: readonly number[] | null;
   similarToCandidates?: readonly number[] | null;
   notSimilarToReads?: readonly number[] | null;
@@ -1021,6 +1029,7 @@ export function buildDiscoverFilterKey(params: {
     similarToRead: params.similarToRead,
     similarToCandidate: params.similarToCandidate,
     similarToList: params.similarToList,
+    similarToFavorites: params.similarToFavorites === true,
     similarToReads: params.similarToReads ?? undefined,
     similarToCandidates: params.similarToCandidates ?? undefined,
     notSimilarToReads: params.notSimilarToReads ?? undefined,
@@ -1146,11 +1155,13 @@ export function readUrlViewState(
           notSimilarToReads: [],
           notSimilarToCandidates: [],
           similarToList: null,
+          similarToFavorites: false,
         };
   const rawSimilarToRead = normalizedSimilarSeeds.similarToReads[0] ?? null;
   const rawSimilarToCandidate =
     normalizedSimilarSeeds.similarToCandidates[0] ?? null;
   const rawSimilarToList = normalizedSimilarSeeds.similarToList;
+  const rawSimilarToFavorites = normalizedSimilarSeeds.similarToFavorites;
   const hasSimilarAnchor = hasAnySimilarSeeds(normalizedSimilarSeeds);
   const hasMultiSimilar = isMultiSeedSimilar(normalizedSimilarSeeds);
   const supportsViewFilters = (view === "discover" && !digestMode) || view === "saved";
@@ -1283,6 +1294,7 @@ export function readUrlViewState(
     similarToRead: rawSimilarToRead,
     similarToCandidate: rawSimilarToCandidate,
     similarToList: rawSimilarToList,
+    ...(rawSimilarToFavorites ? { similarToFavorites: true } : {}),
     ...(hasMultiSimilar && normalizedSimilarSeeds.similarToReads.length > 0
       ? { similarToReads: normalizedSimilarSeeds.similarToReads }
       : {}),
@@ -1342,6 +1354,7 @@ export function buildViewUrl(
     similarToRead?: number | null;
     similarToCandidate?: number | null;
     similarToList?: number | null;
+    similarToFavorites?: boolean;
     similarToReads?: readonly number[];
     similarToCandidates?: readonly number[];
     notSimilarToReads?: readonly number[];
@@ -1433,6 +1446,7 @@ export function buildViewUrl(
           similarToRead: next.similarToRead,
           similarToCandidate: next.similarToCandidate,
           similarToList: next.similarToList,
+          similarToFavorites: next.similarToFavorites,
           similarToReads: next.similarToReads,
           similarToCandidates: next.similarToCandidates,
           notSimilarToReads: next.notSimilarToReads,
@@ -1444,16 +1458,21 @@ export function buildViewUrl(
           notSimilarToReads: [],
           notSimilarToCandidates: [],
           similarToList: null,
+          similarToFavorites: false,
         };
   const similarToRead = resolvedSimilar.similarToReads[0] ?? null;
   const similarToCandidate = resolvedSimilar.similarToCandidates[0] ?? null;
   const similarToList = resolvedSimilar.similarToList;
+  const similarToFavorites = resolvedSimilar.similarToFavorites;
   url.searchParams.delete("similar_to_read");
   url.searchParams.delete("similar_to_candidate");
   url.searchParams.delete("similar_to_list");
+  url.searchParams.delete("similar_to_favorites");
   url.searchParams.delete("not_similar_to_read");
   url.searchParams.delete("not_similar_to_candidate");
-  if (similarToList !== null) {
+  if (similarToFavorites) {
+    url.searchParams.set("similar_to_favorites", "1");
+  } else if (similarToList !== null) {
     url.searchParams.set("similar_to_list", String(similarToList));
   } else {
     for (const readId of resolvedSimilar.similarToReads) {
@@ -1505,7 +1524,8 @@ export function buildViewUrl(
     const normalizedSearchMode =
       similarToRead === null &&
       similarToCandidate === null &&
-      similarToList === null
+      similarToList === null &&
+      !similarToFavorites
         ? readSearchMode(next.searchMode)
         : "literal";
     if (normalizedSearchMode === "semantic") {
@@ -1716,6 +1736,7 @@ export function buildActiveWorkspaceReloadUrl(params: {
   similarToRead?: number | null;
   similarToCandidate?: number | null;
   similarToList?: number | null;
+  similarToFavorites?: boolean;
   similarToReads?: readonly number[];
   similarToCandidates?: readonly number[];
   notSimilarToReads?: readonly number[];
@@ -1763,6 +1784,7 @@ export function buildActiveWorkspaceReloadUrl(params: {
     similarToRead: params.similarToRead,
     similarToCandidate: params.similarToCandidate,
     similarToList: params.similarToList,
+    similarToFavorites: params.similarToFavorites,
     similarToReads: params.similarToReads,
     similarToCandidates: params.similarToCandidates,
     notSimilarToReads: params.notSimilarToReads,
@@ -1926,6 +1948,10 @@ export function createUrlNavigationController(
       }
       if ((previous.similarToList ?? null) !== nextUrlState.similarToList) {
         options.setState({ similarToList: nextUrlState.similarToList });
+      }
+      const nextSimilarToFavorites = nextUrlState.similarToFavorites === true;
+      if (Boolean(previous.similarToFavorites) !== nextSimilarToFavorites) {
+        options.setState({ similarToFavorites: nextSimilarToFavorites });
       }
       const nextSearchQuery = nextUrlState.searchQuery ?? "";
       const nextGenres = nextUrlState.genres ?? (nextUrlState.genre ? [nextUrlState.genre] : []);
@@ -2381,11 +2407,13 @@ export function createUrlNavigationController(
               notSimilarToReads: [],
               notSimilarToCandidates: [],
               similarToList: null,
+              similarToFavorites: false,
             };
       const preservedSimilarToRead = preservedSimilar.similarToReads[0] ?? null;
       const preservedSimilarToCandidate =
         preservedSimilar.similarToCandidates[0] ?? null;
       const preservedSimilarToList = preservedSimilar.similarToList;
+      const preservedSimilarToFavorites = preservedSimilar.similarToFavorites;
       const preservedSearch =
         !viewChanged && !exitingDigest
           ? (current.discoverSearch ?? current.searchQuery ?? "").trim()
@@ -2468,6 +2496,9 @@ export function createUrlNavigationController(
         similarToRead: preservedSimilarToRead,
         similarToCandidate: preservedSimilarToCandidate,
         similarToList: preservedSimilarToList,
+        ...(current.similarToFavorites !== undefined || preservedSimilarToFavorites
+          ? { similarToFavorites: preservedSimilarToFavorites }
+          : {}),
         ...(current.similarToReads !== undefined ||
         isMultiSeedSimilar(preservedSimilar)
           ? { similarToReads: preservedSimilar.similarToReads }
@@ -2501,6 +2532,7 @@ export function createUrlNavigationController(
           similarToRead: preservedSimilarToRead,
           similarToCandidate: preservedSimilarToCandidate,
           similarToList: preservedSimilarToList,
+          similarToFavorites: preservedSimilarToFavorites,
           similarToReads: preservedSimilar.similarToReads,
           similarToCandidates: preservedSimilar.similarToCandidates,
           notSimilarToReads: preservedSimilar.notSimilarToReads,
@@ -2544,6 +2576,10 @@ export function createUrlNavigationController(
     },
 
     selectDiscoverSimilar(next: DiscoverSimilarSelection | null) {
+      if (next?.entityType === "favorites") {
+        this.setDiscoverSimilarSeeds({ similarToFavorites: true });
+        return;
+      }
       const normalizedId =
         next &&
         typeof next.entityId === "number" &&
@@ -2570,6 +2606,7 @@ export function createUrlNavigationController(
             notSimilarToReads: next.notSimilarToReads ?? [],
             notSimilarToCandidates: next.notSimilarToCandidates ?? [],
             similarToList: next.similarToList ?? null,
+            similarToFavorites: next.similarToFavorites === true,
           })
         : {
             similarToReads: [],
@@ -2577,10 +2614,12 @@ export function createUrlNavigationController(
             notSimilarToReads: [],
             notSimilarToCandidates: [],
             similarToList: null,
+            similarToFavorites: false,
           };
       const nextSimilarToRead = normalized.similarToReads[0] ?? null;
       const nextSimilarToCandidate = normalized.similarToCandidates[0] ?? null;
       const nextSimilarToList = normalized.similarToList;
+      const nextSimilarToFavorites = normalized.similarToFavorites;
       const current = options.getState();
       const viewChanged = current.view !== "discover";
       const exitingDigest = current.digestMode;
@@ -2668,6 +2707,9 @@ export function createUrlNavigationController(
         similarToRead: nextSimilarToRead,
         similarToCandidate: nextSimilarToCandidate,
         similarToList: nextSimilarToList,
+        ...(current.similarToFavorites !== undefined || nextSimilarToFavorites
+          ? { similarToFavorites: nextSimilarToFavorites }
+          : {}),
         ...(current.similarToReads !== undefined || isMultiSeedSimilar(normalized)
           ? { similarToReads: normalized.similarToReads }
           : {}),
@@ -2700,6 +2742,7 @@ export function createUrlNavigationController(
           similarToRead: nextSimilarToRead,
           similarToCandidate: nextSimilarToCandidate,
           similarToList: nextSimilarToList,
+          similarToFavorites: nextSimilarToFavorites,
           similarToReads: normalized.similarToReads,
           similarToCandidates: normalized.similarToCandidates,
           notSimilarToReads: normalized.notSimilarToReads,
@@ -2824,6 +2867,10 @@ export function createUrlNavigationController(
             view === "discover" && !keepDigestMode
               ? (current.similarToList ?? null)
               : null,
+          similarToFavorites:
+            view === "discover" && !keepDigestMode
+              ? Boolean(current.similarToFavorites)
+              : false,
           similarToReads:
             view === "discover" && !keepDigestMode
               ? resolveNormalizedSimilarSeeds(current).similarToReads
@@ -3010,6 +3057,9 @@ export function createUrlNavigationController(
         similarToRead: null,
         similarToCandidate: null,
         similarToList: null,
+        ...(current.similarToFavorites !== undefined
+          ? { similarToFavorites: false }
+          : {}),
         ...(current.similarToReads !== undefined ? { similarToReads: [] } : {}),
         ...(current.similarToCandidates !== undefined
           ? { similarToCandidates: [] }
@@ -3230,6 +3280,7 @@ export type PagedRecommendationsQuery = {
   similarToRead?: number | null;
   similarToCandidate?: number | null;
   similarToList?: number | null;
+  similarToFavorites?: boolean;
   similarToReads?: readonly number[];
   similarToCandidates?: readonly number[];
   notSimilarToReads?: readonly number[];
@@ -3334,12 +3385,15 @@ export function buildRecommendationsSearchParams(
     similarToRead: query.similarToRead,
     similarToCandidate: query.similarToCandidate,
     similarToList: query.similarToList,
+    similarToFavorites: query.similarToFavorites,
     similarToReads: query.similarToReads,
     similarToCandidates: query.similarToCandidates,
     notSimilarToReads: query.notSimilarToReads,
     notSimilarToCandidates: query.notSimilarToCandidates,
   });
-  if (resolvedQuerySimilar.similarToList !== null) {
+  if (resolvedQuerySimilar.similarToFavorites) {
+    params.set("similar_to_favorites", "1");
+  } else if (resolvedQuerySimilar.similarToList !== null) {
     params.set("similar_to_list", String(resolvedQuerySimilar.similarToList));
   } else {
     for (const readId of resolvedQuerySimilar.similarToReads) {
@@ -3495,13 +3549,14 @@ function parseClientSimilarAnchor(raw: unknown): SimilarAnchor | null {
     obj.entity_type === "read" ||
     obj.entity_type === "candidate" ||
     obj.entity_type === "list" ||
-    obj.entity_type === "blend"
+    obj.entity_type === "blend" ||
+    obj.entity_type === "favorites"
       ? obj.entity_type
       : null;
   const entityId =
     typeof obj.entity_id === "number" &&
     Number.isSafeInteger(obj.entity_id) &&
-    obj.entity_id > 0
+    (entityType === "favorites" ? obj.entity_id >= 0 : obj.entity_id > 0)
       ? obj.entity_id
       : null;
   const cacheStatus =

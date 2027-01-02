@@ -583,6 +583,7 @@ export type ReadingHistoryItem = {
   review?: string;
   review_dimensions?: ReviewDimensions;
   exclude_from_recommendations?: boolean;
+  is_favorite?: boolean;
   tags?: string[];
   owned?: boolean;
   book_format?: BookFormat | null;

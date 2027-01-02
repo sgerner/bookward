@@ -973,6 +973,7 @@ export type DiscoverSessionContext = {
   similarToRead?: number | null;
   similarToCandidate?: number | null;
   similarToList?: number | null;
+  similarToFavorites?: boolean;
   similarToReads?: readonly number[];
   similarToCandidates?: readonly number[];
   notSimilarToReads?: readonly number[];
@@ -1122,6 +1123,7 @@ export type DiscoverSessionController<T extends ReconcilableBook> = {
     selectedNotSimilarToCandidates?: readonly number[],
     selectedPublisher?: string,
     selectedImprint?: string,
+    selectedSimilarToFavorites?: boolean,
   ) => Promise<PagedRecommendationsOutcome<T>>;
   reloadFiltered: () => Promise<PagedRecommendationsOutcome<T> | undefined>;
   loadMore: () => Promise<PagedRecommendationsOutcome<T> | undefined>;
@@ -1750,6 +1752,7 @@ export function createDiscoverSessionController<
     selectedNotSimilarToCandidates?: readonly number[],
     selectedPublisher = "",
     selectedImprint = "",
+    selectedSimilarToFavorites = false,
   ): Promise<PagedRecommendationsOutcome<T>> {
     const ctx = options.getContext();
     const slices = options.getSlices();
@@ -1766,6 +1769,7 @@ export function createDiscoverSessionController<
       similarToRead: selectedSimilarToRead,
       similarToCandidate: selectedSimilarToCandidate,
       similarToList: selectedSimilarToList,
+      similarToFavorites: selectedSimilarToFavorites,
       similarToReads: selectedSimilarToReads,
       similarToCandidates: selectedSimilarToCandidates,
       notSimilarToReads: selectedNotSimilarToReads,
@@ -1831,6 +1835,9 @@ export function createDiscoverSessionController<
             : {}),
           ...(resolvedSimilar.similarToList !== null
             ? { similarToList: resolvedSimilar.similarToList }
+            : {}),
+          ...(resolvedSimilar.similarToFavorites
+            ? { similarToFavorites: true }
             : {}),
           ...(selectedPublishedAfter !== null
             ? { publishedAfter: selectedPublishedAfter }
@@ -2060,6 +2067,7 @@ export function createDiscoverSessionController<
       ctx.notSimilarToCandidates,
       ctx.publisher ?? "",
       ctx.imprint ?? "",
+      ctx.similarToFavorites ?? false,
     );
   }
 
@@ -2119,6 +2127,7 @@ export function createDiscoverSessionController<
       similarToRead: ctx.similarToRead,
       similarToCandidate: ctx.similarToCandidate,
       similarToList: ctx.similarToList,
+      similarToFavorites: ctx.similarToFavorites,
       similarToReads: ctx.similarToReads,
       similarToCandidates: ctx.similarToCandidates,
       notSimilarToReads: ctx.notSimilarToReads,
@@ -2186,6 +2195,9 @@ export function createDiscoverSessionController<
                 : {}),
               ...(resolvedSimilar.similarToList !== null
                 ? { similarToList: resolvedSimilar.similarToList }
+                : {}),
+              ...(resolvedSimilar.similarToFavorites
+                ? { similarToFavorites: true }
                 : {}),
               ...(ctx.publishedAfter !== undefined && ctx.publishedAfter !== null
                 ? { publishedAfter: ctx.publishedAfter }

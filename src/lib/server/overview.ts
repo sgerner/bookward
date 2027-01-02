@@ -31,6 +31,7 @@ export type OverviewHistoryItem = {
 
 export type EngineOverviewCounts = {
   reads?: number;
+  favorite_reads?: number;
   candidates?: number;
   sources?: number;
   accepted_candidates?: number;
@@ -72,6 +73,7 @@ export type MappedOverviewSlicePayload = {
   history: OverviewHistoryItem[];
   read_countries: string[];
   readCount: number;
+  favoriteReadCount: number;
   shortlistCount: number;
   candidateCount: number;
   acceptedCandidateCount: number;
@@ -224,6 +226,10 @@ export function mapOverviewSlicePayload(
     ? overview.read_countries.filter((item): item is string => typeof item === "string" && item.trim() !== "")
     : [];
   const readCount = overview.counts?.reads ?? history.length;
+  const favoriteReadCount =
+    typeof overview.counts?.favorite_reads === "number"
+      ? overview.counts.favorite_reads
+      : 0;
   const preparationScanning = Boolean(overview.preparation?.scanning);
   const preparationScoring = Boolean(overview.preparation?.scoring);
   const preparation = {
@@ -246,6 +252,7 @@ export function mapOverviewSlicePayload(
     history,
     read_countries: readCountries,
     readCount,
+    favoriteReadCount,
     shortlistCount,
     candidateCount,
     acceptedCandidateCount,

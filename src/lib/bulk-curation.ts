@@ -35,6 +35,8 @@ export type BulkReadingHistoryItemResult = {
   previous_tags: string[];
   exclude_from_recommendations: boolean;
   previous_excluded: boolean;
+  is_favorite?: boolean;
+  previous_favorite?: boolean;
   original_language?: string | null;
   previous_original_language?: string | null;
   country?: string | null;
@@ -59,6 +61,7 @@ export type BulkReadingHistoryRestoreItem = {
   id: number;
   tags?: string[];
   exclude_from_recommendations?: boolean;
+  is_favorite?: boolean;
   original_language?: string | null;
   country?: string | null;
   shelf_location?: string | null;
@@ -173,6 +176,15 @@ export function parseBulkReadingHistoryRestoreItems(
       }
       entry.exclude_from_recommendations = record.exclude_from_recommendations;
     }
+    if (record.is_favorite !== undefined && record.is_favorite !== null) {
+      if (typeof record.is_favorite !== "boolean") {
+        return {
+          ok: false,
+          message: "is_favorite must be a boolean.",
+        };
+      }
+      entry.is_favorite = record.is_favorite;
+    }
     if (Object.prototype.hasOwnProperty.call(record, "original_language")) {
       const parsedLang = parseOriginalLanguagePayload(record.original_language);
       if (!parsedLang.ok) return parsedLang;
@@ -223,6 +235,12 @@ export function normalizeBulkReadingHistoryResponse(
       previous_tags: normalizePersonalTags(item.previous_tags),
       exclude_from_recommendations: Boolean(item.exclude_from_recommendations),
       previous_excluded: Boolean(item.previous_excluded),
+      ...(item.is_favorite !== undefined
+        ? { is_favorite: Boolean(item.is_favorite) }
+        : {}),
+      ...(item.previous_favorite !== undefined
+        ? { previous_favorite: Boolean(item.previous_favorite) }
+        : {}),
       ...(item.original_language !== undefined
         ? { original_language: normalizeOriginalLanguage(item.original_language) }
         : {}),

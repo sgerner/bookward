@@ -832,7 +832,7 @@ export type SimilarAnchorSeed = {
 };
 
 export type SimilarAnchor = {
-  entity_type: "read" | "candidate" | "list" | "blend";
+  entity_type: "read" | "candidate" | "list" | "blend" | "favorites";
   entity_id: number;
   title: string;
   author: string;
@@ -912,13 +912,14 @@ export function parseSimilarAnchor(raw: unknown): SimilarAnchor | null {
     obj.entity_type === "read" ||
     obj.entity_type === "candidate" ||
     obj.entity_type === "list" ||
-    obj.entity_type === "blend"
+    obj.entity_type === "blend" ||
+    obj.entity_type === "favorites"
       ? obj.entity_type
       : null;
   const entityId =
     typeof obj.entity_id === "number" &&
     Number.isSafeInteger(obj.entity_id) &&
-    obj.entity_id > 0
+    (entityType === "favorites" ? obj.entity_id >= 0 : obj.entity_id > 0)
       ? obj.entity_id
       : null;
   const cacheStatus =
