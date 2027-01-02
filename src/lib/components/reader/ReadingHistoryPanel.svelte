@@ -122,7 +122,7 @@
 <script lang="ts">
   import { enhance, type SubmitFunction } from "$app/forms";
   import { flushSync, onDestroy, tick, untrack } from "svelte";
-  import { ArrowRight, Bookmark, BookOpen, Check, ChevronDown, ChevronUp, ListOrdered, Pencil, Plus, Quote, RefreshCw, RotateCcwClock, Search, SlidersHorizontal, Sparkles, Star, Tag, Trash, TriangleAlert, Upload, UserCheck, UserPlus, VolumeX, Wrench, X } from "@lucide/svelte";
+  import { ArrowRight, Bookmark, BookOpen, Check, ChevronDown, ChevronUp, Library, ListOrdered, Pencil, Plus, Quote, RefreshCw, RotateCcwClock, Search, SlidersHorizontal, Sparkles, Star, Tag, Trash, TriangleAlert, Upload, UserCheck, UserPlus, VolumeX, Wrench, X } from "@lucide/svelte";
   import {
     CONTENT_WARNINGS_NOTE_LENGTH_VALIDATION_MESSAGE,
     MAX_CONTENT_WARNINGS_NOTE_LENGTH,
@@ -152,6 +152,7 @@
   } from "#lib/custom-fields.js";
   import LabeledSelect from "#lib/components/LabeledSelect.svelte";
   import DuplicateReviewModal from "./DuplicateReviewModal.svelte";
+  import SeriesBacklistModal from "./SeriesBacklistModal.svelte";
   import type { MergeReadResponse } from "#lib/reading-history-duplicates.js";
   import StarRating from "#lib/components/StarRating.svelte";
   import { formatReadingHistoryStatus } from "#lib/live-status.js";
@@ -972,6 +973,16 @@
   );
   let startedSeriesError = $state("");
   let startedSeriesGeneration = 0;
+  let seriesBacklistTarget = $state<StartedSeriesSummaryItem | null>(null);
+  let seriesBacklistOpenerEl = $state<HTMLElement | null>(null);
+
+  function openSeriesBacklistModal(
+    series: StartedSeriesSummaryItem,
+    opener: HTMLElement | null,
+  ): void {
+    seriesBacklistOpenerEl = opener;
+    seriesBacklistTarget = series;
+  }
 
   function formatMissingVolumesLabel(missingVolumes: readonly string[]): string {
     if (missingVolumes.length === 0) return "";
@@ -8566,6 +8577,16 @@
                   <div class="flex shrink-0 flex-wrap items-center gap-2">
                     <button
                       type="button"
+                      data-started-series-lookup={series.series_key}
+                      aria-label={`Look up series ${series.display_name}`}
+                      class="btn btn-xs btn-reflow min-h-10 preset-tonal-primary"
+                      onclick={(event) => openSeriesBacklistModal(series, event.currentTarget)}
+                    >
+                      <Library size={13} aria-hidden="true" />
+                      <span>Look up series</span>
+                    </button>
+                    <button
+                      type="button"
                       data-started-series-filter={series.series_key}
                       aria-pressed={active}
                       class={`btn btn-xs btn-reflow min-h-10 ${active ? "preset-tonal-primary font-semibold" : "preset-tonal-surface"}`}
@@ -13334,6 +13355,23 @@
     onMerged={handleDuplicatesMerged}
     {announceActionSuccess}
     {announceActionError}
+  />
+  <SeriesBacklistModal
+    open={seriesBacklistTarget !== null}
+    seriesName={seriesBacklistTarget?.display_name ?? ""}
+    seriesKey={seriesBacklistTarget?.series_key ?? ""}
+    author={seriesBacklistTarget?.author ?? ""}
+    missingVolumes={seriesBacklistTarget?.missing_volumes ?? []}
+    localEntries={seriesBacklistTarget?.entries ?? []}
+    opener={seriesBacklistOpenerEl}
+    {profileHeaders}
+    {announceActionError}
+    onShortlistChanged={() => {
+      void loadStartedSeries();
+    }}
+    onClose={() => {
+      seriesBacklistTarget = null;
+    }}
   />
 </section>
 

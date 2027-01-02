@@ -536,6 +536,7 @@ from .openlibrary_author_backlist import (
     OpenLibraryBacklistConflictError,
     OpenLibraryBacklistError,
     lookup_author_backlist,
+    lookup_series_backlist,
     shortlist_author_backlist_work,
 )
 from . import ingestion
@@ -13345,50 +13346,25 @@ class AuthorBacklistShortlistIn(BaseModel):
     first_publication_year: int | None = None
 
 
-@app.get("/api/authors/backlist")
-async def author_backlist(
-    author: str | None = None,
-    key: str | None = None,
-    role: str = "author",
-    offset: Annotated[int, Query(ge=0)] = 0,
-    limit: Annotated[
-        int, Query(ge=1, le=AUTHOR_BACKLIST_MAX_LIMIT)
-    ] = AUTHOR_BACKLIST_DEFAULT_LIMIT,
-):
-    """Look up paginated Open Library works for an author and match against local buckets."""
-    normalized_role = role.strip().lower()
-    if normalized_role != "author":
-        raise HTTPException(
-            400, "External backlist lookup is only available for authors."
-        )
-    raw_author = (author or "").strip()
-    raw_key = (key or "").strip()
-    if not raw_author and not raw_key:
-        raise HTTPException(400, "Author name or key is required.")
-    if len(raw_author) > 256 or len(raw_key) > 256:
-        raise HTTPException(400, "Author query is too long.")
-    try:
-        return await lookup_author_backlist(
-            author=raw_author,
-            key=raw_key,
-            offset=offset,
-            limit=limit,
-        )
-    except ValueError as exc:
-        raise HTTPException(400, str(exc)) from exc
-    except OpenLibraryBacklistError as exc:
-        raise HTTPException(502, str(exc)) from exc
+class SeriesBacklistShortlistIn(AuthorBacklistShortlistIn):
+    series_name: str | None = Field(default=None, max_length=256)
+    series_volume: str | None = Field(default=None, max_length=32)
 
 
-@app.post("/api/authors/backlist/shortlist")
-def shortlist_author_backlist(payload: AuthorBacklistShortlistIn):
-    """Add an unread Open Library backlist work to Shortlist without duplicating local records."""
+def _shortlist_backlist_work_response(
+    payload: AuthorBacklistShortlistIn,
+    *,
+    series_name: str | None = None,
+    series_volume: str | None = None,
+) -> dict[str, Any]:
     try:
         candidate_id, already_shortlisted = shortlist_author_backlist_work(
             title=payload.title,
             author=payload.author,
             work_id=payload.work_id,
             first_publication_year=payload.first_publication_year,
+            series_name=series_name,
+            series_volume=series_volume,
         )
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
@@ -13455,6 +13431,89 @@ def shortlist_author_backlist(payload: AuthorBacklistShortlistIn):
     if previous_status is not None:
         response["previous_status"] = previous_status
     return response
+
+
+@app.get("/api/authors/backlist")
+async def author_backlist(
+    author: str | None = None,
+    key: str | None = None,
+    role: str = "author",
+    offset: Annotated[int, Query(ge=0)] = 0,
+    limit: Annotated[
+        int, Query(ge=1, le=AUTHOR_BACKLIST_MAX_LIMIT)
+    ] = AUTHOR_BACKLIST_DEFAULT_LIMIT,
+):
+    """Look up paginated Open Library works for an author and match against local buckets."""
+    normalized_role = role.strip().lower()
+    if normalized_role != "author":
+        raise HTTPException(
+            400, "External backlist lookup is only available for authors."
+        )
+    raw_author = (author or "").strip()
+    raw_key = (key or "").strip()
+    if not raw_author and not raw_key:
+        raise HTTPException(400, "Author name or key is required.")
+    if len(raw_author) > 256 or len(raw_key) > 256:
+        raise HTTPException(400, "Author query is too long.")
+    try:
+        return await lookup_author_backlist(
+            author=raw_author,
+            key=raw_key,
+            offset=offset,
+            limit=limit,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except OpenLibraryBacklistError as exc:
+        raise HTTPException(502, str(exc)) from exc
+
+
+@app.post("/api/authors/backlist/shortlist")
+def shortlist_author_backlist(payload: AuthorBacklistShortlistIn):
+    """Add an unread Open Library backlist work to Shortlist without duplicating local records."""
+    return _shortlist_backlist_work_response(payload)
+
+
+@app.get("/api/series/backlist")
+async def series_backlist(
+    series: str | None = None,
+    key: str | None = None,
+    author: str | None = None,
+    offset: Annotated[int, Query(ge=0)] = 0,
+    limit: Annotated[
+        int, Query(ge=1, le=AUTHOR_BACKLIST_MAX_LIMIT)
+    ] = AUTHOR_BACKLIST_DEFAULT_LIMIT,
+):
+    """Look up paginated Open Library works for a series and match against local buckets."""
+    raw_series = (series or "").strip()
+    raw_key = (key or "").strip()
+    raw_author = (author or "").strip()
+    if not raw_series and not raw_key:
+        raise HTTPException(400, "Series name or key is required.")
+    if len(raw_series) > 256 or len(raw_key) > 256 or len(raw_author) > 256:
+        raise HTTPException(400, "Series query is too long.")
+    try:
+        return await lookup_series_backlist(
+            series=raw_series,
+            key=raw_key,
+            author=raw_author,
+            offset=offset,
+            limit=limit,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except OpenLibraryBacklistError as exc:
+        raise HTTPException(502, str(exc)) from exc
+
+
+@app.post("/api/series/backlist/shortlist")
+def shortlist_series_backlist(payload: SeriesBacklistShortlistIn):
+    """Add an unread Open Library series work to Shortlist without duplicating local records."""
+    return _shortlist_backlist_work_response(
+        payload,
+        series_name=payload.series_name,
+        series_volume=payload.series_volume,
+    )
 
 
 @app.put("/api/reading-history/{read_id}/loan")
