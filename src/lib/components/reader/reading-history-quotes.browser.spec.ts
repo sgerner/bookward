@@ -1238,11 +1238,29 @@ describe("ReadingHistoryPanel per-book quotes drawer and cross-library search in
       `(window.__quotesRequests || []).length`,
     );
     await session.evaluate(`(() => {
-      document.querySelector("[data-quotes-export-markdown]")?.click();
+      const button = document.querySelector("[data-quotes-export-markdown]");
+      const realFetch = window.fetch;
+      window.fetch = async (...args) => {
+        window.fetch = realFetch;
+        await new Promise((r) => setTimeout(r, 100));
+        return realFetch(...args);
+      };
+      button.focus();
+      button.click();
     })()`);
     await waitForExpr(
       `(window.__quotesRequests || []).slice(${beforeCount}).some((r) => r.url.startsWith("/api/export/quotes?format=markdown"))`,
     );
+
+    // Waiting on the download must not drop keyboard focus.
+    await waitForExpr(
+      `document.querySelector("[data-quotes-export-markdown]").textContent.includes("Export Markdown")`,
+    );
+    expect(
+      await session.evaluate<boolean>(
+        `document.activeElement === document.querySelector("[data-quotes-export-markdown]")`,
+      ),
+    ).toBe(true);
 
     const afterMdCount = await session.evaluate<number>(
       `(window.__quotesRequests || []).length`,

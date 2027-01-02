@@ -31,6 +31,7 @@ from .identity import (
     canonical_series_key,
     classify_series_volume,
     compute_missing_core_volumes,
+    _normalize_series_number,
     derive_series_metadata,
     expand_series_volume_core_numbers,
     extract_series_info,
@@ -748,17 +749,40 @@ def _is_partial_split_edition(title: str) -> bool:
     return bool(_PARTIAL_SPLIT_MARKER_RE.search(title))
 
 
+def _match_series_fields(
+    names: object, positions: object, target_series_key: str
+) -> tuple[str, str | None] | None:
+    """Match the parallel `series_name` / `series_position` lists of a search doc."""
+    if not isinstance(names, list):
+        return None
+    if not isinstance(positions, list) or len(positions) != len(names):
+        positions = [None] * len(names)
+    for index, raw_name in enumerate(names):
+        name = format_series_name(raw_name)
+        if canonical_series_key(name) == target_series_key:
+            return (name, _normalize_series_number(positions[index]))
+    return None
+
+
 def _match_work_to_series(
     title: str,
     raw_subjects: object,
     target_series_key: str,
     target_display_name: str,
+    series_names: object = None,
+    series_positions: object = None,
 ) -> tuple[str, str | None, str | None] | None:
     """Match an Open Library work to `target_series_key`, returning `(series_name, volume, role)` or None."""
     if _is_partial_split_edition(title):
         return None
 
     title_meta = derive_series_metadata(title)
+    # Open Library's own series fields; most works carry no `series:` subject.
+    listed = _match_series_fields(series_names, series_positions, target_series_key)
+    if listed:
+        name, volume = listed
+        volume = volume or title_meta.series_volume
+        return (name, volume, classify_series_volume(volume))
     title_series_key = canonical_series_key(
         title_meta.series_name, series_label=title_meta.series_label
     )
@@ -843,6 +867,8 @@ def _normalize_series_works_page(
             entry.get("subject"),
             target_series_key,
             target_display_name,
+            entry.get("series_name"),
+            entry.get("series_position"),
         )
         if matched is None:
             continue
@@ -1063,7 +1089,10 @@ async def lookup_series_backlist(
         else:
             query_params: dict[str, Any] = {
                 "q": display_name,
-                "fields": "key,title,author_name,first_publish_year,subject",
+                "fields": (
+                    "key,title,author_name,first_publish_year,subject,"
+                    "series_name,series_position"
+                ),
                 "limit": bounded_limit,
                 "offset": bounded_offset,
             }
