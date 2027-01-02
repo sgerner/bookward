@@ -7622,6 +7622,13 @@ class ExistingReadReconciler:
                     else {}
                 ),
             }
+            # Bookward JSON carries the full completion history and restores it
+            # itself; deriving rows from the summary here would duplicate it.
+            has_history = bool(
+                raw_completions
+                and meta
+                and meta.get("require_bookward_id_identity_check")
+            )
             shelf_delete_keys.append((str(title), str(author)))
             self._touched_items.append(incoming)
             incoming_recency = read_recency_key(
@@ -7672,8 +7679,17 @@ class ExistingReadReconciler:
                 )
                 inserted_read_id = int(cursor.lastrowid)
                 incoming["read_id"] = inserted_read_id
+                if meta and meta.get("require_bookward_id_identity_check"):
+                    meta["resolved_read_id"] = inserted_read_id
+                    if meta.get("created_at"):
+                        self.con.execute(
+                            "UPDATE reads SET created_at=? WHERE id=?",
+                            (meta["created_at"], inserted_read_id),
+                        )
                 row_completions = (
-                    list(raw_completions)
+                    []
+                    if has_history
+                    else list(raw_completions)
                     if raw_completions
                     else [
                         {
@@ -7785,6 +7801,8 @@ class ExistingReadReconciler:
             read_id = int(matched["id"])
             matched_by_id = bookward_read_id is not None and read_id == bookward_read_id
             incoming["read_id"] = read_id
+            if meta and meta.get("require_bookward_id_identity_check"):
+                meta["resolved_read_id"] = read_id
 
             def _field_present(name: str) -> bool:
                 return present_fields is None or name in present_fields
@@ -8157,7 +8175,9 @@ class ExistingReadReconciler:
                     read_id,
                 ),
             )
-            if mode == "replace":
+            if has_history:
+                pass
+            elif mode == "replace":
                 sync_latest_completion_from_read(
                     self.con,
                     read_id,

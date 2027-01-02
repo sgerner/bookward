@@ -80,6 +80,7 @@ from .custom_lists import (
 )
 from .dnf_reasons import normalize_dnf_reason, normalize_stored_affects_taste
 from .identity import book_identity, normalize_key
+from .ingestion import _parse_bookward_read_id
 from .isbn import canonical_isbn, isbn_parts
 from .library_export import LIBRARY_EXPORT_SCHEMA_VERSION, normalize_contributor_credit
 from .mood_pace import (
@@ -138,9 +139,11 @@ BOOKWARD_JSON_COLLECTION_KEYS: tuple[str, ...] = (
 BOOKWARD_JSON_COLLECTION_KEY_SET = frozenset(BOOKWARD_JSON_COLLECTION_KEYS)
 MAX_BOOKWARD_JSON_BOOKS = 20_000
 MAX_BOOKWARD_JSON_DIAGNOSTICS = 50
+_MAX_INT = 2**31 - 1
 
-_BOOKWARD_READ_ID_RE = re.compile(r"^read:(\d+)$", re.IGNORECASE)
-_BOOKWARD_CANDIDATE_ID_RE = re.compile(r"^(?:shortlist|decision):(\d+)$", re.IGNORECASE)
+_FIELD_ALIASES = (("read_at", "date_read"), ("book_format", "format"))
+_SHORTLIST_STATUSES = ("saved", "imported", "maybe_later")
+_USER_SETTLED_STATUSES = ("rejected", "dnf", "read")
 _SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 _SLUG_NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
 
@@ -173,7 +176,7 @@ def _normalize_positive_int(value: object) -> int | None:
         parsed = int(value) if isinstance(value, int) else int(str(value).strip())
     except (TypeError, ValueError):
         return None
-    return parsed if parsed > 0 else None
+    return parsed if 0 < parsed <= _MAX_INT else None
 
 
 def _normalize_non_negative_int(value: object) -> int | None:
@@ -183,7 +186,7 @@ def _normalize_non_negative_int(value: object) -> int | None:
         parsed = int(value) if isinstance(value, int) else int(str(value).strip())
     except (TypeError, ValueError):
         return None
-    return parsed if parsed >= 0 else None
+    return parsed if 0 <= parsed <= _MAX_INT else None
 
 
 def _normalize_rating(value: object) -> float | None:
@@ -205,19 +208,6 @@ def _normalize_rating(value: object) -> float | None:
     if steps < 1 or steps > 20 or abs(parsed * 4 - steps) > 1e-6:
         return None
     return steps / 4.0
-
-
-def _parse_bookward_read_id(value: object) -> int | None:
-    if isinstance(value, int) and not isinstance(value, bool):
-        return value if value > 0 else None
-    raw = str(value or "").strip()
-    if not raw:
-        return None
-    match = _BOOKWARD_READ_ID_RE.match(raw)
-    if not match:
-        return None
-    parsed = int(match.group(1))
-    return parsed if parsed > 0 else None
 
 
 def _table_exists(con: sqlite3.Connection, table_name: str) -> bool:
@@ -369,9 +359,8 @@ def _normalize_export_completions(raw_completions: object) -> list[dict[str, Any
     if not isinstance(raw_completions, list):
         return []
     completions: list[dict[str, Any]] = []
-    seen: set[tuple[str, float | None, str, str, str]] = set()
     for item in raw_completions:
-        if not isinstance(item, Mapping):
+        if not isinstance(item, Mapping) or not item:
             continue
         read_at = _clean_optional_str(item.get("read_at"))
         rating = _normalize_rating(item.get("rating"))
@@ -382,26 +371,6 @@ def _normalize_export_completions(raw_completions: object) -> list[dict[str, Any
         narrator = normalize_contributor_credit(item.get("narrator"))
         audio_minutes = _normalize_positive_int(item.get("audio_minutes"))
         review_dimensions = normalize_review_dimensions(item.get("review_dimensions"))
-        if (
-            read_at is None
-            and rating is None
-            and not review
-            and book_format is None
-            and narrator is None
-            and audio_minutes is None
-            and not review_dimensions
-        ):
-            continue
-        dedupe_key = (
-            read_at or "",
-            rating,
-            review,
-            book_format or "",
-            narrator or "",
-        )
-        if dedupe_key in seen:
-            continue
-        seen.add(dedupe_key)
         completions.append(
             {
                 "read_at": read_at,
@@ -458,6 +427,17 @@ def _book_ref_identity_key(ref: Mapping[str, Any]) -> tuple[str, str, str]:
     author = str(ref.get("author") or "").strip()
     ident = book_identity(title, author) if title else ""
     return (book_type, isbn, ident)
+
+
+def _clean_timestamp(value: object) -> str | None:
+    text = _clean_optional_str(value)
+    if text is None:
+        return None
+    try:
+        datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return text
 
 
 def _normalize_shelf_fields(item: Mapping[str, Any]) -> dict[str, Any]:
@@ -518,7 +498,9 @@ def try_parse_bookward_json(
         raise ValueError("JSON import file must be valid UTF-8") from exc
     try:
         payload = json.loads(text)
-    except (json.JSONDecodeError, RecursionError) as exc:
+        # Lone \ud800-style escapes parse but cannot be stored or echoed back.
+        json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    except (json.JSONDecodeError, RecursionError, UnicodeEncodeError) as exc:
         raise ValueError("Bookward JSON import file is malformed") from exc
 
     if not isinstance(payload, Mapping):
@@ -645,7 +627,7 @@ def try_parse_bookward_json(
         custom_fields = _normalize_export_custom_fields(item.get("custom_fields"))
 
         work_key = (
-            ("id", str(bookward_read_id))
+            ("id", str(bookward_read_id), book_identity(title, author))
             if bookward_read_id is not None
             else (
                 ("isbn", isbn)
@@ -691,6 +673,10 @@ def try_parse_bookward_json(
             "bookward_id": bookward_id,
             "bookward_read_id": bookward_read_id,
             "require_bookward_id_identity_check": True,
+            "created_at": _clean_timestamp(item.get("created_at")),
+            # "replace" must not blank fields the export does not carry.
+            "present_fields": frozenset(item)
+            | {name for key, name in _FIELD_ALIASES if key in item},
         }
 
         if work_key in parsed_reads:
@@ -730,8 +716,10 @@ def try_parse_bookward_json(
 
         read_extras.append(
             {
+                "entry": parsed_reads[work_key],
+                "present": frozenset(item),
+                "is_favorite": bool(item.get("is_favorite")),
                 "bookward_id": bookward_id,
-                "bookward_read_id": bookward_read_id,
                 "title": title,
                 "author": author,
                 "isbn": isbn,
@@ -793,6 +781,7 @@ def try_parse_bookward_json(
         _register_components(cand_ref, item.get("components"))
         shortlist_items.append(
             {
+                "present": frozenset(item),
                 "bookward_id": bookward_id,
                 "title": title,
                 "author": author,
@@ -850,6 +839,7 @@ def try_parse_bookward_json(
         _register_components(cand_ref, item.get("components"))
         decision_items.append(
             {
+                "present": frozenset(item),
                 "bookward_id": bookward_id,
                 "title": title,
                 "author": author,
@@ -1222,69 +1212,41 @@ class _BookReferenceResolver:
         if ident:
             self.candidate_by_identity[ident] = candidate_id
 
-    def register_imported_read(
-        self,
-        read_id: int,
-        *,
-        title: str,
-        author: str,
-        isbn: str = "",
-        source_bookward_id: str | None = None,
-    ) -> None:
-        self._index_read(
-            read_id,
-            title=title,
-            author=author,
-            isbn=isbn,
-            source_bookward_id=source_bookward_id,
-        )
-
-    def register_imported_candidate(
-        self,
-        candidate_id: int,
-        *,
-        title: str,
-        author: str,
-        isbn: str = "",
-        source_bookward_id: str | None = None,
-    ) -> None:
+    def index_imported_candidate(self, candidate_id: int, item: Mapping[str, Any]) -> None:
+        isbn = str(item.get("isbn") or "")
         isbn13, isbn10 = isbn_parts(isbn) if isbn else ("", "")
         self._index_candidate(
             candidate_id,
-            title=title,
-            author=author,
+            title=str(item["title"]),
+            author=str(item["author"]),
             isbn13=isbn13,
             isbn10=isbn10,
-            source_bookward_id=source_bookward_id,
+            source_bookward_id=item.get("bookward_id"),
         )
 
     def resolve_read_id(self, ref: Mapping[str, Any]) -> int | None:
         bwid = _clean_optional_str(ref.get("bookward_id"))
         if bwid and bwid.lower() in self.read_by_source_bwid:
             return self.read_by_source_bwid[bwid.lower()]
-        isbn = canonical_isbn(ref.get("isbn"))
-        if isbn and isbn in self.read_by_isbn:
-            return self.read_by_isbn[isbn]
         title = str(ref.get("title") or "").strip()
         author = str(ref.get("author") or "").strip()
         ident = book_identity(title, author)
         if ident and ident in self.read_by_identity:
             return self.read_by_identity[ident]
-        return None
+        isbn = canonical_isbn(ref.get("isbn"))
+        return self.read_by_isbn.get(isbn) if isbn else None
 
     def resolve_candidate_id(self, ref: Mapping[str, Any]) -> int | None:
         bwid = _clean_optional_str(ref.get("bookward_id"))
         if bwid and bwid.lower() in self.candidate_by_source_bwid:
             return self.candidate_by_source_bwid[bwid.lower()]
-        isbn = canonical_isbn(ref.get("isbn"))
-        if isbn and isbn in self.candidate_by_isbn:
-            return self.candidate_by_isbn[isbn]
         title = str(ref.get("title") or "").strip()
         author = str(ref.get("author") or "").strip()
         ident = book_identity(title, author)
         if ident and ident in self.candidate_by_identity:
             return self.candidate_by_identity[ident]
-        return None
+        isbn = canonical_isbn(ref.get("isbn"))
+        return self.candidate_by_isbn.get(isbn) if isbn else None
 
     def resolve(self, ref: Mapping[str, Any]) -> tuple[int | None, int | None]:
         """Return (candidate_id, read_id) with at most one non-None."""
@@ -1350,15 +1312,112 @@ def _persist_classification(
     )
 
 
+_COMPLETION_FIELDS = (
+    "rating",
+    "review",
+    "book_format",
+    "narrator",
+    "audio_minutes",
+    "review_dimensions",
+)
+
+
+def _restore_completions(
+    con: sqlite3.Connection,
+    read_id: int,
+    completions: Sequence[Mapping[str, Any]],
+    *,
+    conflict_mode: str,
+    claimed: set[int],
+) -> None:
+    """Pair each exported completion with at most one stored row, else insert it.
+
+    ``claimed`` holds rows already paired during this import, so same-day records
+    stay distinct and a re-import adds nothing.
+    """
+    rows = con.execute(
+        "SELECT id, read_at, rating, review, book_format, narrator, audio_minutes, "
+        "review_dimensions FROM read_completions WHERE read_id=? ORDER BY id",
+        (read_id,),
+    ).fetchall()
+
+    def same_content(row: sqlite3.Row, comp: Mapping[str, Any]) -> bool:
+        return all(
+            str(row[key] or "") == str(comp.get(key) or "")
+            for key in ("rating", "review", "book_format", "narrator")
+        )
+
+    pending = list(completions)
+    pairs: list[tuple[sqlite3.Row, Mapping[str, Any]]] = []
+    for exact in (True, False):
+        unmatched = []
+        for comp in pending:
+            row = next(
+                (
+                    r
+                    for r in rows
+                    if int(r["id"]) not in claimed
+                    and str(r["read_at"] or "") == str(comp.get("read_at") or "")
+                    and (not exact or same_content(r, comp))
+                ),
+                None,
+            )
+            if row is None:
+                unmatched.append(comp)
+            else:
+                claimed.add(int(row["id"]))
+                pairs.append((row, comp))
+        pending = unmatched
+
+    for row, comp in pairs:
+        values = []
+        for key in _COMPLETION_FIELDS:
+            incoming = comp.get(key)
+            if key == "review_dimensions":
+                incoming = serialize_review_dimensions_for_storage(incoming)
+            value = _pick_value(row[key], incoming, conflict_mode)
+            values.append("" if key == "review" and value is None else value)
+        con.execute(
+            f"UPDATE read_completions SET {', '.join(f'{k}=?' for k in _COMPLETION_FIELDS)} "
+            "WHERE id=?",
+            (*values, int(row["id"])),
+        )
+
+    for comp in pending:
+        cursor = con.execute(
+            "INSERT INTO read_completions "
+            "(read_id, read_at, rating, review, source, created_at, "
+            "book_format, narrator, audio_minutes, review_dimensions) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                read_id,
+                comp.get("read_at"),
+                comp.get("rating"),
+                comp.get("review") or "",
+                comp.get("source") or BOOKWARD_JSON_SOURCE,
+                comp.get("created_at") or _utc_now_iso(),
+                comp.get("book_format"),
+                comp.get("narrator"),
+                comp.get("audio_minutes"),
+                serialize_review_dimensions_for_storage(comp.get("review_dimensions")),
+            ),
+        )
+        claimed.add(int(cursor.lastrowid or 0))
+
+
 def _persist_read_extras(
     con: sqlite3.Connection,
     read_id: int,
     item: Mapping[str, Any],
     *,
     conflict_mode: str,
+    claimed: set[int],
 ) -> None:
+    def mode_for(key: str) -> str:
+        return conflict_mode if key in item["present"] else "fill_missing"
+
     row = con.execute(
-        "SELECT review_dimensions, content_warnings, audio_minutes, "
+        "SELECT review_dimensions, content_warnings, audio_minutes, is_favorite, "
         "exclude_from_recommendations, replacement_value, disposition_status, "
         "deaccessioned_at, disposal_proceeds "
         "FROM reads WHERE id=?",
@@ -1369,51 +1428,51 @@ def _persist_read_extras(
 
     existing_dims = parse_stored_review_dimensions(row["review_dimensions"])
     incoming_dims = item.get("review_dimensions") or {}
-    if conflict_mode == "replace":
+    if mode_for("review_dimensions") == "replace":
         next_dims = incoming_dims
-    elif conflict_mode == "fill_missing":
+    elif mode_for("review_dimensions") == "fill_missing":
         next_dims = existing_dims if existing_dims else incoming_dims
     else:
         next_dims = merge_review_dimensions(existing_dims, incoming_dims)
     serialized_dims = serialize_review_dimensions_for_storage(next_dims)
 
-    next_cw = _pick_value(row["content_warnings"], item.get("content_warnings"), conflict_mode)
+    next_cw = _pick_value(row["content_warnings"], item.get("content_warnings"), mode_for("content_warnings"))
     existing_audio = row["audio_minutes"]
     incoming_audio = item.get("audio_minutes")
-    if conflict_mode == "replace":
+    if mode_for("audio_minutes") == "replace":
         next_audio = incoming_audio
-    elif conflict_mode == "fill_missing":
+    elif mode_for("audio_minutes") == "fill_missing":
         next_audio = existing_audio if existing_audio is not None else incoming_audio
     else:
         next_audio = incoming_audio if incoming_audio is not None else existing_audio
 
-    existing_excl = bool(row["exclude_from_recommendations"])
-    incoming_excl = bool(item.get("exclude_from_recommendations"))
-    if conflict_mode == "replace":
-        next_excl = 1 if incoming_excl else 0
-    else:
-        next_excl = 1 if (existing_excl or incoming_excl) else 0
+    flags = {}
+    for key in ("exclude_from_recommendations", "is_favorite"):
+        incoming = bool(item.get(key))
+        flags[key] = int(
+            incoming if mode_for(key) == "replace" else (bool(row[key]) or incoming)
+        )
 
-    next_repl = _pick_value(row["replacement_value"], item.get("replacement_value"), conflict_mode)
-    next_disp = _pick_value(
-        row["disposition_status"], item.get("disposition_status"), conflict_mode
-    )
-    next_deacc = _pick_value(
-        row["deaccessioned_at"], item.get("deaccessioned_at"), conflict_mode
-    )
-    next_proc = _pick_value(
-        row["disposal_proceeds"], item.get("disposal_proceeds"), conflict_mode
+    next_repl, next_disp, next_deacc, next_proc = (
+        _pick_value(row[key], item.get(key), mode_for(key))
+        for key in (
+            "replacement_value",
+            "disposition_status",
+            "deaccessioned_at",
+            "disposal_proceeds",
+        )
     )
 
     con.execute(
         "UPDATE reads SET review_dimensions=?, content_warnings=?, audio_minutes=?, "
-        "exclude_from_recommendations=?, replacement_value=?, disposition_status=?, "
+        "exclude_from_recommendations=?, is_favorite=?, replacement_value=?, disposition_status=?, "
         "deaccessioned_at=?, disposal_proceeds=? WHERE id=?",
         (
             serialized_dims,
             next_cw,
             next_audio,
-            next_excl,
+            flags["exclude_from_recommendations"],
+            flags["is_favorite"],
             next_repl,
             next_disp,
             next_deacc,
@@ -1431,122 +1490,14 @@ def _persist_read_extras(
         conflict_mode=conflict_mode,
     )
 
-    # Restore completions idempotently (and enrich format/narrator/audio/dimensions
-    # on rows just created via upsert_import_batch)
     if _table_exists(con, "read_completions") and item.get("completions"):
-        existing_comps = con.execute(
-            "SELECT id, read_at, rating, review, book_format, narrator, "
-            "audio_minutes, review_dimensions "
-            "FROM read_completions WHERE read_id=?",
-            (read_id,),
-        ).fetchall()
-        existing_comp_keys: set[tuple[Any, ...]] = set()
-        existing_by_core: dict[tuple[Any, ...], list[sqlite3.Row]] = {}
-        for r in existing_comps:
-            full_key = (
-                str(r["read_at"] or "").strip(),
-                float(r["rating"]) if r["rating"] is not None else None,
-                str(r["review"] or "").strip(),
-                str(r["book_format"] or "").strip().lower(),
-                str(r["narrator"] or "").strip(),
-            )
-            existing_comp_keys.add(full_key)
-            core_key = (
-                str(r["read_at"] or "").strip(),
-                float(r["rating"]) if r["rating"] is not None else None,
-                str(r["review"] or "").strip(),
-            )
-            existing_by_core.setdefault(core_key, []).append(r)
-
-        for comp in item["completions"]:
-            ckey = (
-                str(comp.get("read_at") or "").strip(),
-                float(comp["rating"]) if comp.get("rating") is not None else None,
-                str(comp.get("review") or "").strip(),
-                str(comp.get("book_format") or "").strip().lower(),
-                str(comp.get("narrator") or "").strip(),
-            )
-            serialized_dims = serialize_review_dimensions_for_storage(
-                comp.get("review_dimensions")
-            )
-            if ckey in existing_comp_keys:
-                # Enrich audio_minutes / review_dimensions if missing on matching row
-                core_key = ckey[:3]
-                for existing_row in existing_by_core.get(core_key, ()):
-                    if (
-                        str(existing_row["book_format"] or "").strip().lower() == ckey[3]
-                        and str(existing_row["narrator"] or "").strip() == ckey[4]
-                    ):
-                        updates: list[str] = []
-                        params: list[Any] = []
-                        if comp.get("audio_minutes") is not None and (
-                            conflict_mode == "replace"
-                            or existing_row["audio_minutes"] is None
-                        ):
-                            updates.append("audio_minutes=?")
-                            params.append(comp.get("audio_minutes"))
-                        if serialized_dims is not None and (
-                            conflict_mode == "replace"
-                            or not existing_row["review_dimensions"]
-                        ):
-                            updates.append("review_dimensions=?")
-                            params.append(serialized_dims)
-                        if updates:
-                            params.append(int(existing_row["id"]))
-                            con.execute(
-                                f"UPDATE read_completions SET {', '.join(updates)} WHERE id=?",
-                                params,
-                            )
-                        break
-                continue
-
-            # Check if upsert_import_batch created a bare completion with the same
-            # (read_at, rating, review) but missing book_format/narrator
-            core_key = ckey[:3]
-            bare_match = next(
-                (
-                    r
-                    for r in existing_by_core.get(core_key, ())
-                    if not str(r["book_format"] or "").strip()
-                    and not str(r["narrator"] or "").strip()
-                ),
-                None,
-            )
-            if bare_match is not None:
-                con.execute(
-                    "UPDATE read_completions "
-                    "SET book_format=?, narrator=?, audio_minutes=?, review_dimensions=? "
-                    "WHERE id=?",
-                    (
-                        comp.get("book_format"),
-                        comp.get("narrator"),
-                        comp.get("audio_minutes"),
-                        serialized_dims,
-                        int(bare_match["id"]),
-                    ),
-                )
-                existing_comp_keys.add(ckey)
-                continue
-
-            existing_comp_keys.add(ckey)
-            con.execute(
-                "INSERT INTO read_completions "
-                "(read_id, read_at, rating, review, source, created_at, "
-                "book_format, narrator, audio_minutes, review_dimensions) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    read_id,
-                    comp.get("read_at"),
-                    comp.get("rating"),
-                    comp.get("review") or "",
-                    comp.get("source") or BOOKWARD_JSON_SOURCE,
-                    comp.get("created_at") or _utc_now_iso(),
-                    comp.get("book_format"),
-                    comp.get("narrator"),
-                    comp.get("audio_minutes"),
-                    serialized_dims,
-                ),
-            )
+        _restore_completions(
+            con,
+            read_id,
+            item["completions"],
+            conflict_mode=conflict_mode,
+            claimed=claimed,
+        )
 
     # Restore quotes idempotently
     if _table_exists(con, "book_quotes") and item.get("quotes"):
@@ -1571,6 +1522,22 @@ def _persist_read_extras(
                 str(quote.get("location_value") or "").casefold(),
             )
             if qkey in existing_quote_keys:
+                if conflict_mode == "replace":
+                    con.execute(
+                        "UPDATE book_quotes SET note=?, review_state=?, "
+                        "review_interval_days=?, review_count=?, next_review_at=?, "
+                        "last_reviewed_at=? WHERE read_id=? AND quote_text=?",
+                        (
+                            quote.get("note") or "",
+                            quote.get("review_state") or "active",
+                            quote.get("review_interval_days") or 0,
+                            quote.get("review_count") or 0,
+                            quote.get("next_review_at"),
+                            quote.get("last_reviewed_at"),
+                            read_id,
+                            quote["quote_text"],
+                        ),
+                    )
                 continue
             existing_quote_keys.add(qkey)
             con.execute(
@@ -1669,9 +1636,9 @@ def _persist_custom_field_definitions(
         field_type = str(defn["field_type"])
         options = list(defn.get("options") or [])
 
-        existing = by_slug.get(src_slug) or by_label_type.get(
-            (label.casefold(), field_type)
-        )
+        existing = by_slug.get(src_slug)
+        if existing is None or existing["field_type"] != field_type:
+            existing = by_label_type.get((label.casefold(), field_type))
         if existing is not None:
             slug_map[src_slug] = str(existing["slug"])
             if existing["field_type"] == "select" and options:
@@ -1786,6 +1753,9 @@ def _upsert_candidate_record(
     is_decision: bool,
     conflict_mode: str,
 ) -> int:
+    def mode_for(key: str) -> str:
+        return conflict_mode if key in item["present"] else "fill_missing"
+
     title = str(item["title"])
     author = str(item["author"])
     norm_key = normalize_key(title, author)
@@ -1876,9 +1846,9 @@ def _upsert_candidate_record(
     else:
         candidate_id = int(existing["id"])
         existing_tags = parse_stored_personal_tags(existing["tags"])
-        if conflict_mode == "replace":
+        if mode_for("tags") == "replace":
             next_tags = tags_list
-        elif conflict_mode == "fill_missing":
+        elif mode_for("tags") == "fill_missing":
             next_tags = existing_tags if existing_tags else tags_list
         else:
             seen_t = {t.casefold() for t in existing_tags}
@@ -1886,23 +1856,42 @@ def _upsert_candidate_record(
                 t for t in tags_list if t.casefold() not in seen_t
             ]
         existing_moods = parse_stored_moods(existing["moods"])
-        if conflict_mode == "replace":
+        if mode_for("moods") == "replace":
             next_moods = moods_list
-        elif conflict_mode == "fill_missing":
+        elif mode_for("moods") == "fill_missing":
             next_moods = existing_moods if existing_moods else moods_list
         else:
             next_moods = merge_moods(existing_moods, moods_list)
 
-        next_status = (
-            item["status"]
-            if conflict_mode == "replace"
+        next_status = existing["status"]
+        if (
+            conflict_mode == "replace"
             or existing["status"] in ("new", "", None)
-            or (conflict_mode == "merge" and item["status"])
-            else existing["status"]
-        )
+            or (
+                conflict_mode == "merge"
+                # An older backup must not revive a book the reader has since settled.
+                and not (
+                    existing["status"] in _USER_SETTLED_STATUSES
+                    and item["status"] in _SHORTLIST_STATUSES
+                )
+            )
+        ):
+            next_status = item["status"]
+        if next_status != existing["status"]:
+            # Retire decisions that contradict the new status.
+            con.execute(
+                "UPDATE feedback SET undone_at=? WHERE candidate_id=? "
+                "AND undone_at IS NULL AND action IN ('reject', 'dnf', 'maybe_later') "
+                "AND action != ?",
+                (
+                    _utc_now_iso(),
+                    candidate_id,
+                    "reject" if next_status == "rejected" else next_status,
+                ),
+            )
         next_owned = (
             (1 if item.get("owned") else 0)
-            if conflict_mode == "replace"
+            if mode_for("owned") == "replace"
             else (1 if (bool(existing["owned"]) or bool(item.get("owned"))) else 0)
         )
         con.execute(
@@ -1919,46 +1908,26 @@ def _upsert_candidate_record(
             "WHERE id=?",
             (
                 next_status,
-                _pick_value(existing["source_url"], item.get("source_url"), conflict_mode)
+                _pick_value(existing["source_url"], item.get("source_url"), mode_for("source_url"))
                 or "",
-                _pick_value(
-                    existing["release_date"], item.get("release_date"), conflict_mode
-                ),
-                _pick_value(existing["isbn13"], isbn13 or "", conflict_mode) or "",
-                _pick_value(existing["isbn10"], isbn10 or "", conflict_mode) or "",
-                _pick_value(existing["note"], item.get("note"), conflict_mode) or "",
-                _pick_value(
-                    existing["content_warnings"],
-                    item.get("content_warnings"),
-                    conflict_mode,
-                ),
+                _pick_value(existing["release_date"], item.get("release_date"), mode_for("release_date")),
+                _pick_value(existing["isbn13"], isbn13 or "", mode_for("isbn")) or "",
+                _pick_value(existing["isbn10"], isbn10 or "", mode_for("isbn")) or "",
+                _pick_value(existing["note"], item.get("note"), mode_for("note")) or "",
+                _pick_value(existing["content_warnings"], item.get("content_warnings"), mode_for("content_warnings")),
                 json.dumps(next_tags, ensure_ascii=False),
-                _pick_value(existing["page_count"], item.get("page_count"), conflict_mode),
-                _pick_value(
-                    existing["audio_minutes"], item.get("audio_minutes"), conflict_mode
-                ),
-                _pick_value(
-                    existing["shortlist_position"],
-                    item.get("shortlist_position"),
-                    conflict_mode,
-                ),
+                _pick_value(existing["page_count"], item.get("page_count"), mode_for("page_count")),
+                _pick_value(existing["audio_minutes"], item.get("audio_minutes"), mode_for("audio_minutes")),
+                _pick_value(existing["shortlist_position"], item.get("shortlist_position"), mode_for("shortlist_position")),
                 next_owned,
-                _pick_value(existing["book_format"], item.get("book_format"), conflict_mode),
-                _pick_value(existing["narrator"], item.get("narrator"), conflict_mode),
-                _pick_value(existing["translator"], item.get("translator"), conflict_mode),
-                _pick_value(
-                    existing["original_language"],
-                    item.get("original_language"),
-                    conflict_mode,
-                ),
-                _pick_value(existing["country"], item.get("country"), conflict_mode),
-                _pick_value(existing["defer_until"], item.get("defer_until"), conflict_mode),
-                _pick_value(
-                    existing["defer_return_status"],
-                    item.get("defer_return_status"),
-                    conflict_mode,
-                ),
-                _pick_value(existing["dnf_reason"], item.get("dnf_reason"), conflict_mode),
+                _pick_value(existing["book_format"], item.get("book_format"), mode_for("book_format")),
+                _pick_value(existing["narrator"], item.get("narrator"), mode_for("narrator")),
+                _pick_value(existing["translator"], item.get("translator"), mode_for("translator")),
+                _pick_value(existing["original_language"], item.get("original_language"), mode_for("original_language")),
+                _pick_value(existing["country"], item.get("country"), mode_for("country")),
+                _pick_value(existing["defer_until"], item.get("defer_until"), mode_for("defer_until")),
+                _pick_value(existing["defer_return_status"], item.get("defer_return_status"), mode_for("defer_return_status")),
+                _pick_value(existing["dnf_reason"], item.get("dnf_reason"), mode_for("dnf_reason")),
                 (
                     (1 if item["affects_taste"] else 0)
                     if item.get("affects_taste") is not None
@@ -1966,60 +1935,27 @@ def _upsert_candidate_record(
                     else existing["affects_taste"]
                 ),
                 serialize_moods_for_storage(next_moods),
-                _pick_value(existing["pace"], item.get("pace"), conflict_mode),
-                _pick_value(
-                    existing["shelf_location"], item.get("shelf_location"), conflict_mode
-                ),
-                _pick_value(
-                    existing["acquisition_source"],
-                    item.get("acquisition_source"),
-                    conflict_mode,
-                ),
-                _pick_value(existing["acquired_at"], item.get("acquired_at"), conflict_mode),
-                _pick_value(
-                    existing["purchase_price"], item.get("purchase_price"), conflict_mode
-                ),
-                _pick_value(
-                    existing["replacement_value"],
-                    item.get("replacement_value"),
-                    conflict_mode,
-                ),
-                _pick_value(
-                    existing["recommended_by"], item.get("recommended_by"), conflict_mode
-                ),
-                _pick_value(
-                    existing["copy_condition"], item.get("copy_condition"), conflict_mode
-                ),
-                _pick_value(
-                    existing["inventory_status"],
-                    item.get("inventory_status"),
-                    conflict_mode,
-                ),
-                _pick_value(
-                    existing["last_verified_at"],
-                    item.get("last_verified_at"),
-                    conflict_mode,
-                ),
-                _pick_value(
-                    existing["disposition_status"],
-                    item.get("disposition_status"),
-                    conflict_mode,
-                ),
-                _pick_value(
-                    existing["deaccessioned_at"],
-                    item.get("deaccessioned_at"),
-                    conflict_mode,
-                ),
-                _pick_value(
-                    existing["disposal_proceeds"],
-                    item.get("disposal_proceeds"),
-                    conflict_mode,
-                ),
+                _pick_value(existing["pace"], item.get("pace"), mode_for("pace")),
+                _pick_value(existing["shelf_location"], item.get("shelf_location"), mode_for("shelf_location")),
+                _pick_value(existing["acquisition_source"], item.get("acquisition_source"), mode_for("acquisition_source")),
+                _pick_value(existing["acquired_at"], item.get("acquired_at"), mode_for("acquired_at")),
+                _pick_value(existing["purchase_price"], item.get("purchase_price"), mode_for("purchase_price")),
+                _pick_value(existing["replacement_value"], item.get("replacement_value"), mode_for("replacement_value")),
+                _pick_value(existing["recommended_by"], item.get("recommended_by"), mode_for("recommended_by")),
+                _pick_value(existing["copy_condition"], item.get("copy_condition"), mode_for("copy_condition")),
+                _pick_value(existing["inventory_status"], item.get("inventory_status"), mode_for("inventory_status")),
+                _pick_value(existing["last_verified_at"], item.get("last_verified_at"), mode_for("last_verified_at")),
+                _pick_value(existing["disposition_status"], item.get("disposition_status"), mode_for("disposition_status")),
+                _pick_value(existing["deaccessioned_at"], item.get("deaccessioned_at"), mode_for("deaccessioned_at")),
+                _pick_value(existing["disposal_proceeds"], item.get("disposal_proceeds"), mode_for("disposal_proceeds")),
                 candidate_id,
             ),
         )
 
-    if is_decision:
+    status_row = con.execute(
+        "SELECT status FROM candidates WHERE id=?", (candidate_id,)
+    ).fetchone()
+    if is_decision and status_row["status"] == item["status"]:
         action = {
             "rejected": "reject",
             "dnf": "dnf",
@@ -2122,27 +2058,27 @@ def persist_bookward_json_collections(
     )
 
     # 2. Enrich already-persisted reads with extra columns, completions, quotes, awards, links, loans, custom fields
+    claimed_completions: set[int] = set()
     for idx, item in enumerate(data.get("reads") or (), start=1):
         if batch_yield is not None and idx % 25 == 0:
             batch_yield()
-        read_id = resolver.resolve_read_id(
-            {
-                "bookward_id": item.get("bookward_id"),
-                "isbn": item.get("isbn"),
-                "title": item.get("title"),
-                "author": item.get("author"),
-            }
-        )
+        read_id = item["entry"].get("resolved_read_id")
         if read_id is None:
             continue
-        resolver.register_imported_read(
+        resolver._index_read(
             read_id,
             title=str(item.get("title") or ""),
             author=str(item.get("author") or ""),
             isbn=str(item.get("isbn") or ""),
             source_bookward_id=item.get("bookward_id"),
         )
-        _persist_read_extras(con, read_id, item, conflict_mode=conflict_mode)
+        _persist_read_extras(
+            con,
+            read_id,
+            item,
+            conflict_mode=conflict_mode,
+            claimed=claimed_completions,
+        )
         _apply_custom_field_values(
             con,
             read_id=read_id,
@@ -2158,13 +2094,7 @@ def persist_bookward_json_collections(
         cid = _upsert_candidate_record(
             con, item, is_decision=False, conflict_mode=conflict_mode
         )
-        resolver.register_imported_candidate(
-            cid,
-            title=str(item["title"]),
-            author=str(item["author"]),
-            isbn=str(item.get("isbn") or ""),
-            source_bookward_id=item.get("bookward_id"),
-        )
+        resolver.index_imported_candidate(cid, item)
         _apply_custom_field_values(
             con,
             candidate_id=cid,
@@ -2180,13 +2110,7 @@ def persist_bookward_json_collections(
         cid = _upsert_candidate_record(
             con, item, is_decision=True, conflict_mode=conflict_mode
         )
-        resolver.register_imported_candidate(
-            cid,
-            title=str(item["title"]),
-            author=str(item["author"]),
-            isbn=str(item.get("isbn") or ""),
-            source_bookward_id=item.get("bookward_id"),
-        )
+        resolver.index_imported_candidate(cid, item)
         _apply_custom_field_values(
             con,
             candidate_id=cid,
@@ -2279,23 +2203,25 @@ def persist_bookward_json_collections(
             else:
                 list_id = int(existing_list["id"])
                 effective_kind = str(existing_list["list_kind"] or "manual")
-                if conflict_mode != "fill_missing" or not str(
-                    existing_list["description"] or ""
-                ).strip():
-                    try:
-                        update_custom_list_in_connection(
-                            con,
-                            list_id,
-                            description=list_entry["description"],
-                            rules=(
-                                list_entry["rules"]
-                                if effective_kind == "smart"
-                                and list_entry["list_kind"] == "smart"
-                                else None
-                            ),
-                        )
-                    except ValueError:
-                        pass
+                description = _pick_value(
+                    existing_list["description"],
+                    list_entry["description"],
+                    conflict_mode,
+                )
+                apply_rules = (
+                    conflict_mode != "fill_missing"
+                    and effective_kind == "smart"
+                    and list_entry["list_kind"] == "smart"
+                )
+                if description != existing_list["description"] or apply_rules:
+                    update_custom_list_in_connection(
+                        con,
+                        list_id,
+                        description=description,
+                        description_provided=True,
+                        rules=list_entry["rules"] if apply_rules else None,
+                        rules_provided=apply_rules,
+                    )
 
             if effective_kind == "manual" and list_entry.get("items"):
                 for litem in list_entry["items"]:
@@ -2465,14 +2391,20 @@ def persist_bookward_json_collections(
                 if existing_p is not None:
                     next_cid = (
                         planned_cid
-                        if conflict_mode == "replace"
-                        or (existing_p["candidate_id"] is None and planned_cid is not None)
+                        if (conflict_mode == "replace" and not prompt.get("planned_book"))
+                        or (
+                            planned_cid is not None
+                            and (conflict_mode == "replace" or existing_p["candidate_id"] is None)
+                        )
                         else existing_p["candidate_id"]
                     )
                     next_rid = (
                         completed_rid
-                        if conflict_mode == "replace"
-                        or (existing_p["read_id"] is None and completed_rid is not None)
+                        if (conflict_mode == "replace" and not prompt.get("completed_book"))
+                        or (
+                            completed_rid is not None
+                            and (conflict_mode == "replace" or existing_p["read_id"] is None)
+                        )
                         else existing_p["read_id"]
                     )
                     con.execute(
