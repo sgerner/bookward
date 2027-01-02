@@ -9,6 +9,7 @@ import pytest
 from auth_helpers import authenticated_headers
 from fastapi.testclient import TestClient
 
+from afterword_engine import database as db_module
 from afterword_engine import embeddings, main, profiles, scoring
 from afterword_engine.config import settings
 from afterword_engine.database import (
@@ -113,21 +114,22 @@ def test_migration_111_upgrades_from_110_cleanly_without_data_loss(
     monkeypatch.setattr(settings, "db", str(db_path))
     monkeypatch.setattr(settings, "backup_dir", "")
 
+    full_migrations = list(MIGRATIONS)
+    monkeypatch.setattr(
+        db_module,
+        "MIGRATIONS",
+        [entry for entry in full_migrations if entry[0] <= CUSTOM_FIELDS_MIGRATION_VERSION],
+    )
     initialize(seed_demo=False)
     with connect() as con:
         con.execute(
             "INSERT INTO reads(title, author, rating, source) VALUES ('Piranesi', 'Susanna Clarke', 5.0, 'manual')"
         )
-        # Simulate an existing DB at migration 110 by dropping is_favorite and version 111.
-        con.execute("ALTER TABLE reads DROP COLUMN is_favorite")
-        con.execute(
-            "DELETE FROM schema_migrations WHERE version = ?",
-            (READS_IS_FAVORITE_MIGRATION_VERSION,),
-        )
         max_before = con.execute("SELECT MAX(version) AS v FROM schema_migrations").fetchone()["v"]
         assert max_before == CUSTOM_FIELDS_MIGRATION_VERSION
 
-    # Upgrade 110 -> 111 and verify idempotency.
+    # Upgrade 110 -> 111+ and verify idempotency.
+    monkeypatch.setattr(db_module, "MIGRATIONS", full_migrations)
     initialize(seed_demo=False)
     initialize(seed_demo=False)
 
