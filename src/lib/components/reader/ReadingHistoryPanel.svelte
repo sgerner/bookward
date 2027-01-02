@@ -122,7 +122,7 @@
 <script lang="ts">
   import { enhance, type SubmitFunction } from "$app/forms";
   import { flushSync, onDestroy, tick, untrack } from "svelte";
-  import { ArrowRight, Bookmark, BookOpen, Check, ChevronDown, ChevronUp, ListOrdered, Pencil, Plus, Quote, RefreshCw, RotateCcwClock, Search, SlidersHorizontal, Sparkles, Star, Tag, Trash, TriangleAlert, Upload, UserCheck, UserPlus, VolumeX, Wrench, X } from "@lucide/svelte";
+  import { ArrowRight, Bookmark, BookOpen, Check, ChevronDown, ChevronUp, Heart, ListOrdered, Pencil, Plus, Quote, RefreshCw, RotateCcwClock, Search, SlidersHorizontal, Sparkles, Star, Tag, Trash, TriangleAlert, Upload, UserCheck, UserPlus, VolumeX, Wrench, X } from "@lucide/svelte";
   import {
     CONTENT_WARNINGS_NOTE_LENGTH_VALIDATION_MESSAGE,
     MAX_CONTENT_WARNINGS_NOTE_LENGTH,
@@ -417,6 +417,7 @@
     getSharedRatingSession,
     getSharedReviewSession,
     markCachedReadingHistoryDate,
+    markCachedReadingHistoryFavorite,
     markCachedReadingHistoryItem,
     markCachedReadingHistoryScoreRefreshNeeded,
     markCachedReadingHistoryMetadata,
@@ -493,6 +494,8 @@
     onRequestRemoveRead,
     onFindSimilar,
     onFindSimilarList = undefined,
+    onFindSimilarFavorites = undefined,
+    onFavoritesChanged = undefined,
     onOpenSeriesInView,
     onDiscoverUnreadCountries = undefined,
     onOpenAuthorModal = undefined,
@@ -580,6 +583,8 @@
       name: string;
       itemCount: number;
     }) => void;
+    onFindSimilarFavorites?: () => void;
+    onFavoritesChanged?: (favoriteCount: number) => void;
     onOpenSeriesInView?: (view: "discover" | "saved", seriesName: string) => void;
     onDiscoverUnreadCountries?: () => void;
     onOpenAuthorModal?: (
@@ -875,6 +880,7 @@
     readingHistoryIncludedTags = [];
     readingHistoryExcludedTags = [];
     readingHistoryOwnedOnly = false;
+    readingHistoryFavoritesOnly = false;
     readingHistoryFormatFilter = "";
     readingHistoryShelfFilter = "";
     readingHistoryInventoryFilter = "all";
@@ -1060,6 +1066,8 @@
   let readingHistoryIncludedTags = $state<string[]>([]);
   let readingHistoryExcludedTags = $state<string[]>([]);
   let readingHistoryOwnedOnly = $state(false);
+  let readingHistoryFavoritesOnly = $state(false);
+  let pendingFavoriteIds = $state<Set<number>>(new Set());
   let readingHistoryFormatFilter = $state<BookFormatFilter>("");
   let readingHistoryShelfFilter = $state("");
   let readingHistoryShelfFilterMode = $state<"substring" | "branch">(
@@ -5526,6 +5534,7 @@
         activeReadingHistoryIncludedTags.length > 0 ||
         activeReadingHistoryExcludedTags.length > 0 ||
         readingHistoryOwnedOnly ||
+        readingHistoryFavoritesOnly ||
         readingHistoryOnLoanOnly ||
         readingHistoryOnHoldOnly ||
         readingHistoryFormatFilter ||
@@ -5731,6 +5740,10 @@
     immediate = false;
   }
 
+  const favoriteReadCount = $derived(
+    synchronizedReadingHistory.filter((item) => Boolean(item.is_favorite)).length,
+  );
+
   const matchingReadingHistoryBase = $derived.by(() => {
     return synchronizedReadingHistory.filter((item) => {
       const excluded = Boolean(item.exclude_from_recommendations);
@@ -5740,6 +5753,7 @@
       return (
         matchesReadingHistorySearch(item, decisionsSearch) &&
         matchesRatingFilter(item, readingHistoryRatingFilter) &&
+        (!readingHistoryFavoritesOnly || Boolean(item.is_favorite)) &&
         matchesLengthFilter(item, readingHistoryLengthFilter) &&
         matchesGenreFilter(item, readingHistoryGenreFilter) &&
         matchesAuthorFilter(item, readingHistoryAuthorFilter) &&
@@ -6299,6 +6313,7 @@
     addTags?: string[];
     removeTags?: string[];
     excludeFromRecommendations?: boolean;
+    isFavorite?: boolean;
     originalLanguage?: string | null;
     country?: string | null;
     shelfLocation?: string | null;
@@ -6312,6 +6327,7 @@
     const addTags = action.addTags ?? [];
     const removeTags = action.removeTags ?? [];
     const hasExclude = action.excludeFromRecommendations !== undefined;
+    const hasFavorite = action.isFavorite !== undefined;
     const hasOriginalLanguage = Object.prototype.hasOwnProperty.call(
       action,
       "originalLanguage",
@@ -6325,6 +6341,7 @@
       !addTags.length &&
       !removeTags.length &&
       !hasExclude &&
+      !hasFavorite &&
       !hasOriginalLanguage &&
       !hasCountry &&
       !hasShelfLocation
@@ -6358,6 +6375,7 @@
           ...(hasExclude
             ? { exclude_from_recommendations: action.excludeFromRecommendations }
             : {}),
+          ...(hasFavorite ? { is_favorite: action.isFavorite } : {}),
           ...(hasOriginalLanguage
             ? { original_language: action.originalLanguage ?? null }
             : {}),
@@ -6389,6 +6407,9 @@
             id: item.id,
             tags: normalizePersonalTags(item.tags),
             exclude_from_recommendations: Boolean(item.exclude_from_recommendations),
+            ...(item.is_favorite !== undefined
+              ? { is_favorite: Boolean(item.is_favorite) }
+              : {}),
             ...(item.original_language !== undefined
               ? { original_language: normalizeOriginalLanguage(item.original_language) }
               : {}),
@@ -6408,6 +6429,12 @@
               country: normalizeCountry(item.country),
             })),
           );
+        }
+        if (hasFavorite) {
+          const nextFavCount = getOrCreateReadingHistoryCacheEntry(
+            requestCacheKey,
+          ).items.filter((entry) => Boolean(entry.is_favorite)).length;
+          onFavoritesChanged?.(nextFavCount);
         }
       }
 
@@ -6439,6 +6466,22 @@
 
       let summaryMessage = "";
       if (
+        hasFavorite &&
+        addTags.length === 0 &&
+        removeTags.length === 0 &&
+        !hasExclude &&
+        !hasOriginalLanguage &&
+        !hasCountry &&
+        !hasShelfLocation
+      ) {
+        summaryMessage = action.isFavorite
+          ? updatedCount > 0
+            ? `Marked ${updatedCount} ${updatedCount === 1 ? "book" : "books"} as ${updatedCount === 1 ? "a favorite" : "favorites"}.`
+            : "All selected books were already marked as favorites."
+          : updatedCount > 0
+            ? `Removed ${updatedCount} ${updatedCount === 1 ? "book" : "books"} from favorites.`
+            : "None of the selected books were marked as favorites.";
+      } else if (
         hasExclude &&
         addTags.length === 0 &&
         removeTags.length === 0 &&
@@ -6527,6 +6570,9 @@
             id: item.id,
             tags: normalizePersonalTags(item.previous_tags),
             exclude_from_recommendations: Boolean(item.previous_excluded),
+            ...(hasFavorite
+              ? { is_favorite: Boolean(item.previous_favorite) }
+              : {}),
             ...(hasOriginalLanguage
               ? {
                   original_language: normalizeOriginalLanguage(
@@ -6704,6 +6750,9 @@
             id: item.id,
             tags: normalizePersonalTags(item.tags),
             exclude_from_recommendations: Boolean(item.exclude_from_recommendations),
+            ...(item.is_favorite !== undefined
+              ? { is_favorite: Boolean(item.is_favorite) }
+              : {}),
             ...(item.original_language !== undefined
               ? { original_language: normalizeOriginalLanguage(item.original_language) }
               : {}),
@@ -6727,6 +6776,16 @@
               country: normalizeCountry(item.country),
             })),
           );
+        }
+        if (
+          banner.restoreItems.some((item) =>
+            Object.prototype.hasOwnProperty.call(item, "is_favorite"),
+          )
+        ) {
+          const nextFavCount = getOrCreateReadingHistoryCacheEntry(
+            requestCacheKey,
+          ).items.filter((entry) => Boolean(entry.is_favorite)).length;
+          onFavoritesChanged?.(nextFavCount);
         }
       }
       if (payload.job_id) {
@@ -7322,6 +7381,94 @@
     });
   }
 
+  async function toggleReadFavorite(item: ReadingHistoryItem) {
+    if (pendingFavoriteIds.has(item.id)) return;
+    const generation = readingHistoryGeneration;
+    const requestCacheKey = activeCacheKey;
+    const isStale = () =>
+      generation !== readingHistoryGeneration ||
+      requestCacheKey !== activeCacheKey;
+    const previousFavorite = Boolean(item.is_favorite);
+    const nextFavorite = !previousFavorite;
+    const nextPending = new Set(pendingFavoriteIds);
+    nextPending.add(item.id);
+    pendingFavoriteIds = nextPending;
+
+    markCachedReadingHistoryFavorite(requestCacheKey, item.id, {
+      is_favorite: nextFavorite,
+    });
+    const optimisticCount = getOrCreateReadingHistoryCacheEntry(
+      requestCacheKey,
+    ).items.filter((entry) => Boolean(entry.is_favorite)).length;
+    onFavoritesChanged?.(optimisticCount);
+
+    try {
+      const response = await fetch(`/api/reading-history/${item.id}`, {
+        method: "PUT",
+        headers: {
+          "content-type": "application/json",
+          ...profileHeaders,
+        },
+        body: JSON.stringify({ is_favorite: nextFavorite }),
+      });
+      const payload = (await response.json().catch(() => ({}))) as {
+        item?: Partial<ReadingHistoryItem>;
+        message?: string;
+        detail?: string;
+      };
+      if (isStale()) return;
+      if (!response.ok) {
+        throw new Error(
+          payloadErrorMessage(
+            payload,
+            nextFavorite
+              ? "Favorite could not be saved."
+              : "Favorite could not be removed.",
+          ),
+        );
+      }
+      const committedFavorite =
+        payload.item && typeof payload.item.is_favorite === "boolean"
+          ? payload.item.is_favorite
+          : nextFavorite;
+      markCachedReadingHistoryFavorite(requestCacheKey, item.id, {
+        is_favorite: committedFavorite,
+        ...(typeof payload.item?.source === "string" && payload.item.source
+          ? { source: payload.item.source }
+          : {}),
+      });
+      const committedCount = getOrCreateReadingHistoryCacheEntry(
+        requestCacheKey,
+      ).items.filter((entry) => Boolean(entry.is_favorite)).length;
+      onFavoritesChanged?.(committedCount);
+      announceActionSuccess(
+        committedFavorite
+          ? `Marked “${item.title}” as a favorite.`
+          : `Removed “${item.title}” from favorites.`,
+      );
+    } catch (error) {
+      if (isStale()) return;
+      markCachedReadingHistoryFavorite(requestCacheKey, item.id, {
+        is_favorite: previousFavorite,
+      });
+      const rollbackCount = getOrCreateReadingHistoryCacheEntry(
+        requestCacheKey,
+      ).items.filter((entry) => Boolean(entry.is_favorite)).length;
+      onFavoritesChanged?.(rollbackCount);
+      announceActionError(
+        error instanceof Error
+          ? error.message
+          : "Favorite status could not be updated.",
+      );
+    } finally {
+      if (!isStale()) {
+        const cleaned = new Set(pendingFavoriteIds);
+        cleaned.delete(item.id);
+        pendingFavoriteIds = cleaned;
+      }
+    }
+  }
+
   $effect(() => {
     const nextCacheKey = cacheKey;
     const currentRefreshVersion = scoreRefreshVersion;
@@ -7372,6 +7519,8 @@
       readingHistoryIncludedTags = [];
       readingHistoryExcludedTags = [];
       readingHistoryOwnedOnly = false;
+      readingHistoryFavoritesOnly = false;
+      pendingFavoriteIds = new Set();
       readingHistoryFormatFilter = "";
       readingHistoryShelfFilter = "";
       readingHistoryInventoryFilter = "all";
@@ -9063,6 +9212,45 @@
           <option value={band.key}>{band.label}</option>
         {/each}
       </LabeledSelect>
+      <button
+        type="button"
+        data-reading-history-favorites-only
+        aria-pressed={readingHistoryFavoritesOnly}
+        class={`btn btn-sm btn-reflow min-h-11 shrink-0 ${
+          readingHistoryFavoritesOnly
+            ? "preset-filled-primary-500"
+            : "preset-tonal-surface"
+        }`}
+        onclick={() => {
+          readingHistoryFavoritesOnly = !readingHistoryFavoritesOnly;
+          immediate = false;
+        }}
+      >
+        <Heart
+          size={14}
+          class={readingHistoryFavoritesOnly ? "fill-current" : ""}
+          aria-hidden="true"
+        />
+        <span>Favorites</span>
+        {#if favoriteReadCount > 0}
+          <span class="tabular-nums">({favoriteReadCount})</span>
+        {/if}
+      </button>
+      {#if onFindSimilarFavorites}
+        <button
+          type="button"
+          data-reading-history-similar-favorites-btn
+          class="btn btn-sm btn-reflow min-h-11 shrink-0 preset-tonal-primary"
+          disabled={favoriteReadCount === 0}
+          title={favoriteReadCount === 0
+            ? "Mark at least one read book as a favorite to find similar books"
+            : `Find books similar to your ${favoriteReadCount} favorite ${favoriteReadCount === 1 ? "read" : "reads"}`}
+          onclick={() => onFindSimilarFavorites?.()}
+        >
+          <Sparkles size={14} aria-hidden="true" />
+          <span>Similar to favorites</span>
+        </button>
+      {/if}
       <LabeledSelect
         id="reading-history-format-filter"
         class="block min-w-0 text-xs font-medium text-surface-800-200 sm:w-44"
@@ -11060,6 +11248,27 @@
           <div class="flex flex-wrap items-center gap-2">
             <button
               type="button"
+              data-history-bulk-favorite-btn
+              class="btn btn-sm btn-reflow min-h-10 shrink-0 preset-tonal-primary"
+              disabled={historyBulkPending || selectedHistoryCount === 0}
+              aria-busy={historyBulkPending}
+              onclick={() => void applyHistoryBulkEdit({ isFavorite: true })}
+            >
+              <Heart size={14} aria-hidden="true" />
+              <span>Mark favorite</span>
+            </button>
+            <button
+              type="button"
+              data-history-bulk-unfavorite-btn
+              class="btn btn-sm btn-reflow min-h-10 shrink-0 preset-tonal-surface"
+              disabled={historyBulkPending || selectedHistoryCount === 0}
+              aria-busy={historyBulkPending}
+              onclick={() => void applyHistoryBulkEdit({ isFavorite: false })}
+            >
+              Remove favorite
+            </button>
+            <button
+              type="button"
               data-history-bulk-exclude-btn
               class="btn btn-sm btn-reflow min-h-10 shrink-0 preset-tonal-warning"
               disabled={historyBulkPending || selectedHistoryCount === 0}
@@ -11100,6 +11309,8 @@
         {const readCwUnchanged = $derived((normalizeContentWarningsNote(readCwDraft) ?? "") === savedReadCwNote)}
         {const excluded = $derived(Boolean(item.exclude_from_recommendations))}
         {const excludePending = $derived(pendingExclusionIds.has(item.id))}
+        {const isFavorite = $derived(Boolean(item.is_favorite))}
+        {const favoritePending = $derived(pendingFavoriteIds.has(item.id))}
         {const readTags = $derived(item.tags ?? [])}
         {const readTagsEditorOpen = $derived(openReadTagsIds.has(item.id))}
         {const readTagInputValue = $derived(readTagInputs[item.id] ?? "")}
@@ -11159,6 +11370,15 @@
               </label>
               {/if}
               <span class="badge badge-sm preset-tonal-success tabular-nums" data-read-count-badge={item.id}>{itemCompletions.length > 1 ? `Read ${itemCompletions.length}×` : "Read"}</span>
+              {#if isFavorite}
+                <span
+                  class="badge badge-sm preset-tonal-primary inline-flex items-center gap-1"
+                  data-favorite-read-badge={item.id}
+                >
+                  <Heart size={11} class="fill-current" aria-hidden="true" />
+                  <span>Favorite</span>
+                </span>
+              {/if}
               {#if excluded}
                 <span
                   class="badge badge-sm border border-warning-500/40 preset-tonal-warning"
@@ -11225,6 +11445,19 @@
               <p class="line-clamp-2 text-sm leading-6 text-surface-800-200">{savedReview}</p>
             {/if}
             <div class="mt-auto flex flex-wrap items-center gap-2 pt-1">
+              <button
+                type="button"
+                data-favorite-read-toggle={item.id}
+                class={`btn btn-sm btn-reflow min-h-10 ${isFavorite ? "preset-tonal-primary" : "preset-tonal-surface"}`}
+                aria-pressed={isFavorite}
+                aria-label={isFavorite ? `Remove ${item.title} from favorites` : `Mark ${item.title} as favorite`}
+                disabled={favoritePending}
+                aria-busy={favoritePending}
+                onclick={() => void toggleReadFavorite(item)}
+              >
+                <Heart size={14} class={isFavorite ? "fill-current" : ""} aria-hidden="true" />
+                <span>{isFavorite ? "Favorited" : "Favorite"}</span>
+              </button>
               <button
                 type="button"
                 data-card-action="details"

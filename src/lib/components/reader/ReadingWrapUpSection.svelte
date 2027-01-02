@@ -1800,6 +1800,29 @@
               Yearly highlights
             </h4>
 
+            {#if wrapUp.favoriteBooks.length > 0}
+              <div data-wrap-up-favorites>
+                <p class="mb-1 text-xs font-medium text-surface-700-300">
+                  Favorites ({wrapUp.favoriteBooks.length})
+                </p>
+                <ul class="space-y-1 text-xs">
+                  {#each wrapUp.favoriteBooks as book (`fav-${book.id ?? ""}-${book.title}-${book.author}`)}
+                    <li class="flex items-baseline justify-between gap-2">
+                      <span class="text-reflow min-w-0 text-surface-950-50">
+                        <span class="font-medium">{book.title}</span>
+                        <span class="text-surface-700-300"> · {book.author}</span>
+                      </span>
+                      {#if book.rating !== null}
+                        <span class="shrink-0 font-medium text-surface-800-200 tabular-nums">
+                          {formatRating(book.rating)}★
+                        </span>
+                      {/if}
+                    </li>
+                  {/each}
+                </ul>
+              </div>
+            {/if}
+
             {#if wrapUp.highestRatedBooks.length > 0}
               <div data-wrap-up-highest-rated>
                 <p class="mb-1 text-xs font-medium text-surface-700-300">

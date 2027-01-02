@@ -14,6 +14,7 @@ export type NormalizedSimilarSeeds = {
   notSimilarToReads: number[];
   notSimilarToCandidates: number[];
   similarToList: number | null;
+  similarToFavorites: boolean;
 };
 
 export type SimilarSeedsValidationResult =
@@ -73,12 +74,35 @@ export function parsePositiveSeedIdStrings(rawValues: readonly string[]): {
   return { ids, hasInvalid };
 }
 
+function parseFavoritesFlagStrings(rawValues: readonly string[]): {
+  value: boolean;
+  hasInvalid: boolean;
+} {
+  let seenTrue = false;
+  let seenFalse = false;
+  for (const raw of rawValues) {
+    const cleaned = raw.trim().toLowerCase();
+    if (cleaned === "1" || cleaned === "true" || cleaned === "yes" || cleaned === "on") {
+      seenTrue = true;
+    } else if (cleaned === "0" || cleaned === "false" || cleaned === "no" || cleaned === "off") {
+      seenFalse = true;
+    } else {
+      return { value: false, hasInvalid: true };
+    }
+  }
+  if (seenTrue && seenFalse) {
+    return { value: false, hasInvalid: true };
+  }
+  return { value: seenTrue, hasInvalid: false };
+}
+
 export function validateSimilarSeeds(input: {
   similarToReads?: readonly number[];
   similarToCandidates?: readonly number[];
   notSimilarToReads?: readonly number[];
   notSimilarToCandidates?: readonly number[];
   similarToList?: number | null;
+  similarToFavorites?: boolean;
 }): SimilarSeedsValidationResult {
   const similarToReads = normalizePositiveSeedIdList(input.similarToReads);
   const similarToCandidates = normalizePositiveSeedIdList(
@@ -96,10 +120,18 @@ export function validateSimilarSeeds(input: {
     input.similarToList > 0
       ? input.similarToList
       : null;
+  const similarToFavorites = input.similarToFavorites === true;
 
   const posCount = similarToReads.length + similarToCandidates.length;
   const negCount = notSimilarToReads.length + notSimilarToCandidates.length;
 
+  if (similarToFavorites && (similarToList !== null || posCount > 0 || negCount > 0)) {
+    return {
+      ok: false,
+      message:
+        "Choose either similar_to_favorites or other similarity seeds, not both.",
+    };
+  }
   if (similarToList !== null && (posCount > 0 || negCount > 0)) {
     return {
       ok: false,
@@ -146,6 +178,7 @@ export function validateSimilarSeeds(input: {
       notSimilarToReads,
       notSimilarToCandidates,
       similarToList,
+      similarToFavorites,
     },
   };
 }
@@ -164,6 +197,9 @@ export function readUrlSimilarSeeds(searchParams: {
 
   const rawListValues = getAll("similar_to_list");
   const parsedList = parsePositiveSeedIdStrings(rawListValues);
+  const parsedFavorites = parseFavoritesFlagStrings(
+    getAll("similar_to_favorites"),
+  );
   const parsedPosReads = parsePositiveSeedIdStrings(getAll("similar_to_read"));
   const parsedPosCandidates = parsePositiveSeedIdStrings(
     getAll("similar_to_candidate"),
@@ -181,11 +217,13 @@ export function readUrlSimilarSeeds(searchParams: {
     notSimilarToReads: [],
     notSimilarToCandidates: [],
     similarToList: null,
+    similarToFavorites: false,
   };
 
   if (
     parsedList.hasInvalid ||
     parsedList.ids.length > 1 ||
+    parsedFavorites.hasInvalid ||
     parsedPosReads.hasInvalid ||
     parsedPosCandidates.hasInvalid ||
     parsedNegReads.hasInvalid ||
@@ -200,6 +238,7 @@ export function readUrlSimilarSeeds(searchParams: {
     notSimilarToReads: parsedNegReads.ids,
     notSimilarToCandidates: parsedNegCandidates.ids,
     similarToList: parsedList.ids[0] ?? null,
+    similarToFavorites: parsedFavorites.value,
   });
   return validated.ok ? validated.seeds : empty;
 }
@@ -208,6 +247,7 @@ export function resolveNormalizedSimilarSeeds(input: {
   similarToRead?: number | null;
   similarToCandidate?: number | null;
   similarToList?: number | null;
+  similarToFavorites?: boolean;
   similarToReads?: readonly number[];
   similarToCandidates?: readonly number[];
   notSimilarToReads?: readonly number[];
@@ -233,6 +273,7 @@ export function resolveNormalizedSimilarSeeds(input: {
     input.similarToList > 0
       ? input.similarToList
       : null;
+  const favorites = input.similarToFavorites === true;
 
   if (posReads.length > 0 || posCandidates.length > 0) {
     const validated = validateSimilarSeeds({
@@ -244,6 +285,7 @@ export function resolveNormalizedSimilarSeeds(input: {
       notSimilarToReads: negReads,
       notSimilarToCandidates: negCandidates,
       similarToList: null,
+      similarToFavorites: false,
     });
     if (validated.ok) return validated.seeds;
     return {
@@ -255,6 +297,7 @@ export function resolveNormalizedSimilarSeeds(input: {
       notSimilarToReads: [],
       notSimilarToCandidates: [],
       similarToList: null,
+      similarToFavorites: false,
     };
   }
   if (listId !== null) {
@@ -264,6 +307,17 @@ export function resolveNormalizedSimilarSeeds(input: {
       notSimilarToReads: [],
       notSimilarToCandidates: [],
       similarToList: listId,
+      similarToFavorites: false,
+    };
+  }
+  if (favorites) {
+    return {
+      similarToReads: [],
+      similarToCandidates: [],
+      notSimilarToReads: [],
+      notSimilarToCandidates: [],
+      similarToList: null,
+      similarToFavorites: true,
     };
   }
   return {
@@ -272,11 +326,13 @@ export function resolveNormalizedSimilarSeeds(input: {
     notSimilarToReads: [],
     notSimilarToCandidates: [],
     similarToList: null,
+    similarToFavorites: false,
   };
 }
 
 export function hasAnySimilarSeeds(seeds: NormalizedSimilarSeeds): boolean {
   return (
+    seeds.similarToFavorites ||
     seeds.similarToList !== null ||
     seeds.similarToReads.length > 0 ||
     seeds.similarToCandidates.length > 0 ||
@@ -293,6 +349,9 @@ export function isMultiSeedSimilar(seeds: NormalizedSimilarSeeds): boolean {
 }
 
 export function formatSimilarSeedsKey(seeds: NormalizedSimilarSeeds): string {
+  if (seeds.similarToFavorites) {
+    return "favorites";
+  }
   if (seeds.similarToList !== null) {
     return `list:${seeds.similarToList}`;
   }
