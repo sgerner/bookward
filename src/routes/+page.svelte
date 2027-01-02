@@ -213,6 +213,13 @@
   import type { BookCompanionLink } from "#lib/book-companion-links.js";
   import BookComponentsControl from "#lib/components/reader/BookComponentsControl.svelte";
   import BookCoverPicker from "#lib/components/reader/BookCoverPicker.svelte";
+  import BookTraitMixer from "#lib/components/reader/BookTraitMixer.svelte";
+  import {
+    countSelectedTraits,
+    matchesExcludedAuthor,
+    type BookTraitSource,
+    type TraitMixerSelection,
+  } from "#lib/book-trait-mixer.js";
   import { normalizeCoverUrl } from "#lib/cover-url.js";
   import BookShelfAcquisitionControls from "#lib/components/reader/BookShelfAcquisitionControls.svelte";
   import BookMoodPaceControls from "#lib/components/reader/BookMoodPaceControls.svelte";
@@ -1736,6 +1743,8 @@
   let discoverSettingPeriod = $state(
     initialWorldFilters("discover")?.settingPeriod ?? "",
   );
+  let discoverExcludedAuthor = $state("");
+  let savedExcludedAuthor = $state("");
   let savedTranslatedOnly = $state(
     Boolean(initialWorldFilters("saved")?.translatedOnly),
   );
@@ -6612,8 +6621,8 @@
         ? filteredDiscoverLoadedKey === activeDiscoverFilterKey && filteredDiscoverHasMore
         : unfilteredDiscoverHasMore,
   );
-  const discoverViewBooks = $derived(
-    digestVisible
+  const discoverViewBooks = $derived.by(() => {
+    const base = digestVisible
       ? digestRequested
         ? activeDigestReviewBooks.filter((book) =>
             matchesBookFilter(book, discoverSearch, discoverGenres),
@@ -6623,8 +6632,14 @@
             .filter((book) =>
               matchesBookFilter(book, discoverSearch, discoverGenres),
             )
-      : discoverBooks,
-  );
+      : discoverBooks;
+    if (!digestVisible && discoverExcludedAuthor.trim() !== "") {
+      return base.filter(
+        (book) => !matchesExcludedAuthor(book.author, discoverExcludedAuthor),
+      );
+    }
+    return base;
+  });
   // Similar-book and mood search order by similarity, so the first card may not be the best match.
   const discoverRankedBySimilarity = $derived(
     hasActiveDiscoverSimilar ||
@@ -6909,7 +6924,8 @@
             activeSavedCustomFieldDef,
             savedCustomFieldValue,
             savedCustomFieldOperator,
-          ),
+          ) &&
+          !matchesExcludedAuthor(book.author, savedExcludedAuthor),
         );
       if (savedSemanticMeta?.effective_mode === "semantic") {
         return applyShortlistMoodPaceRanking(reconciled);
@@ -6980,7 +6996,8 @@
               activeSavedCustomFieldDef,
               savedCustomFieldValue,
               savedCustomFieldOperator,
-            ),
+            ) &&
+            !matchesExcludedAuthor(book.author, savedExcludedAuthor),
         ),
         shortlistSort,
       ),
@@ -9933,6 +9950,7 @@
     discoverCountryFamiliarity = "all";
     discoverSettingPlace = "";
     discoverSettingPeriod = "";
+    discoverExcludedAuthor = "";
     discoverMoods = [];
     discoverPace = "";
     discoverMoodStrictness = DEFAULT_MOOD_STRICTNESS;
@@ -10126,6 +10144,7 @@
       savedMissingMetadata = "";
       savedSettingPlace = "";
       savedSettingPeriod = "";
+      savedExcludedAuthor = "";
       savedCustomFieldSlug = "";
       savedCustomFieldOperator = "eq";
       savedCustomFieldValue = "";
@@ -10188,6 +10207,7 @@
     discoverCountryFamiliarity = "all";
     discoverSettingPlace = "";
     discoverSettingPeriod = "";
+    discoverExcludedAuthor = "";
     const hadMoods = discoverMoods.length > 0;
     const hadPace = discoverPace !== "";
     const hadMoodStrictness =
@@ -11457,6 +11477,8 @@
     onViewChange: () => {
       notifications.dismissUndo();
       undoBookSnapshots.clear();
+      discoverExcludedAuthor = "";
+      savedExcludedAuthor = "";
     },
     onResetDecisionPagination: () => {
       readingHistoryVisibleCount = 30;
@@ -12132,6 +12154,101 @@
       country: "",
       countryFamiliarity: "new_countries",
     });
+  }
+  function applyBookTraitMixer(
+    targetView: "discover" | "saved",
+    book: BookTraitSource,
+    selection: TraitMixerSelection,
+  ) {
+    const appliedCount = countSelectedTraits(selection);
+    if (appliedCount === 0) return;
+    const nextGenres = normalizeIncludeGenres(
+      selection.genres.map((genre) => canonicalGenreForView(targetView, genre)),
+    );
+    const nextGenreKeys = new Set(
+      nextGenres.map((genre) => genre.trim().toLowerCase()),
+    );
+    const nextMoods = normalizeMoods(selection.moods);
+    const nextPace = normalizePaceFilter(selection.pace);
+    const nextSettingPlace = selection.settingPlace.trim();
+    const nextSettingPeriod = selection.settingPeriod.trim();
+    const nextPublishedAfter = selection.era?.start ?? null;
+    const nextPublishedBefore = selection.era?.end ?? null;
+    const nextLength = normalizeBookLength(selection.length);
+    const nextOriginalLanguage = selection.originalLanguage.trim();
+    const nextExcludedAuthor = selection.excludeAuthor
+      ? (book.author ?? "").trim()
+      : "";
+    recommendationsImmediate = false;
+
+    if (targetView === "saved") {
+      savedGenres = nextGenres;
+      if (nextGenreKeys.size > 0 && savedExcludedGenres.length > 0) {
+        savedExcludedGenres = savedExcludedGenres.filter(
+          (item) => !nextGenreKeys.has(item.trim().toLowerCase()),
+        );
+      }
+      savedMoods = nextMoods;
+      savedPace = nextPace;
+      savedSettingPlace = nextSettingPlace;
+      savedSettingPeriod = nextSettingPeriod;
+      savedPublishedAfterInput =
+        nextPublishedAfter !== null ? String(nextPublishedAfter) : "";
+      savedPublishedBeforeInput =
+        nextPublishedBefore !== null ? String(nextPublishedBefore) : "";
+      savedLength = nextLength;
+      savedOriginalLanguage = nextOriginalLanguage;
+      savedExcludedAuthor = nextExcludedAuthor;
+      syncViewFilterUrl("saved", {
+        genres: savedGenres,
+        excludeGenres: savedExcludedGenres,
+        moods: savedMoods,
+        pace: savedPace,
+        length: savedLength,
+        publishedAfter: nextPublishedAfter,
+        publishedBefore: nextPublishedBefore,
+      });
+      announceActionSuccess(
+        `Applied ${appliedCount} ${appliedCount === 1 ? "filter" : "filters"} to Shortlist.`,
+      );
+      return;
+    }
+
+    const switchingToDiscover = activeView !== "discover" || digestMode;
+    if (switchingToDiscover) {
+      digestMode = false;
+      clearFiltersForView("discover");
+      go("discover");
+    }
+    discoverGenres = nextGenres;
+    if (nextGenreKeys.size > 0 && discoverExcludedGenres.length > 0) {
+      discoverExcludedGenres = discoverExcludedGenres.filter(
+        (item) => !nextGenreKeys.has(item.trim().toLowerCase()),
+      );
+    }
+    discoverMoods = nextMoods;
+    discoverPace = nextPace;
+    discoverSettingPlace = nextSettingPlace;
+    discoverSettingPeriod = nextSettingPeriod;
+    discoverPublishedAfterInput =
+      nextPublishedAfter !== null ? String(nextPublishedAfter) : "";
+    discoverPublishedBeforeInput =
+      nextPublishedBefore !== null ? String(nextPublishedBefore) : "";
+    discoverLength = nextLength;
+    discoverOriginalLanguage = nextOriginalLanguage;
+    discoverExcludedAuthor = nextExcludedAuthor;
+    syncViewFilterUrl("discover", {
+      genres: discoverGenres,
+      excludeGenres: discoverExcludedGenres,
+      moods: discoverMoods,
+      pace: discoverPace,
+      length: discoverLength,
+      publishedAfter: nextPublishedAfter,
+      publishedBefore: nextPublishedBefore,
+    });
+    announceActionSuccess(
+      `Applied ${appliedCount} ${appliedCount === 1 ? "filter" : "filters"} to Discover.`,
+    );
   }
   function handleChallengePromptSearch(
     targetView: "discover" | "saved",
@@ -19226,6 +19343,7 @@
             savedMissingMetadata !== "" ||
             savedSettingPlace.trim() !== "" ||
             savedSettingPeriod.trim() !== "" ||
+            savedExcludedAuthor.trim() !== "" ||
             hasActiveSavedCustomFieldFilter)) ||
         (view === "decisions" &&
           decisionFilter === "dnf" &&
@@ -19252,7 +19370,8 @@
             discoverSettingPeriod.trim() !== "" ||
             discoverMoods.length > 0 ||
             discoverPace !== "" ||
-            discoverMoodStrictness !== DEFAULT_MOOD_STRICTNESS)),
+            discoverMoodStrictness !== DEFAULT_MOOD_STRICTNESS ||
+            discoverExcludedAuthor.trim() !== "")),
     );
   }
 
@@ -22015,6 +22134,40 @@
             </button>
           </section>
         {/if}
+        {const viewExcludedAuthor = $derived(
+          view === "saved"
+            ? savedExcludedAuthor.trim()
+            : view === "discover" && !digestVisible
+              ? discoverExcludedAuthor.trim()
+              : "",
+        )}
+        {#if viewExcludedAuthor}
+          <section
+            aria-label="Excluded author"
+            data-excluded-author-bar
+            class="mb-6 flex flex-wrap items-center justify-between gap-3 rounded-container bg-surface-500/10 px-4 py-2"
+          >
+            <div class="flex min-w-0 flex-wrap items-center gap-2">
+              <span class="text-xs font-medium text-surface-700-300">Excluding author:</span>
+              <button
+                type="button"
+                data-excluded-author-chip={viewExcludedAuthor}
+                aria-label={`Remove excluded author ${viewExcludedAuthor}`}
+                class="focus-ring inline-flex min-h-11 items-center gap-1.5 rounded-full preset-tonal-error px-3.5 py-1.5 text-xs font-medium transition-opacity hover:opacity-85"
+                onclick={() => {
+                  if (view === "saved") {
+                    savedExcludedAuthor = "";
+                  } else {
+                    discoverExcludedAuthor = "";
+                  }
+                }}
+              >
+                <span class="text-reflow">{viewExcludedAuthor}</span>
+                <X size={14} aria-hidden="true" />
+              </button>
+            </div>
+          </section>
+        {/if}
         {#if viewSupportsYearFilter && (viewHasYearFilter || viewPublicationYearRange.error)}
           <div
             data-year-filter-helper
@@ -24290,6 +24443,18 @@
                     notice={transientNotice ? { id: transientNotice.id, message: transientNotice.message, isError: formIsError } : null}
                     onClose={closeBookDetails}
                   >
+                    {#snippet traitMixer()}
+                      {const mixerTargetView = $derived<"discover" | "saved">(view === "saved" ? "saved" : "discover")}
+                      <BookTraitMixer
+                        bookId={book.id}
+                        {book}
+                        targetView={mixerTargetView}
+                        onApply={(selection) =>
+                          leaveBookDetails(() =>
+                            applyBookTraitMixer(mixerTargetView, book, selection),
+                          )}
+                      />
+                    {/snippet}
                     <div class="flex flex-col gap-3">
                       <div class="flex flex-wrap items-center gap-2 text-xs font-medium text-surface-700-300 sm:text-sm">
                 {@render bookBadges()}
@@ -25467,6 +25632,8 @@
                 entityId: list.id,
                 title: list.name,
               })}
+            onApplyTraitMixer={(item, selection) =>
+              applyBookTraitMixer("discover", item, selection)}
             onOpenSeriesInView={openStartedSeriesInView}
             onDiscoverUnreadCountries={openUnreadCountriesInDiscover}
             onOpenAuthorModal={openAuthorBacklistModal}

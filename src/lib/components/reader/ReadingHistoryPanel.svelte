@@ -142,6 +142,8 @@
   import SegmentedTabs from "#lib/components/SegmentedTabs.svelte";
   import FilterSlot from "./FilterSlot.svelte";
   import BookCustomFieldsSection from "./BookCustomFieldsSection.svelte";
+  import BookTraitMixer from "./BookTraitMixer.svelte";
+  import type { TraitMixerSelection } from "#lib/book-trait-mixer.js";
   import CustomFieldFilterControl from "./CustomFieldFilterControl.svelte";
   import {
     defaultCustomFieldFilterOperator,
@@ -495,6 +497,7 @@
     onRequestRemoveRead,
     onFindSimilar,
     onFindSimilarList = undefined,
+    onApplyTraitMixer = undefined,
     onOpenSeriesInView,
     onDiscoverUnreadCountries = undefined,
     onOpenAuthorModal = undefined,
@@ -582,6 +585,10 @@
       name: string;
       itemCount: number;
     }) => void;
+    onApplyTraitMixer?: (
+      item: ReadingHistoryItem,
+      selection: TraitMixerSelection,
+    ) => void;
     onOpenSeriesInView?: (view: "discover" | "saved", seriesName: string) => void;
     onDiscoverUnreadCountries?: () => void;
     onOpenAuthorModal?: (
@@ -11425,6 +11432,17 @@
                 notice={detailsNotice}
                 onClose={closeReadDetails}
               >
+                {#snippet traitMixer()}
+                  {#if onApplyTraitMixer}
+                    <BookTraitMixer
+                      bookId={item.id}
+                      book={item}
+                      targetView="discover"
+                      onApply={(selection) =>
+                        leaveReadDetails(() => onApplyTraitMixer(item, selection))}
+                    />
+                  {/if}
+                {/snippet}
             <StarRating
               value={item.rating}
               label={`Rating for ${item.title}`}
