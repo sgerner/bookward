@@ -18482,6 +18482,10 @@
   });
 
   $effect(() => {
+    workspaceFavoriteReadCount = data.favoriteReadCount ?? 0;
+  });
+
+  $effect(() => {
     const nextReadCountries = data.read_countries;
     if (previousDataReadCountries === nextReadCountries) return;
     previousDataReadCountries = nextReadCountries;

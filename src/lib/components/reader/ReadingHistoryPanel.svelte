@@ -5858,6 +5858,13 @@
     synchronizedReadingHistory.filter((item) => Boolean(item.is_favorite)).length,
   );
 
+  // Covers every way the count changes, including removal and merge.
+  $effect(() => {
+    if (readingHistoryState !== "ready") return;
+    const count = favoriteReadCount;
+    untrack(() => onFavoritesChanged?.(count));
+  });
+
   const matchingReadingHistoryBase = $derived.by(() => {
     return synchronizedReadingHistory.filter((item) => {
       const excluded = Boolean(item.exclude_from_recommendations);
@@ -6544,12 +6551,6 @@
             })),
           );
         }
-        if (hasFavorite) {
-          const nextFavCount = getOrCreateReadingHistoryCacheEntry(
-            requestCacheKey,
-          ).items.filter((entry) => Boolean(entry.is_favorite)).length;
-          onFavoritesChanged?.(nextFavCount);
-        }
       }
 
       if (payload.job_id) {
@@ -6890,16 +6891,6 @@
               country: normalizeCountry(item.country),
             })),
           );
-        }
-        if (
-          banner.restoreItems.some((item) =>
-            Object.prototype.hasOwnProperty.call(item, "is_favorite"),
-          )
-        ) {
-          const nextFavCount = getOrCreateReadingHistoryCacheEntry(
-            requestCacheKey,
-          ).items.filter((entry) => Boolean(entry.is_favorite)).length;
-          onFavoritesChanged?.(nextFavCount);
         }
       }
       if (payload.job_id) {
@@ -7511,10 +7502,6 @@
     markCachedReadingHistoryFavorite(requestCacheKey, item.id, {
       is_favorite: nextFavorite,
     });
-    const optimisticCount = getOrCreateReadingHistoryCacheEntry(
-      requestCacheKey,
-    ).items.filter((entry) => Boolean(entry.is_favorite)).length;
-    onFavoritesChanged?.(optimisticCount);
 
     try {
       const response = await fetch(`/api/reading-history/${item.id}`, {
@@ -7551,10 +7538,6 @@
           ? { source: payload.item.source }
           : {}),
       });
-      const committedCount = getOrCreateReadingHistoryCacheEntry(
-        requestCacheKey,
-      ).items.filter((entry) => Boolean(entry.is_favorite)).length;
-      onFavoritesChanged?.(committedCount);
       announceActionSuccess(
         committedFavorite
           ? `Marked “${item.title}” as a favorite.`
@@ -7565,17 +7548,14 @@
       markCachedReadingHistoryFavorite(requestCacheKey, item.id, {
         is_favorite: previousFavorite,
       });
-      const rollbackCount = getOrCreateReadingHistoryCacheEntry(
-        requestCacheKey,
-      ).items.filter((entry) => Boolean(entry.is_favorite)).length;
-      onFavoritesChanged?.(rollbackCount);
       announceActionError(
         error instanceof Error
           ? error.message
           : "Favorite status could not be updated.",
       );
     } finally {
-      if (!isStale()) {
+      // A history reload mid-request must not leave the button disabled.
+      if (requestCacheKey === activeCacheKey) {
         const cleaned = new Set(pendingFavoriteIds);
         cleaned.delete(item.id);
         pendingFavoriteIds = cleaned;

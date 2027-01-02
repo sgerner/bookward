@@ -1906,6 +1906,7 @@ def merge_reading_history_entries(
         "review_dimensions=?",
         "content_warnings=?",
         "exclude_from_recommendations=?",
+        "is_favorite=?",
         "source=?",
     ]
     update_params: list[Any] = [
@@ -1922,6 +1923,7 @@ def merge_reading_history_entries(
         next_review_dimensions_json,
         next_content_warnings,
         next_exclude,
+        int(any(bool(row.get("is_favorite")) for row in all_rows)),
         next_source,
     ]
     for field, value in metadata.items():
