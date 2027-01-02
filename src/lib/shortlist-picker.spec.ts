@@ -73,8 +73,37 @@ describe("sortShortlistBooks", () => {
 
   it("preserves score, title, and author sort modes", () => {
     expect(sortShortlistBooks(sample, "score").map((b) => b.id)).toEqual([6, 5, 3, 4, 2, 1]);
-    expect(sortShortlistBooks(sample, "title").map((b) => b.id)).toEqual([4, 5, 3, 6, 1, 2]);
-    expect(sortShortlistBooks(sample, "author").map((b) => b.id)).toEqual([6, 5, 4, 1, 3, 2]);
+    expect(sortShortlistBooks(sample, "title").map((b) => b.id)).toEqual([5, 2, 4, 3, 6, 1]);
+    expect(sortShortlistBooks(sample, "author").map((b) => b.id)).toEqual([3, 2, 5, 1, 4, 6]);
+  });
+
+  it("files titles without leading English articles and authors by surname with title tie-breaking", () => {
+    const filingSample = [
+      { id: 1, title: "A Wizard of Earthsea", author: "Ursula K. Le Guin", score: 85 },
+      { id: 2, title: "An Ember in the Ashes", author: "Sabaa Tahir", score: 82 },
+      { id: 3, title: "The Dispossessed", author: "Ursula K. Le Guin", score: 90 },
+      { id: 4, title: "Foundation", author: "Isaac Asimov", score: 88 },
+      { id: 5, title: "Where Do We Go from Here", author: "Martin Luther King Jr.", score: 86 },
+      { id: 6, title: "The Symposium", author: "Plato", score: 84 },
+    ];
+
+    expect(sortShortlistBooks(filingSample, "title").map((b) => b.title)).toEqual([
+      "The Dispossessed",
+      "An Ember in the Ashes",
+      "Foundation",
+      "The Symposium",
+      "Where Do We Go from Here",
+      "A Wizard of Earthsea",
+    ]);
+
+    expect(sortShortlistBooks(filingSample, "author").map((b) => b.title)).toEqual([
+      "Foundation",
+      "Where Do We Go from Here",
+      "The Dispossessed",
+      "A Wizard of Earthsea",
+      "The Symposium",
+      "An Ember in the Ashes",
+    ]);
   });
 
   it("sorts published_newest and published_oldest accurately with undated books last and score/title tie-breaking", () => {

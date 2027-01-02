@@ -888,7 +888,7 @@ describe("batched reading-history score buffering and sorting", () => {
 
     expect(
       sortReadingHistory(items, "author").map((item) => item.id),
-    ).toEqual([6, 3, 4, 2, 1, 5]);
+    ).toEqual([1, 4, 2, 6, 5, 3]);
 
     // Switching between non-score sorts (recent -> rating_low -> author) on already-scored visible items
     // issues zero network requests even if off-screen items remain unscored.
@@ -929,6 +929,94 @@ describe("batched reading-history score buffering and sorting", () => {
     currentSort = "author";
     await controller.sync();
     expect(fetchBatch).not.toHaveBeenCalled();
+  });
+
+  it("sorts Reading History titles without leading English articles and authors by surname with title filing tie-breaks", () => {
+    const items = [
+      {
+        id: 1,
+        title: "A Wizard of Earthsea",
+        author: "Ursula K. Le Guin",
+        rating: 5,
+        read_at: "2026-01-01",
+        created_at: "2026-01-01T00:00:00Z",
+        algorithm_score: 90,
+      },
+      {
+        id: 2,
+        title: "An Ember in the Ashes",
+        author: "Sabaa Tahir",
+        rating: 4,
+        read_at: "2026-01-02",
+        created_at: "2026-01-02T00:00:00Z",
+        algorithm_score: 85,
+      },
+      {
+        id: 3,
+        title: "The Dispossessed",
+        author: "Ursula K. Le Guin",
+        rating: 5,
+        read_at: "2026-01-03",
+        created_at: "2026-01-03T00:00:00Z",
+        algorithm_score: 92,
+      },
+      {
+        id: 4,
+        title: "Foundation",
+        author: "Isaac Asimov",
+        rating: 4.5,
+        read_at: "2026-01-04",
+        created_at: "2026-01-04T00:00:00Z",
+        algorithm_score: 88,
+      },
+      {
+        id: 5,
+        title: "Stride Toward Freedom",
+        author: "Martin Luther King Jr.",
+        rating: 5,
+        read_at: "2026-01-05",
+        created_at: "2026-01-05T00:00:00Z",
+        algorithm_score: 89,
+      },
+      {
+        id: 6,
+        title: "The Republic",
+        author: "Plato",
+        rating: 4,
+        read_at: "2026-01-06",
+        created_at: "2026-01-06T00:00:00Z",
+        algorithm_score: 84,
+      },
+      {
+        id: 7,
+        title: '"The" Anthology',
+        author: undefined,
+        rating: 3,
+        read_at: "2026-01-07",
+        created_at: "2026-01-07T00:00:00Z",
+        algorithm_score: 70,
+      },
+    ];
+
+    expect(sortReadingHistory(items, "title").map((item) => item.title)).toEqual([
+      "The Dispossessed",
+      "An Ember in the Ashes",
+      "Foundation",
+      "The Republic",
+      "Stride Toward Freedom",
+      '"The" Anthology',
+      "A Wizard of Earthsea",
+    ]);
+
+    expect(sortReadingHistory(items, "author").map((item) => item.title)).toEqual([
+      "Foundation",
+      "Stride Toward Freedom",
+      "The Dispossessed",
+      "A Wizard of Earthsea",
+      "The Republic",
+      "An Ember in the Ashes",
+      '"The" Anthology',
+    ]);
   });
 
   it("keeps dated reads ahead of undated past reads under recent, oldest, and pending score sorts", () => {

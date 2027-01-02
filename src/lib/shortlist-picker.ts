@@ -2,6 +2,10 @@ import {
   compareByEffectiveClassification,
   type ClassificationSourceItem,
 } from "./call-numbers.js";
+import {
+  compareByFilingAuthor,
+  compareByFilingTitle,
+} from "./filing-sort.js";
 
 export type DiscoverSort = "score" | "release_asc" | "contrast" | "neutral";
 
@@ -310,13 +314,10 @@ export function sortShortlistBooks<T extends ShortlistSortableBook>(
       return right.score - left.score || left.title.localeCompare(right.title);
     }
     if (sort === "title") {
-      return left.title.localeCompare(right.title);
+      return compareByFilingTitle(left, right);
     }
     if (sort === "author") {
-      return (
-        left.author.localeCompare(right.author) ||
-        left.title.localeCompare(right.title)
-      );
+      return compareByFilingAuthor(left, right);
     }
     if (sort === "ddc" || sort === "lcc" || sort === "call_number") {
       return (

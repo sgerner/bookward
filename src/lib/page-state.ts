@@ -14,6 +14,10 @@ import {
   parsePartialCalendarDate,
 } from "./reading-history-dates.js";
 import {
+  compareByFilingAuthor,
+  compareByFilingTitle,
+} from "./filing-sort.js";
+import {
   normalizeDiscoverSort,
   normalizeShortlistSort,
   type DiscoverSort,
@@ -4239,13 +4243,10 @@ export function sortReadingHistory<
       return left.rating! - right.rating! || left.title.localeCompare(right.title);
     }
     if (sort === "title") {
-      return left.title.localeCompare(right.title);
+      return compareByFilingTitle(left, right);
     }
     if (sort === "author") {
-      return (
-        (left.author ?? "").localeCompare(right.author ?? "") ||
-        left.title.localeCompare(right.title)
-      );
+      return compareByFilingAuthor(left, right);
     }
     if (sort === "ddc" || sort === "lcc" || sort === "call_number") {
       return (

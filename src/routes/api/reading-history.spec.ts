@@ -1416,7 +1416,7 @@ describe("+page.svelte shared date session & Recent reads synchronization (Chrom
       "Archive Book 304",
     );
     expect(uiCheck.authorSortFirst).toBe("Archive Book 303");
-    expect(uiCheck.authorSortLast).toBe("The Dispossessed");
+    expect(uiCheck.authorSortLast).toBe("Station Eleven");
     expect(uiCheck.scoreFetchesDelta).toBe(0);
     expect(uiCheck.bylineAfterRate303).toBe("Archive Author 303, Neil Gaiman");
     expect(uiCheck.isbnAfterRate303).toBe("9780060853983");
