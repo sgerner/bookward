@@ -74,6 +74,16 @@ export const POST: RequestHandler = async ({ request }) => {
       }
       exclude = record.exclude_from_recommendations;
     }
+    let isFavorite: boolean | undefined;
+    if (record.is_favorite !== undefined && record.is_favorite !== null) {
+      if (typeof record.is_favorite !== "boolean") {
+        return Response.json(
+          { message: "is_favorite must be a boolean." },
+          { status: 400 },
+        );
+      }
+      isFavorite = record.is_favorite;
+    }
     const hasOriginalLanguage = Object.prototype.hasOwnProperty.call(
       record,
       "original_language",
@@ -111,6 +121,7 @@ export const POST: RequestHandler = async ({ request }) => {
       parsedAdd.value.length === 0 &&
       parsedRemove.value.length === 0 &&
       exclude === undefined &&
+      isFavorite === undefined &&
       !hasOriginalLanguage &&
       !hasCountry &&
       !hasShelfLocation
@@ -118,7 +129,7 @@ export const POST: RequestHandler = async ({ request }) => {
       return Response.json(
         {
           message:
-            "Provide add_tags, remove_tags, exclude_from_recommendations, original_language, country, or shelf_location to update.",
+            "Provide add_tags, remove_tags, exclude_from_recommendations, is_favorite, original_language, country, or shelf_location to update.",
         },
         { status: 400 },
       );
@@ -128,6 +139,7 @@ export const POST: RequestHandler = async ({ request }) => {
       add_tags: parsedAdd.value,
       remove_tags: parsedRemove.value,
       ...(exclude !== undefined ? { exclude_from_recommendations: exclude } : {}),
+      ...(isFavorite !== undefined ? { is_favorite: isFavorite } : {}),
       ...(hasOriginalLanguage ? { original_language: originalLanguage } : {}),
       ...(hasCountry ? { country } : {}),
       ...(hasShelfLocation ? { shelf_location: shelfLocation } : {}),

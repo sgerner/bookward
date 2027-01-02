@@ -122,7 +122,7 @@
 <script lang="ts">
   import { enhance, type SubmitFunction } from "$app/forms";
   import { flushSync, onDestroy, tick, untrack } from "svelte";
-  import { ArrowRight, Bookmark, BookOpen, Check, ChevronDown, ChevronUp, ListOrdered, Pencil, Plus, Quote, RefreshCw, RotateCcwClock, Search, SlidersHorizontal, Sparkles, Star, Tag, Trash, TriangleAlert, Upload, UserCheck, UserPlus, VolumeX, Wrench, X } from "@lucide/svelte";
+  import { ArrowRight, BookOpen, Bookmark, Check, ChevronDown, ChevronUp, Download, Heart, Library, ListOrdered, Pencil, Plus, Quote, RefreshCw, RotateCcwClock, Search, SlidersHorizontal, Sparkles, Star, Tag, Trash, TriangleAlert, Upload, UserCheck, UserPlus, VolumeX, Wrench, X } from "@lucide/svelte";
   import {
     CONTENT_WARNINGS_NOTE_LENGTH_VALIDATION_MESSAGE,
     MAX_CONTENT_WARNINGS_NOTE_LENGTH,
@@ -142,6 +142,8 @@
   import SegmentedTabs from "#lib/components/SegmentedTabs.svelte";
   import FilterSlot from "./FilterSlot.svelte";
   import BookCustomFieldsSection from "./BookCustomFieldsSection.svelte";
+  import BookTraitMixer from "./BookTraitMixer.svelte";
+  import type { TraitMixerSelection } from "#lib/book-trait-mixer.js";
   import CustomFieldFilterControl from "./CustomFieldFilterControl.svelte";
   import {
     defaultCustomFieldFilterOperator,
@@ -152,6 +154,7 @@
   } from "#lib/custom-fields.js";
   import LabeledSelect from "#lib/components/LabeledSelect.svelte";
   import DuplicateReviewModal from "./DuplicateReviewModal.svelte";
+  import SeriesBacklistModal from "./SeriesBacklistModal.svelte";
   import type { MergeReadResponse } from "#lib/reading-history-duplicates.js";
   import StarRating from "#lib/components/StarRating.svelte";
   import { formatReadingHistoryStatus } from "#lib/live-status.js";
@@ -199,6 +202,7 @@
     MAX_BOOK_QUOTE_NOTE_LENGTH,
     MAX_BOOK_QUOTE_TEXT_LENGTH,
     MAX_ENTITY_NOTE_LENGTH,
+    buildQuotesExportUrl,
     formatQuoteLocationBadge,
     formatQuoteReviewDate,
     formatQuoteTimestamp,
@@ -207,6 +211,7 @@
     parseBookQuoteTagInput,
     parseBookQuoteText,
     parseEntityNote,
+    type BookQuoteExportFormat,
   } from "#lib/reading-history-quotes.js";
   import {
     BOOK_FORMAT_OPTIONS,
@@ -417,6 +422,7 @@
     getSharedRatingSession,
     getSharedReviewSession,
     markCachedReadingHistoryDate,
+    markCachedReadingHistoryFavorite,
     markCachedReadingHistoryItem,
     markCachedReadingHistoryScoreRefreshNeeded,
     markCachedReadingHistoryMetadata,
@@ -493,6 +499,9 @@
     onRequestRemoveRead,
     onFindSimilar,
     onFindSimilarList = undefined,
+    onApplyTraitMixer = undefined,
+    onFindSimilarFavorites = undefined,
+    onFavoritesChanged = undefined,
     onOpenSeriesInView,
     onDiscoverUnreadCountries = undefined,
     onOpenAuthorModal = undefined,
@@ -580,6 +589,12 @@
       name: string;
       itemCount: number;
     }) => void;
+    onApplyTraitMixer?: (
+      item: ReadingHistoryItem,
+      selection: TraitMixerSelection,
+    ) => void;
+    onFindSimilarFavorites?: () => void;
+    onFavoritesChanged?: (favoriteCount: number) => void;
     onOpenSeriesInView?: (view: "discover" | "saved", seriesName: string) => void;
     onDiscoverUnreadCountries?: () => void;
     onOpenAuthorModal?: (
@@ -875,6 +890,7 @@
     readingHistoryIncludedTags = [];
     readingHistoryExcludedTags = [];
     readingHistoryOwnedOnly = false;
+    readingHistoryFavoritesOnly = false;
     readingHistoryFormatFilter = "";
     readingHistoryShelfFilter = "";
     readingHistoryInventoryFilter = "all";
@@ -972,6 +988,16 @@
   );
   let startedSeriesError = $state("");
   let startedSeriesGeneration = 0;
+  let seriesBacklistTarget = $state<StartedSeriesSummaryItem | null>(null);
+  let seriesBacklistOpenerEl = $state<HTMLElement | null>(null);
+
+  function openSeriesBacklistModal(
+    series: StartedSeriesSummaryItem,
+    opener: HTMLElement | null,
+  ): void {
+    seriesBacklistOpenerEl = opener;
+    seriesBacklistTarget = series;
+  }
 
   function formatMissingVolumesLabel(missingVolumes: readonly string[]): string {
     if (missingVolumes.length === 0) return "";
@@ -1060,6 +1086,8 @@
   let readingHistoryIncludedTags = $state<string[]>([]);
   let readingHistoryExcludedTags = $state<string[]>([]);
   let readingHistoryOwnedOnly = $state(false);
+  let readingHistoryFavoritesOnly = $state(false);
+  let pendingFavoriteIds = $state<Set<number>>(new Set());
   let readingHistoryFormatFilter = $state<BookFormatFilter>("");
   let readingHistoryShelfFilter = $state("");
   let readingHistoryShelfFilterMode = $state<"substring" | "branch">(
@@ -1184,6 +1212,8 @@
   let quotesSearchResults = $state<BookQuoteSearchResult[]>([]);
   let quotesSearchTotal = $state(0);
   let quotesSearchError = $state("");
+  let quotesExportPending = $state<string | null>(null);
+  let quotesExportError = $state("");
   let quotesSearchReviewState = $state<
     Exclude<BookQuoteReviewStateFilter, "all">
   >("");
@@ -2152,6 +2182,7 @@
     quotesSearchQuery = "";
     quotesSearchTag = "";
     quotesSearchReviewState = "";
+    quotesExportError = "";
     previewUpcomingQuote = false;
     void runQuotesSearch("", "", "");
     if (hadTag) {
@@ -2159,6 +2190,97 @@
     }
     if (typeof document !== "undefined") {
       document.getElementById("reading-history-quotes-search")?.focus();
+    }
+  }
+
+  async function downloadQuotesExport(options: {
+    format: BookQuoteExportFormat;
+    q?: string;
+    tag?: string;
+    reviewState?: Exclude<BookQuoteReviewStateFilter, "all">;
+    readId?: number;
+    bookTitle?: string;
+  }) {
+    if (typeof window === "undefined" || quotesExportPending !== null) return;
+    const pendingKey =
+      options.readId !== undefined
+        ? `book:${options.readId}:${options.format}`
+        : `search:${options.format}`;
+    quotesExportPending = pendingKey;
+    if (options.readId !== undefined) {
+      const nextErrors = { ...quoteActionErrors };
+      delete nextErrors[options.readId];
+      quoteActionErrors = nextErrors;
+    } else {
+      quotesExportError = "";
+    }
+
+    const endpoint = buildQuotesExportUrl({
+      format: options.format,
+      q: options.q,
+      readId: options.readId,
+      tag: options.tag,
+      reviewState: options.reviewState,
+    });
+    const formatLabel = options.format === "csv" ? "CSV" : "Markdown";
+    const fallbackErrorMessage = options.bookTitle
+      ? `Could not export quotes for ${options.bookTitle} as ${formatLabel}.`
+      : `Could not export quotes as ${formatLabel}.`;
+
+    try {
+      const response = await fetch(endpoint, {
+        headers: { ...profileHeaders },
+      });
+      if (!response.ok) {
+        const payload = (await response.json().catch(() => ({}))) as {
+          message?: unknown;
+          detail?: unknown;
+        };
+        throw new Error(payloadErrorMessage(payload, fallbackErrorMessage));
+      }
+      const blob = await response.blob();
+      const disposition = response.headers.get("content-disposition") ?? "";
+      const filenameMatch = /filename="?([^";]+)"?/i.exec(disposition);
+      const fallbackDate = new Date().toISOString().slice(0, 10);
+      const fallbackExt = options.format === "csv" ? "csv" : "md";
+      const filename =
+        filenameMatch?.[1]?.trim() ||
+        `bookward-quotes-${fallbackDate}.${fallbackExt}`;
+
+      if (
+        typeof URL !== "undefined" &&
+        typeof URL.createObjectURL === "function"
+      ) {
+        const objectUrl = URL.createObjectURL(blob);
+        const link = document.createElement("a");
+        link.href = objectUrl;
+        link.download = filename;
+        link.style.display = "none";
+        document.body.appendChild(link);
+        try {
+          link.click();
+        } finally {
+          link.remove();
+          URL.revokeObjectURL(objectUrl);
+        }
+      }
+
+      const successMessage = options.bookTitle
+        ? `Exported quotes for ${options.bookTitle} as ${formatLabel}.`
+        : `Exported matching quotes as ${formatLabel}.`;
+      announceActionSuccess?.(successMessage);
+    } catch (error) {
+      const message = clientFetchErrorMessage(error, fallbackErrorMessage);
+      if (options.readId !== undefined) {
+        quoteActionErrors = { ...quoteActionErrors, [options.readId]: message };
+      } else {
+        quotesExportError = message;
+      }
+      announceActionError?.(message);
+    } finally {
+      if (quotesExportPending === pendingKey) {
+        quotesExportPending = null;
+      }
     }
   }
 
@@ -5526,6 +5648,7 @@
         activeReadingHistoryIncludedTags.length > 0 ||
         activeReadingHistoryExcludedTags.length > 0 ||
         readingHistoryOwnedOnly ||
+        readingHistoryFavoritesOnly ||
         readingHistoryOnLoanOnly ||
         readingHistoryOnHoldOnly ||
         readingHistoryFormatFilter ||
@@ -5731,6 +5854,17 @@
     immediate = false;
   }
 
+  const favoriteReadCount = $derived(
+    synchronizedReadingHistory.filter((item) => Boolean(item.is_favorite)).length,
+  );
+
+  // Covers every way the count changes, including removal and merge.
+  $effect(() => {
+    if (readingHistoryState !== "ready") return;
+    const count = favoriteReadCount;
+    untrack(() => onFavoritesChanged?.(count));
+  });
+
   const matchingReadingHistoryBase = $derived.by(() => {
     return synchronizedReadingHistory.filter((item) => {
       const excluded = Boolean(item.exclude_from_recommendations);
@@ -5740,6 +5874,7 @@
       return (
         matchesReadingHistorySearch(item, decisionsSearch) &&
         matchesRatingFilter(item, readingHistoryRatingFilter) &&
+        (!readingHistoryFavoritesOnly || Boolean(item.is_favorite)) &&
         matchesLengthFilter(item, readingHistoryLengthFilter) &&
         matchesGenreFilter(item, readingHistoryGenreFilter) &&
         matchesAuthorFilter(item, readingHistoryAuthorFilter) &&
@@ -6299,6 +6434,7 @@
     addTags?: string[];
     removeTags?: string[];
     excludeFromRecommendations?: boolean;
+    isFavorite?: boolean;
     originalLanguage?: string | null;
     country?: string | null;
     shelfLocation?: string | null;
@@ -6312,6 +6448,7 @@
     const addTags = action.addTags ?? [];
     const removeTags = action.removeTags ?? [];
     const hasExclude = action.excludeFromRecommendations !== undefined;
+    const hasFavorite = action.isFavorite !== undefined;
     const hasOriginalLanguage = Object.prototype.hasOwnProperty.call(
       action,
       "originalLanguage",
@@ -6325,6 +6462,7 @@
       !addTags.length &&
       !removeTags.length &&
       !hasExclude &&
+      !hasFavorite &&
       !hasOriginalLanguage &&
       !hasCountry &&
       !hasShelfLocation
@@ -6358,6 +6496,7 @@
           ...(hasExclude
             ? { exclude_from_recommendations: action.excludeFromRecommendations }
             : {}),
+          ...(hasFavorite ? { is_favorite: action.isFavorite } : {}),
           ...(hasOriginalLanguage
             ? { original_language: action.originalLanguage ?? null }
             : {}),
@@ -6389,6 +6528,9 @@
             id: item.id,
             tags: normalizePersonalTags(item.tags),
             exclude_from_recommendations: Boolean(item.exclude_from_recommendations),
+            ...(item.is_favorite !== undefined
+              ? { is_favorite: Boolean(item.is_favorite) }
+              : {}),
             ...(item.original_language !== undefined
               ? { original_language: normalizeOriginalLanguage(item.original_language) }
               : {}),
@@ -6439,6 +6581,22 @@
 
       let summaryMessage = "";
       if (
+        hasFavorite &&
+        addTags.length === 0 &&
+        removeTags.length === 0 &&
+        !hasExclude &&
+        !hasOriginalLanguage &&
+        !hasCountry &&
+        !hasShelfLocation
+      ) {
+        summaryMessage = action.isFavorite
+          ? updatedCount > 0
+            ? `Marked ${updatedCount} ${updatedCount === 1 ? "book" : "books"} as ${updatedCount === 1 ? "a favorite" : "favorites"}.`
+            : "All selected books were already marked as favorites."
+          : updatedCount > 0
+            ? `Removed ${updatedCount} ${updatedCount === 1 ? "book" : "books"} from favorites.`
+            : "None of the selected books were marked as favorites.";
+      } else if (
         hasExclude &&
         addTags.length === 0 &&
         removeTags.length === 0 &&
@@ -6527,6 +6685,9 @@
             id: item.id,
             tags: normalizePersonalTags(item.previous_tags),
             exclude_from_recommendations: Boolean(item.previous_excluded),
+            ...(hasFavorite
+              ? { is_favorite: Boolean(item.previous_favorite) }
+              : {}),
             ...(hasOriginalLanguage
               ? {
                   original_language: normalizeOriginalLanguage(
@@ -6704,6 +6865,9 @@
             id: item.id,
             tags: normalizePersonalTags(item.tags),
             exclude_from_recommendations: Boolean(item.exclude_from_recommendations),
+            ...(item.is_favorite !== undefined
+              ? { is_favorite: Boolean(item.is_favorite) }
+              : {}),
             ...(item.original_language !== undefined
               ? { original_language: normalizeOriginalLanguage(item.original_language) }
               : {}),
@@ -7322,6 +7486,83 @@
     });
   }
 
+  async function toggleReadFavorite(item: ReadingHistoryItem) {
+    if (pendingFavoriteIds.has(item.id)) return;
+    const generation = readingHistoryGeneration;
+    const requestCacheKey = activeCacheKey;
+    const isStale = () =>
+      generation !== readingHistoryGeneration ||
+      requestCacheKey !== activeCacheKey;
+    const previousFavorite = Boolean(item.is_favorite);
+    const nextFavorite = !previousFavorite;
+    const nextPending = new Set(pendingFavoriteIds);
+    nextPending.add(item.id);
+    pendingFavoriteIds = nextPending;
+
+    markCachedReadingHistoryFavorite(requestCacheKey, item.id, {
+      is_favorite: nextFavorite,
+    });
+
+    try {
+      const response = await fetch(`/api/reading-history/${item.id}`, {
+        method: "PUT",
+        headers: {
+          "content-type": "application/json",
+          ...profileHeaders,
+        },
+        body: JSON.stringify({ is_favorite: nextFavorite }),
+      });
+      const payload = (await response.json().catch(() => ({}))) as {
+        item?: Partial<ReadingHistoryItem>;
+        message?: string;
+        detail?: string;
+      };
+      if (isStale()) return;
+      if (!response.ok) {
+        throw new Error(
+          payloadErrorMessage(
+            payload,
+            nextFavorite
+              ? "Favorite could not be saved."
+              : "Favorite could not be removed.",
+          ),
+        );
+      }
+      const committedFavorite =
+        payload.item && typeof payload.item.is_favorite === "boolean"
+          ? payload.item.is_favorite
+          : nextFavorite;
+      markCachedReadingHistoryFavorite(requestCacheKey, item.id, {
+        is_favorite: committedFavorite,
+        ...(typeof payload.item?.source === "string" && payload.item.source
+          ? { source: payload.item.source }
+          : {}),
+      });
+      announceActionSuccess(
+        committedFavorite
+          ? `Marked “${item.title}” as a favorite.`
+          : `Removed “${item.title}” from favorites.`,
+      );
+    } catch (error) {
+      if (isStale()) return;
+      markCachedReadingHistoryFavorite(requestCacheKey, item.id, {
+        is_favorite: previousFavorite,
+      });
+      announceActionError(
+        error instanceof Error
+          ? error.message
+          : "Favorite status could not be updated.",
+      );
+    } finally {
+      // A history reload mid-request must not leave the button disabled.
+      if (requestCacheKey === activeCacheKey) {
+        const cleaned = new Set(pendingFavoriteIds);
+        cleaned.delete(item.id);
+        pendingFavoriteIds = cleaned;
+      }
+    }
+  }
+
   $effect(() => {
     const nextCacheKey = cacheKey;
     const currentRefreshVersion = scoreRefreshVersion;
@@ -7372,6 +7613,8 @@
       readingHistoryIncludedTags = [];
       readingHistoryExcludedTags = [];
       readingHistoryOwnedOnly = false;
+      readingHistoryFavoritesOnly = false;
+      pendingFavoriteIds = new Set();
       readingHistoryFormatFilter = "";
       readingHistoryShelfFilter = "";
       readingHistoryInventoryFilter = "all";
@@ -7403,6 +7646,8 @@
       quotesSearchResults = [];
       quotesSearchTotal = 0;
       quotesSearchError = "";
+      quotesExportPending = null;
+      quotesExportError = "";
       restoringQuoteId = null;
       quotesImportAbortController?.abort();
       quotesImportAbortController = null;
@@ -8566,6 +8811,16 @@
                   <div class="flex shrink-0 flex-wrap items-center gap-2">
                     <button
                       type="button"
+                      data-started-series-lookup={series.series_key}
+                      aria-label={`Look up series ${series.display_name}`}
+                      class="btn btn-xs btn-reflow min-h-10 preset-tonal-primary"
+                      onclick={(event) => openSeriesBacklistModal(series, event.currentTarget)}
+                    >
+                      <Library size={13} aria-hidden="true" />
+                      <span>Look up series</span>
+                    </button>
+                    <button
+                      type="button"
                       data-started-series-filter={series.series_key}
                       aria-pressed={active}
                       class={`btn btn-xs btn-reflow min-h-10 ${active ? "preset-tonal-primary font-semibold" : "preset-tonal-surface"}`}
@@ -9063,6 +9318,45 @@
           <option value={band.key}>{band.label}</option>
         {/each}
       </LabeledSelect>
+      <button
+        type="button"
+        data-reading-history-favorites-only
+        aria-pressed={readingHistoryFavoritesOnly}
+        class={`btn btn-sm btn-reflow min-h-11 shrink-0 ${
+          readingHistoryFavoritesOnly
+            ? "preset-filled-primary-500"
+            : "preset-tonal-surface"
+        }`}
+        onclick={() => {
+          readingHistoryFavoritesOnly = !readingHistoryFavoritesOnly;
+          immediate = false;
+        }}
+      >
+        <Heart
+          size={14}
+          class={readingHistoryFavoritesOnly ? "fill-current" : ""}
+          aria-hidden="true"
+        />
+        <span>Favorites</span>
+        {#if favoriteReadCount > 0}
+          <span class="tabular-nums">({favoriteReadCount})</span>
+        {/if}
+      </button>
+      {#if onFindSimilarFavorites}
+        <button
+          type="button"
+          data-reading-history-similar-favorites-btn
+          class="btn btn-sm btn-reflow min-h-11 shrink-0 preset-tonal-primary"
+          disabled={favoriteReadCount === 0}
+          title={favoriteReadCount === 0
+            ? "Mark at least one read book as a favorite to find similar books"
+            : `Find books similar to your ${favoriteReadCount} favorite ${favoriteReadCount === 1 ? "read" : "reads"}`}
+          onclick={() => onFindSimilarFavorites?.()}
+        >
+          <Sparkles size={14} aria-hidden="true" />
+          <span>Similar to favorites</span>
+        </button>
+      {/if}
       <LabeledSelect
         id="reading-history-format-filter"
         class="block min-w-0 text-xs font-medium text-surface-800-200 sm:w-44"
@@ -10288,9 +10582,54 @@
           {:else if quotesSearchState === "error"}
             <InlineAlert size="sm" message={quotesSearchError} />
           {:else if quotesSearchState === "ready"}
-            <p data-quotes-search-summary class="mb-2 text-xs text-surface-700-300 tabular-nums">
-              {quotesSearchTotal} {quotesSearchReviewState ? `${quotesSearchReviewState} ` : ""}{quotesSearchTotal === 1 ? "quote" : "quotes"}{quotesSearchTag ? ` tagged #${quotesSearchTag}` : ""}{quotesSearchQuery.trim() ? ` matching “${quotesSearchQuery.trim()}”` : !quotesSearchTag && !quotesSearchReviewState ? " saved across your library" : ""}
-            </p>
+            <div class="mb-2 flex flex-wrap items-center justify-between gap-2">
+              <p data-quotes-search-summary class="text-xs text-surface-700-300 tabular-nums">
+                {quotesSearchTotal} {quotesSearchReviewState ? `${quotesSearchReviewState} ` : ""}{quotesSearchTotal === 1 ? "quote" : "quotes"}{quotesSearchTag ? ` tagged #${quotesSearchTag}` : ""}{quotesSearchQuery.trim() ? ` matching “${quotesSearchQuery.trim()}”` : !quotesSearchTag && !quotesSearchReviewState ? " saved across your library" : ""}
+              </p>
+              <div class="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  data-quotes-export-markdown
+                  disabled={quotesSearchTotal === 0}
+                  aria-disabled={quotesExportPending !== null || undefined}
+                  aria-busy={quotesExportPending === "search:markdown"}
+                  class="btn btn-xs btn-reflow min-h-8 preset-tonal-surface"
+                  onclick={() =>
+                    void downloadQuotesExport({
+                      format: "markdown",
+                      q: quotesSearchQuery,
+                      tag: quotesSearchTag,
+                      reviewState: quotesSearchReviewState,
+                    })}
+                >
+                  <Download size={13} aria-hidden="true" />
+                  <span>{quotesExportPending === "search:markdown" ? "Exporting…" : "Export Markdown"}</span>
+                </button>
+                <button
+                  type="button"
+                  data-quotes-export-csv
+                  disabled={quotesSearchTotal === 0}
+                  aria-disabled={quotesExportPending !== null || undefined}
+                  aria-busy={quotesExportPending === "search:csv"}
+                  class="btn btn-xs btn-reflow min-h-8 preset-tonal-surface"
+                  onclick={() =>
+                    void downloadQuotesExport({
+                      format: "csv",
+                      q: quotesSearchQuery,
+                      tag: quotesSearchTag,
+                      reviewState: quotesSearchReviewState,
+                    })}
+                >
+                  <Download size={13} aria-hidden="true" />
+                  <span>{quotesExportPending === "search:csv" ? "Exporting…" : "Export CSV"}</span>
+                </button>
+              </div>
+            </div>
+            {#if quotesExportError}
+              <div class="mb-2">
+                <InlineAlert size="sm" message={quotesExportError} />
+              </div>
+            {/if}
             {#if quotesSearchResults.length === 0}
               <p data-quotes-search-empty class="text-xs text-surface-700-300">
                 {quotesSearchQuery.trim() || quotesSearchTag || quotesSearchReviewState
@@ -11060,6 +11399,27 @@
           <div class="flex flex-wrap items-center gap-2">
             <button
               type="button"
+              data-history-bulk-favorite-btn
+              class="btn btn-sm btn-reflow min-h-10 shrink-0 preset-tonal-primary"
+              disabled={historyBulkPending || selectedHistoryCount === 0}
+              aria-busy={historyBulkPending}
+              onclick={() => void applyHistoryBulkEdit({ isFavorite: true })}
+            >
+              <Heart size={14} aria-hidden="true" />
+              <span>Mark favorite</span>
+            </button>
+            <button
+              type="button"
+              data-history-bulk-unfavorite-btn
+              class="btn btn-sm btn-reflow min-h-10 shrink-0 preset-tonal-surface"
+              disabled={historyBulkPending || selectedHistoryCount === 0}
+              aria-busy={historyBulkPending}
+              onclick={() => void applyHistoryBulkEdit({ isFavorite: false })}
+            >
+              Remove favorite
+            </button>
+            <button
+              type="button"
               data-history-bulk-exclude-btn
               class="btn btn-sm btn-reflow min-h-10 shrink-0 preset-tonal-warning"
               disabled={historyBulkPending || selectedHistoryCount === 0}
@@ -11100,6 +11460,8 @@
         {const readCwUnchanged = $derived((normalizeContentWarningsNote(readCwDraft) ?? "") === savedReadCwNote)}
         {const excluded = $derived(Boolean(item.exclude_from_recommendations))}
         {const excludePending = $derived(pendingExclusionIds.has(item.id))}
+        {const isFavorite = $derived(Boolean(item.is_favorite))}
+        {const favoritePending = $derived(pendingFavoriteIds.has(item.id))}
         {const readTags = $derived(item.tags ?? [])}
         {const readTagsEditorOpen = $derived(openReadTagsIds.has(item.id))}
         {const readTagInputValue = $derived(readTagInputs[item.id] ?? "")}
@@ -11159,6 +11521,15 @@
               </label>
               {/if}
               <span class="badge badge-sm preset-tonal-success tabular-nums" data-read-count-badge={item.id}>{itemCompletions.length > 1 ? `Read ${itemCompletions.length}×` : "Read"}</span>
+              {#if isFavorite}
+                <span
+                  class="badge badge-sm preset-tonal-primary inline-flex items-center gap-1"
+                  data-favorite-read-badge={item.id}
+                >
+                  <Heart size={11} class="fill-current" aria-hidden="true" />
+                  <span>Favorite</span>
+                </span>
+              {/if}
               {#if excluded}
                 <span
                   class="badge badge-sm border border-warning-500/40 preset-tonal-warning"
@@ -11227,6 +11598,19 @@
             <div class="mt-auto flex flex-wrap items-center gap-2 pt-1">
               <button
                 type="button"
+                data-favorite-read-toggle={item.id}
+                class={`btn btn-sm btn-reflow min-h-10 ${isFavorite ? "preset-tonal-primary" : "preset-tonal-surface"}`}
+                aria-pressed={isFavorite}
+                aria-label={isFavorite ? `Remove ${item.title} from favorites` : `Mark ${item.title} as favorite`}
+                disabled={favoritePending}
+                aria-busy={favoritePending}
+                onclick={() => void toggleReadFavorite(item)}
+              >
+                <Heart size={14} class={isFavorite ? "fill-current" : ""} aria-hidden="true" />
+                <span>{isFavorite ? "Favorited" : "Favorite"}</span>
+              </button>
+              <button
+                type="button"
                 data-card-action="details"
                 class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface"
                 aria-label={`Details for ${item.title}`}
@@ -11284,6 +11668,17 @@
                 notice={detailsNotice}
                 onClose={closeReadDetails}
               >
+                {#snippet traitMixer()}
+                  {#if onApplyTraitMixer}
+                    <BookTraitMixer
+                      bookId={item.id}
+                      book={item}
+                      targetView="discover"
+                      onApply={(selection) =>
+                        leaveReadDetails(() => onApplyTraitMixer(item, selection))}
+                    />
+                  {/if}
+                {/snippet}
             <StarRating
               value={item.rating}
               label={`Rating for ${item.title}`}
@@ -12828,17 +13223,37 @@
                       <ChevronUp size={15} aria-hidden="true" class="shrink-0 text-surface-700-300" />
                       <span class="tabular-nums">Quotes ({itemQuoteCount})</span>
                     </button>
-                    <button
-                      type="button"
-                      data-add-book-quote={item.id}
-                      disabled={quotePending}
-                      class="focus-ring inline-flex min-h-8 items-center gap-1 rounded-full px-2.5 py-0.5 text-xs font-semibold preset-tonal-primary transition-colors hover:opacity-90 disabled:opacity-50"
-                      aria-label={`Add quote for ${item.title}`}
-                      onclick={() => void openNewQuoteForm(item)}
-                    >
-                      <Plus size={12} aria-hidden="true" />
-                      <span>Add quote</span>
-                    </button>
+                    <div class="flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        data-export-book-quotes={item.id}
+                        disabled={itemQuoteCount === 0}
+                        aria-disabled={quotesExportPending !== null || undefined}
+                        aria-busy={quotesExportPending === `book:${item.id}:markdown`}
+                        class="focus-ring inline-flex min-h-8 items-center gap-1 rounded-full px-2.5 py-0.5 text-xs font-semibold preset-tonal-surface transition-colors hover:opacity-90 disabled:opacity-50"
+                        aria-label={`Export quotes for ${item.title} as Markdown`}
+                        onclick={() =>
+                          void downloadQuotesExport({
+                            format: "markdown",
+                            readId: item.id,
+                            bookTitle: item.title,
+                          })}
+                      >
+                        <Download size={12} aria-hidden="true" />
+                        <span>{quotesExportPending === `book:${item.id}:markdown` ? "Exporting…" : "Export .md"}</span>
+                      </button>
+                      <button
+                        type="button"
+                        data-add-book-quote={item.id}
+                        disabled={quotePending}
+                        class="focus-ring inline-flex min-h-8 items-center gap-1 rounded-full px-2.5 py-0.5 text-xs font-semibold preset-tonal-primary transition-colors hover:opacity-90 disabled:opacity-50"
+                        aria-label={`Add quote for ${item.title}`}
+                        onclick={() => void openNewQuoteForm(item)}
+                      >
+                        <Plus size={12} aria-hidden="true" />
+                        <span>Add quote</span>
+                      </button>
+                    </div>
                   </div>
                   {#if itemQuotes.length > 0}
                     <div class="divide-y divide-surface-300-700/50">
@@ -13334,6 +13749,23 @@
     onMerged={handleDuplicatesMerged}
     {announceActionSuccess}
     {announceActionError}
+  />
+  <SeriesBacklistModal
+    open={seriesBacklistTarget !== null}
+    seriesName={seriesBacklistTarget?.display_name ?? ""}
+    seriesKey={seriesBacklistTarget?.series_key ?? ""}
+    author={seriesBacklistTarget?.author ?? ""}
+    missingVolumes={seriesBacklistTarget?.missing_volumes ?? []}
+    localEntries={seriesBacklistTarget?.entries ?? []}
+    opener={seriesBacklistOpenerEl}
+    {profileHeaders}
+    {announceActionError}
+    onShortlistChanged={() => {
+      void loadStartedSeries();
+    }}
+    onClose={() => {
+      seriesBacklistTarget = null;
+    }}
   />
 </section>
 

@@ -1,3 +1,4 @@
+import type { BookwardJsonCollectionCounts } from "#lib/reading-sources.js";
 import type { SubmitFunction } from "$app/forms";
 import type { BackupStatus } from "#lib/backup-status.js";
 import type { BookFormat } from "#lib/book-format.js";
@@ -292,6 +293,7 @@ export type FormState =
         shelfItems: number;
         activeLoans?: number;
         activeHolds?: number;
+        collections?: BookwardJsonCollectionCounts;
         duplicatesMerged: number;
         skipped: number;
         invalidRatings: number;
@@ -340,6 +342,7 @@ export type FormState =
         shelfItems: number;
         activeLoans?: number;
         activeHolds?: number;
+        collections?: BookwardJsonCollectionCounts;
         duplicatesMerged: number;
         skipped: number;
         invalidRatings: number;
@@ -557,6 +560,7 @@ export type ReadingHistoryItem = {
   review?: string;
   review_dimensions?: ReviewDimensions;
   exclude_from_recommendations?: boolean;
+  is_favorite?: boolean;
   tags?: string[];
   owned?: boolean;
   book_format?: BookFormat | null;

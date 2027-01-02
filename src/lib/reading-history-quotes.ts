@@ -32,6 +32,11 @@ export const BOOK_QUOTE_REVIEW_ACTIONS: readonly BookQuoteReviewAction[] = [
   "archive",
 ];
 
+export const BOOK_QUOTE_EXPORT_FORMATS = ["markdown", "csv"] as const;
+export type BookQuoteExportFormat = (typeof BOOK_QUOTE_EXPORT_FORMATS)[number];
+export const QUOTE_EXPORT_FORMAT_MESSAGE =
+  "Unsupported export format. Use 'markdown' or 'csv'.";
+
 export const QUOTE_REVIEW_STATE_MESSAGE =
   "Review state must be one of: active, mastered, or archived.";
 export const QUOTE_REVIEW_STATE_FILTER_MESSAGE =
@@ -379,4 +384,47 @@ export function parseBookQuoteReviewAction(
     return { ok: true, value: cleaned };
   }
   return { ok: false, message: QUOTE_REVIEW_ACTION_MESSAGE };
+}
+
+export function parseBookQuoteExportFormat(
+  value: unknown,
+): { ok: true; value: BookQuoteExportFormat } | { ok: false; message: string } {
+  if (typeof value !== "string") {
+    return { ok: false, message: QUOTE_EXPORT_FORMAT_MESSAGE };
+  }
+  const cleaned = value.trim().toLowerCase();
+  if (cleaned === "markdown" || cleaned === "csv") {
+    return { ok: true, value: cleaned };
+  }
+  return { ok: false, message: QUOTE_EXPORT_FORMAT_MESSAGE };
+}
+
+export function buildQuotesExportUrl(options: {
+  format: BookQuoteExportFormat;
+  q?: string;
+  readId?: number | null;
+  tag?: string;
+  reviewState?: Exclude<BookQuoteReviewStateFilter, "all">;
+}): string {
+  const params = new URLSearchParams();
+  params.set("format", options.format);
+  const trimmedQ = (options.q ?? "").trim();
+  if (trimmedQ) {
+    params.set("q", trimmedQ);
+  }
+  if (
+    typeof options.readId === "number" &&
+    Number.isSafeInteger(options.readId) &&
+    options.readId > 0
+  ) {
+    params.set("read_id", String(options.readId));
+  }
+  const normalizedTag = normalizeBookQuoteTag(options.tag ?? "");
+  if (normalizedTag) {
+    params.set("tag", normalizedTag);
+  }
+  if (options.reviewState) {
+    params.set("review_state", options.reviewState);
+  }
+  return `/api/export/quotes?${params.toString()}`;
 }

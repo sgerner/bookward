@@ -111,7 +111,11 @@ import {
   sanitizeJobError,
   throwEngineUnavailable,
 } from "#lib/server/engine.js";
-import { formatReadingSourceProvider } from "#lib/reading-sources.js";
+import {
+  formatCollectionCountParts,
+  formatReadingSourceProvider,
+  type BookwardJsonCollectionCounts,
+} from "#lib/reading-sources.js";
 import {
   canonicalIsbn,
   looksLikeIsbnQuery,
@@ -214,6 +218,7 @@ type SourceFilters = {
 type Overview = {
   counts?: {
     reads?: number;
+    favorite_reads?: number;
     candidates?: number;
     sources?: number;
     accepted_candidates?: number;
@@ -755,6 +760,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
         notSimilarToReads: [],
         notSimilarToCandidates: [],
         similarToList: null,
+        similarToFavorites: false,
       };
   const requestedSimilarToReads = requestedSimilarSeeds.similarToReads;
   const requestedSimilarToCandidates = requestedSimilarSeeds.similarToCandidates;
@@ -764,6 +770,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
   const requestedSimilarToRead = requestedSimilarToReads[0] ?? null;
   const requestedSimilarToCandidate = requestedSimilarToCandidates[0] ?? null;
   const requestedSimilarToList = requestedSimilarSeeds.similarToList;
+  const requestedSimilarToFavorites = requestedSimilarSeeds.similarToFavorites;
   const hasRequestedSimilarFilter = hasAnySimilarSeeds(requestedSimilarSeeds);
   const requestedDiscoverExcludeGenres = isDiscoverFilterEligible
     ? readExcludeGenres(url.searchParams)
@@ -904,7 +911,9 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
         if (requestedDiscoverSourceId !== null && hasRequestedSimilarFilter) {
           params.set("source_id", String(requestedDiscoverSourceId));
         }
-        if (requestedSimilarToList !== null) {
+        if (requestedSimilarToFavorites) {
+          params.set("similar_to_favorites", "1");
+        } else if (requestedSimilarToList !== null) {
           params.set("similar_to_list", String(requestedSimilarToList));
         } else {
           for (const readId of requestedSimilarToReads) {
@@ -1110,6 +1119,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
         history: [],
         read_countries: [] as string[],
         readCount: 0,
+        favoriteReadCount: 0,
         shortlistCount: 0,
         overviewJobs: IDLE_OVERVIEW_JOBS,
         hydrated: {
@@ -1388,6 +1398,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
     similar_to_read: number | null;
     similar_to_candidate: number | null;
     similar_to_list: number | null;
+    similar_to_favorites?: boolean;
     similar_to_reads?: number[];
     similar_to_candidates?: number[];
     not_similar_to_reads?: number[];
@@ -1431,6 +1442,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
       similar_to_read: requestedSimilarToRead,
       similar_to_candidate: requestedSimilarToCandidate,
       similar_to_list: requestedSimilarToList,
+      ...(requestedSimilarToFavorites ? { similar_to_favorites: true } : {}),
       ...(requestedSimilarToReads.length > 0
         ? { similar_to_reads: requestedSimilarToReads }
         : {}),
@@ -1660,6 +1672,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
     history: mappedOverview.history,
     read_countries: mappedOverview.read_countries,
     readCount: mappedOverview.readCount,
+    favoriteReadCount: mappedOverview.favoriteReadCount,
     shortlistCount: mappedOverview.shortlistCount,
     candidateCount: mappedOverview.candidateCount,
     acceptedCandidateCount: mappedOverview.acceptedCandidateCount,
@@ -2019,6 +2032,7 @@ type CsvEngineResponse = {
   shelf_items?: number;
   active_loans?: number;
   active_holds?: number;
+  collections?: Partial<Record<keyof BookwardJsonCollectionCounts, unknown>>;
   job_id?: string | number | null;
   total_rows?: number;
   duplicates_merged?: number;
@@ -2054,6 +2068,7 @@ type CsvPreviewEngineResponse = {
   shelf_items?: number;
   active_loans?: number;
   active_holds?: number;
+  collections?: Partial<Record<keyof BookwardJsonCollectionCounts, unknown>>;
   duplicates_merged?: number;
   skipped?: number;
   invalid_ratings?: number;
@@ -2076,6 +2091,27 @@ type CsvPreviewEngineResponse = {
   duplicate_rows?: CsvEngineDiagnosticRow[];
   truncated_duplicates?: boolean;
 };
+
+function normalizeBookwardCollectionCounts(
+  raw?: Partial<Record<keyof BookwardJsonCollectionCounts, unknown>> | null,
+): BookwardJsonCollectionCounts | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const count = (key: keyof BookwardJsonCollectionCounts): number =>
+    Math.max(0, Math.trunc(Number(raw[key] ?? 0) || 0));
+  return {
+    shortlist: count("shortlist"),
+    decisions: count("decisions"),
+    challenges: count("challenges"),
+    lists: count("lists"),
+    book_relationships: count("book_relationships"),
+    book_components: count("book_components"),
+    custom_field_definitions: count("custom_field_definitions"),
+    quotes: count("quotes"),
+    completions: count("completions"),
+    awards: count("awards"),
+    companion_links: count("companion_links"),
+  };
+}
 
 function normalizeCsvDiagnosticRows(
   rows?: CsvEngineDiagnosticRow[] | null,
@@ -2216,6 +2252,7 @@ async function handleCsvPreview(request: Request) {
       0,
       Math.trunc(Number(result.active_holds ?? 0) || 0),
     );
+    const collections = normalizeBookwardCollectionCounts(result.collections);
     const duplicatesMerged = Math.max(
       0,
       Math.trunc(Number(result.duplicates_merged ?? 0) || 0),
@@ -2293,6 +2330,7 @@ async function handleCsvPreview(request: Request) {
         `${activeHolds} active hold${activeHolds === 1 ? "" : "s"}`,
       );
     }
+    summaryParts.push(...formatCollectionCountParts(collections));
     if (uniqueTags > 0 && taggedBooks > 0) {
       summaryParts.push(
         `${uniqueTags} custom tag${uniqueTags === 1 ? "" : "s"} across ${taggedBooks} book${taggedBooks === 1 ? "" : "s"}`,
@@ -2324,6 +2362,7 @@ async function handleCsvPreview(request: Request) {
         shelfItems,
         ...(activeLoans > 0 ? { activeLoans } : {}),
         ...(activeHolds > 0 ? { activeHolds } : {}),
+        ...(collections ? { collections } : {}),
         duplicatesMerged,
         skipped,
         invalidRatings,
@@ -2421,6 +2460,8 @@ async function handleCsvImport(request: Request) {
       0,
       Math.trunc(Number(result.active_holds ?? 0) || 0),
     );
+    const collections = normalizeBookwardCollectionCounts(result.collections);
+    const collectionParts = formatCollectionCountParts(collections);
     const libbySummaryParts: string[] = [];
     if (activeLoans > 0) {
       libbySummaryParts.push(
@@ -2432,7 +2473,7 @@ async function handleCsvImport(request: Request) {
         `${activeHolds} active hold${activeHolds === 1 ? "" : "s"}`,
       );
     }
-    const importSummary =
+    const baseImportSummary =
       source === "libby_timeline" && result.imported === 0
         ? libbySummaryParts.length > 0
           ? `Synced ${libbySummaryParts.join(" and ")} from ${provider}`
@@ -2444,10 +2485,15 @@ async function handleCsvImport(request: Request) {
             ? `Synced ${shelfSummary} from ${provider}`
             : `Imported ${result.imported} ${noun} and synced ${shelfSummary} from ${provider}`
           : `Imported ${result.imported} ${noun} from ${provider}`;
+    const importSummary =
+      collectionParts.length > 0
+        ? `${baseImportSummary} (${collectionParts.join(", ")})`
+        : baseImportSummary;
     const hasDiagnostics =
       typeof result.total_rows === "number" ||
       typeof result.active_loans === "number" ||
       typeof result.active_holds === "number" ||
+      Boolean(collections) ||
       typeof result.duplicates_merged === "number" ||
       typeof result.skipped === "number" ||
       typeof result.invalid_ratings === "number" ||
@@ -2502,6 +2548,7 @@ async function handleCsvImport(request: Request) {
             shelfItems,
             ...(activeLoans > 0 ? { activeLoans } : {}),
             ...(activeHolds > 0 ? { activeHolds } : {}),
+            ...(collections ? { collections } : {}),
             duplicatesMerged,
             skipped,
             invalidRatings,

@@ -9410,6 +9410,148 @@ describe("page actions", () => {
     });
   });
 
+  it("forwards Bookward JSON provider label and structured collection counts on previewCsv and importCsv", async () => {
+    const collections = {
+      shortlist: 3,
+      decisions: 2,
+      challenges: 1,
+      lists: 2,
+      book_relationships: 4,
+      book_components: 5,
+      custom_field_definitions: 2,
+      quotes: 6,
+      completions: 3,
+      awards: 2,
+      companion_links: 1,
+    };
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            source: "bookward_json",
+            needs_column_mapping: false,
+            total_rows: 10,
+            ready_to_import: 10,
+            matched_existing: 4,
+            matched_by_id: 4,
+            new_books: 6,
+            shelves: { "to-read": 0, "currently-reading": 0, "did-not-finish": 0 },
+            shelf_items: 0,
+            active_loans: 1,
+            active_holds: 0,
+            collections,
+            duplicates_merged: 0,
+            skipped: 0,
+            invalid_ratings: 0,
+            importable_invalid_ratings: 0,
+            unique_tags: 0,
+            tagged_books: 0,
+            items: [
+              {
+                title: "The Left Hand of Darkness",
+                author: "Ursula K. Le Guin",
+                rating: 5,
+                read_at: "2025-01-15",
+              },
+            ],
+            truncated_items: false,
+            skip_reasons: [],
+            truncated_skips: false,
+            invalid_rating_rows: [],
+            truncated_invalid_ratings: false,
+            duplicate_rows: [],
+            truncated_duplicates: false,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            imported: 10,
+            source: "bookward_json",
+            shelves: { "to-read": 0, "currently-reading": 0, "did-not-finish": 0 },
+            shelf_items: 0,
+            active_loans: 1,
+            active_holds: 0,
+            collections,
+            total_rows: 10,
+            duplicates_merged: 0,
+            skipped: 0,
+            invalid_ratings: 0,
+            unique_tags: 0,
+            tagged_books: 0,
+            job_id: "job-bw-json-1",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ id: "job-bw-json-1", status: "complete" }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const jsonBlob = JSON.stringify({ schema_version: 1, reads: [] });
+    const previewBody = new FormData();
+    previewBody.set(
+      "file",
+      new File([jsonBlob], "bookward-library.json", { type: "application/json" }),
+    );
+    const previewRes = (await actions.previewCsv!({
+      request: new Request("http://afterword.test", { method: "POST", body: previewBody }),
+    } as never)) as {
+      message: string;
+      csvPreview: {
+        source: string;
+        provider: string;
+        matchedExisting?: number;
+        matchedById?: number;
+        newBooks?: number;
+        collections?: typeof collections;
+      };
+    };
+
+    expect(previewRes.message).toContain("Detected Bookward JSON");
+    expect(previewRes.message).toContain("3 shortlist books");
+    expect(previewRes.message).toContain("2 lists");
+    expect(previewRes.message).toContain("6 quotes");
+    expect(previewRes.csvPreview.source).toBe("bookward_json");
+    expect(previewRes.csvPreview.provider).toBe("Bookward JSON");
+    expect(previewRes.csvPreview.matchedExisting).toBe(4);
+    expect(previewRes.csvPreview.matchedById).toBe(4);
+    expect(previewRes.csvPreview.newBooks).toBe(6);
+    expect(previewRes.csvPreview.collections).toEqual(collections);
+
+    const importBody = new FormData();
+    importBody.set(
+      "file",
+      new File([jsonBlob], "bookward-library.json", { type: "application/json" }),
+    );
+    const importRes = (await actions.importCsv!({
+      request: new Request("http://afterword.test", { method: "POST", body: importBody }),
+    } as never)) as {
+      message: string;
+      reloadWorkspace: boolean;
+      csvImport: {
+        source: string;
+        provider: string;
+        imported: number;
+        collections?: typeof collections;
+      };
+    };
+
+    expect(importRes.reloadWorkspace).toBe(true);
+    expect(importRes.message).toContain("Imported 10 books from Bookward JSON");
+    expect(importRes.message).toContain("3 shortlist books");
+    expect(importRes.csvImport.source).toBe("bookward_json");
+    expect(importRes.csvImport.provider).toBe("Bookward JSON");
+    expect(importRes.csvImport.collections).toEqual(collections);
+  });
+
   it("forwards column_map and conflict_mode on previewCsv and importCsv and normalizes column mapping metadata", async () => {
     const fetchMock = vi
       .fn()

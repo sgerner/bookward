@@ -24,12 +24,22 @@ from .database import (
 from .identity import (
     ReadIdentityIndex,
     _folded_author_match_key,
+    _series_entry_volume_sort_key,
     book_author_identity_keys,
     book_canonical_author_key,
     book_openlibrary_work_id,
+    canonical_series_key,
+    classify_series_volume,
+    compute_missing_core_volumes,
+    _normalize_series_number,
+    derive_series_metadata,
+    expand_series_volume_core_numbers,
+    extract_series_info,
     folded_author_matches,
+    format_series_name,
     normalize_key,
 )
+from .subjects import extract_series_subjects
 from .ingestion import (
     load_verified_read_metadata_rows_in_connection,
     read_identity_rows_with_current_verified_work_ids,
@@ -60,6 +70,14 @@ MAX_VERIFIED_WORK_IDS = 40
 _OL_AUTHOR_ID_RE = re.compile(r"OL\d+A")
 _OL_WORK_ID_RE = re.compile(r"/works/OL\d+W")
 _YEAR_RE = re.compile(r"\b(1[4-9]\d{2}|20\d{2})\b")
+_PARTIAL_SPLIT_OF_RE = re.compile(
+    r"\b(?:part|pt\.?)\s+(?:\d{1,2}|[ivx]{1,4}|one|two|three|four)\s+of\s+(?:\d{1,2}|[ivx]{1,4}|two|three|four)\b",
+    re.IGNORECASE,
+)
+_PARTIAL_SPLIT_MARKER_RE = re.compile(
+    r"(?::|,|\(|-|—|–)\s*(?:part|pt\.?)\s+(?:\d{1,2}|[ivx]{1,4}|one|two|three|four)\b",
+    re.IGNORECASE,
+)
 
 
 class OpenLibraryBacklistError(RuntimeError):
@@ -722,6 +740,421 @@ async def lookup_author_backlist(
     return await _run_with_client(client)
 
 
+def _is_partial_split_edition(title: str) -> bool:
+    """Return True for split-volume partial editions such as 'Part 1 of 2' or 'Title: Part 1'."""
+    if not title:
+        return False
+    if _PARTIAL_SPLIT_OF_RE.search(title):
+        return True
+    return bool(_PARTIAL_SPLIT_MARKER_RE.search(title))
+
+
+def _match_series_fields(
+    names: object, positions: object, target_series_key: str
+) -> tuple[str, str | None] | None:
+    """Match the parallel `series_name` / `series_position` lists of a search doc."""
+    if not isinstance(names, list):
+        return None
+    if not isinstance(positions, list) or len(positions) != len(names):
+        positions = [None] * len(names)
+    for index, raw_name in enumerate(names):
+        name = format_series_name(raw_name)
+        if canonical_series_key(name) == target_series_key:
+            return (name, _normalize_series_number(positions[index]))
+    return None
+
+
+def _match_work_to_series(
+    title: str,
+    raw_subjects: object,
+    target_series_key: str,
+    target_display_name: str,
+    series_names: object = None,
+    series_positions: object = None,
+) -> tuple[str, str | None, str | None] | None:
+    """Match an Open Library work to `target_series_key`, returning `(series_name, volume, role)` or None."""
+    if _is_partial_split_edition(title):
+        return None
+
+    title_meta = derive_series_metadata(title)
+    # Open Library's own series fields; most works carry no `series:` subject.
+    listed = _match_series_fields(series_names, series_positions, target_series_key)
+    if listed:
+        name, volume = listed
+        volume = volume or title_meta.series_volume
+        return (name, volume, classify_series_volume(volume))
+    title_series_key = canonical_series_key(
+        title_meta.series_name, series_label=title_meta.series_label
+    )
+    if title_series_key and title_series_key != target_series_key:
+        return None
+
+    matched_subject_name = ""
+    matched_subject_volume: str | None = None
+    conflicting_subject_volume = False
+    for raw_tag in extract_series_subjects(raw_subjects, limit=None):
+        tag_body = re.sub(r"^series\s*:\s*", "", raw_tag, flags=re.IGNORECASE).strip()
+        tag_info = extract_series_info(tag_body, ranges=True)
+        tag_name = format_series_name(tag_info.series_name or tag_info.base_title or tag_body)
+        tag_key = canonical_series_key(tag_name)
+        if tag_key != target_series_key:
+            continue
+        if not matched_subject_name and tag_name:
+            matched_subject_name = tag_name
+        if tag_info.volume:
+            if matched_subject_volume is None:
+                matched_subject_volume = tag_info.volume
+            elif matched_subject_volume != tag_info.volume:
+                conflicting_subject_volume = True
+
+    if conflicting_subject_volume:
+        return None
+
+    if (
+        title_meta.series_volume
+        and matched_subject_volume
+        and title_meta.series_volume != matched_subject_volume
+    ):
+        return None
+
+    derived_meta = derive_series_metadata(title, raw_subjects)
+    derived_key = canonical_series_key(
+        derived_meta.series_name, series_label=derived_meta.series_label
+    )
+
+    if derived_key == target_series_key:
+        series_name = derived_meta.series_name or matched_subject_name or target_display_name
+        volume = title_meta.series_volume or matched_subject_volume or derived_meta.series_volume
+        return (series_name, volume, classify_series_volume(volume))
+
+    if matched_subject_name or title_series_key == target_series_key:
+        series_name = title_meta.series_name or matched_subject_name or target_display_name
+        volume = title_meta.series_volume or matched_subject_volume
+        return (series_name, volume, classify_series_volume(volume))
+
+    return None
+
+
+def _normalize_series_works_page(
+    payload: Mapping[str, Any],
+    *,
+    target_series_key: str,
+    target_display_name: str,
+    fallback_author: str,
+) -> tuple[int, list[dict[str, Any]]]:
+    raw_entries = payload.get("docs")
+    if not isinstance(raw_entries, list):
+        raise OpenLibraryBacklistError(
+            "Open Library series works response did not contain results."
+        )
+    raw_size = payload.get("numFound")
+    total_works = (
+        int(raw_size)
+        if isinstance(raw_size, int) and raw_size >= 0
+        else len(raw_entries)
+    )
+    normalized: list[dict[str, Any]] = []
+    seen_work_ids: set[str] = set()
+    for entry in raw_entries:
+        if not isinstance(entry, dict):
+            continue
+        work_id = normalize_ol_work_id(entry.get("key"))
+        title = " ".join(str(entry.get("title") or "").split()).strip()
+        if not work_id or not title or work_id in seen_work_ids:
+            continue
+        matched = _match_work_to_series(
+            title,
+            entry.get("subject"),
+            target_series_key,
+            target_display_name,
+            entry.get("series_name"),
+            entry.get("series_position"),
+        )
+        if matched is None:
+            continue
+        seen_work_ids.add(work_id)
+        series_name, series_volume, series_role = matched
+        raw_authors = entry.get("author_name")
+        author_name = ""
+        if isinstance(raw_authors, list):
+            for candidate_author in raw_authors:
+                if isinstance(candidate_author, str) and candidate_author.strip():
+                    author_name = candidate_author.strip()
+                    break
+        elif isinstance(raw_authors, str) and raw_authors.strip():
+            author_name = raw_authors.strip()
+        if not author_name:
+            author_name = fallback_author
+        year = parse_publication_year(entry)
+        normalized.append(
+            {
+                "work_id": work_id,
+                "title": title,
+                "author": author_name,
+                "first_publication_year": year,
+                "openlibrary_url": f"https://openlibrary.org{work_id}",
+                "series_name": series_name,
+                "series_volume": series_volume,
+                "series_role": series_role,
+            }
+        )
+
+    normalized.sort(
+        key=lambda item: (
+            _series_entry_volume_sort_key(item.get("series_volume")),
+            (
+                0,
+                int(item["first_publication_year"]),
+            )
+            if isinstance(item.get("first_publication_year"), int)
+            else (1, 0),
+            str(item.get("title") or "").casefold(),
+            str(item.get("work_id") or ""),
+        )
+    )
+    return total_works, normalized
+
+
+def _collect_local_series_state(target_series_key: str) -> dict[str, Any]:
+    """Load local read/candidate indexes and missing core volumes for a series."""
+    with connect() as con:
+        enriched_reads = _load_projected_reads(con)
+        raw_series_reads = [
+            dict(item)
+            for item in con.execute(
+                "SELECT title, author, COALESCE(exclude_from_recommendations, 0) AS excluded "
+                "FROM reads"
+            ).fetchall()
+        ]
+        quality_projection = _quality_identity_projection(con)
+        candidate_rows = [
+            _projected_verified_identity_row(dict(item))
+            for item in con.execute(
+                "SELECT c.id, c.title, c.author, c.status, c.isbn13, c.isbn10, "
+                f"c.genres, {quality_projection} "
+                "FROM candidates c "
+                "LEFT JOIN candidate_quality q ON q.candidate_id = c.id "
+                "WHERE c.status IN ('saved', 'imported', 'recommended', 'rejected', 'maybe_later', 'dnf') "
+                "ORDER BY c.id"
+            ).fetchall()
+        ]
+        accepted_recommended = [
+            item
+            for item in candidate_rows
+            if item.get("status") == "recommended"
+            and str(item.get("quality_status") or "").strip().casefold() == "accepted"
+        ]
+        eligible_discover_sources = (
+            resolve_eligible_candidate_sources(accepted_recommended, con=con)
+            if accepted_recommended
+            else {}
+        )
+
+    included_volumes: list[str] = []
+    excluded_core_numbers: set[int] = set()
+    author_counts: Counter[str] = Counter()
+    for read_row in raw_series_reads:
+        meta = derive_series_metadata(read_row.get("title"))
+        row_key = canonical_series_key(meta.series_name, series_label=meta.series_label)
+        if row_key != target_series_key:
+            continue
+        if int(read_row.get("excluded") or 0) == 1:
+            if meta.series_volume:
+                excluded_core_numbers.update(
+                    expand_series_volume_core_numbers(meta.series_volume)
+                )
+            continue
+        if meta.series_volume:
+            included_volumes.append(meta.series_volume)
+        author_text = str(read_row.get("author") or "").strip()
+        if author_text:
+            author_counts[author_text] += 1
+
+    missing_volumes = [
+        volume
+        for volume in compute_missing_core_volumes(included_volumes)
+        if int(volume) not in excluded_core_numbers
+    ]
+    primary_author = (
+        sorted(author_counts.items(), key=lambda pair: (-pair[1], pair[0]))[0][0]
+        if author_counts
+        else ""
+    )
+
+    shortlist_rows = [
+        item for item in candidate_rows if item.get("status") in ("saved", "imported")
+    ]
+    discover_rows = [
+        item
+        for item in accepted_recommended
+        if item.get("id") is not None and int(item["id"]) in eligible_discover_sources
+    ]
+    past_decision_rows = [
+        item
+        for item in candidate_rows
+        if item.get("status") in ("rejected", "maybe_later", "dnf")
+    ]
+
+    return {
+        "missing_volumes": missing_volumes,
+        "primary_author": primary_author,
+        "read_index": ReadIdentityIndex.from_reads(enriched_reads, retain_rows=True),
+        "shortlist_index": ReadIdentityIndex.from_reads(shortlist_rows, retain_rows=True),
+        "discover_index": ReadIdentityIndex.from_reads(discover_rows, retain_rows=True),
+        "past_index": ReadIdentityIndex.from_reads(past_decision_rows, retain_rows=True),
+    }
+
+
+def _annotate_series_works(
+    works: list[dict[str, Any]],
+    *,
+    fallback_author: str,
+    local_state: Mapping[str, Any],
+    missing_volumes: list[str],
+) -> list[dict[str, Any]]:
+    base_annotated = _annotate_works_with_local_status(
+        works,
+        fallback_author=fallback_author,
+        local_state=local_state,
+    )
+    missing_set = set(missing_volumes)
+    enriched: list[dict[str, Any]] = []
+    for raw_work, item in zip(works, base_annotated):
+        series_volume = raw_work.get("series_volume")
+        fills_missing = False
+        if item["local_status"] != "read" and missing_set and isinstance(series_volume, str) and series_volume:
+            covered = expand_series_volume_core_numbers(series_volume)
+            fills_missing = any(str(num) in missing_set for num in covered)
+        enriched.append(
+            {
+                **item,
+                "series_name": raw_work.get("series_name") or "",
+                "series_volume": series_volume,
+                "series_role": raw_work.get("series_role"),
+                "fills_missing_volume": fills_missing,
+            }
+        )
+    return enriched
+
+
+async def lookup_series_backlist(
+    *,
+    series: str | None = None,
+    key: str | None = None,
+    author: str | None = None,
+    offset: int = 0,
+    limit: int = DEFAULT_PAGE_LIMIT,
+    client: httpx.AsyncClient | None = None,
+) -> dict[str, Any]:
+    """Look up paginated Open Library works for a series and annotate local status and gaps."""
+    raw_series = (series or "").strip()
+    raw_key = (key or "").strip()
+    raw_author = (author or "").strip()
+
+    target_series_key = canonical_series_key(raw_series) or canonical_series_key(raw_key)
+    if not target_series_key:
+        raise ValueError("Valid series name or key is required.")
+
+    display_name = (
+        format_series_name(raw_series)
+        or format_series_name(raw_key)
+        or raw_series
+        or raw_key
+    )
+    bounded_offset = max(0, int(offset))
+    bounded_limit = max(1, min(MAX_PAGE_LIMIT, int(limit)))
+
+    local_state = await asyncio.to_thread(_collect_local_series_state, target_series_key)
+    effective_author = raw_author or str(local_state.get("primary_author") or "").strip()
+    author_cache_part = (
+        _folded_author_match_key(effective_author) or effective_author.casefold()
+        if effective_author
+        else "*"
+    )
+    cache_key = (
+        f"series:{target_series_key}:author:{author_cache_part}:"
+        f"offset:{bounded_offset}:limit:{bounded_limit}"
+    )
+
+    cached_page = await asyncio.to_thread(_read_cache_entry, cache_key)
+
+    async def _run_with_client(active_client: httpx.AsyncClient) -> dict[str, Any]:
+        page_cached = False
+        if cached_page is not None:
+            total_works = int(cached_page["total_works"])
+            raw_works = cached_page["payload"].get("works")
+            works = raw_works if isinstance(raw_works, list) else []
+            raw_entry_count = int(cached_page["payload"].get("raw_count") or len(works))
+            page_cached = True
+        else:
+            query_params: dict[str, Any] = {
+                "q": display_name,
+                "fields": (
+                    "key,title,author_name,first_publish_year,subject,"
+                    "series_name,series_position"
+                ),
+                "limit": bounded_limit,
+                "offset": bounded_offset,
+            }
+            if effective_author:
+                query_params["author"] = effective_author
+            params = urlencode(query_params)
+            payload = await _ol_get_json(
+                active_client, f"{OPEN_LIBRARY_SEARCH_URL}?{params}"
+            )
+            raw_entries = payload.get("docs")
+            raw_entry_count = len(raw_entries) if isinstance(raw_entries, list) else 0
+            total_works, works = _normalize_series_works_page(
+                payload,
+                target_series_key=target_series_key,
+                target_display_name=display_name,
+                fallback_author=effective_author,
+            )
+            ttl = POSITIVE_TTL_SECONDS if works else MISS_TTL_SECONDS
+            await asyncio.to_thread(
+                _write_cache_entry,
+                cache_key=cache_key,
+                ol_author_id="",
+                ol_author_name=effective_author,
+                resolution_source="series_search",
+                total_works=total_works,
+                payload={"works": works, "raw_count": raw_entry_count},
+                ttl_seconds=ttl,
+            )
+
+        missing_volumes: list[str] = list(local_state.get("missing_volumes") or [])
+        annotated = _annotate_series_works(
+            works,
+            fallback_author=effective_author,
+            local_state=local_state,
+            missing_volumes=missing_volumes,
+        )
+        next_offset_candidate = bounded_offset + raw_entry_count
+        has_more = raw_entry_count > 0 and next_offset_candidate < total_works
+        unread_count = sum(1 for item in annotated if item["local_status"] == "unread")
+
+        return {
+            "status": "ok" if annotated else "not_found",
+            "series": display_name,
+            "canonical_key": target_series_key,
+            "author": effective_author,
+            "missing_volumes": missing_volumes,
+            "total_works": total_works,
+            "offset": bounded_offset,
+            "limit": bounded_limit,
+            "has_more": has_more,
+            "next_offset": next_offset_candidate if has_more else None,
+            "cached": page_cached,
+            "unread_count": unread_count,
+            "works": annotated,
+        }
+
+    if client is None:
+        async with metadata_client() as owned_client:
+            return await _run_with_client(owned_client)
+    return await _run_with_client(client)
+
+
 def _ensure_author_backlist_source(con) -> int:
     existing = con.execute(
         "SELECT id FROM sources WHERE url=? OR kind=? ORDER BY id LIMIT 1",
@@ -775,6 +1208,50 @@ def _backfill_candidate_metadata(
     )
 
 
+def _format_candidate_series_tag(
+    series_name: str | None, series_volume: str | None
+) -> str:
+    clean_name = format_series_name(series_name)
+    if not clean_name:
+        return ""
+    clean_vol = str(series_volume or "").strip()
+    if clean_vol:
+        return f"series:{clean_name} #{clean_vol}"
+    return f"series:{clean_name}"
+
+
+def _backfill_candidate_series_tag(
+    con: sqlite3.Connection,
+    cand_id: int,
+    series_tag: str,
+) -> None:
+    if not series_tag:
+        return
+    existing = con.execute(
+        "SELECT title, genres FROM candidates WHERE id=?",
+        (cand_id,),
+    ).fetchone()
+    if existing is None:
+        return
+    try:
+        raw_genres = json.loads(str(existing["genres"] or "[]"))
+    except ValueError:
+        raw_genres = []
+    genres_list = (
+        [str(item) for item in raw_genres if isinstance(item, str)]
+        if isinstance(raw_genres, list)
+        else []
+    )
+    if derive_series_metadata(existing["title"], genres_list).series_name:
+        return
+    if series_tag not in genres_list:
+        genres_list.append(series_tag)
+        con.execute(
+            "UPDATE candidates SET genres=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+            (json.dumps(genres_list, ensure_ascii=False), cand_id),
+        )
+
+
 def shortlist_author_backlist_work(
     *,
     title: str,
@@ -782,6 +1259,8 @@ def shortlist_author_backlist_work(
     work_id: str | None = None,
     first_publication_year: int | None = None,
     isbn: str | None = None,
+    series_name: str | None = None,
+    series_volume: str | None = None,
 ) -> tuple[int, bool]:
     """Find or create the candidate for a backlist work, without creating duplicates.
 
@@ -813,6 +1292,7 @@ def shortlist_author_backlist_work(
     source_url = (
         f"https://openlibrary.org{cleaned_work_id}" if cleaned_work_id else ""
     )
+    series_tag = _format_candidate_series_tag(series_name, series_volume)
 
     with transaction() as con:
         enriched_reads = _load_projected_reads(con)
@@ -869,6 +1349,7 @@ def shortlist_author_backlist_work(
                 isbn13=isbn13,
                 isbn10=isbn10,
             )
+            _backfill_candidate_series_tag(con, cand_id, series_tag)
             return (cand_id, current_status in ("saved", "imported"))
 
         source_id = _ensure_author_backlist_source(con)
@@ -889,6 +1370,7 @@ def shortlist_author_backlist_work(
                 isbn13=isbn13,
                 isbn10=isbn10,
             )
+            _backfill_candidate_series_tag(con, cand_id, series_tag)
             upsert_candidate_source(con, cand_id, source_id, source_url)
             con.execute(
                 """INSERT INTO candidate_quality(
@@ -923,12 +1405,17 @@ def shortlist_author_backlist_work(
             )
             return (cand_id, current_status in ("saved", "imported"))
 
+        initial_genres = (
+            json.dumps([series_tag], ensure_ascii=False)
+            if series_tag and not derive_series_metadata(cleaned_title).series_name
+            else "[]"
+        )
         cursor = con.execute(
             """INSERT INTO candidates(
                 title, author, description, cover_url, source_url, source_id,
                 release_date, date_kind, genres, score, explanation, status, normalized_key,
                 isbn13, isbn10
-            ) VALUES(?, ?, '', '', ?, ?, ?, ?, '[]', 0, '[]', 'new', ?, ?, ?)""",
+            ) VALUES(?, ?, '', '', ?, ?, ?, ?, ?, 0, '[]', 'new', ?, ?, ?)""",
             (
                 cleaned_title,
                 cleaned_author,
@@ -936,6 +1423,7 @@ def shortlist_author_backlist_work(
                 source_id,
                 release_date,
                 date_kind,
+                initial_genres,
                 key,
                 isbn13,
                 isbn10,

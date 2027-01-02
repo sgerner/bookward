@@ -13,6 +13,7 @@
     opener,
     notice = null,
     onClose,
+    traitMixer,
     children,
   }: {
     bookId: number;
@@ -24,6 +25,7 @@
     /** The page's toasts sit behind this dialog, so it repeats the latest one. */
     notice?: { id: number | string; message: string; isError: boolean } | null;
     onClose: () => void;
+    traitMixer?: Snippet;
     children: Snippet;
   } = $props();
 
@@ -92,6 +94,9 @@
         >{notice.message}</p>
       {/if}
       {@render children()}
+      {#if traitMixer}
+        {@render traitMixer()}
+      {/if}
     </div>
   </div>
 </ModalDialog>

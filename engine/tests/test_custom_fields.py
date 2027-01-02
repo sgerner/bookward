@@ -10,6 +10,7 @@ from auth_helpers import authenticated_headers
 import pytest
 from fastapi.testclient import TestClient
 
+from afterword_engine import database as db_module
 from afterword_engine import profiles
 from afterword_engine.book_link_transfers import (
     transfer_book_custom_field_values_in_connection,
@@ -75,19 +76,19 @@ def test_migration_110_upgrades_from_109_idempotently(
     monkeypatch.setattr(settings, "db", str(db_path))
     monkeypatch.setattr(settings, "backup_dir", "")
 
+    full_migrations = list(MIGRATIONS)
+    monkeypatch.setattr(
+        db_module,
+        "MIGRATIONS",
+        [entry for entry in full_migrations if entry[0] <= PUBLISHER_IMPRINT_MIGRATION_VERSION],
+    )
     initialize(seed_demo=False)
-    # Simulate an existing DB at migration 109 by dropping 110 tables and version row.
     with connect() as con:
-        con.execute("DROP TABLE book_custom_field_values")
-        con.execute("DROP TABLE custom_field_definitions")
-        con.execute(
-            "DELETE FROM schema_migrations WHERE version = ?",
-            (CUSTOM_FIELDS_MIGRATION_VERSION,),
-        )
         max_before = con.execute("SELECT MAX(version) AS v FROM schema_migrations").fetchone()["v"]
         assert max_before == PUBLISHER_IMPRINT_MIGRATION_VERSION
 
-    # Re-running initialize upgrades cleanly from 109 -> 110.
+    # Re-running initialize upgrades cleanly from 109 -> 110+.
+    monkeypatch.setattr(db_module, "MIGRATIONS", full_migrations)
     initialize(seed_demo=False)
     # Running initialize a second time is idempotent.
     initialize(seed_demo=False)

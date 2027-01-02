@@ -73,6 +73,7 @@ type ReadingHistoryRatingResponse = {
   review?: string;
   review_dimensions?: ReviewDimensions;
   exclude_from_recommendations?: boolean;
+  is_favorite?: boolean;
   tags?: string[];
   owned?: boolean;
   book_format?: BookFormat | null;
@@ -146,6 +147,7 @@ export const PUT: RequestHandler = async ({ params, request }) => {
     record,
     "exclude_from_recommendations",
   );
+  const hasFavorite = Object.prototype.hasOwnProperty.call(record, "is_favorite");
   const hasTags = Object.prototype.hasOwnProperty.call(record, "tags");
   const hasOwned = Object.prototype.hasOwnProperty.call(record, "owned");
   const hasBookFormat = Object.prototype.hasOwnProperty.call(
@@ -216,6 +218,7 @@ export const PUT: RequestHandler = async ({ params, request }) => {
     !hasReview &&
     !hasReviewDimensions &&
     !hasExclude &&
+    !hasFavorite &&
     !hasTags &&
     !hasOwned &&
     !hasBookFormat &&
@@ -248,6 +251,7 @@ export const PUT: RequestHandler = async ({ params, request }) => {
     review?: string;
     review_dimensions?: ReviewDimensions;
     exclude_from_recommendations?: boolean;
+    is_favorite?: boolean;
     tags?: string[];
     owned?: boolean;
     book_format?: BookFormat | null;
@@ -313,6 +317,15 @@ export const PUT: RequestHandler = async ({ params, request }) => {
       );
     }
     payload.exclude_from_recommendations = record.exclude_from_recommendations;
+  }
+  if (hasFavorite) {
+    if (typeof record.is_favorite !== "boolean") {
+      return Response.json(
+        { message: "is_favorite must be a boolean." },
+        { status: 400 },
+      );
+    }
+    payload.is_favorite = record.is_favorite;
   }
   if (hasTags) {
     const parsedTags = parsePersonalTagsPayload(record.tags);

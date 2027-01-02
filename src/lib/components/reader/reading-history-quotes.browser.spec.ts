@@ -180,6 +180,28 @@ describe("ReadingHistoryPanel per-book quotes drawer and cross-library search in
                 : null;
             requests.push({ method, url, body: parsedBody });
 
+            if (url.startsWith('/api/export/quotes') && method === 'GET') {
+              const parsed = new URL(url, 'http://bookward.test');
+              const fmt = parsed.searchParams.get('format') ?? 'markdown';
+              const isCsv = fmt === 'csv';
+              return new Response(
+                isCsv
+                  ? 'Book Title,Book Author,Quote,Note,Location,Tags,Review State,Created At\\r\\n'
+                  : '# Bookward Quotes\\n\\n> Sample quote\\n',
+                {
+                  status: 200,
+                  headers: {
+                    'content-type': isCsv
+                      ? 'text/csv; charset=utf-8'
+                      : 'text/markdown; charset=utf-8',
+                    'content-disposition': isCsv
+                      ? 'attachment; filename="bookward-quotes-2026-07-15.csv"'
+                      : 'attachment; filename="bookward-quotes-2026-07-15.md"',
+                  },
+                },
+              );
+            }
+
             if (url.startsWith('/api/reading-history/scores')) {
               return jsonResponse({ scores: {} });
             }
@@ -1170,6 +1192,112 @@ describe("ReadingHistoryPanel per-book quotes drawer and cross-library search in
     })()`);
     await waitForExpr(
       `document.querySelector("[data-quotes-import-source]")?.textContent?.trim() === "KOReader JSON"`,
+    );
+  }, 60_000);
+
+  it("exports filtered quotes to Markdown and CSV and per-book quotes to Markdown", async () => {
+    await session.evaluate(`(() => {
+      if (!document.querySelector("#reading-history-quotes-search-panel")) {
+        document.querySelector("[data-reading-history-quotes-toggle]")?.click();
+      }
+    })()`);
+    await waitForExpr(
+      `Boolean(document.querySelector("[data-quotes-export-markdown]"))`,
+    );
+
+    // Filter by query that matches nothing -> export buttons disable
+    await session.evaluate(`(() => {
+      const input = document.querySelector("[data-quotes-search-input]");
+      input.value = "zzznomatchzzz";
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
+    await waitForExpr(
+      `document.querySelector("[data-quotes-export-markdown]")?.hasAttribute("disabled") === true`,
+    );
+    const disabledWhenEmpty = await session.evaluate<{ md: boolean; csv: boolean }>(`(() => ({
+      md: Boolean(document.querySelector("[data-quotes-export-markdown]")?.hasAttribute("disabled")),
+      csv: Boolean(document.querySelector("[data-quotes-export-csv]")?.hasAttribute("disabled")),
+    }))()`);
+    expect(disabledWhenEmpty).toEqual({ md: true, csv: true });
+
+    // Clear search and apply active review state filter
+    await session.evaluate(`(() => {
+      document.querySelector("[data-quotes-search-clear]")?.click();
+    })()`);
+    await waitForExpr(
+      `document.querySelector("[data-quotes-export-markdown]")?.hasAttribute("disabled") === false`,
+    );
+    await session.evaluate(`(() => {
+      document.querySelector('[data-quotes-review-state-chip="active"]')?.click();
+    })()`);
+    await waitForExpr(
+      `document.querySelector("[data-quotes-search-summary]")?.textContent?.includes("active") === true`,
+    );
+
+    const beforeCount = await session.evaluate<number>(
+      `(window.__quotesRequests || []).length`,
+    );
+    await session.evaluate(`(() => {
+      const button = document.querySelector("[data-quotes-export-markdown]");
+      const realFetch = window.fetch;
+      window.fetch = async (...args) => {
+        window.fetch = realFetch;
+        await new Promise((r) => setTimeout(r, 100));
+        return realFetch(...args);
+      };
+      button.focus();
+      button.click();
+    })()`);
+    await waitForExpr(
+      `(window.__quotesRequests || []).slice(${beforeCount}).some((r) => r.url.startsWith("/api/export/quotes?format=markdown"))`,
+    );
+
+    // Waiting on the download must not drop keyboard focus.
+    await waitForExpr(
+      `document.querySelector("[data-quotes-export-markdown]").textContent.includes("Export Markdown")`,
+    );
+    expect(
+      await session.evaluate<boolean>(
+        `document.activeElement === document.querySelector("[data-quotes-export-markdown]")`,
+      ),
+    ).toBe(true);
+
+    const afterMdCount = await session.evaluate<number>(
+      `(window.__quotesRequests || []).length`,
+    );
+    await session.evaluate(`(() => {
+      document.querySelector("[data-quotes-export-csv]")?.click();
+    })()`);
+    await waitForExpr(
+      `(window.__quotesRequests || []).slice(${afterMdCount}).some((r) => r.url.startsWith("/api/export/quotes?format=csv"))`,
+    );
+
+    const exportUrls = await session.evaluate<string[]>(
+      `(window.__quotesRequests || []).slice(${beforeCount}).filter((r) => r.url.startsWith("/api/export/quotes")).map((r) => r.url)`,
+    );
+    expect(exportUrls).toContain(
+      "/api/export/quotes?format=markdown&review_state=active",
+    );
+    expect(exportUrls).toContain(
+      "/api/export/quotes?format=csv&review_state=active",
+    );
+
+    // Jump to book #1 Quotes drawer and trigger per-book Markdown export
+    await session.evaluate(`(() => {
+      document.querySelector('[data-jump-to-quote-book="1"]')?.click();
+    })()`);
+    await waitForExpr(
+      `Boolean(document.querySelector('[data-export-book-quotes="1"]'))`,
+    );
+
+    const beforeBookCount = await session.evaluate<number>(
+      `(window.__quotesRequests || []).length`,
+    );
+    await session.evaluate(`(() => {
+      document.querySelector('[data-export-book-quotes="1"]')?.click();
+    })()`);
+    await waitForExpr(
+      `(window.__quotesRequests || []).slice(${beforeBookCount}).some((r) => r.url === "/api/export/quotes?format=markdown&read_id=1")`,
     );
   }, 60_000);
 });

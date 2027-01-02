@@ -814,7 +814,11 @@ def test_uvicorn_sigterm_during_active_score_exits_zero_and_requeues_without_tou
                         break
                 except httpx.HTTPError:
                     time.sleep(0.1)
-            assert healthy, f"Uvicorn failed to start: {proc.stdout.read() if proc.stdout else ''}"
+            if not healthy:
+                # Stop the server first: reading a live process's stdout never returns.
+                proc.kill()
+                output = proc.communicate(timeout=5.0)[0]
+                pytest.fail(f"Uvicorn failed to start:\n{output}")
 
             score_resp = httpx.post(
                 f"http://127.0.0.1:{uvicorn_port}/api/v1/score",

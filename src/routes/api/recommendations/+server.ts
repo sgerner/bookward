@@ -163,6 +163,23 @@ const querySchema = z
     similar_to_read: similarSeedIdListSchema,
     similar_to_candidate: similarSeedIdListSchema,
     similar_to_list: positiveIdSchema.optional(),
+    similar_to_favorites: z.preprocess(
+      (value) => {
+        if (value === undefined || value === null || value === "") return undefined;
+        if (typeof value === "boolean") return value;
+        if (typeof value === "string") {
+          const cleaned = value.trim().toLowerCase();
+          if (cleaned === "1" || cleaned === "true" || cleaned === "yes" || cleaned === "on") {
+            return true;
+          }
+          if (cleaned === "0" || cleaned === "false" || cleaned === "no" || cleaned === "off") {
+            return false;
+          }
+        }
+        return value;
+      },
+      z.boolean({ message: "similar_to_favorites must be a boolean." }).optional(),
+    ),
     not_similar_to_read: similarSeedIdListSchema,
     not_similar_to_candidate: similarSeedIdListSchema,
     published_after: publicationYearSchema.optional(),
@@ -339,6 +356,7 @@ const querySchema = z
       notSimilarToReads: data.not_similar_to_read,
       notSimilarToCandidates: data.not_similar_to_candidate,
       similarToList: data.similar_to_list ?? null,
+      similarToFavorites: data.similar_to_favorites === true,
     });
     if (!validated.ok) {
       ctx.addIssue({
@@ -348,6 +366,7 @@ const querySchema = z
       });
     }
     const hasSimilarity =
+      data.similar_to_favorites === true ||
       data.similar_to_list !== undefined ||
       data.similar_to_read.length > 0 ||
       data.similar_to_candidate.length > 0 ||
@@ -416,6 +435,7 @@ export const GET: RequestHandler = async ({ url }) => {
         issue.path[0] === "challenge" ||
         issue.path[0] === "sort" ||
         issue.path[0] === "search_mode" ||
+        issue.path[0] === "similar_to_favorites" ||
         (issue.code === "custom" && issue.path[0] === "similar_to_read"),
     );
     return Response.json(
@@ -463,6 +483,9 @@ export const GET: RequestHandler = async ({ url }) => {
   }
   if (parsed.data.similar_to_list !== undefined) {
     params.set("similar_to_list", String(parsed.data.similar_to_list));
+  }
+  if (parsed.data.similar_to_favorites) {
+    params.set("similar_to_favorites", "1");
   }
   for (const readId of parsed.data.not_similar_to_read) {
     params.append("not_similar_to_read", String(readId));

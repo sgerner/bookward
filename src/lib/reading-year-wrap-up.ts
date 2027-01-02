@@ -83,6 +83,7 @@ export type WrapUpSourceItem = Omit<TasteSummarySourceItem, "completions"> &
     completions?: readonly WrapUpCompletionLike[];
     book_format?: BookFormat | string | null;
     owned?: boolean | null;
+    is_favorite?: boolean | null;
     cover_url?: string | null;
     acquisition_source?: string | null;
     acquired_at?: string | null;
@@ -146,6 +147,7 @@ export type YearlyBookHighlight = {
   rating: number | null;
   pageCount: number | null;
   audioMinutes?: number | null;
+  isFavorite?: boolean;
 };
 
 export type BusiestMonthHighlight = {
@@ -176,6 +178,7 @@ export type ReadingYearWrapUp = {
   formatMix: FormatMixBucket[];
   ownership: OwnershipSplit;
   dnf: DnfWrapUpSummary;
+  favoriteBooks: YearlyBookHighlight[];
   highestRatedBooks: YearlyBookHighlight[];
   longestBook: YearlyBookHighlight | null;
   shortestBook: YearlyBookHighlight | null;
@@ -702,6 +705,7 @@ export function computeReadingYearWrapUp(
       rating: bestBookRating,
       pageCount: validPages,
       audioMinutes: bestBookAudioMinutes,
+      ...(item.is_favorite === true ? { isFavorite: true } : {}),
     });
   }
 
@@ -770,6 +774,16 @@ export function computeReadingYearWrapUp(
     notOwnedPercentage:
       uniqueBooksFinished > 0 ? (notOwnedCount / uniqueBooksFinished) * 100 : 0,
   };
+
+  const favoriteBooks = finishedBooks
+    .filter((book) => book.isFavorite === true)
+    .sort((left, right) => {
+      const ratingDiff = (right.rating ?? -1) - (left.rating ?? -1);
+      if (ratingDiff !== 0) return ratingDiff;
+      const pageDiff = (right.pageCount ?? 0) - (left.pageCount ?? 0);
+      if (pageDiff !== 0) return pageDiff;
+      return left.title.localeCompare(right.title);
+    });
 
   const ratedBooks = finishedBooks
     .filter((book) => book.rating !== null)
@@ -952,6 +966,7 @@ export function computeReadingYearWrapUp(
     formatMix,
     ownership,
     dnf,
+    favoriteBooks,
     highestRatedBooks,
     longestBook,
     shortestBook,

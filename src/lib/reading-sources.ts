@@ -1,4 +1,5 @@
 const READING_SOURCE_LABELS: Record<string, string> = {
+  bookward_json: "Bookward JSON export",
   goodreads_csv: "Goodreads CSV export",
   storygraph_csv: "StoryGraph CSV export",
   bookwyrm_csv: "BookWyrm CSV export",
@@ -21,6 +22,7 @@ const READING_SOURCE_LABELS: Record<string, string> = {
 };
 
 const READING_SOURCE_PROVIDERS: Record<string, string> = {
+  bookward_json: "Bookward JSON",
   goodreads_csv: "Goodreads",
   goodreads_rss: "Goodreads",
   storygraph_csv: "The StoryGraph",
@@ -46,4 +48,42 @@ export function formatReadingSourceLabel(source: string): string {
 export function formatReadingSourceProvider(source?: string): string {
   if (!source) return "Goodreads";
   return READING_SOURCE_PROVIDERS[source] ?? source;
+}
+
+export type BookwardJsonCollectionCounts = {
+  shortlist: number;
+  decisions: number;
+  challenges: number;
+  lists: number;
+  book_relationships: number;
+  book_components: number;
+  custom_field_definitions: number;
+  quotes: number;
+  completions: number;
+  awards: number;
+  companion_links: number;
+};
+
+const COLLECTION_NOUNS: Array<[keyof BookwardJsonCollectionCounts, string]> = [
+  ["shortlist", "shortlist book"],
+  ["decisions", "decision"],
+  ["lists", "list"],
+  ["challenges", "challenge"],
+  ["book_relationships", "relationship"],
+  ["book_components", "component"],
+  ["custom_field_definitions", "custom field"],
+  ["quotes", "quote"],
+  ["completions", "completion"],
+  ["awards", "award"],
+  ["companion_links", "companion link"],
+];
+
+export function formatCollectionCountParts(
+  collections?: BookwardJsonCollectionCounts,
+): string[] {
+  if (!collections) return [];
+  return COLLECTION_NOUNS.filter(([key]) => collections[key] > 0).map(
+    ([key, noun]) =>
+      `${collections[key]} ${noun}${collections[key] === 1 ? "" : "s"}`,
+  );
 }

@@ -405,6 +405,8 @@ from .database import (
 )
 from .book_quotes import (
     ALLOWED_ENTITY_NOTE_TYPES,
+    MAX_BOOK_QUOTE_TAG_LENGTH,
+    QUOTE_TAG_LENGTH_MESSAGE,
     escape_like_pattern,
     normalize_quote_tag,
     validate_entity_note,
@@ -416,6 +418,12 @@ from .book_quotes import (
     validate_quote_review_state_filter,
     validate_quote_tags,
     validate_quote_text,
+)
+from .quote_export import (
+    quote_export_filename,
+    render_quotes_csv,
+    render_quotes_markdown,
+    validate_quote_export_format,
 )
 from .library_search import (
     DEFAULT_LIMIT as LIBRARY_SEARCH_DEFAULT_LIMIT,
@@ -536,6 +544,7 @@ from .openlibrary_author_backlist import (
     OpenLibraryBacklistConflictError,
     OpenLibraryBacklistError,
     lookup_author_backlist,
+    lookup_series_backlist,
     shortlist_author_backlist_work,
 )
 from . import ingestion
@@ -6698,6 +6707,7 @@ class ReadingHistoryRatingIn(BaseModel):
     review: str | None = None
     review_dimensions: dict[str, int | float] | None = None
     exclude_from_recommendations: bool | None = None
+    is_favorite: bool | None = None
     tags: list[str] | None = None
     owned: bool | None = None
     book_format: str | None = None
@@ -6756,6 +6766,13 @@ class ReadingHistoryRatingIn(BaseModel):
         if isinstance(value, bool):
             return value
         raise ValueError("exclude_from_recommendations must be a boolean")
+
+    @field_validator("is_favorite", mode="before")
+    @classmethod
+    def validate_is_favorite(cls, value: Any) -> bool:
+        if isinstance(value, bool):
+            return value
+        raise ValueError("is_favorite must be a boolean")
 
     @field_validator("tags", mode="before")
     @classmethod
@@ -6878,6 +6895,7 @@ class ReadingHistoryRatingIn(BaseModel):
                 "review",
                 "review_dimensions",
                 "exclude_from_recommendations",
+                "is_favorite",
                 "tags",
                 "owned",
                 "book_format",
@@ -6904,7 +6922,7 @@ class ReadingHistoryRatingIn(BaseModel):
             & self.model_fields_set
         ):
             raise ValueError(
-                "Provide rating, read_at, review, review_dimensions, exclude_from_recommendations, tags, owned, book_format, moods, pace, narrator, translator, original_language, country, publisher, imprint, audio_minutes, content_warnings, shelf_location, acquisition_source, acquired_at, purchase_price, recommended_by, copy_condition, inventory_status, last_verified_at, or cover_url to update"
+                "Provide rating, read_at, review, review_dimensions, exclude_from_recommendations, is_favorite, tags, owned, book_format, moods, pace, narrator, translator, original_language, country, publisher, imprint, audio_minutes, content_warnings, shelf_location, acquisition_source, acquired_at, purchase_price, recommended_by, copy_condition, inventory_status, last_verified_at, or cover_url to update"
             )
         return self
 
@@ -7204,9 +7222,19 @@ class BulkReadingHistoryRestoreItemIn(BaseModel):
     id: int = Field(gt=0)
     tags: list[str] | None = None
     exclude_from_recommendations: bool | None = None
+    is_favorite: bool | None = None
     original_language: str | None = None
     country: str | None = None
     shelf_location: str | None = None
+
+    @field_validator("is_favorite", mode="before")
+    @classmethod
+    def validate_is_favorite(cls, value: Any) -> bool | None:
+        if value is None:
+            return None
+        if isinstance(value, bool):
+            return value
+        raise ValueError("is_favorite must be a boolean")
 
     @field_validator("tags", mode="before")
     @classmethod
@@ -7236,12 +7264,22 @@ class BulkReadingHistoryEditIn(BaseModel):
     add_tags: list[str] = Field(default_factory=list)
     remove_tags: list[str] = Field(default_factory=list)
     exclude_from_recommendations: bool | None = None
+    is_favorite: bool | None = None
     original_language: str | None = None
     country: str | None = None
     shelf_location: str | None = None
     restore_items: list[BulkReadingHistoryRestoreItemIn] | None = Field(
         default=None, min_length=1, max_length=MAX_BULK_CURATION_IDS
     )
+
+    @field_validator("is_favorite", mode="before")
+    @classmethod
+    def validate_is_favorite(cls, value: Any) -> bool | None:
+        if value is None:
+            return None
+        if isinstance(value, bool):
+            return value
+        raise ValueError("is_favorite must be a boolean")
 
     @field_validator("ids", mode="before")
     @classmethod
@@ -7284,13 +7322,14 @@ class BulkReadingHistoryEditIn(BaseModel):
             not self.add_tags
             and not self.remove_tags
             and self.exclude_from_recommendations is None
+            and self.is_favorite is None
             and "original_language" not in self.model_fields_set
             and "country" not in self.model_fields_set
             and "shelf_location" not in self.model_fields_set
         ):
             raise HTTPException(
                 400,
-                "Provide add_tags, remove_tags, exclude_from_recommendations, original_language, country, or shelf_location to update.",
+                "Provide add_tags, remove_tags, exclude_from_recommendations, is_favorite, original_language, country, or shelf_location to update.",
             )
         return self
 
@@ -8301,6 +8340,7 @@ def _validate_contrast_sort_compatibility(
     similar_to_read: int | Sequence[int] | None = None,
     similar_to_candidate: int | Sequence[int] | None = None,
     similar_to_list: int | None = None,
+    similar_to_favorites: bool = False,
     not_similar_to_read: int | Sequence[int] | None = None,
     not_similar_to_candidate: int | Sequence[int] | None = None,
 ) -> None:
@@ -8308,6 +8348,7 @@ def _validate_contrast_sort_compatibility(
         similar_to_read=similar_to_read,
         similar_to_candidate=similar_to_candidate,
         similar_to_list=similar_to_list,
+        similar_to_favorites=similar_to_favorites,
         not_similar_to_read=not_similar_to_read,
         not_similar_to_candidate=not_similar_to_candidate,
     ):
@@ -9293,6 +9334,7 @@ def _prepare_tracked_recommendations(
     similar_to_read: int | Sequence[int] | None = None,
     similar_to_candidate: int | Sequence[int] | None = None,
     similar_to_list: int | None = None,
+    similar_to_favorites: bool = False,
     not_similar_to_read: int | Sequence[int] | None = None,
     not_similar_to_candidate: int | Sequence[int] | None = None,
     published_after: int | None = None,
@@ -9340,6 +9382,7 @@ def _prepare_tracked_recommendations(
         similar_to_read=similar_to_read,
         similar_to_candidate=similar_to_candidate,
         similar_to_list=similar_to_list,
+        similar_to_favorites=similar_to_favorites,
         not_similar_to_read=not_similar_to_read,
         not_similar_to_candidate=not_similar_to_candidate,
     )
@@ -9347,6 +9390,7 @@ def _prepare_tracked_recommendations(
         similar_to_read=similar_to_read,
         similar_to_candidate=similar_to_candidate,
         similar_to_list=similar_to_list,
+        similar_to_favorites=similar_to_favorites,
         not_similar_to_read=not_similar_to_read,
         not_similar_to_candidate=not_similar_to_candidate,
     )
@@ -9394,6 +9438,7 @@ def _prepare_tracked_recommendations(
         similar_to_read=similar_to_read,
         similar_to_candidate=similar_to_candidate,
         similar_to_list=similar_to_list,
+        similar_to_favorites=similar_to_favorites,
         not_similar_to_read=not_similar_to_read,
         not_similar_to_candidate=not_similar_to_candidate,
     )
@@ -9887,6 +9932,7 @@ def _prepare_tracked_recommendations(
             similar_to_read=similar_to_read,
             similar_to_candidate=similar_to_candidate,
             similar_to_list=similar_to_list,
+            similar_to_favorites=similar_to_favorites,
             not_similar_to_read=not_similar_to_read,
             not_similar_to_candidate=not_similar_to_candidate,
             published_after=clean_published_after,
@@ -11301,6 +11347,7 @@ def tracked_recommendations_page(
     similar_to_read: int | Sequence[int] | None = None,
     similar_to_candidate: int | Sequence[int] | None = None,
     similar_to_list: int | None = None,
+    similar_to_favorites: bool = False,
     not_similar_to_read: int | Sequence[int] | None = None,
     not_similar_to_candidate: int | Sequence[int] | None = None,
     published_after: int | None = None,
@@ -11360,6 +11407,7 @@ def tracked_recommendations_page(
         similar_to_read=similar_to_read,
         similar_to_candidate=similar_to_candidate,
         similar_to_list=similar_to_list,
+        similar_to_favorites=similar_to_favorites,
         not_similar_to_read=not_similar_to_read,
         not_similar_to_candidate=not_similar_to_candidate,
         published_after=published_after,
@@ -11424,6 +11472,7 @@ def tracked_recommendations(
     similar_to_read: int | Sequence[int] | None = None,
     similar_to_candidate: int | Sequence[int] | None = None,
     similar_to_list: int | None = None,
+    similar_to_favorites: bool = False,
     not_similar_to_read: int | Sequence[int] | None = None,
     not_similar_to_candidate: int | Sequence[int] | None = None,
     published_after: int | None = None,
@@ -11486,6 +11535,7 @@ def tracked_recommendations(
             similar_to_read=similar_to_read,
             similar_to_candidate=similar_to_candidate,
             similar_to_list=similar_to_list,
+            similar_to_favorites=similar_to_favorites,
             not_similar_to_read=not_similar_to_read,
             not_similar_to_candidate=not_similar_to_candidate,
             published_after=published_after,
@@ -11554,6 +11604,7 @@ def tracked_recommendations(
             similar_to_read=similar_to_read,
             similar_to_candidate=similar_to_candidate,
             similar_to_list=similar_to_list,
+            similar_to_favorites=similar_to_favorites,
             not_similar_to_read=not_similar_to_read,
             not_similar_to_candidate=not_similar_to_candidate,
             published_after=published_after,
@@ -11898,6 +11949,9 @@ def overview_payload(
             name: connection.execute(f"SELECT COUNT(*) count FROM {name}").fetchone()["count"]
             for name in count_tables
         }
+        counts["favorite_reads"] = connection.execute(
+            "SELECT COUNT(*) count FROM reads WHERE COALESCE(is_favorite, 0) = 1"
+        ).fetchone()["count"]
         counts["accepted_candidates"] = connection.execute(
             """
             SELECT COUNT(*) count
@@ -12443,7 +12497,7 @@ def reading_history():
                     "SELECT r.id,r.title,r.author,r.rating,r.read_at,r.isbn,"
                     "r.source,r.created_at,r.openlibrary_work_id,"
                     "r.additional_authors,r.review,r.review_dimensions,"
-                    "r.exclude_from_recommendations,r.tags,r.page_count,r.audio_minutes,"
+                    "r.exclude_from_recommendations,r.is_favorite,r.tags,r.page_count,r.audio_minutes,"
                     "r.owned,r.book_format,r.narrator,r.translator,r.original_language,r.country,r.publisher,r.imprint,r.content_warnings,"
                     "r.shelf_location,r.acquisition_source,r.acquired_at,r.purchase_price,r.recommended_by,"
                     "r.copy_condition,r.inventory_status,r.last_verified_at,"
@@ -12471,7 +12525,7 @@ def reading_history():
                 for item in connection.execute(
                     "SELECT id,title,author,rating,read_at,isbn,source,created_at,"
                     "openlibrary_work_id,additional_authors,review,review_dimensions,"
-                    "exclude_from_recommendations,tags,page_count,audio_minutes,owned,book_format,narrator,translator,original_language,country,publisher,imprint,content_warnings,"
+                    "exclude_from_recommendations,is_favorite,tags,page_count,audio_minutes,owned,book_format,narrator,translator,original_language,country,publisher,imprint,content_warnings,"
                     "shelf_location,acquisition_source,acquired_at,purchase_price,recommended_by,"
                     f"copy_condition,inventory_status,last_verified_at,moods,pace,{custom_cover_select_plain}NULL AS rm_read_id FROM reads "
                     f"ORDER BY {READS_RECENT_ORDER_SQL}"
@@ -12670,6 +12724,7 @@ def reading_history():
                     "exclude_from_recommendations": bool(
                         raw.get("exclude_from_recommendations")
                     ),
+                    "is_favorite": bool(raw.get("is_favorite")),
                     "tags": normalize_personal_tags(_parse_json_list(raw.get("tags"))),
                     "owned": bool(raw.get("owned")),
                     "book_format": normalize_book_format(raw.get("book_format")),
@@ -13345,50 +13400,25 @@ class AuthorBacklistShortlistIn(BaseModel):
     first_publication_year: int | None = None
 
 
-@app.get("/api/authors/backlist")
-async def author_backlist(
-    author: str | None = None,
-    key: str | None = None,
-    role: str = "author",
-    offset: Annotated[int, Query(ge=0)] = 0,
-    limit: Annotated[
-        int, Query(ge=1, le=AUTHOR_BACKLIST_MAX_LIMIT)
-    ] = AUTHOR_BACKLIST_DEFAULT_LIMIT,
-):
-    """Look up paginated Open Library works for an author and match against local buckets."""
-    normalized_role = role.strip().lower()
-    if normalized_role != "author":
-        raise HTTPException(
-            400, "External backlist lookup is only available for authors."
-        )
-    raw_author = (author or "").strip()
-    raw_key = (key or "").strip()
-    if not raw_author and not raw_key:
-        raise HTTPException(400, "Author name or key is required.")
-    if len(raw_author) > 256 or len(raw_key) > 256:
-        raise HTTPException(400, "Author query is too long.")
-    try:
-        return await lookup_author_backlist(
-            author=raw_author,
-            key=raw_key,
-            offset=offset,
-            limit=limit,
-        )
-    except ValueError as exc:
-        raise HTTPException(400, str(exc)) from exc
-    except OpenLibraryBacklistError as exc:
-        raise HTTPException(502, str(exc)) from exc
+class SeriesBacklistShortlistIn(AuthorBacklistShortlistIn):
+    series_name: str | None = Field(default=None, max_length=256)
+    series_volume: str | None = Field(default=None, max_length=32)
 
 
-@app.post("/api/authors/backlist/shortlist")
-def shortlist_author_backlist(payload: AuthorBacklistShortlistIn):
-    """Add an unread Open Library backlist work to Shortlist without duplicating local records."""
+def _shortlist_backlist_work_response(
+    payload: AuthorBacklistShortlistIn,
+    *,
+    series_name: str | None = None,
+    series_volume: str | None = None,
+) -> dict[str, Any]:
     try:
         candidate_id, already_shortlisted = shortlist_author_backlist_work(
             title=payload.title,
             author=payload.author,
             work_id=payload.work_id,
             first_publication_year=payload.first_publication_year,
+            series_name=series_name,
+            series_volume=series_volume,
         )
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
@@ -13455,6 +13485,89 @@ def shortlist_author_backlist(payload: AuthorBacklistShortlistIn):
     if previous_status is not None:
         response["previous_status"] = previous_status
     return response
+
+
+@app.get("/api/authors/backlist")
+async def author_backlist(
+    author: str | None = None,
+    key: str | None = None,
+    role: str = "author",
+    offset: Annotated[int, Query(ge=0)] = 0,
+    limit: Annotated[
+        int, Query(ge=1, le=AUTHOR_BACKLIST_MAX_LIMIT)
+    ] = AUTHOR_BACKLIST_DEFAULT_LIMIT,
+):
+    """Look up paginated Open Library works for an author and match against local buckets."""
+    normalized_role = role.strip().lower()
+    if normalized_role != "author":
+        raise HTTPException(
+            400, "External backlist lookup is only available for authors."
+        )
+    raw_author = (author or "").strip()
+    raw_key = (key or "").strip()
+    if not raw_author and not raw_key:
+        raise HTTPException(400, "Author name or key is required.")
+    if len(raw_author) > 256 or len(raw_key) > 256:
+        raise HTTPException(400, "Author query is too long.")
+    try:
+        return await lookup_author_backlist(
+            author=raw_author,
+            key=raw_key,
+            offset=offset,
+            limit=limit,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except OpenLibraryBacklistError as exc:
+        raise HTTPException(502, str(exc)) from exc
+
+
+@app.post("/api/authors/backlist/shortlist")
+def shortlist_author_backlist(payload: AuthorBacklistShortlistIn):
+    """Add an unread Open Library backlist work to Shortlist without duplicating local records."""
+    return _shortlist_backlist_work_response(payload)
+
+
+@app.get("/api/series/backlist")
+async def series_backlist(
+    series: str | None = None,
+    key: str | None = None,
+    author: str | None = None,
+    offset: Annotated[int, Query(ge=0)] = 0,
+    limit: Annotated[
+        int, Query(ge=1, le=AUTHOR_BACKLIST_MAX_LIMIT)
+    ] = AUTHOR_BACKLIST_DEFAULT_LIMIT,
+):
+    """Look up paginated Open Library works for a series and match against local buckets."""
+    raw_series = (series or "").strip()
+    raw_key = (key or "").strip()
+    raw_author = (author or "").strip()
+    if not raw_series and not raw_key:
+        raise HTTPException(400, "Series name or key is required.")
+    if len(raw_series) > 256 or len(raw_key) > 256 or len(raw_author) > 256:
+        raise HTTPException(400, "Series query is too long.")
+    try:
+        return await lookup_series_backlist(
+            series=raw_series,
+            key=raw_key,
+            author=raw_author,
+            offset=offset,
+            limit=limit,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except OpenLibraryBacklistError as exc:
+        raise HTTPException(502, str(exc)) from exc
+
+
+@app.post("/api/series/backlist/shortlist")
+def shortlist_series_backlist(payload: SeriesBacklistShortlistIn):
+    """Add an unread Open Library series work to Shortlist without duplicating local records."""
+    return _shortlist_backlist_work_response(
+        payload,
+        series_name=payload.series_name,
+        series_volume=payload.series_volume,
+    )
 
 
 @app.put("/api/reading-history/{read_id}/loan")
@@ -14194,6 +14307,7 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
     review_updated = "review" in payload.model_fields_set
     review_dimensions_updated = "review_dimensions" in payload.model_fields_set
     exclude_updated = "exclude_from_recommendations" in payload.model_fields_set
+    is_favorite_updated = "is_favorite" in payload.model_fields_set
     tags_updated = "tags" in payload.model_fields_set
     owned_updated = "owned" in payload.model_fields_set
     book_format_updated = "book_format" in payload.model_fields_set
@@ -14247,6 +14361,11 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
             int(bool(payload.exclude_from_recommendations))
             if exclude_updated
             else int(bool(existing["exclude_from_recommendations"]))
+        )
+        new_is_favorite = (
+            int(bool(payload.is_favorite))
+            if is_favorite_updated
+            else int(bool(existing["is_favorite"]))
         )
         new_tags = (
             list(payload.tags or [])
@@ -14379,7 +14498,7 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
             stamp_completion_metadata_from_parent(con, read_id)
         con.execute(
             "UPDATE reads SET rating=?, read_at=?, source=?, review=?, review_dimensions=?, "
-            "exclude_from_recommendations=?, tags=?, owned=?, book_format=?, "
+            "exclude_from_recommendations=?, is_favorite=?, tags=?, owned=?, book_format=?, "
             "narrator=?, translator=?, original_language=?, country=?, publisher=?, imprint=?, audio_minutes=?, content_warnings=?, shelf_location=?, acquisition_source=?, "
             "acquired_at=?, purchase_price=?, recommended_by=?, copy_condition=?, inventory_status=?, last_verified_at=?, moods=?, pace=?, custom_cover_url=? WHERE id=?",
             (
@@ -14389,6 +14508,7 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
                 new_review,
                 new_review_dimensions_json,
                 new_exclude,
+                new_is_favorite,
                 new_tags_json,
                 new_owned,
                 new_book_format,
@@ -14582,7 +14702,7 @@ def bulk_edit_reading_history(payload: BulkReadingHistoryEditIn):
     with transaction() as con:
         placeholders = ",".join("?" for _ in ids)
         rows = con.execute(
-            f"SELECT id, title, author, source, tags, exclude_from_recommendations, original_language, country, shelf_location FROM reads WHERE id IN ({placeholders})",
+            f"SELECT id, title, author, source, tags, exclude_from_recommendations, is_favorite, original_language, country, shelf_location FROM reads WHERE id IN ({placeholders})",
             ids,
         ).fetchall()
         rows_by_id = {int(item["id"]): item for item in rows}
@@ -14596,6 +14716,7 @@ def bulk_edit_reading_history(payload: BulkReadingHistoryEditIn):
             item = rows_by_id[read_id]
             previous_tags = parse_stored_personal_tags(item["tags"])
             previous_excluded = bool(item["exclude_from_recommendations"])
+            previous_favorite = bool(item["is_favorite"])
             previous_source = str(item["source"] or "manual")
             previous_original_language = normalize_original_language(
                 item["original_language"]
@@ -14615,6 +14736,11 @@ def bulk_edit_reading_history(payload: BulkReadingHistoryEditIn):
                     bool(restore_item.exclude_from_recommendations)
                     if restore_item.exclude_from_recommendations is not None
                     else previous_excluded
+                )
+                next_favorite = (
+                    bool(restore_item.is_favorite)
+                    if restore_item.is_favorite is not None
+                    else previous_favorite
                 )
                 next_original_language = (
                     restore_item.original_language
@@ -14642,6 +14768,11 @@ def bulk_edit_reading_history(payload: BulkReadingHistoryEditIn):
                     if payload.exclude_from_recommendations is not None
                     else previous_excluded
                 )
+                next_favorite = (
+                    bool(payload.is_favorite)
+                    if payload.is_favorite is not None
+                    else previous_favorite
+                )
                 next_original_language = (
                     payload.original_language
                     if bulk_original_language_set
@@ -14660,6 +14791,7 @@ def bulk_edit_reading_history(payload: BulkReadingHistoryEditIn):
 
             tags_changed = next_tags != previous_tags
             exclusion_changed = next_excluded != previous_excluded
+            favorite_changed = next_favorite != previous_favorite
             original_language_changed = (
                 next_original_language != previous_original_language
             )
@@ -14668,6 +14800,7 @@ def bulk_edit_reading_history(payload: BulkReadingHistoryEditIn):
             any_changed = (
                 tags_changed
                 or exclusion_changed
+                or favorite_changed
                 or original_language_changed
                 or country_changed
                 or shelf_location_changed
@@ -14678,10 +14811,11 @@ def bulk_edit_reading_history(payload: BulkReadingHistoryEditIn):
 
             if any_changed:
                 con.execute(
-                    "UPDATE reads SET source=?, exclude_from_recommendations=?, tags=?, original_language=?, country=?, shelf_location=? WHERE id=?",
+                    "UPDATE reads SET source=?, exclude_from_recommendations=?, is_favorite=?, tags=?, original_language=?, country=?, shelf_location=? WHERE id=?",
                     (
                         next_source,
                         int(next_excluded),
+                        int(next_favorite),
                         json.dumps(next_tags, ensure_ascii=False),
                         next_original_language,
                         next_country,
@@ -14711,6 +14845,8 @@ def bulk_edit_reading_history(payload: BulkReadingHistoryEditIn):
                     "previous_tags": previous_tags,
                     "exclude_from_recommendations": next_excluded,
                     "previous_excluded": previous_excluded,
+                    "is_favorite": next_favorite,
+                    "previous_favorite": previous_favorite,
                     "original_language": next_original_language,
                     "previous_original_language": previous_original_language,
                     "country": next_country,
@@ -14879,6 +15015,7 @@ def _serialize_reading_history_read_row(
         "exclude_from_recommendations": bool(
             updated.get("exclude_from_recommendations")
         ),
+        "is_favorite": bool(updated.get("is_favorite")),
         "tags": normalize_personal_tags(_parse_json_list(updated.get("tags"))),
         "owned": bool(updated.get("owned")),
         "book_format": normalize_book_format(updated.get("book_format")),
@@ -15534,19 +15671,33 @@ def delete_reading_history_quote(read_id: int, quote_id: int):
     }
 
 
-@app.get("/api/quotes")
-def search_book_quotes(
+_POSITIVE_INT_RE = re.compile(r"^[1-9]\d*$")
+_MAX_SQLITE_INT = (1 << 63) - 1
+
+
+def _parse_and_build_book_quotes_filters(
+    *,
     q: str = "",
-    read_id: int | None = None,
+    read_id: int | str | None = None,
     tag: str = "",
     review_state: str = "",
-    limit: int = 50,
-):
-    """Search saved book quotes across the active profile's reading history."""
-    if read_id is not None and read_id <= 0:
+) -> tuple[str, list[Any], int | None, str, str, str]:
+    """Validate quote filter query params and build the shared SQL WHERE predicate."""
+    parsed_read_id: int | None = None
+    if isinstance(read_id, bool):
         raise HTTPException(400, "read_id must be a positive integer.")
-    if limit < 1 or limit > 200:
-        raise HTTPException(400, "limit must be between 1 and 200.")
+    elif isinstance(read_id, int):
+        if read_id <= 0 or read_id > _MAX_SQLITE_INT:
+            raise HTTPException(400, "read_id must be a positive integer.")
+        parsed_read_id = read_id
+    elif isinstance(read_id, str):
+        cleaned_read_id = read_id.strip()
+        if cleaned_read_id:
+            if not _POSITIVE_INT_RE.fullmatch(cleaned_read_id):
+                raise HTTPException(400, "read_id must be a positive integer.")
+            parsed_read_id = int(cleaned_read_id)
+            if parsed_read_id <= 0 or parsed_read_id > _MAX_SQLITE_INT:
+                raise HTTPException(400, "read_id must be a positive integer.")
 
     try:
         normalized_review_state = validate_quote_review_state_filter(review_state)
@@ -15555,12 +15706,15 @@ def search_book_quotes(
 
     term = q.strip()
     normalized_tag = normalize_quote_tag(tag)
+    if len(normalized_tag) > MAX_BOOK_QUOTE_TAG_LENGTH:
+        raise HTTPException(400, QUOTE_TAG_LENGTH_MESSAGE)
+
     where_clauses: list[str] = []
     params: list[Any] = []
 
-    if read_id is not None:
+    if parsed_read_id is not None:
         where_clauses.append("q.read_id = ?")
-        params.append(read_id)
+        params.append(parsed_read_id)
 
     if normalized_tag:
         where_clauses.append(
@@ -15585,6 +15739,34 @@ def search_book_quotes(
         params.extend([pattern, pattern, pattern, pattern])
 
     where_sql = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
+    return (
+        where_sql,
+        params,
+        parsed_read_id,
+        term,
+        normalized_tag,
+        normalized_review_state,
+    )
+
+
+@app.get("/api/quotes")
+def search_book_quotes(
+    q: str = "",
+    read_id: int | None = None,
+    tag: str = "",
+    review_state: str = "",
+    limit: int = 50,
+):
+    """Search saved book quotes across the active profile's reading history."""
+    if limit < 1 or limit > 200:
+        raise HTTPException(400, "limit must be between 1 and 200.")
+
+    where_sql, params, _, _, _, _ = _parse_and_build_book_quotes_filters(
+        q=q,
+        read_id=read_id,
+        tag=tag,
+        review_state=review_state,
+    )
 
     with connect() as con:
         total_row = con.execute(
@@ -18960,9 +19142,12 @@ def _has_any_similarity_anchor(
     similar_to_read: int | Sequence[int] | None = None,
     similar_to_candidate: int | Sequence[int] | None = None,
     similar_to_list: int | None = None,
+    similar_to_favorites: bool = False,
     not_similar_to_read: int | Sequence[int] | None = None,
     not_similar_to_candidate: int | Sequence[int] | None = None,
 ) -> bool:
+    if similar_to_favorites:
+        return True
     if similar_to_list is not None:
         return True
     for param in (
@@ -18983,6 +19168,7 @@ def _validate_similarity_anchor_params(
     similar_to_read: int | Sequence[int] | None = None,
     similar_to_candidate: int | Sequence[int] | None = None,
     similar_to_list: int | None = None,
+    similar_to_favorites: bool = False,
     not_similar_to_read: int | Sequence[int] | None = None,
     not_similar_to_candidate: int | Sequence[int] | None = None,
 ) -> tuple[list[int], list[int], list[int], list[int]]:
@@ -19007,6 +19193,13 @@ def _validate_similarity_anchor_params(
         )
     pos_count = len(pos_reads) + len(pos_candidates)
     neg_count = len(neg_reads) + len(neg_candidates)
+    if similar_to_favorites and (
+        similar_to_list is not None or pos_count > 0 or neg_count > 0
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="Choose either similar_to_favorites, similar_to_list, or book similarity seeds, not both.",
+        )
     if similar_to_list is not None and (pos_count > 0 or neg_count > 0):
         raise HTTPException(
             status_code=400,
@@ -19042,6 +19235,7 @@ def _apply_similarity_filter_in_connection(
     similar_to_read: int | Sequence[int] | None = None,
     similar_to_candidate: int | Sequence[int] | None = None,
     similar_to_list: int | None = None,
+    similar_to_favorites: bool = False,
     not_similar_to_read: int | Sequence[int] | None = None,
     not_similar_to_candidate: int | Sequence[int] | None = None,
     candidate_match_keys: dict[
@@ -19054,6 +19248,7 @@ def _apply_similarity_filter_in_connection(
         similar_to_read=similar_to_read,
         similar_to_candidate=similar_to_candidate,
         similar_to_list=similar_to_list,
+        similar_to_favorites=similar_to_favorites,
         not_similar_to_read=not_similar_to_read,
         not_similar_to_candidate=not_similar_to_candidate,
     )
@@ -19064,7 +19259,135 @@ def _apply_similarity_filter_in_connection(
     anchor_identity_index = WorkIdentityIndex()
     negative_seeds: list[dict[str, Any]] = []
 
-    if similar_to_list is not None:
+    if similar_to_favorites:
+        favorite_rows = con.execute(
+            "SELECT id FROM reads "
+            "WHERE COALESCE(is_favorite, 0) = 1 "
+            "AND COALESCE(exclude_from_recommendations, 0) = 0 "
+            "ORDER BY id"
+        ).fetchall()
+        favorite_read_ids = [int(row["id"]) for row in favorite_rows]
+        total_seed_count = len(favorite_read_ids)
+        if total_seed_count == 0:
+            return [], {
+                "entity_type": "favorites",
+                "entity_id": 0,
+                "title": "Favorite books",
+                "author": "",
+                "cache_status": "uncached",
+                "seed_count": 0,
+                "total_seed_count": 0,
+            }
+
+        loaded_favorites = _load_similarity_seeds(
+            con, "read", favorite_read_ids, backend_name, model_name
+        )
+        seen_seed_works = WorkIdentityIndex()
+        fav_seed_vectors: list[np.ndarray] = []
+        fav_seed_rows: list[dict[str, Any]] = []
+        fav_expected_dims: int | None = None
+        for seed_id in favorite_read_ids:
+            if seed_id not in loaded_favorites:
+                continue
+            seed, vec = loaded_favorites[seed_id]
+            exact_keys, prefix_keys = book_row_exact_and_prefix_match_keys(seed)
+            anchor_identity_index.add_keys(exact_keys, prefix_keys)
+            if vec is None:
+                continue
+            if fav_expected_dims is None:
+                fav_expected_dims = int(len(vec))
+            elif int(len(vec)) != fav_expected_dims:
+                continue
+            if not np.any(vec):
+                continue
+            if seen_seed_works.matches_keys(exact_keys, prefix_keys):
+                continue
+            seen_seed_works.add_keys(exact_keys, prefix_keys)
+            fav_seed_vectors.append(vec)
+            fav_seed_rows.append(seed)
+
+        if not fav_seed_vectors or fav_expected_dims is None:
+            return [], {
+                "entity_type": "favorites",
+                "entity_id": 0,
+                "title": "Favorite books",
+                "author": "",
+                "cache_status": "uncached",
+                "seed_count": 0,
+                "total_seed_count": total_seed_count,
+            }
+
+        try:
+            seed_matrix = normalized_vector_matrix(
+                [vec.tolist() for vec in fav_seed_vectors],
+                dimensions=fav_expected_dims,
+            )
+        except ValueError:
+            return [], {
+                "entity_type": "favorites",
+                "entity_id": 0,
+                "title": "Favorite books",
+                "author": "",
+                "cache_status": "uncached",
+                "seed_count": 0,
+                "total_seed_count": total_seed_count,
+            }
+        non_zero_mask = np.any(seed_matrix, axis=1)
+        valid_seed_matrix = seed_matrix[non_zero_mask]
+        seeds = [
+            seed for seed, valid in zip(fav_seed_rows, non_zero_mask, strict=True) if valid
+        ]
+        seed_count = int(valid_seed_matrix.shape[0])
+        if seed_count == 0:
+            return [], {
+                "entity_type": "favorites",
+                "entity_id": 0,
+                "title": "Favorite books",
+                "author": "",
+                "cache_status": "uncached",
+                "seed_count": 0,
+                "total_seed_count": total_seed_count,
+            }
+
+        centroid = np.mean(valid_seed_matrix.astype(np.float64), axis=0)
+        try:
+            centroid_matrix = normalized_vector_matrix(
+                [centroid.tolist()], dimensions=fav_expected_dims
+            )
+        except ValueError:
+            return [], {
+                "entity_type": "favorites",
+                "entity_id": 0,
+                "title": "Favorite books",
+                "author": "",
+                "cache_status": "uncached",
+                "seed_count": 0,
+                "total_seed_count": total_seed_count,
+            }
+        if centroid_matrix.shape[0] != 1 or not np.any(centroid_matrix[0]):
+            return [], {
+                "entity_type": "favorites",
+                "entity_id": 0,
+                "title": "Favorite books",
+                "author": "",
+                "cache_status": "uncached",
+                "seed_count": 0,
+                "total_seed_count": total_seed_count,
+            }
+
+        anchor_unit = centroid_matrix[0]
+        anchor_dims = int(centroid_matrix.shape[1])
+        anchor_meta: dict[str, Any] = {
+            "entity_type": "favorites",
+            "entity_id": 0,
+            "title": "Favorite books",
+            "author": "",
+            "cache_status": "cached",
+            "seed_count": seed_count,
+            "total_seed_count": total_seed_count,
+        }
+
+    elif similar_to_list is not None:
         list_id = int(similar_to_list)
         try:
             list_detail = get_custom_list_detail_in_connection(con, list_id)
@@ -19215,7 +19538,7 @@ def _apply_similarity_filter_in_connection(
 
         anchor_unit = centroid_matrix[0]
         anchor_dims = int(centroid_matrix.shape[1])
-        anchor_meta: dict[str, Any] = {
+        anchor_meta = {
             "entity_type": "list",
             "entity_id": list_id,
             "title": list_name,
@@ -19563,6 +19886,7 @@ def _apply_similarity_filter(
     similar_to_read: int | Sequence[int] | None = None,
     similar_to_candidate: int | Sequence[int] | None = None,
     similar_to_list: int | None = None,
+    similar_to_favorites: bool = False,
     not_similar_to_read: int | Sequence[int] | None = None,
     not_similar_to_candidate: int | Sequence[int] | None = None,
     candidate_match_keys: dict[
@@ -19578,6 +19902,7 @@ def _apply_similarity_filter(
             similar_to_read=similar_to_read,
             similar_to_candidate=similar_to_candidate,
             similar_to_list=similar_to_list,
+            similar_to_favorites=similar_to_favorites,
             not_similar_to_read=not_similar_to_read,
             not_similar_to_candidate=not_similar_to_candidate,
             candidate_match_keys=candidate_match_keys,
@@ -19590,6 +19915,7 @@ def _apply_similarity_filter(
             similar_to_read=similar_to_read,
             similar_to_candidate=similar_to_candidate,
             similar_to_list=similar_to_list,
+            similar_to_favorites=similar_to_favorites,
             not_similar_to_read=not_similar_to_read,
             not_similar_to_candidate=not_similar_to_candidate,
             candidate_match_keys=candidate_match_keys,
@@ -20615,6 +20941,7 @@ def _recommendation_rows(
     similar_to_read: int | Sequence[int] | None = None,
     similar_to_candidate: int | Sequence[int] | None = None,
     similar_to_list: int | None = None,
+    similar_to_favorites: bool = False,
     not_similar_to_read: int | Sequence[int] | None = None,
     not_similar_to_candidate: int | Sequence[int] | None = None,
     published_after: int | None = None,
@@ -20660,6 +20987,7 @@ def _recommendation_rows(
         similar_to_read=similar_to_read,
         similar_to_candidate=similar_to_candidate,
         similar_to_list=similar_to_list,
+        similar_to_favorites=similar_to_favorites,
         not_similar_to_read=not_similar_to_read,
         not_similar_to_candidate=not_similar_to_candidate,
     )
@@ -20710,6 +21038,7 @@ def _recommendation_rows(
         similar_to_read=similar_to_read,
         similar_to_candidate=similar_to_candidate,
         similar_to_list=similar_to_list,
+        similar_to_favorites=similar_to_favorites,
         not_similar_to_read=not_similar_to_read,
         not_similar_to_candidate=not_similar_to_candidate,
     )
@@ -20862,6 +21191,7 @@ def _recommendation_rows(
         similar_to_read=similar_to_read,
         similar_to_candidate=similar_to_candidate,
         similar_to_list=similar_to_list,
+        similar_to_favorites=similar_to_favorites,
         not_similar_to_read=not_similar_to_read,
         not_similar_to_candidate=not_similar_to_candidate,
     ):
@@ -20871,6 +21201,7 @@ def _recommendation_rows(
             similar_to_read=similar_to_read,
             similar_to_candidate=similar_to_candidate,
             similar_to_list=similar_to_list,
+            similar_to_favorites=similar_to_favorites,
             not_similar_to_read=not_similar_to_read,
             not_similar_to_candidate=not_similar_to_candidate,
             candidate_match_keys=candidate_match_keys,
@@ -20965,6 +21296,7 @@ def _recommendation_rows(
             similar_to_read=similar_to_read,
             similar_to_candidate=similar_to_candidate,
             similar_to_list=similar_to_list,
+            similar_to_favorites=similar_to_favorites,
             not_similar_to_read=not_similar_to_read,
             not_similar_to_candidate=not_similar_to_candidate,
         ) or (
@@ -21183,6 +21515,7 @@ def recommendation_list(
     similar_to_read: int | Sequence[int] | None = None,
     similar_to_candidate: int | Sequence[int] | None = None,
     similar_to_list: int | None = None,
+    similar_to_favorites: bool = False,
     not_similar_to_read: int | Sequence[int] | None = None,
     not_similar_to_candidate: int | Sequence[int] | None = None,
     published_after: int | None = None,
@@ -21258,6 +21591,7 @@ def recommendation_list(
             similar_to_read=similar_to_read,
             similar_to_candidate=similar_to_candidate,
             similar_to_list=similar_to_list,
+            similar_to_favorites=similar_to_favorites,
             not_similar_to_read=not_similar_to_read,
             not_similar_to_candidate=not_similar_to_candidate,
             published_after=published_after,
@@ -21371,6 +21705,7 @@ def recommendation_list(
             similar_to_read=similar_to_read,
             similar_to_candidate=similar_to_candidate,
             similar_to_list=similar_to_list,
+            similar_to_favorites=similar_to_favorites,
             not_similar_to_read=not_similar_to_read,
             not_similar_to_candidate=not_similar_to_candidate,
             published_after=published_after,
@@ -21507,6 +21842,7 @@ def recommendations(
     similar_to_read: Annotated[list[int] | None, Query()] = None,
     similar_to_candidate: Annotated[list[int] | None, Query()] = None,
     similar_to_list: Annotated[int | None, Query(ge=1)] = None,
+    similar_to_favorites: Annotated[bool, Query()] = False,
     not_similar_to_read: Annotated[list[int] | None, Query()] = None,
     not_similar_to_candidate: Annotated[list[int] | None, Query()] = None,
     published_after: Annotated[str | None, Query()] = None,
@@ -21548,6 +21884,7 @@ def recommendations(
             similar_to_read=similar_to_read,
             similar_to_candidate=similar_to_candidate,
             similar_to_list=similar_to_list,
+            similar_to_favorites=similar_to_favorites,
             not_similar_to_read=not_similar_to_read,
             not_similar_to_candidate=not_similar_to_candidate,
         )
@@ -21556,6 +21893,7 @@ def recommendations(
         similar_to_read=clean_pos_reads,
         similar_to_candidate=clean_pos_candidates,
         similar_to_list=similar_to_list,
+        similar_to_favorites=similar_to_favorites,
         not_similar_to_read=clean_neg_reads,
         not_similar_to_candidate=clean_neg_candidates,
     ):
@@ -21575,6 +21913,7 @@ def recommendations(
         similar_to_read=clean_pos_reads,
         similar_to_candidate=clean_pos_candidates,
         similar_to_list=similar_to_list,
+        similar_to_favorites=similar_to_favorites,
         not_similar_to_read=clean_neg_reads,
         not_similar_to_candidate=clean_neg_candidates,
     )
@@ -21623,6 +21962,7 @@ def recommendations(
             similar_to_read=clean_pos_reads or None,
             similar_to_candidate=clean_pos_candidates or None,
             similar_to_list=similar_to_list,
+            similar_to_favorites=similar_to_favorites,
             not_similar_to_read=clean_neg_reads or None,
             not_similar_to_candidate=clean_neg_candidates or None,
             published_after=clean_published_after,
@@ -27123,6 +27463,7 @@ def _import_csv_and_enqueue_jobs(
         "total_rows",
         "active_loans",
         "active_holds",
+        "collections",
         "duplicates_merged",
         "skipped",
         "invalid_ratings",
@@ -27200,6 +27541,91 @@ def export_library(
             400,
             "Unsupported export format. Use 'csv', 'json', 'html', or 'markdown_zip'.",
         )
+    return Response(
+        content=payload,
+        media_type=media_type,
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Cache-Control": "private, no-store",
+        },
+    )
+
+
+@app.get("/api/export/quotes")
+def export_quotes(
+    format: Annotated[str, Query()] = "markdown",
+    q: str = "",
+    read_id: str | None = None,
+    tag: str = "",
+    review_state: str = "",
+) -> Response:
+    """Export all saved quotes matching the active filters as Markdown or CSV."""
+    try:
+        normalized_format = validate_quote_export_format(format)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+    (
+        where_sql,
+        params,
+        parsed_read_id,
+        term,
+        normalized_tag,
+        normalized_review_state,
+    ) = _parse_and_build_book_quotes_filters(
+        q=q,
+        read_id=read_id,
+        tag=tag,
+        review_state=review_state,
+    )
+
+    book_title: str | None = None
+    book_author: str | None = None
+    with connect() as con:
+        matched_rows = con.execute(
+            f"SELECT {BOOK_QUOTE_Q_SELECT_COLUMNS}, "
+            "r.title AS book_title, r.author AS book_author "
+            "FROM book_quotes q "
+            "JOIN reads r ON r.id = q.read_id "
+            f"{where_sql} "
+            "ORDER BY q.created_at DESC, q.id DESC",
+            params,
+        ).fetchall()
+        if parsed_read_id is not None:
+            if matched_rows:
+                book_title = str(matched_rows[0]["book_title"] or "").strip() or None
+                book_author = str(matched_rows[0]["book_author"] or "").strip() or None
+            else:
+                read_row = con.execute(
+                    "SELECT title, author FROM reads WHERE id = ?",
+                    (parsed_read_id,),
+                ).fetchone()
+                if read_row is not None:
+                    book_title = str(read_row["title"] or "").strip() or None
+                    book_author = str(read_row["author"] or "").strip() or None
+
+    quotes = [serialize_book_quote(dict(row_item)) for row_item in matched_rows]
+    if normalized_format == "csv":
+        payload = render_quotes_csv(quotes)
+        media_type = "text/csv; charset=utf-8"
+    else:
+        payload = render_quotes_markdown(
+            quotes,
+            q=term,
+            tag=normalized_tag,
+            review_state=normalized_review_state,
+            book_title=book_title,
+            book_author=book_author,
+        )
+        media_type = "text/markdown; charset=utf-8"
+
+    filename = quote_export_filename(
+        normalized_format,
+        book_title=book_title,
+        tag=normalized_tag,
+        review_state=normalized_review_state,
+        q=term,
+    )
     return Response(
         content=payload,
         media_type=media_type,
@@ -32878,6 +33304,7 @@ def api_recommendations(
     similar_to_read: Annotated[list[int] | None, Query()] = None,
     similar_to_candidate: Annotated[list[int] | None, Query()] = None,
     similar_to_list: Annotated[int | None, Query(ge=1)] = None,
+    similar_to_favorites: Annotated[bool, Query()] = False,
     not_similar_to_read: Annotated[list[int] | None, Query()] = None,
     not_similar_to_candidate: Annotated[list[int] | None, Query()] = None,
     published_after: Annotated[str | None, Query()] = None,
@@ -32925,6 +33352,7 @@ def api_recommendations(
         similar_to_read=similar_to_read,
         similar_to_candidate=similar_to_candidate,
         similar_to_list=similar_to_list,
+        similar_to_favorites=similar_to_favorites,
         not_similar_to_read=not_similar_to_read,
         not_similar_to_candidate=not_similar_to_candidate,
         published_after=published_after,

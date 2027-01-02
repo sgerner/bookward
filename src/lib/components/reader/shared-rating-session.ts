@@ -333,6 +333,41 @@ export function markCachedReadingHistoryExclusion(
   notifyCachedReadingHistoryItems(cacheKey);
 }
 
+export type FavoriteOverridePatch = {
+  is_favorite: boolean;
+  source?: string;
+};
+
+export function markCachedReadingHistoryFavorite(
+  cacheKey: object,
+  id: number,
+  patch: FavoriteOverridePatch,
+) {
+  const entry = readingHistoryCache.get(cacheKey);
+  if (!entry || entry.items.length === 0) return;
+  let nextItems: ReadingHistoryItem[] | null = null;
+  for (let i = 0; i < entry.items.length; i += 1) {
+    const item = entry.items[i];
+    if (item.id !== id) continue;
+    const currentFavorite = Boolean(item.is_favorite);
+    const nextSource = patch.source !== undefined ? patch.source : item.source;
+    if (currentFavorite === patch.is_favorite && item.source === nextSource) {
+      continue;
+    }
+    if (!nextItems) {
+      nextItems = entry.items.slice();
+    }
+    nextItems[i] = {
+      ...item,
+      is_favorite: patch.is_favorite,
+      ...(patch.source !== undefined ? { source: patch.source } : {}),
+    };
+  }
+  if (!nextItems) return;
+  entry.items = nextItems;
+  notifyCachedReadingHistoryItems(cacheKey);
+}
+
 export function markCachedReadingHistoryTags(
   cacheKey: object,
   id: number,
@@ -612,6 +647,7 @@ export type BulkReadingHistoryCachePatch = {
   id: number;
   tags?: string[];
   exclude_from_recommendations?: boolean;
+  is_favorite?: boolean;
   original_language?: string | null;
   country?: string | null;
   shelf_location?: string | null;
@@ -644,6 +680,9 @@ export function patchCachedReadingHistoryBulk(
       patch.exclude_from_recommendations !== undefined
         ? patch.exclude_from_recommendations
         : currentExcluded;
+    const currentFavorite = Boolean(item.is_favorite);
+    const nextFavorite =
+      patch.is_favorite !== undefined ? patch.is_favorite : currentFavorite;
     const currentOriginalLanguage = item.original_language ?? null;
     const nextOriginalLanguage =
       patch.original_language !== undefined
@@ -661,6 +700,7 @@ export function patchCachedReadingHistoryBulk(
     if (
       tagsEqual &&
       currentExcluded === nextExcluded &&
+      currentFavorite === nextFavorite &&
       currentOriginalLanguage === nextOriginalLanguage &&
       currentCountry === nextCountry &&
       currentShelfLocation === nextShelfLocation &&
@@ -676,6 +716,9 @@ export function patchCachedReadingHistoryBulk(
       ...(patch.tags !== undefined ? { tags: [...patch.tags] } : {}),
       ...(patch.exclude_from_recommendations !== undefined
         ? { exclude_from_recommendations: patch.exclude_from_recommendations }
+        : {}),
+      ...(patch.is_favorite !== undefined
+        ? { is_favorite: patch.is_favorite }
         : {}),
       ...(patch.original_language !== undefined
         ? { original_language: patch.original_language }
