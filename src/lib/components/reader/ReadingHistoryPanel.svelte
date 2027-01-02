@@ -122,7 +122,7 @@
 <script lang="ts">
   import { enhance, type SubmitFunction } from "$app/forms";
   import { flushSync, onDestroy, tick, untrack } from "svelte";
-  import { ArrowRight, Bookmark, BookOpen, Check, ChevronDown, ChevronUp, ListOrdered, Pencil, Plus, Quote, RefreshCw, RotateCcwClock, Search, SlidersHorizontal, Sparkles, Star, Tag, Trash, TriangleAlert, Upload, UserCheck, UserPlus, VolumeX, Wrench, X } from "@lucide/svelte";
+  import { ArrowRight, Bookmark, BookOpen, Check, ChevronDown, ChevronUp, Download, ListOrdered, Pencil, Plus, Quote, RefreshCw, RotateCcwClock, Search, SlidersHorizontal, Sparkles, Star, Tag, Trash, TriangleAlert, Upload, UserCheck, UserPlus, VolumeX, Wrench, X } from "@lucide/svelte";
   import {
     CONTENT_WARNINGS_NOTE_LENGTH_VALIDATION_MESSAGE,
     MAX_CONTENT_WARNINGS_NOTE_LENGTH,
@@ -199,6 +199,7 @@
     MAX_BOOK_QUOTE_NOTE_LENGTH,
     MAX_BOOK_QUOTE_TEXT_LENGTH,
     MAX_ENTITY_NOTE_LENGTH,
+    buildQuotesExportUrl,
     formatQuoteLocationBadge,
     formatQuoteReviewDate,
     formatQuoteTimestamp,
@@ -207,6 +208,7 @@
     parseBookQuoteTagInput,
     parseBookQuoteText,
     parseEntityNote,
+    type BookQuoteExportFormat,
   } from "#lib/reading-history-quotes.js";
   import {
     BOOK_FORMAT_OPTIONS,
@@ -1184,6 +1186,8 @@
   let quotesSearchResults = $state<BookQuoteSearchResult[]>([]);
   let quotesSearchTotal = $state(0);
   let quotesSearchError = $state("");
+  let quotesExportPending = $state<string | null>(null);
+  let quotesExportError = $state("");
   let quotesSearchReviewState = $state<
     Exclude<BookQuoteReviewStateFilter, "all">
   >("");
@@ -2152,6 +2156,7 @@
     quotesSearchQuery = "";
     quotesSearchTag = "";
     quotesSearchReviewState = "";
+    quotesExportError = "";
     previewUpcomingQuote = false;
     void runQuotesSearch("", "", "");
     if (hadTag) {
@@ -2159,6 +2164,97 @@
     }
     if (typeof document !== "undefined") {
       document.getElementById("reading-history-quotes-search")?.focus();
+    }
+  }
+
+  async function downloadQuotesExport(options: {
+    format: BookQuoteExportFormat;
+    q?: string;
+    tag?: string;
+    reviewState?: Exclude<BookQuoteReviewStateFilter, "all">;
+    readId?: number;
+    bookTitle?: string;
+  }) {
+    if (typeof window === "undefined" || quotesExportPending !== null) return;
+    const pendingKey =
+      options.readId !== undefined
+        ? `book:${options.readId}:${options.format}`
+        : `search:${options.format}`;
+    quotesExportPending = pendingKey;
+    if (options.readId !== undefined) {
+      const nextErrors = { ...quoteActionErrors };
+      delete nextErrors[options.readId];
+      quoteActionErrors = nextErrors;
+    } else {
+      quotesExportError = "";
+    }
+
+    const endpoint = buildQuotesExportUrl({
+      format: options.format,
+      q: options.q,
+      readId: options.readId,
+      tag: options.tag,
+      reviewState: options.reviewState,
+    });
+    const formatLabel = options.format === "csv" ? "CSV" : "Markdown";
+    const fallbackErrorMessage = options.bookTitle
+      ? `Could not export quotes for ${options.bookTitle} as ${formatLabel}.`
+      : `Could not export quotes as ${formatLabel}.`;
+
+    try {
+      const response = await fetch(endpoint, {
+        headers: { ...profileHeaders },
+      });
+      if (!response.ok) {
+        const payload = (await response.json().catch(() => ({}))) as {
+          message?: unknown;
+          detail?: unknown;
+        };
+        throw new Error(payloadErrorMessage(payload, fallbackErrorMessage));
+      }
+      const blob = await response.blob();
+      const disposition = response.headers.get("content-disposition") ?? "";
+      const filenameMatch = /filename="?([^";]+)"?/i.exec(disposition);
+      const fallbackDate = new Date().toISOString().slice(0, 10);
+      const fallbackExt = options.format === "csv" ? "csv" : "md";
+      const filename =
+        filenameMatch?.[1]?.trim() ||
+        `bookward-quotes-${fallbackDate}.${fallbackExt}`;
+
+      if (
+        typeof URL !== "undefined" &&
+        typeof URL.createObjectURL === "function"
+      ) {
+        const objectUrl = URL.createObjectURL(blob);
+        const link = document.createElement("a");
+        link.href = objectUrl;
+        link.download = filename;
+        link.style.display = "none";
+        document.body.appendChild(link);
+        try {
+          link.click();
+        } finally {
+          link.remove();
+          URL.revokeObjectURL(objectUrl);
+        }
+      }
+
+      const successMessage = options.bookTitle
+        ? `Exported quotes for ${options.bookTitle} as ${formatLabel}.`
+        : `Exported matching quotes as ${formatLabel}.`;
+      announceActionSuccess?.(successMessage);
+    } catch (error) {
+      const message = clientFetchErrorMessage(error, fallbackErrorMessage);
+      if (options.readId !== undefined) {
+        quoteActionErrors = { ...quoteActionErrors, [options.readId]: message };
+      } else {
+        quotesExportError = message;
+      }
+      announceActionError?.(message);
+    } finally {
+      if (quotesExportPending === pendingKey) {
+        quotesExportPending = null;
+      }
     }
   }
 
@@ -7403,6 +7499,8 @@
       quotesSearchResults = [];
       quotesSearchTotal = 0;
       quotesSearchError = "";
+      quotesExportPending = null;
+      quotesExportError = "";
       restoringQuoteId = null;
       quotesImportAbortController?.abort();
       quotesImportAbortController = null;
@@ -10288,9 +10386,52 @@
           {:else if quotesSearchState === "error"}
             <InlineAlert size="sm" message={quotesSearchError} />
           {:else if quotesSearchState === "ready"}
-            <p data-quotes-search-summary class="mb-2 text-xs text-surface-700-300 tabular-nums">
-              {quotesSearchTotal} {quotesSearchReviewState ? `${quotesSearchReviewState} ` : ""}{quotesSearchTotal === 1 ? "quote" : "quotes"}{quotesSearchTag ? ` tagged #${quotesSearchTag}` : ""}{quotesSearchQuery.trim() ? ` matching “${quotesSearchQuery.trim()}”` : !quotesSearchTag && !quotesSearchReviewState ? " saved across your library" : ""}
-            </p>
+            <div class="mb-2 flex flex-wrap items-center justify-between gap-2">
+              <p data-quotes-search-summary class="text-xs text-surface-700-300 tabular-nums">
+                {quotesSearchTotal} {quotesSearchReviewState ? `${quotesSearchReviewState} ` : ""}{quotesSearchTotal === 1 ? "quote" : "quotes"}{quotesSearchTag ? ` tagged #${quotesSearchTag}` : ""}{quotesSearchQuery.trim() ? ` matching “${quotesSearchQuery.trim()}”` : !quotesSearchTag && !quotesSearchReviewState ? " saved across your library" : ""}
+              </p>
+              <div class="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  data-quotes-export-markdown
+                  disabled={quotesSearchTotal === 0 || quotesExportPending !== null}
+                  aria-busy={quotesExportPending === "search:markdown"}
+                  class="btn btn-xs btn-reflow min-h-8 preset-tonal-surface"
+                  onclick={() =>
+                    void downloadQuotesExport({
+                      format: "markdown",
+                      q: quotesSearchQuery,
+                      tag: quotesSearchTag,
+                      reviewState: quotesSearchReviewState,
+                    })}
+                >
+                  <Download size={13} aria-hidden="true" />
+                  <span>{quotesExportPending === "search:markdown" ? "Exporting…" : "Export Markdown"}</span>
+                </button>
+                <button
+                  type="button"
+                  data-quotes-export-csv
+                  disabled={quotesSearchTotal === 0 || quotesExportPending !== null}
+                  aria-busy={quotesExportPending === "search:csv"}
+                  class="btn btn-xs btn-reflow min-h-8 preset-tonal-surface"
+                  onclick={() =>
+                    void downloadQuotesExport({
+                      format: "csv",
+                      q: quotesSearchQuery,
+                      tag: quotesSearchTag,
+                      reviewState: quotesSearchReviewState,
+                    })}
+                >
+                  <Download size={13} aria-hidden="true" />
+                  <span>{quotesExportPending === "search:csv" ? "Exporting…" : "Export CSV"}</span>
+                </button>
+              </div>
+            </div>
+            {#if quotesExportError}
+              <div class="mb-2">
+                <InlineAlert size="sm" message={quotesExportError} />
+              </div>
+            {/if}
             {#if quotesSearchResults.length === 0}
               <p data-quotes-search-empty class="text-xs text-surface-700-300">
                 {quotesSearchQuery.trim() || quotesSearchTag || quotesSearchReviewState
@@ -12828,17 +12969,36 @@
                       <ChevronUp size={15} aria-hidden="true" class="shrink-0 text-surface-700-300" />
                       <span class="tabular-nums">Quotes ({itemQuoteCount})</span>
                     </button>
-                    <button
-                      type="button"
-                      data-add-book-quote={item.id}
-                      disabled={quotePending}
-                      class="focus-ring inline-flex min-h-8 items-center gap-1 rounded-full px-2.5 py-0.5 text-xs font-semibold preset-tonal-primary transition-colors hover:opacity-90 disabled:opacity-50"
-                      aria-label={`Add quote for ${item.title}`}
-                      onclick={() => void openNewQuoteForm(item)}
-                    >
-                      <Plus size={12} aria-hidden="true" />
-                      <span>Add quote</span>
-                    </button>
+                    <div class="flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        data-export-book-quotes={item.id}
+                        disabled={itemQuoteCount === 0 || quotesExportPending !== null}
+                        aria-busy={quotesExportPending === `book:${item.id}:markdown`}
+                        class="focus-ring inline-flex min-h-8 items-center gap-1 rounded-full px-2.5 py-0.5 text-xs font-semibold preset-tonal-surface transition-colors hover:opacity-90 disabled:opacity-50"
+                        aria-label={`Export quotes for ${item.title} as Markdown`}
+                        onclick={() =>
+                          void downloadQuotesExport({
+                            format: "markdown",
+                            readId: item.id,
+                            bookTitle: item.title,
+                          })}
+                      >
+                        <Download size={12} aria-hidden="true" />
+                        <span>{quotesExportPending === `book:${item.id}:markdown` ? "Exporting…" : "Export .md"}</span>
+                      </button>
+                      <button
+                        type="button"
+                        data-add-book-quote={item.id}
+                        disabled={quotePending}
+                        class="focus-ring inline-flex min-h-8 items-center gap-1 rounded-full px-2.5 py-0.5 text-xs font-semibold preset-tonal-primary transition-colors hover:opacity-90 disabled:opacity-50"
+                        aria-label={`Add quote for ${item.title}`}
+                        onclick={() => void openNewQuoteForm(item)}
+                      >
+                        <Plus size={12} aria-hidden="true" />
+                        <span>Add quote</span>
+                      </button>
+                    </div>
                   </div>
                   {#if itemQuotes.length > 0}
                     <div class="divide-y divide-surface-300-700/50">
