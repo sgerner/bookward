@@ -10610,7 +10610,8 @@
                 <button
                   type="button"
                   data-quotes-export-markdown
-                  disabled={quotesSearchTotal === 0 || quotesExportPending !== null}
+                  disabled={quotesSearchTotal === 0}
+                  aria-disabled={quotesExportPending !== null || undefined}
                   aria-busy={quotesExportPending === "search:markdown"}
                   class="btn btn-xs btn-reflow min-h-8 preset-tonal-surface"
                   onclick={() =>
@@ -10627,7 +10628,8 @@
                 <button
                   type="button"
                   data-quotes-export-csv
-                  disabled={quotesSearchTotal === 0 || quotesExportPending !== null}
+                  disabled={quotesSearchTotal === 0}
+                  aria-disabled={quotesExportPending !== null || undefined}
                   aria-busy={quotesExportPending === "search:csv"}
                   class="btn btn-xs btn-reflow min-h-8 preset-tonal-surface"
                   onclick={() =>
@@ -13245,7 +13247,8 @@
                       <button
                         type="button"
                         data-export-book-quotes={item.id}
-                        disabled={itemQuoteCount === 0 || quotesExportPending !== null}
+                        disabled={itemQuoteCount === 0}
+                        aria-disabled={quotesExportPending !== null || undefined}
                         aria-busy={quotesExportPending === `book:${item.id}:markdown`}
                         class="focus-ring inline-flex min-h-8 items-center gap-1 rounded-full px-2.5 py-0.5 text-xs font-semibold preset-tonal-surface transition-colors hover:opacity-90 disabled:opacity-50"
                         aria-label={`Export quotes for ${item.title} as Markdown`}
