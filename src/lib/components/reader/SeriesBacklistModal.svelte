@@ -65,7 +65,6 @@
   let error = $state("");
   let loadMoreError = $state("");
   let shortlistError = $state("");
-  let lookupStatus = $state<"idle" | "ok" | "not_found">("idle");
   let works = $state<SeriesBacklistWorkItem[]>([]);
   let totalWorks = $state(0);
   let hasMore = $state(false);
@@ -241,7 +240,6 @@
     error = "";
     loadMoreError = "";
     shortlistError = "";
-    lookupStatus = "idle";
     works = [];
     totalWorks = 0;
     hasMore = false;
@@ -306,7 +304,6 @@
         }
         if (!modalInstanceOpen || requestEpoch !== modalSessionEpoch) return;
         const data = payload as SeriesBacklistResponse;
-        lookupStatus = data.status === "not_found" ? "not_found" : "ok";
         works = Array.isArray(data.works) ? data.works : [];
         totalWorks = typeof data.total_works === "number" ? data.total_works : 0;
         hasMore = Boolean(data.has_more);
@@ -699,7 +696,7 @@
         >
           <Library size={15} aria-hidden="true" />
           <span>Open Library installments</span>
-          {#if !loading && !error && lookupStatus === "ok"}
+          {#if !loading && !error && works.length > 0}
             <span
               class="badge badge-sm preset-tonal-primary tabular-nums"
               data-series-backlist-unread-count
@@ -773,7 +770,7 @@
             <span>Retry</span>
           </button>
         </div>
-      {:else if lookupStatus === "not_found" || orderedWorks.length === 0}
+      {:else if orderedWorks.length === 0 && !hasMore}
         <div data-series-backlist-empty class="space-y-3">
           <p class="text-xs text-surface-700-300">
             No matching Open Library installments were found for {resolvedSeriesName}.
@@ -815,6 +812,11 @@
           {/if}
         </div>
       {:else}
+        {#if orderedWorks.length === 0}
+          <p class="text-xs text-surface-700-300">
+            No installments in these results yet. Load more to keep looking.
+          </p>
+        {/if}
         <ol class="space-y-2" data-series-backlist-list>
           {#each orderedWorks as work (work.work_id)}
             {const isSaving = $derived(Boolean(shortlistPending[work.work_id]))}

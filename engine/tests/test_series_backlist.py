@@ -535,3 +535,48 @@ def test_series_backlist_shortlist_deduplicates_updates_started_series_and_undoe
             if item["series_key"] == "the locked tomb"
         )
         assert locked_tomb_after["shortlist_count"] == 0
+
+
+def test_series_backlist_uses_open_library_series_fields():
+    """Real search docs carry `series_name`/`series_position`, rarely a `series:` tag."""
+
+    def doc(work: int, title: str, names=None, positions=None):
+        entry = {"key": f"/works/OL{work}W", "title": title, "author_name": ["Author"]}
+        if names:
+            entry["series_name"] = names
+        if positions:
+            entry["series_position"] = positions
+        return entry
+
+    docs = [
+        doc(3, "Mort", ["Death", "Discworld"], ["1", "4"]),
+        doc(1, "The Colour of Magic", ["Discworld"], ["1"]),
+        doc(2, "A Short Tale", ["Discworld"], ["0.5"]),
+        doc(4, "Box Set", ["Discworld"], ["1-3"]),
+        doc(5, "Unnumbered", ["Discworld"]),
+        doc(6, "Other Series", ["Long Earth"], ["1"]),
+        doc(7, "No Series"),
+    ]
+    with respx.mock(assert_all_called=True) as router:
+        route = router.get("https://openlibrary.org/search.json").mock(
+            return_value=httpx.Response(200, json={"numFound": 7, "docs": docs})
+        )
+        with TestClient(app) as client:
+            response = client.get(
+                "/api/series/backlist",
+                params={"series": "Discworld"},
+                headers=authenticated_headers(),
+            )
+
+    assert "series_name,series_position" in route.calls[0].request.url.params["fields"]
+    assert response.status_code == 200, response.text
+    assert [
+        (item["title"], item["series_volume"], item["series_role"])
+        for item in response.json()["works"]
+    ] == [
+        ("A Short Tale", "0.5", "novella"),
+        ("The Colour of Magic", "1", "core"),
+        ("Box Set", "1-3", "omnibus"),
+        ("Mort", "4", "core"),
+        ("Unnumbered", None, None),
+    ]

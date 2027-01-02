@@ -241,11 +241,11 @@ describe("SeriesBacklistModal in ReadingHistoryPanel (Chromium)", () => {
                     canonical_key: "niche series",
                     author: "Indie Author",
                     missing_volumes: [],
-                    total_works: 0,
-                    offset: 0,
+                    total_works: 30,
+                    offset,
                     limit: 20,
-                    has_more: false,
-                    next_offset: null,
+                    has_more: offset === 0,
+                    next_offset: offset === 0 ? 20 : null,
                     cached: false,
                     unread_count: 0,
                     works: [],
@@ -595,6 +595,11 @@ describe("SeriesBacklistModal in ReadingHistoryPanel (Chromium)", () => {
       hasLocalFallback: boolean;
     }>(`(async () => {
       document.querySelector('[data-started-series-lookup="niche series"]').click();
+      // The first page matches nothing but more results remain.
+      for (let i = 0; i < 80 && !document.querySelector('[data-series-backlist-load-more]'); i++) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      document.querySelector('[data-series-backlist-load-more]').click();
       for (let i = 0; i < 80 && !document.querySelector('[data-series-backlist-empty]'); i++) {
         await new Promise((r) => setTimeout(r, 25));
       }
