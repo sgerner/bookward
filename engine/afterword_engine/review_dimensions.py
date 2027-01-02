@@ -62,7 +62,7 @@ def _parse_quarter_star_score(value: Any, *, strict: bool) -> int | float | None
         if strict:
             raise ValueError(REVIEW_DIMENSIONS_SCORE_ERROR)
         return None
-    if not math.isfinite(numeric):
+    if not math.isfinite(numeric * 4):
         if strict:
             raise ValueError(REVIEW_DIMENSIONS_SCORE_ERROR)
         return None

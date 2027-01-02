@@ -341,7 +341,7 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
     with connect() as con:
         read_rows = con.execute(
             "SELECT id, title, author, rating, read_at, isbn, review, review_dimensions, tags, "
-            "content_warnings, page_count, audio_minutes, source, exclude_from_recommendations, created_at, "
+            "content_warnings, page_count, audio_minutes, source, exclude_from_recommendations, is_favorite, created_at, "
             "owned, book_format, narrator, translator, original_language, country, "
             "shelf_location, acquisition_source, acquired_at, purchase_price, replacement_value, recommended_by, "
             "copy_condition, inventory_status, last_verified_at, disposition_status, deaccessioned_at, disposal_proceeds, moods, pace "
@@ -578,6 +578,7 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
                     "exclude_from_recommendations": bool(
                         item["exclude_from_recommendations"]
                     ),
+                    "is_favorite": bool(item["is_favorite"]),
                     "owned": bool(item["owned"]),
                     "book_format": normalize_book_format(item["book_format"]),
                     "moods": parse_stored_moods(item["moods"]),
@@ -873,6 +874,7 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
                     "country": normalize_country(item["country"]),
                     "status": decision_status,
                     "note": str(item["note"] or ""),
+                    "content_warnings": _clean_optional_str(item["content_warnings"]),
                     "tags": parse_stored_personal_tags(item["tags"]),
                     "page_count": _normalize_positive_int(item["page_count"]),
                     "audio_minutes": _normalize_positive_int(item["audio_minutes"]),
@@ -912,7 +914,6 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
                     "ddc": dec_class["ddc"],
                     "lcc": dec_class["lcc"],
                     "call_number": dec_class["call_number"],
-                    "content_warnings": _clean_optional_str(item["content_warnings"]),
                     "dnf_reason": (
                         normalize_dnf_reason(item["dnf_reason"]) if is_dnf else None
                     ),

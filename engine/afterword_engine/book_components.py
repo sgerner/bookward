@@ -117,7 +117,7 @@ def normalize_component_rating(value: Any) -> float | None:
             ) from exc
     else:
         raise ValueError("rating must be between 0.25 and 5.0 in 0.25-star increments.")
-    if not math.isfinite(parsed):
+    if not math.isfinite(parsed * 4):
         raise ValueError("rating must be between 0.25 and 5.0 in 0.25-star increments.")
     steps = round(parsed * 4)
     if steps < 1 or steps > 20 or abs(parsed * 4 - steps) > 1e-9:

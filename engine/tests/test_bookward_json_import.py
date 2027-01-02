@@ -23,7 +23,12 @@ from afterword_engine.custom_lists import (
     create_custom_list_in_connection,
 )
 from afterword_engine.database import connect, initialize, transaction
-from afterword_engine.ingestion import SUPPORTED_IMPORT_FORMATS_ERROR
+from afterword_engine.identity import normalize_key
+from afterword_engine.ingestion import (
+    SUPPORTED_IMPORT_FORMATS_ERROR,
+    import_csv,
+    preview_csv,
+)
 from afterword_engine.library_export import (
     LIBRARY_EXPORT_SCHEMA_VERSION,
     build_library_export_payload,
@@ -685,3 +690,151 @@ def test_bookward_json_rejects_invalid_or_unsupported_payloads(
         with connect() as con:
             assert con.execute("SELECT COUNT(*) FROM reads").fetchone()[0] == before_reads
             assert con.execute("SELECT COUNT(*) FROM candidates").fetchone()[0] == before_cands
+
+
+def _export_bytes() -> bytes:
+    return json.dumps(build_library_export_payload()).encode("utf-8")
+
+
+def _switch_database(monkeypatch: pytest.MonkeyPatch, path: Path) -> None:
+    monkeypatch.setattr(settings, "db", str(path))
+    initialize(seed_demo=False)
+
+
+def _rows(sql: str) -> list[tuple]:
+    with connect() as con:
+        return [tuple(row) for row in con.execute(sql).fetchall()]
+
+
+def test_bookward_json_preserves_history_and_favorite(
+    database: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO reads (title, author, rating, read_at, review, source, "
+            "is_favorite, created_at) VALUES "
+            "('Anathem', 'Neal Stephenson', 4.5, '2022-01-01', 'summary', 'manual', "
+            "1, '2019-05-05 00:00:00')"
+        )
+        # Two same-day rows and one blank placeholder are all distinct history.
+        con.executemany(
+            "INSERT INTO read_completions (read_id, read_at, rating, review, source, "
+            "created_at) VALUES (1, ?, ?, ?, 'manual', '2019-05-05 00:00:00')",
+            [
+                ("2022-01-01", 4.0, "second"),
+                ("2022-01-01", 3.0, "first"),
+                (None, None, ""),
+            ],
+        )
+    exported = _export_bytes()
+    assert json.loads(exported)["reads"][0]["is_favorite"] is True
+
+    def snapshot() -> tuple:
+        return (
+            _rows("SELECT rating, read_at, review, is_favorite, created_at FROM reads"),
+            sorted(
+                _rows("SELECT read_at, rating, review, created_at FROM read_completions"),
+                key=str,
+            ),
+        )
+
+    expected = snapshot()
+    _switch_database(monkeypatch, tmp_path / "target.db")
+    for mode in ("merge", "merge", "fill_missing", "replace"):
+        import_csv(exported, filename="x.json", conflict_mode=mode)
+        assert snapshot() == expected, mode
+
+
+def test_bookward_json_replace_keeps_fields_the_export_omits(database: str) -> None:
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO reads (title, author, rating, source, is_favorite, "
+            "replacement_value) VALUES ('Dune', 'Frank Herbert', 4.0, 'manual', 1, '9.00')"
+        )
+        con.execute(
+            "INSERT INTO candidates (title, author, status, normalized_key, "
+            "source_url, shortlist_position) VALUES "
+            "('Piranesi', 'Susanna Clarke', 'saved', ?, 'https://example.org/p', 3)",
+            (normalize_key("Piranesi", "Susanna Clarke"),),
+        )
+    older_export = {
+        "schema_version": 1,
+        "reads": [{"title": "Dune", "author": "Frank Herbert", "rating": 5}],
+        "shortlist": [{"title": "Piranesi", "author": "Susanna Clarke", "note": "n"}],
+    }
+    import_csv(
+        json.dumps(older_export).encode(), filename="x.json", conflict_mode="replace"
+    )
+    assert _rows("SELECT rating, is_favorite, replacement_value FROM reads") == [
+        (5.0, 1, "9.00")
+    ]
+    assert _rows("SELECT source_url, shortlist_position, note FROM candidates") == [
+        ("https://example.org/p", 3, "n")
+    ]
+
+
+@pytest.mark.parametrize(
+    ("mode", "status", "active_rejections", "description"),
+    [
+        ("merge", "rejected", 1, "new"),
+        ("fill_missing", "rejected", 1, "old"),
+        ("replace", "saved", 0, "new"),
+    ],
+)
+def test_bookward_json_conflicts_with_local_decisions_and_lists(
+    database: str, mode: str, status: str, active_rejections: int, description: str
+) -> None:
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO candidates (title, author, status, normalized_key) "
+            "VALUES ('Piranesi', 'Susanna Clarke', 'rejected', ?)",
+            (normalize_key("Piranesi", "Susanna Clarke"),),
+        )
+        con.execute("INSERT INTO feedback (candidate_id, action) VALUES (1, 'reject')")
+        create_custom_list_in_connection(con, "Later", "old")
+    payload = {
+        "schema_version": 1,
+        "shortlist": [
+            {"title": "Piranesi", "author": "Susanna Clarke", "status": "saved"}
+        ],
+        "lists": [{"name": "Later", "description": "new", "items": []}],
+    }
+    import_csv(json.dumps(payload).encode(), filename="x.json", conflict_mode=mode)
+    assert _rows("SELECT status FROM candidates") == [(status,)]
+    assert (
+        len(_rows("SELECT 1 FROM feedback WHERE undone_at IS NULL")) == active_rejections
+    )
+    assert _rows("SELECT description FROM custom_lists") == [(description,)]
+
+
+def test_bookward_json_custom_field_type_clash_keeps_value(database: str) -> None:
+    with transaction() as con:
+        create_custom_field_definition(con, label="Signed", field_type="text")
+    payload = {
+        "schema_version": 1,
+        "custom_field_definitions": [
+            {"slug": "signed", "label": "Signed", "field_type": "boolean"}
+        ],
+        "reads": [{"title": "Dune", "author": "F", "custom_fields": {"signed": True}}],
+    }
+    import_csv(json.dumps(payload).encode(), filename="x.json")
+    assert len(_rows("SELECT 1 FROM custom_field_definitions")) == 2
+    assert len(_rows("SELECT 1 FROM book_custom_field_values")) == 1
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        '"title": "\\ud800"',
+        '"title": "T", "page_count": 1' + "0" * 30,
+        '"title": "T", "review_dimensions": {"writing": 1e308}',
+        '"title": "T", "components": [{"title": "c", "rating": 1e308}]',
+    ],
+)
+def test_bookward_json_hostile_values_never_crash(database: str, fields: str) -> None:
+    content = f'{{"schema_version": 1, "reads": [{{{fields}}}]}}'.encode()
+    for run in (preview_csv, import_csv):
+        try:
+            run(content, filename="x.json")
+        except ValueError:
+            pass
