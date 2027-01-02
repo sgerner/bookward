@@ -755,12 +755,12 @@ def _match_series_fields(
     """Match the parallel `series_name` / `series_position` lists of a search doc."""
     if not isinstance(names, list):
         return None
-    aligned = isinstance(positions, list) and len(positions) == len(names)
+    if not isinstance(positions, list) or len(positions) != len(names):
+        positions = [None] * len(names)
     for index, raw_name in enumerate(names):
         name = format_series_name(raw_name)
         if canonical_series_key(name) == target_series_key:
-            volume = _normalize_series_number(positions[index]) if aligned else None
-            return (name, volume)
+            return (name, _normalize_series_number(positions[index]))
     return None
 
 
