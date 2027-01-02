@@ -292,6 +292,19 @@ export type FormState =
         shelfItems: number;
         activeLoans?: number;
         activeHolds?: number;
+        collections?: {
+          shortlist: number;
+          decisions: number;
+          challenges: number;
+          lists: number;
+          book_relationships: number;
+          book_components: number;
+          custom_field_definitions: number;
+          quotes: number;
+          completions: number;
+          awards: number;
+          companion_links: number;
+        };
         duplicatesMerged: number;
         skipped: number;
         invalidRatings: number;
@@ -340,6 +353,19 @@ export type FormState =
         shelfItems: number;
         activeLoans?: number;
         activeHolds?: number;
+        collections?: {
+          shortlist: number;
+          decisions: number;
+          challenges: number;
+          lists: number;
+          book_relationships: number;
+          book_components: number;
+          custom_field_definitions: number;
+          quotes: number;
+          completions: number;
+          awards: number;
+          companion_links: number;
+        };
         duplicatesMerged: number;
         skipped: number;
         invalidRatings: number;

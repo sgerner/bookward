@@ -1,4 +1,5 @@
 const READING_SOURCE_LABELS: Record<string, string> = {
+  bookward_json: "Bookward JSON export",
   goodreads_csv: "Goodreads CSV export",
   storygraph_csv: "StoryGraph CSV export",
   bookwyrm_csv: "BookWyrm CSV export",
@@ -21,6 +22,7 @@ const READING_SOURCE_LABELS: Record<string, string> = {
 };
 
 const READING_SOURCE_PROVIDERS: Record<string, string> = {
+  bookward_json: "Bookward JSON",
   goodreads_csv: "Goodreads",
   goodreads_rss: "Goodreads",
   storygraph_csv: "The StoryGraph",

@@ -27123,6 +27123,7 @@ def _import_csv_and_enqueue_jobs(
         "total_rows",
         "active_loans",
         "active_holds",
+        "collections",
         "duplicates_merged",
         "skipped",
         "invalid_ratings",

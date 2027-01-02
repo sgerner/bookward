@@ -2080,9 +2080,9 @@ def metadata_url(value, fallback=""):
     return ""
 
 SUPPORTED_IMPORT_FORMATS_ERROR = (
-    "CSV, TSV, JSON, BibTeX, or RIS must match Goodreads, The StoryGraph, BookWyrm, Calibre, "
-    "Open Library, OpenReads, LibraryThing, Hardcover, Fable, Libby Timeline, BibTeX (.bib), "
-    "or RIS (.ris) export format, or include Title and Author columns"
+    "CSV, TSV, JSON, BibTeX, or RIS must match Bookward JSON, Goodreads, The StoryGraph, "
+    "BookWyrm, Calibre, Open Library, OpenReads, LibraryThing, Hardcover, Fable, "
+    "Libby Timeline, BibTeX (.bib), or RIS (.ris) export format, or include Title and Author columns"
 )
 STORYGRAPH_IDENTIFYING_HEADERS = frozenset(
     {"read status", "isbn/uid", "star rating", "last date read", "dates read"}
@@ -4451,12 +4451,24 @@ def _parse_csv_import(
             source = "epub_metadata"
             row_iter = epub_rows
         else:
+            from .bookward_json_import import try_parse_bookward_json
+
+            bookward_json_parsed = try_parse_bookward_json(
+                content,
+                filename=filename,
+                batch_yield=_import_worker_batch_yield,
+            )
+            if bookward_json_parsed is not None:
+                return bookward_json_parsed
             libby_parsed = try_parse_libby_timeline_json(
                 content,
                 batch_yield=_import_worker_batch_yield,
             )
             if libby_parsed is not None:
                 return libby_parsed
+            stripped_prefix = content.lstrip()[:1]
+            if stripped_prefix in (b"{", b"["):
+                raise ValueError(SUPPORTED_IMPORT_FORMATS_ERROR)
             text = _decode_tabular_bytes(content)
             bib_loaded = (
                 None
@@ -5741,6 +5753,11 @@ def preview_csv(
         "shelf_items": sum(shelves.values()),
         "active_loans": int(parsed.get("active_loans") or 0),
         "active_holds": int(parsed.get("active_holds") or 0),
+        **(
+            {"collections": dict(parsed["collections"])}
+            if isinstance(parsed.get("collections"), Mapping)
+            else {}
+        ),
         "duplicates_merged": parsed["duplicates_merged"],
         "skipped": parsed["skipped"],
         "invalid_ratings": parsed["invalid_ratings"],
@@ -5786,6 +5803,7 @@ def import_csv(
     parsed_reads = parsed["parsed_reads"]
     shelf_rows = parsed["shelf_rows"]
     loan_operations = parsed.get("loan_operations") or ()
+    bookward_json_data = parsed.get("bookward_json_data")
     source = parsed["source"]
     count = len(parsed_reads)
     has_shelf_rows = bool(shelf_rows)
@@ -5797,6 +5815,7 @@ def import_csv(
         parsed_reads=parsed_reads,
         raw_read_keys=parsed["raw_read_keys"],
         loan_operations=loan_operations,
+        bookward_json_data=bookward_json_data,
         connection=connection,
         before_commit=before_commit,
         conflict_mode=normalized_conflict_mode,
@@ -5810,6 +5829,11 @@ def import_csv(
                 "total_rows": parsed["total_rows"],
                 "active_loans": int(parsed.get("active_loans") or 0),
                 "active_holds": int(parsed.get("active_holds") or 0),
+                **(
+                    {"collections": dict(parsed["collections"])}
+                    if isinstance(parsed.get("collections"), Mapping)
+                    else {}
+                ),
                 "duplicates_merged": parsed["duplicates_merged"],
                 "skipped": parsed["skipped"],
                 "invalid_ratings": parsed["invalid_ratings"],
@@ -7173,7 +7197,26 @@ class ExistingReadReconciler:
         if query_read_id is not None:
             id_idx = self._by_read_id.get(query_read_id)
             if id_idx is not None:
-                return self.items[id_idx], id_idx, True
+                if query_item.get("require_bookward_id_identity_check"):
+                    candidate_row = self.items[id_idx]
+                    same_identity = (
+                        book_identity(
+                            candidate_row.get("title", ""),
+                            candidate_row.get("author", ""),
+                        )
+                        == book_identity(
+                            query_item.get("title", ""),
+                            query_item.get("author", ""),
+                        )
+                    )
+                    query_isbns = _isbn_match_keys(query_item)
+                    same_isbn = bool(
+                        query_isbns and (_isbn_match_keys(candidate_row) & query_isbns)
+                    )
+                    if same_identity or same_isbn:
+                        return candidate_row, id_idx, True
+                else:
+                    return self.items[id_idx], id_idx, True
         pair = (
             str(query_item.get("title") or ""),
             str(query_item.get("author") or ""),
@@ -7573,6 +7616,11 @@ class ExistingReadReconciler:
                 "moods": incoming_moods_json,
                 "pace": incoming_pace,
                 **({"bookward_read_id": bookward_read_id} if bookward_read_id is not None else {}),
+                **(
+                    {"require_bookward_id_identity_check": True}
+                    if meta and meta.get("require_bookward_id_identity_check")
+                    else {}
+                ),
             }
             shelf_delete_keys.append((str(title), str(author)))
             self._touched_items.append(incoming)
@@ -11546,6 +11594,7 @@ def _persist_imported_history(
     parsed_reads: dict[tuple[str, ...], dict] | None = None,
     raw_read_keys: Iterable[tuple[str, str]] = (),
     loan_operations: Sequence[dict[str, Any]] = (),
+    bookward_json_data: Mapping[str, Any] | None = None,
     connection=None,
     before_commit: Callable[[object], None] | None = None,
     conflict_mode: str = "merge",
@@ -11587,7 +11636,11 @@ def _persist_imported_history(
             for batch in batch_items
         )
         adds_loans = any(op.get("action") == "upsert" for op in loan_operations)
-        if read_count > 0 or has_shelf_rows or adds_loans:
+        has_bookward_collections = bool(
+            bookward_json_data
+            and any(bookward_json_data.get(k) for k in bookward_json_data)
+        )
+        if read_count > 0 or has_shelf_rows or adds_loans or has_bookward_collections:
             purge_demo_reads(con)
         scoped_source: str | None = None
         scoped_clear_sources: tuple[str, ...] = ()
@@ -11718,6 +11771,16 @@ def _persist_imported_history(
         if loan_operations:
             _import_worker_batch_yield()
             persist_imported_book_loans(con, loan_operations)
+        if bookward_json_data:
+            from .bookward_json_import import persist_bookward_json_collections
+
+            _import_worker_batch_yield()
+            persist_bookward_json_collections(
+                con,
+                bookward_json_data,
+                conflict_mode=conflict_mode,
+                batch_yield=_import_worker_batch_yield,
+            )
         from .quality import reconcile_hidden_candidates
 
         _import_worker_batch_yield()
